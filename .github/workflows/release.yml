@@ -57,7 +57,7 @@ jobs:
       - name: Install musl-tools (Linux native musl builds)
         if: "!matrix.use_cross && runner.os == 'Linux'"
         run: sudo apt-get install -y musl-tools
-      - uses: taiki-e/install-action@666809a3b1160e26755a57e9c62dcb4a4370803e # cross
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11 # cross
       - name: Build binary (cross)
         if: matrix.use_cross
         run: cross build --release --features full --target ${{ matrix.target }}
@@ -124,7 +124,7 @@ jobs:
             exit 1
           fi
       - name: Authenticate with crates.io (OIDC)
-        uses: rust-lang/crates-io-auth-action@b7e9a28eded4986ec6b1fa40eeee8f8f165559ec # v1
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
         id: auth
       - name: Publish crates to crates.io
         env:
