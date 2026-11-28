@@ -11,6 +11,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `ci`: the Renovate workflow validates the config with Renovate 44, matching the version that runs it. (#7207)
 - `ci`: `taiki-e/install-action` steps name their `tool`, so cargo-hack, nextest, cargo-llvm-cov, cargo-deny and cross are installed again. (#7229)
 
+### Changed
+
+- `deps`: Rust minor and patch updates; `testcontainers` and `notify-debouncer-mini` stay on their current minors. (#7218)
+
 ## [0.25.0] - 2026-11-24
 
 ### Added

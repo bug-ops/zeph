@@ -137,6 +137,20 @@
       "automerge": false
     },
     {
+      "description": "testcontainers-modules 0.15 requires testcontainers ^0.27; remove once it supports 0.28.",
+      "matchManagers": ["cargo"],
+      "matchPackageNames": ["testcontainers"],
+      "allowedVersions": "<0.28"
+    },
+    {
+      "description": "notify and notify-debouncer-mini share notify's types and must move together.",
+      "matchManagers": ["cargo"],
+      "matchPackageNames": ["notify", "notify-debouncer-mini"],
+      "groupName": "notify",
+      "separateMajorMinor": false,
+      "automerge": false
+    },
+    {
       "description": "Docker base images — manual review",
       "matchManagers": ["dockerfile", "docker-compose"],
       "automerge": false,
