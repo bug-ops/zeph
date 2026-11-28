@@ -14,6 +14,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Changed
 
 - `deps`: Rust minor and patch updates; `testcontainers` and `notify-debouncer-mini` stay on their current minors. (#7218)
+- `deps`: `notify` 9 and `notify-debouncer-mini` 0.8; file watchers reload or reindex when events are lost. (#7228)
 
 ## [0.25.0] - 2026-11-24
 

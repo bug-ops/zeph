@@ -5,7 +5,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use notify_debouncer_mini::{DebouncedEventKind, new_debouncer};
+use notify_debouncer_mini::{
+    DebounceEventResult, DebouncedEventBatch, DebouncedEventKind, new_debouncer,
+};
 use tokio::sync::mpsc;
 use zeph_common::{TaskSupervisor, task_supervisor::BlockingHandle};
 
@@ -69,25 +71,23 @@ impl FileChangeWatcher {
 
         let (notify_tx, mut notify_rx) = mpsc::channel::<PathBuf>(64);
 
+        // notify reports event paths in the form passed to `watch`; hooks expect absolute ones.
+        let roots: Vec<PathBuf> = watch_paths
+            .iter()
+            .map(|p| std::path::absolute(p).unwrap_or_else(|_| p.clone()))
+            .collect();
+        let rescan_roots = roots.clone();
+
         let mut debouncer = new_debouncer(
             Duration::from_millis(debounce_ms),
-            move |events: Result<Vec<notify_debouncer_mini::DebouncedEvent>, notify::Error>| {
-                let events = match events {
-                    Ok(e) => e,
-                    Err(e) => {
-                        tracing::warn!("file watcher error: {e}");
-                        return;
-                    }
-                };
-                for event in events {
-                    if event.kind == DebouncedEventKind::Any {
-                        let _ = notify_tx.blocking_send(event.path);
-                    }
+            move |batch: DebounceEventResult| {
+                for path in changed_paths(batch, &rescan_roots) {
+                    let _ = notify_tx.blocking_send(path);
                 }
             },
         )?;
 
-        for path in watch_paths {
+        for path in &roots {
             if let Err(e) = debouncer
                 .watcher()
                 .watch(path, notify::RecursiveMode::Recursive)
@@ -112,6 +112,23 @@ impl FileChangeWatcher {
     }
 }
 
+/// A rescan means events were lost, so every watched root is reported as changed.
+fn changed_paths(batch: DebounceEventResult, roots: &[PathBuf]) -> Vec<PathBuf> {
+    match batch {
+        Ok(DebouncedEventBatch::Events(events)) => events
+            .into_iter()
+            .filter(|e| e.kind == DebouncedEventKind::Any)
+            .map(|e| e.path)
+            .collect(),
+        Ok(DebouncedEventBatch::Rescan) => roots.to_vec(),
+        Ok(_) => Vec::new(),
+        Err(e) => {
+            tracing::warn!("file watcher error: {e}");
+            Vec::new()
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::assert_matches;
@@ -131,6 +148,15 @@ mod tests {
         let result = FileChangeWatcher::start(&[], 500, tx, &sup);
         assert!(result.is_err());
         assert_matches!(result.unwrap_err(), FileWatcherError::NoWatchPaths);
+    }
+
+    #[test]
+    fn rescan_reports_every_root() {
+        let roots = [PathBuf::from("/a"), PathBuf::from("/b")];
+        assert_eq!(
+            changed_paths(Ok(DebouncedEventBatch::Rescan), &roots),
+            roots
+        );
     }
 
     #[tokio::test]

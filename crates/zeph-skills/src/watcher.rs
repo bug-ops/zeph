@@ -42,7 +42,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use notify_debouncer_mini::{DebouncedEventKind, new_debouncer};
+use notify_debouncer_mini::{
+    DebounceEventResult, DebouncedEventBatch, DebouncedEventKind, new_debouncer,
+};
 use tokio::sync::mpsc;
 use zeph_common::TaskSupervisor;
 
@@ -87,21 +89,8 @@ impl SkillWatcher {
 
         let mut debouncer = new_debouncer(
             Duration::from_millis(500),
-            move |events: Result<Vec<notify_debouncer_mini::DebouncedEvent>, notify::Error>| {
-                let events = match events {
-                    Ok(events) => events,
-                    Err(e) => {
-                        tracing::warn!("watcher error: {e}");
-                        return;
-                    }
-                };
-
-                let has_skill_change = events.iter().any(|e| {
-                    e.kind == DebouncedEventKind::Any
-                        && e.path.file_name().is_some_and(|n| n == "SKILL.md")
-                });
-
-                if has_skill_change {
+            move |batch: DebounceEventResult| {
+                if needs_reload(batch) {
                     let _ = notify_tx.blocking_send(());
                 }
             },
@@ -126,6 +115,21 @@ impl SkillWatcher {
     }
 }
 
+/// A rescan means events were lost, so it counts as a change.
+fn needs_reload(batch: DebounceEventResult) -> bool {
+    match batch {
+        Ok(DebouncedEventBatch::Events(events)) => events.iter().any(|e| {
+            e.kind == DebouncedEventKind::Any && e.path.file_name().is_some_and(|n| n == "SKILL.md")
+        }),
+        Ok(DebouncedEventBatch::Rescan) => true,
+        Ok(_) => false,
+        Err(e) => {
+            tracing::warn!("watcher error: {e}");
+            false
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -137,6 +141,11 @@ mod tests {
 
     fn test_supervisor() -> Arc<TaskSupervisor> {
         Arc::new(TaskSupervisor::new(CancellationToken::new()))
+    }
+
+    #[test]
+    fn rescan_triggers_reload() {
+        assert!(needs_reload(Ok(DebouncedEventBatch::Rescan)));
     }
 
     #[tokio::test]

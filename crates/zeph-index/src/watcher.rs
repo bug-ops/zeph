@@ -32,7 +32,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
-use notify_debouncer_mini::{DebouncedEventKind, new_debouncer};
+use notify_debouncer_mini::{
+    DebounceEventResult, DebouncedEventBatch, DebouncedEventKind, new_debouncer,
+};
 use tokio::sync::mpsc;
 use zeph_common::task_supervisor::TaskSupervisor;
 
@@ -59,6 +61,33 @@ fn is_gitignored(gitignore: &Gitignore, root: &Path, path: &Path) -> bool {
     gitignore
         .matched_path_or_any_parents(relative, false)
         .is_ignore()
+}
+
+/// Work requested from the reindex loop.
+#[derive(Debug, PartialEq, Eq)]
+enum IndexSignal {
+    File(PathBuf),
+    /// Events were lost, so the whole project must be indexed again.
+    Rescan,
+}
+
+fn index_signals(batch: DebounceEventResult) -> Vec<IndexSignal> {
+    match batch {
+        Ok(DebouncedEventBatch::Events(events)) => events
+            .into_iter()
+            .filter(|e| e.kind == DebouncedEventKind::Any && is_indexable(&e.path))
+            .map(|e| e.path)
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .map(IndexSignal::File)
+            .collect(),
+        Ok(DebouncedEventBatch::Rescan) => vec![IndexSignal::Rescan],
+        Ok(_) => Vec::new(),
+        Err(e) => {
+            tracing::warn!("index watcher error: {e}");
+            Vec::new()
+        }
+    }
 }
 
 /// Opaque handle keeping the background watcher task alive.
@@ -126,33 +155,14 @@ impl IndexWatcher {
         // caps the total wait so reindexing is never starved indefinitely.
         const MAX_DEBOUNCE: Duration = Duration::from_secs(5);
 
-        let (notify_tx, mut notify_rx) = mpsc::channel::<PathBuf>(64);
+        let (notify_tx, mut notify_rx) = mpsc::channel::<IndexSignal>(64);
 
-        let mut debouncer = new_debouncer(
-            Duration::from_secs(1),
-            move |events: std::result::Result<
-                Vec<notify_debouncer_mini::DebouncedEvent>,
-                notify::Error,
-            >| {
-                let events = match events {
-                    Ok(events) => events,
-                    Err(e) => {
-                        tracing::warn!("index watcher error: {e}");
-                        return;
-                    }
-                };
-
-                let paths: HashSet<PathBuf> = events
-                    .into_iter()
-                    .filter(|e| e.kind == DebouncedEventKind::Any && is_indexable(&e.path))
-                    .map(|e| e.path)
-                    .collect();
-
-                for path in paths {
-                    let _ = notify_tx.blocking_send(path);
+        let mut debouncer =
+            new_debouncer(Duration::from_secs(1), move |batch: DebounceEventResult| {
+                for signal in index_signals(batch) {
+                    let _ = notify_tx.blocking_send(signal);
                 }
-            },
-        )?;
+            })?;
 
         debouncer
             .watcher()
@@ -166,22 +176,36 @@ impl IndexWatcher {
             let mut pending: HashSet<PathBuf> = HashSet::new();
             let mut deadline = tokio::time::Instant::now() + DEBOUNCE;
             let mut batch_start: Option<tokio::time::Instant> = None;
+            let mut rescan = false;
 
             loop {
                 tokio::select! {
                     msg = notify_rx.recv() => {
-                        let Some(path) = msg else { break };
-                        if is_gitignored(&gitignore, &root, &path) {
-                            tracing::trace!(path = %path.display(), "skipping gitignored path");
-                            continue;
+                        let Some(signal) = msg else { break };
+                        match signal {
+                            IndexSignal::File(path) => {
+                                if is_gitignored(&gitignore, &root, &path) {
+                                    tracing::trace!(path = %path.display(), "skipping gitignored path");
+                                    continue;
+                                }
+                                pending.insert(path);
+                            }
+                            IndexSignal::Rescan => rescan = true,
                         }
                         let now = tokio::time::Instant::now();
                         let start = *batch_start.get_or_insert(now);
-                        pending.insert(path);
                         // Cap deadline so sustained writes cannot starve reindexing indefinitely.
                         deadline = (start + MAX_DEBOUNCE).min(now + DEBOUNCE);
                     }
-                    () = tokio::time::sleep_until(deadline), if !pending.is_empty() => {
+                    () = tokio::time::sleep_until(deadline), if rescan || !pending.is_empty() => {
+                        if std::mem::take(&mut rescan) {
+                            let _status = status_tx
+                                .as_ref()
+                                .map(|tx| tx.scope("Re-indexing project...".to_owned()));
+                            if let Err(e) = indexer.index_project(&root, None).await {
+                                tracing::warn!("project reindex failed: {e:#}");
+                            }
+                        }
                         let paths: Vec<PathBuf> = pending.drain().collect();
                         batch_start = None;
                         tracing::trace!("debounce fired, reindexing {} paths", paths.len());
@@ -267,6 +291,14 @@ mod tests {
             None,
         );
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn rescan_requests_project_reindex() {
+        assert_eq!(
+            index_signals(Ok(DebouncedEventBatch::Rescan)),
+            [IndexSignal::Rescan]
+        );
     }
 
     #[test]
