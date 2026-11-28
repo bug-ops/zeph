@@ -70,6 +70,8 @@ allow = [
     "OpenSSL",
     "CDLA-Permissive-2.0",
 ]
+# Permissive license, pulled in unconditionally by notify 9.
+exceptions = [{ crate = "xxhash-rust", allow = ["BSL-1.0"] }]
 
 [[licenses.clarify]]
 name = "ring"

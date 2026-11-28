@@ -7,7 +7,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use notify_debouncer_mini::{DebouncedEventKind, new_debouncer};
+use notify_debouncer_mini::{
+    DebounceEventResult, DebouncedEventBatch, DebouncedEventKind, new_debouncer,
+};
 use tokio::sync::mpsc;
 use zeph_common::{TaskSupervisor, task_supervisor::BlockingHandle};
 
@@ -39,21 +41,8 @@ impl InstructionWatcher {
 
         let mut debouncer = new_debouncer(
             Duration::from_millis(500),
-            move |events: Result<Vec<notify_debouncer_mini::DebouncedEvent>, notify::Error>| {
-                let events = match events {
-                    Ok(events) => events,
-                    Err(e) => {
-                        tracing::warn!("instruction watcher error: {e}");
-                        return;
-                    }
-                };
-
-                let has_md_change = events.iter().any(|e| {
-                    e.kind == DebouncedEventKind::Any
-                        && e.path.extension().is_some_and(|ext| ext == "md")
-                });
-
-                if has_md_change {
+            move |batch: DebounceEventResult| {
+                if needs_reload(batch) {
                     let _ = notify_tx.try_send(());
                 }
             },
@@ -310,6 +299,11 @@ mod watcher_tests {
         Arc::new(TaskSupervisor::new(CancellationToken::new()))
     }
 
+    #[test]
+    fn rescan_triggers_reload() {
+        assert!(needs_reload(Ok(DebouncedEventBatch::Rescan)));
+    }
+
     #[tokio::test]
     async fn start_with_valid_directory() {
         let dir = tempfile::tempdir().unwrap();
@@ -417,6 +411,21 @@ mod reload_tests {
             blocks2.is_empty(),
             "deleted file should not be loaded on reload"
         );
+    }
+}
+
+/// A rescan means events were lost, so it counts as a change.
+fn needs_reload(batch: DebounceEventResult) -> bool {
+    match batch {
+        Ok(DebouncedEventBatch::Events(events)) => events.iter().any(|e| {
+            e.kind == DebouncedEventKind::Any && e.path.extension().is_some_and(|ext| ext == "md")
+        }),
+        Ok(DebouncedEventBatch::Rescan) => true,
+        Ok(_) => false,
+        Err(e) => {
+            tracing::warn!("instruction watcher error: {e}");
+            false
+        }
     }
 }
 

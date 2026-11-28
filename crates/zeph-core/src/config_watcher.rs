@@ -1,11 +1,14 @@
 // SPDX-FileCopyrightText: 2026 Andrei G <bug-ops>
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+use std::ffi::OsStr;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use notify_debouncer_mini::{DebouncedEventKind, new_debouncer};
+use notify_debouncer_mini::{
+    DebounceEventResult, DebouncedEventBatch, DebouncedEventKind, new_debouncer,
+};
 use tokio::sync::mpsc;
 use zeph_common::{TaskSupervisor, task_supervisor::BlockingHandle};
 
@@ -60,21 +63,8 @@ impl ConfigWatcher {
 
         let mut debouncer = new_debouncer(
             Duration::from_millis(500),
-            move |events: Result<Vec<notify_debouncer_mini::DebouncedEvent>, notify::Error>| {
-                let events = match events {
-                    Ok(events) => events,
-                    Err(e) => {
-                        tracing::warn!("config watcher error: {e}");
-                        return;
-                    }
-                };
-
-                let has_change = events.iter().any(|e| {
-                    e.kind == DebouncedEventKind::Any
-                        && e.path.file_name().is_some_and(|n| n == filename)
-                });
-
-                if has_change {
+            move |batch: DebounceEventResult| {
+                if needs_reload(batch, &filename) {
                     let _ = notify_tx.blocking_send(());
                 }
             },
@@ -100,6 +90,21 @@ impl ConfigWatcher {
     }
 }
 
+/// A rescan means events were lost, so it counts as a change.
+fn needs_reload(batch: DebounceEventResult, filename: &OsStr) -> bool {
+    match batch {
+        Ok(DebouncedEventBatch::Events(events)) => events.iter().any(|e| {
+            e.kind == DebouncedEventKind::Any && e.path.file_name().is_some_and(|n| n == filename)
+        }),
+        Ok(DebouncedEventBatch::Rescan) => true,
+        Ok(_) => false,
+        Err(e) => {
+            tracing::warn!("config watcher error: {e}");
+            false
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use tokio_util::sync::CancellationToken;
@@ -109,6 +114,14 @@ mod tests {
 
     fn make_supervisor() -> Arc<TaskSupervisor> {
         Arc::new(TaskSupervisor::new(CancellationToken::new()))
+    }
+
+    #[test]
+    fn rescan_triggers_reload() {
+        assert!(needs_reload(
+            Ok(DebouncedEventBatch::Rescan),
+            OsStr::new("config.toml")
+        ));
     }
 
     #[tokio::test]
