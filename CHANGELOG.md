@@ -9,7 +9,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Fixed
 
 - `ci`: the Renovate workflow validates the config with Renovate 44, matching the version that runs it. (#7207)
-- `ci`: `taiki-e/install-action` steps name their `tool`, so cargo-hack, nextest, cargo-llvm-cov, cargo-deny and cross are installed again.
+- `ci`: `taiki-e/install-action` steps name their `tool`, so cargo-hack, nextest, cargo-llvm-cov, cargo-deny and cross are installed again. (#7229)
 
 ## [0.25.0] - 2026-11-24
 
