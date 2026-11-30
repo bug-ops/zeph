@@ -10,7 +10,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - `ci`: the Renovate workflow validates the config with Renovate 44, matching the version that runs it. (#7207)
 - `ci`: `taiki-e/install-action` steps name their `tool`, so cargo-hack, nextest, cargo-llvm-cov, cargo-deny and cross are installed again. (#7229)
-- `deps`: `cargo deny` ignores RUSTSEC-2026-0620 (`curve25519-dalek` AVX-512 backend, not reachable through `age`) until upstream upgrades, tracked in #7231.
+- `deps`: `cargo deny` ignores RUSTSEC-2026-0620 (`curve25519-dalek` AVX-512 backend, not reachable through `age`) until upstream upgrades, tracked in #7231. (#7232)
 
 ### Changed
 
