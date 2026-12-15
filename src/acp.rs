@@ -1676,9 +1676,11 @@ async fn seed_session_mcp(
     (rx, tools)
 }
 
+#[cfg(feature = "acp")]
 /// Local shell tools hidden when the IDE did not advertise `terminal` (#7202).
 const LOCAL_SHELL_TOOLS: &[&str] = &["bash"];
 
+#[cfg(feature = "acp")]
 /// Layers the IDE-proxied shell over `base`, or removes the local shell when the IDE has none.
 ///
 /// Fail-closed: without the `terminal` capability the local `ShellExecutor` would run commands
