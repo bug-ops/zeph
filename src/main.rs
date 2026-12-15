@@ -133,6 +133,7 @@ mod scheduler_executor;
 #[cfg(feature = "session")]
 mod serve;
 mod startup_checks;
+mod tls_provider;
 mod tracing_init;
 mod tui_bridge;
 mod tui_remote;

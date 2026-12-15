@@ -74,6 +74,56 @@ the repository's primary use case as an agent skill. \
 - Body size: keep under 15000 bytes\n\
 - Output ONLY the raw SKILL.md content, no explanation, no code fences\n";
 
+/// Maximum accepted GitHub token length in bytes, excluding a trailing line ending.
+pub const MAX_TOKEN_BYTES: usize = 4096;
+
+/// Reason a GitHub token read from a byte stream was rejected.
+#[derive(Debug, thiserror::Error)]
+pub enum GithubTokenError {
+    /// The stream held no token after the trailing line ending was removed.
+    #[error("GitHub token is empty")]
+    Empty,
+    /// The token exceeds [`MAX_TOKEN_BYTES`].
+    #[error("GitHub token exceeds {MAX_TOKEN_BYTES} bytes")]
+    TooLong,
+    /// The token is not valid UTF-8.
+    #[error("GitHub token is not valid UTF-8")]
+    InvalidUtf8,
+    /// The token contains a control character other than one trailing line ending.
+    #[error("GitHub token contains a control character")]
+    ControlChar,
+    /// Reading the stream failed.
+    #[error("failed to read GitHub token: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+/// A validated GitHub API token read from a byte stream such as stdin.
+///
+/// Construction through [`GithubToken::read_from`] is the only way to obtain one, so a
+/// value is always non-empty, bounded, valid UTF-8 and free of control characters.
+pub struct GithubToken(Secret);
+
+impl GithubToken {
+    /// Reads, validates and normalizes a token from `reader`.
+    ///
+    /// At most [`MAX_TOKEN_BYTES`] + 1 bytes are consumed. Exactly one trailing `\n` or
+    /// `\r\n` is stripped.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GithubTokenError`] when the stream is empty, too long, not UTF-8,
+    /// contains control characters, or fails to read.
+    pub fn read_from(_reader: impl std::io::Read) -> Result<Self, GithubTokenError> {
+        todo!("#7249: implement GithubToken::read_from")
+    }
+
+    /// Returns the token text for use in an `Authorization` header.
+    #[must_use]
+    pub fn expose(&self) -> &str {
+        self.0.expose()
+    }
+}
+
 /// A GitHub repository candidate for skill extraction.
 pub struct RepoCandidate {
     /// Full repository name in `owner/repo` format.

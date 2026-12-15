@@ -2576,6 +2576,12 @@ impl<C: Channel> Agent<C> {
         self
     }
 
+    /// Return the cost tracker this agent was built with, if cost tracking is enabled.
+    #[must_use]
+    pub fn cost_tracker(&self) -> Option<&CostTracker> {
+        todo!("#7243: expose the configured cost tracker")
+    }
+
     /// Enable Claude extended-context mode tracking in metrics.
     #[must_use]
     pub fn with_extended_context(mut self, enabled: bool) -> Self {

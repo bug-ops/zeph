@@ -119,6 +119,27 @@ struct CostState {
     successful_tasks: u64,
 }
 
+/// Process-wide daily spend ledger shared by every [`CostTracker`] built on a clone of it,
+/// so the daily budget is enforced across all agents instead of per tracker.
+#[derive(Clone)]
+pub struct DailyLedger {
+    _private: (),
+}
+
+impl DailyLedger {
+    /// Create an empty ledger. Clones share the same underlying daily total.
+    #[must_use]
+    pub fn new() -> Self {
+        todo!("#7243: shared daily ledger")
+    }
+}
+
+impl Default for DailyLedger {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 pub struct CostTracker {
     pricing: HashMap<String, ModelPricing>,
     fast_pricing: HashMap<String, ModelPricing>,
@@ -290,6 +311,14 @@ impl CostTracker {
             })),
             budget,
         }
+    }
+
+    /// Build a tracker whose daily spend is accumulated in the shared `ledger`, while session
+    /// spend, provider breakdown and successful tasks stay per tracker.
+    #[must_use]
+    pub fn with_ledger(budget: DailyBudget, ledger: DailyLedger) -> Self {
+        let _ = (budget, ledger);
+        todo!("#7243: tracker backed by a shared ledger")
     }
 
     #[must_use]
