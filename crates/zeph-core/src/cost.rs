@@ -1265,6 +1265,75 @@ mod tests {
         assert_eq!(tracker.session_spend(), before);
     }
 
+    fn force_ledger_past_day(ledger: &DailyLedger) {
+        ledger.inner.lock().day = 0;
+    }
+
+    #[test]
+    fn ledger_today_resets_after_day_rollover() {
+        let ledger = DailyLedger::new();
+        let tracker = CostTracker::with_ledger(DailyBudget::Unlimited, ledger.clone());
+        record(&tracker, "openai", "gpt-4o", 1000, 1000);
+        assert!(ledger.today() > Cents::ZERO);
+        force_ledger_past_day(&ledger);
+        assert_eq!(ledger.today(), Cents::ZERO);
+    }
+
+    #[test]
+    fn ledger_add_resets_stale_day_before_accumulating() {
+        let ledger = DailyLedger::new();
+        let a = CostTracker::with_ledger(DailyBudget::Unlimited, ledger.clone());
+        let b = CostTracker::with_ledger(DailyBudget::Unlimited, ledger.clone());
+        record(&a, "openai", "gpt-4o", 1000, 1000);
+        force_ledger_past_day(&ledger);
+        record(&b, "openai", "gpt-4o", 1000, 1000);
+        // Only b's record belongs to the new day; a's pre-rollover spend must be gone.
+        assert_eq!(ledger.today(), b.session_spend());
+    }
+
+    #[test]
+    fn shared_ledger_rollover_clears_budget_exhaustion_for_all_trackers() {
+        let ledger = DailyLedger::new();
+        let budget = DailyBudget::Limited(Cents::new(1.0));
+        let a = CostTracker::with_ledger(budget, ledger.clone());
+        let b = CostTracker::with_ledger(budget, ledger.clone());
+        record(&a, "openai", "gpt-4o", 1000, 1000);
+        assert!(b.check_budget().is_err());
+        force_ledger_past_day(&ledger);
+        assert!(b.check_budget().is_ok());
+        assert_eq!(a.current_spend(), Cents::ZERO);
+    }
+
+    #[test]
+    fn shared_ledger_rollover_keeps_session_spend_per_tracker() {
+        let ledger = DailyLedger::new();
+        let a = CostTracker::with_ledger(DailyBudget::Unlimited, ledger.clone());
+        let b = CostTracker::with_ledger(DailyBudget::Unlimited, ledger.clone());
+        record(&a, "openai", "gpt-4o", 1000, 1000);
+        let before = a.session_spend();
+        assert!(before > Cents::ZERO);
+        force_ledger_past_day(&ledger);
+        assert_eq!(ledger.today(), Cents::ZERO);
+        assert_eq!(a.session_spend(), before);
+        assert_eq!(b.session_spend(), Cents::ZERO);
+    }
+
+    #[test]
+    fn shared_ledger_budget_boundary_is_exhausted_at_limit_and_clears_on_rollover() {
+        let ledger = DailyLedger::new();
+        let probe = CostTracker::with_ledger(DailyBudget::Unlimited, DailyLedger::new());
+        record(&probe, "openai", "gpt-4o", 1000, 1000);
+        let limit = probe.session_spend();
+        let budget = DailyBudget::Limited(limit);
+        let a = CostTracker::with_ledger(budget, ledger.clone());
+        let b = CostTracker::with_ledger(budget, ledger.clone());
+        record(&a, "openai", "gpt-4o", 1000, 1000);
+        assert_eq!(ledger.today(), limit);
+        assert!(b.check_budget().is_err());
+        force_ledger_past_day(&ledger);
+        assert!(b.check_budget().is_ok());
+    }
+
     #[test]
     fn dated_mythos_snapshot_prices_like_base() {
         let tracker = CostTracker::new(DailyBudget::Limited(Cents::new(1000.0)));

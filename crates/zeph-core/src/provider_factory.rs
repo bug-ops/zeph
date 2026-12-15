@@ -182,12 +182,7 @@ pub fn resolve_named_provider(config: &Config, primary: &AnyProvider, name: &str
     if name.is_empty() {
         return primary.clone();
     }
-    let Some(entry) = config
-        .llm
-        .providers
-        .iter()
-        .find(|e| e.effective_name().eq_ignore_ascii_case(name))
-    else {
+    let Some(entry) = zeph_config::find_provider(&config.llm.providers, name) else {
         tracing::warn!(
             provider = name,
             "provider not found in [[llm.providers]], falling back to primary"

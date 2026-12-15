@@ -236,12 +236,11 @@ impl<C: Channel + Send + 'static> IntegrationAccess for Agent<C> {
                         ))
                     });
                 }
-                let provider_known = self
-                    .runtime
-                    .providers
-                    .provider_pool
-                    .iter()
-                    .any(|e| e.effective_name().eq_ignore_ascii_case(provider_name));
+                let provider_known = zeph_config::find_provider(
+                    &self.runtime.providers.provider_pool,
+                    provider_name,
+                )
+                .is_some();
                 if !provider_known {
                     let name = provider_name.to_owned();
                     return Box::pin(async move {

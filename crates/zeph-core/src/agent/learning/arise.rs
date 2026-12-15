@@ -29,13 +29,9 @@ impl<C: Channel> Agent<C> {
         if provider_name.is_empty() {
             return self.provider.clone();
         }
-        let Some(entry) = self
-            .runtime
-            .providers
-            .provider_pool
-            .iter()
-            .find(|e| e.effective_name().eq_ignore_ascii_case(provider_name))
-            .cloned()
+        let Some(entry) =
+            zeph_config::find_provider(&self.runtime.providers.provider_pool, provider_name)
+                .cloned()
         else {
             tracing::warn!(
                 provider = provider_name,

@@ -7,8 +7,8 @@ the printed `correction_confidence_calibration` curve against the rules of
 `crates/zeph-config/src/calibration.rs` (anchors at raw 0.0 and 1.0, raw strictly increasing,
 calibrated non-decreasing, every coordinate in [0, 1]).
 
-Assumed interface: `--log FILE`, `--labels CSV` (header `timestamp,conversation_id,is_correction`,
-values 1/0), `--min-samples N`, `--self-test`; exit 2 = too few joined samples, 1 = usage error;
+Assumed interface: `--log FILE`, `--labels CSV` (header `verdict_id,is_correction` or the legacy
+`timestamp,conversation_id,is_correction`, values 1/0), `--min-samples N`, `--self-test`; exit 2 = too few joined samples, 1 = usage error;
 stdout holds `correction_confidence_calibration = [[raw, calibrated], ...]`.
 
 Run: python3 -I -m unittest discover -s scripts/tests
@@ -25,10 +25,12 @@ from pathlib import Path
 SCRIPT = Path(__file__).resolve().parents[1] / "fit_feedback_calibration.py"
 
 
-def log_line(ts: str, conv: "int | None", raw: float) -> str:
+def log_line(ts: str, conv: "int | None", raw: float, vid: "str | None" = None) -> str:
     cid = "None" if conv is None else f"Some({conv})"
+    verdict = "" if vid is None else f" verdict_id={vid}"
     return (
-        f"{ts}  INFO core.feedback.classify{{source=\"llm_classifier\" conversation_id={cid}}}: "
+        f"{ts}  INFO core.feedback.classify{{source=\"llm_classifier\" conversation_id={cid}"
+        f"{verdict}}}: "
         f"feedback_calibration: feedback verdict gate source=\"llm_classifier\" "
         f"kind=\"explicit_rejection\" raw_confidence={raw} calibrated_confidence={raw} "
         f"confidence={raw} threshold=0.6 decision=\"passed\""
@@ -58,6 +60,20 @@ class Dataset:
             self.add(raw, 1)
         for _ in range(zeros):
             self.add(raw, 0)
+
+
+def run_raw(log_lines: list[str], labels_csv: str, *extra: str) -> subprocess.CompletedProcess:
+    with tempfile.TemporaryDirectory() as d:
+        log = Path(d) / "session.log"
+        labels = Path(d) / "labels.csv"
+        log.write_text("\n".join(log_lines) + "\n")
+        labels.write_text(labels_csv)
+        return subprocess.run(
+            [sys.executable, "-I", str(SCRIPT), "--log", str(log), "--labels", str(labels), *extra],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
 
 
 def run(ds: Dataset, *extra: str) -> subprocess.CompletedProcess:
@@ -162,6 +178,52 @@ class FitFeedbackCalibration(unittest.TestCase):
         for _ in range(100):
             ds.add(0.7, 1, conv=None)
         self.assertEqual(run(ds, "--min-samples", "10").returncode, 2)
+
+    def _id_dataset(self, conv: "int | None") -> tuple[list[str], str]:
+        log, rows = [], ["verdict_id,is_correction"]
+        for i in range(20):
+            vid = f"00000000-0000-4000-8000-{i:012d}"
+            raw, label = (0.2, 0) if i < 10 else (0.8, 1)
+            log.append(log_line(f"2026-12-15T10:00:{i:02d}.000000Z", conv, raw, vid))
+            rows.append(f"{vid},{label}")
+        return log, "\n".join(rows) + "\n"
+
+    def test_verdict_id_join_fits_curve(self) -> None:
+        log, labels = self._id_dataset(conv=1)
+        proc = run_raw(log, labels, "--min-samples", "10")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        knots = parse_curve(proc.stdout)
+        assert_valid_curve(self, knots)
+        self.assertGreater(interp(knots, 0.9), interp(knots, 0.1))
+
+    def test_verdict_id_join_keeps_events_without_conversation_id(self) -> None:
+        log, labels = self._id_dataset(conv=None)
+        proc = run_raw(log, labels, "--min-samples", "10")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        assert_valid_curve(self, parse_curve(proc.stdout))
+
+    def test_verdict_id_labels_ignore_unmatched_ids(self) -> None:
+        log, labels = self._id_dataset(conv=1)
+        labels = labels.replace("00000000-0000-4000-8000-", "ffffffff-0000-4000-8000-")
+        self.assertEqual(run_raw(log, labels, "--min-samples", "10").returncode, 2)
+
+    def test_legacy_labels_join_logs_that_carry_verdict_id(self) -> None:
+        ds = Dataset()
+        ds.add_many(0.2, 0, 10)
+        ds.add_many(0.8, 10, 0)
+        ds.log = [
+            line.replace("conversation_id=Some(1)", "conversation_id=Some(1) verdict_id="
+                         "00000000-0000-4000-8000-000000000001")
+            for line in ds.log
+        ]
+        proc = run(ds, "--min-samples", "10")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
+    def test_unknown_labels_header_is_a_usage_error(self) -> None:
+        log, _ = self._id_dataset(conv=1)
+        proc = run_raw(log, "id,is_correction\nx,1\n")
+        self.assertEqual(proc.returncode, 1)
+        self.assertNotIn("Traceback", proc.stderr)
 
     def test_missing_arguments_is_a_usage_error(self) -> None:
         proc = subprocess.run(

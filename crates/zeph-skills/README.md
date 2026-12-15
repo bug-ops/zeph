@@ -47,7 +47,7 @@ println!("{}", body);
 | `generator` | `SkillGenerator` — LLM-powered natural language skill generation from user descriptions; `SkillGenerationRequest` / `GeneratedSkill` types; `write_quarantined` stages a draft under `_quarantine/` (see [Quarantine enforcement](#quarantine-enforcement)) |
 | `trace_extractor` | Extracts reusable skills from completed execution traces; `TraceExtractionResult::saved_skill_paths` reports each draft under the name actually written to disk |
 | `proactive` | `ProactiveExplorer` / `DomainLabel` — proactive skill surfacing ahead of explicit invocation |
-| `miner` | `SkillMiner` — GitHub repository mining for skill discovery (feature `miner`) |
+| `miner` | `SkillMiner` — GitHub repository mining for skill discovery; driven by the `zeph skill mine` command |
 | `state` | Opt-in skill execution state (`state:` frontmatter, validated `SkillName`); inspect the schema with `zeph skill state schema` |
 | `stem` | STEM heuristic — detects repeated tool-call patterns and triggers automatic skill generation |
 | `erl` | Experiential Reflective Learning — extracts heuristics from completed execution traces |
@@ -114,7 +114,7 @@ rl_routing_enabled = true
 
 ## NL skill generation and GitHub repo mining
 
-`SkillGenerator` accepts a natural language description and produces a complete SKILL.md file via LLM generation. `SkillMiner` searches GitHub repositories for tool-use patterns and converts them into candidate skills. The STEM heuristic (`should_generate_skill`) monitors tool-call sequences and triggers automatic skill generation when a pattern recurs above a configurable threshold.
+`SkillGenerator` accepts a natural language description and produces a complete SKILL.md file via LLM generation. `SkillMiner` searches GitHub repositories for tool-use patterns and converts them into candidate skills; run it with `zeph skill mine [--query Q]... [--output DIR] [--dry-run]`. The GitHub token is read from the vault key `ZEPH_GITHUB_TOKEN`. The STEM heuristic (`should_generate_skill`) monitors tool-call sequences and triggers automatic skill generation when a pattern recurs above a configurable threshold.
 
 ## Confusability detection
 
@@ -131,7 +131,6 @@ The `scanner` module detects prompt injection patterns in SKILL.md content at lo
 | `sqlite` | yes | SQLite backend for `zeph-memory` (only active when `qdrant` pulls `zeph-memory` in) |
 | `postgres` | no | PostgreSQL backend for `zeph-memory` (only active when `qdrant` pulls `zeph-memory` in) |
 | `qdrant` | no | Qdrant-backed semantic skill matching at scale (`qdrant_matcher`); pulls in `zeph-memory` + `qdrant-client` |
-| `miner` | no | Builds the `zeph-skills-miner` binary for GitHub repository skill mining. The GitHub token is read from stdin, not from the environment: `zeph vault get ZEPH_GITHUB_TOKEN \| zeph-skills-miner [OPTIONS]`. A terminal stdin is rejected |
 | `profiling` | no | Enables profiling instrumentation in the matcher hot path |
 
 ## Installation

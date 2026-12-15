@@ -27,22 +27,28 @@ This prevents skill bloat from near-duplicate definitions.
 
 ## Mine from GitHub Repositories
 
-Zeph can analyze a GitHub repository and extract actionable skill definitions from its structure, README, and documentation:
+Zeph can search GitHub for repositories and turn their documentation into candidate skills. Run the miner from the command line:
 
+```bash
+zeph skill mine --query "topic:cli-tool language:rust stars:>100" --output ./mined-skills --dry-run
 ```
-/skill mine https://github.com/user/project
-```
+
+| Flag | Effect |
+|------|--------|
+| `--query Q` | Search query; repeat the flag for several. Overrides `skills.mining.queries` |
+| `--output DIR` | Output directory. Overrides `skills.mining.output_dir` |
+| `--dry-run` | Generates and reports without writing files |
+
+The command reads `[skills.mining]` from `config.toml`; the flags override it. The GitHub token is the key `ZEPH_GITHUB_TOKEN`, read through the selected vault backend: the encrypted vault for `age` (store it with `zeph vault set ZEPH_GITHUB_TOKEN <token>`), or the process environment for `env`. The keyring backend is not implemented. The global `--vault`, `--vault-key` and `--vault-path` options select the vault, as for other commands. This command replaces the removed `zeph-skills-miner` binary.
 
 The mining process:
 
-1. Clones the repository (shallow clone)
-2. Analyzes README, docs, and project structure
-3. Identifies distinct capabilities the repository provides
-4. Generates one SKILL.md per identified capability
-5. Runs duplicate detection against the existing skill registry
-6. Saves non-duplicate skills to the managed directory
+1. Searches GitHub with each query and fetches the documentation of each repository found
+2. Generates a SKILL.md per repository with `generation_provider`
+3. Runs duplicate detection against existing skills with `embedding_provider`
+4. Saves non-duplicate skills to the output directory
 
-Generated skills start at the `quarantined` trust level. Review and promote them with:
+Review mined skills before use. Inspect and promote them with:
 
 ```bash
 zeph skill verify <name>

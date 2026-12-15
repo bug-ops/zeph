@@ -1094,6 +1094,21 @@ pub(crate) enum SkillCommand {
         /// Registry-assigned skill ID (as printed by `skill search`)
         registry_id: String,
     },
+    /// Mine skills from GitHub repositories (replaces the `zeph-skills-miner` binary)
+    ///
+    /// Reads `[skills.mining]` from config.toml and the GitHub token (`ZEPH_GITHUB_TOKEN`)
+    /// from the vault; honors `--vault`, `--vault-key` and `--vault-path`.
+    Mine {
+        /// Override search queries from config (repeatable)
+        #[arg(long = "query", value_name = "QUERY")]
+        queries: Vec<String>,
+        /// Override the output directory from config
+        #[arg(long, value_name = "DIR")]
+        output: Option<std::path::PathBuf>,
+        /// Generate and report without writing to disk
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Inspect a skill's typed execution state declaration (spec 086)
     State {
         #[command(subcommand)]
@@ -1833,6 +1848,30 @@ mod tests {
             Some(Command::Skill {
                 command: SkillCommand::Get { registry_id }
             }) if registry_id == "acme/pdf-tools"
+        ));
+    }
+
+    #[test]
+    fn cli_parses_skill_mine() {
+        use super::{Command, SkillCommand};
+        let cli = Cli::try_parse_from([
+            "zeph",
+            "skill",
+            "mine",
+            "--query",
+            "a",
+            "--query",
+            "b",
+            "--output",
+            "/tmp/o",
+            "--dry-run",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Skill {
+                command: SkillCommand::Mine { queries, output, dry_run: true }
+            }) if queries == ["a", "b"] && output.as_deref() == Some(std::path::Path::new("/tmp/o"))
         ));
     }
 

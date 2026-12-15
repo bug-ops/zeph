@@ -142,13 +142,15 @@ correction_min_similarity = 0.75      # Minimum cosine similarity for correction
 `correction_confidence_calibration` maps the judge's raw confidence to an observed correction rate. Fit it offline from your own sessions:
 
 1. Run Zeph with logging that captures `feedback_calibration` events (target `feedback_calibration`, inside the feedback classification span) and save the log.
-2. Label events by hand in a CSV. Each row names an event by its log timestamp and conversation id and says whether the user message was a real correction (`1`) or not (`0`):
+2. Label events by hand in a CSV. Each classifier span and its `feedback_calibration` event carry a `verdict_id`. Each row names an event by that id and says whether the user message was a real correction (`1`) or not (`0`):
 
    ```csv
-   timestamp,conversation_id,is_correction
-   2026-12-15T10:02:11.482Z,42,1
-   2026-12-15T10:05:37.019Z,42,0
+   verdict_id,is_correction
+   3f2b8c1e-5d4a-4c8e-9a61-0b7d2e4f1a10,1
+   9a0c6d27-18be-47f3-8d55-6e2a41c9b3f7,0
    ```
+
+   The older three-column format (`timestamp,conversation_id,is_correction`) still works. Any other header is rejected.
 
 3. Fit the curve:
 
@@ -156,7 +158,7 @@ correction_min_similarity = 0.75      # Minimum cosine similarity for correction
    python3 -I scripts/fit_feedback_calibration.py --log session.log --labels labels.csv
    ```
 
-   The script joins events and labels on `(timestamp, conversation_id)`, ignores events without a conversation id, fits a monotone (isotonic) curve and prints a `[skills.learning]` block with `correction_confidence_calibration` ready to paste into your config. It exits with code 2 when fewer than 50 events match a label; change the floor with `--min-samples`.
+   The script joins events and labels on `verdict_id` (or on `(timestamp, conversation_id)` for the legacy format, which ignores events without a conversation id), fits a monotone (isotonic) curve and prints a `[skills.learning]` block with `correction_confidence_calibration` ready to paste into your config. It exits with code 2 when fewer than 50 events match a label; change the floor with `--min-samples`.
 
 `--self-test` runs the built-in checks. The curve starts at raw `0.0`, ends at `1.0` and never decreases, as config loading requires.
 

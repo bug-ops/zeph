@@ -9,11 +9,14 @@ name: CI label actions
 # `main` would miss its push-CI. Removing the `automerge` label disables auto-merge again.
 # Pushes to main re-sync the other labelled PRs in automerge-sync.yml.
 #
-# Runs on pull_request_target without checking out any code, and acts only when the label was
-# applied or removed by a collaborator with write access.
+# Runs on `pull_request` (not `pull_request_target`, #7263) and acts only when the label was
+# applied or removed by a collaborator with write access. Limits: GitHub starts no
+# `pull_request` run while the PR has merge conflicts, so a label applied to a conflicted PR
+# does nothing and reports nothing; resolving the conflict fires `synchronize`, not `labeled`,
+# so re-apply the label. On fork PRs `ci:full` and `automerge` do nothing (no secrets).
 
 on:
-  pull_request_target:
+  pull_request:
     types: [labeled, unlabeled]
 
 permissions: {}
@@ -26,8 +29,9 @@ jobs:
   label-action:
     name: ${{ github.event.label.name }} ${{ github.event.action }}
     if: >-
-      (github.event.action == 'labeled' && (github.event.label.name == 'ci:full' || github.event.label.name == 'automerge'))
-      || (github.event.action == 'unlabeled' && github.event.label.name == 'automerge')
+      github.event.pull_request.head.repo.full_name == github.repository
+      && ((github.event.action == 'labeled' && (github.event.label.name == 'ci:full' || github.event.label.name == 'automerge'))
+      || (github.event.action == 'unlabeled' && github.event.label.name == 'automerge'))
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -84,6 +88,7 @@ jobs:
             [[ "$state" != "UNKNOWN" ]] && break
             sleep 5
           done
+          # Mergeability can change between the trigger and this check.
           if [[ "$state" == "DIRTY" ]]; then
             echo "::error::The branch conflicts with the base branch; resolve the conflicts and re-apply the label"
             exit 1

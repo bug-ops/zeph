@@ -473,6 +473,25 @@ pub(crate) async fn handle_skill_command(
             }
         }
 
+        SkillCommand::Mine {
+            queries,
+            output,
+            dry_run,
+        } => {
+            Box::pin(crate::commands::skill_mine::handle_mine(
+                config,
+                crate::commands::skill_mine::MineArgs {
+                    queries,
+                    output,
+                    dry_run,
+                },
+                vault_override,
+                vault_key_override,
+                vault_path_override,
+            ))
+            .await?;
+        }
+
         SkillCommand::Search { query } => {
             registry_search(
                 &config,

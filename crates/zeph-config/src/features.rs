@@ -752,7 +752,7 @@ fn default_mining_merge_enabled() -> bool {
     true
 }
 
-/// Configuration for the automated skill mining pipeline (`zeph-skills-miner` binary).
+/// Configuration for the automated skill mining pipeline (`zeph skill mine` subcommand).
 #[derive(Debug, Deserialize, Serialize)]
 pub struct SkillMiningConfig {
     /// GitHub search queries for repo discovery (e.g. "topic:cli-tool language:rust stars:>100").

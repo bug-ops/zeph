@@ -31,9 +31,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `ci`: the Renovate workflow validates the config with Renovate 44, matching the version that runs it. (#7207)
 - `ci`: `taiki-e/install-action` steps name their `tool`, so cargo-hack, nextest, cargo-llvm-cov, cargo-deny and cross are installed again. (#7229)
 - `deps`: `cargo deny` ignores RUSTSEC-2026-0620 (`curve25519-dalek` AVX-512 backend, not reachable through `age`) until upstream upgrades, tracked in #7231. (#7232)
+- `ci`: the labeler and `ci-label-rerun` workflows run on `pull_request` (fork PRs skipped) because GitHub blocks `pull_request_target`. (#7263) (#PR)
+- `ci`: `lint-ast` also runs when ast-grep rules change; unit-test shards scale with the impact set. (#7258, #7259) (#PR)
+- `ci`: the `env-var-secret` rule also catches raw strings, bare `var`, `::std`, `env!` and `option_env!`. (#7257) (#PR)
+- `skills`: `zeph skill mine` reads provider keys and the GitHub token from the vault, honouring `--vault` and `ZEPH_VAULT_BACKEND`. (#7261) (#PR)
+- `tools`: `ToolFilter` also suppresses fenced blocks of hidden tools on the legacy text `execute` path. (#7250) (#PR)
+- `sub-agents`: a `Failed` tool output is reported to the model as an error; a `worktree`-only permission no longer vanishes on serialization. (#7194, #7193) (#PR)
+- `feedback`: `core.feedback.classify` spans carry a `verdict_id` that `fit_feedback_calibration.py` joins manual labels on. (#7256) (#PR)
 
 ### Changed
 
+- **BREAKING** `skills`: removed the `zeph-skills-miner` binary and the `zeph-skills` `miner` feature; use `zeph skill mine`. (#7261) (#PR)
+- `skills`: registry token lookup (`skill search/get`, `plugin search/get`) honours `--vault` and `ZEPH_VAULT_BACKEND` over `vault.backend` and rejects an unknown backend name instead of ignoring it. (#7261) (#PR)
+- `config`: provider name lookups share `zeph_config::find_provider`. (#7196) (#PR)
 - `deps`: Rust minor and patch updates; `testcontainers` and `notify-debouncer-mini` stay on their current minors. (#7218)
 - `deps`: `notify` 9 and `notify-debouncer-mini` 0.8; file watchers reload or reindex when events are lost. (#7228)
 

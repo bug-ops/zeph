@@ -110,6 +110,21 @@ pub(super) async fn store_correction_in_memory(
     }
 }
 
+/// Span wrapping one feedback verdict; `verdict_id` is the join key that
+/// `scripts/fit_feedback_calibration.py` uses to match hand labels to `feedback_calibration` events.
+fn classify_span(
+    source: &'static str,
+    conv_id: Option<zeph_memory::ConversationId>,
+    verdict_id: uuid::Uuid,
+) -> tracing::Span {
+    tracing::info_span!(
+        "core.feedback.classify",
+        source,
+        conversation_id = ?conv_id.map(|c| c.0),
+        verdict_id = %verdict_id,
+    )
+}
+
 impl<C: crate::channel::Channel> Agent<C> {
     /// Spawn a background task to evaluate the user message with the LLM judge (or `LlmClassifier`)
     /// and store the correction result. Non-blocking: the task runs independently of the response
@@ -135,6 +150,7 @@ impl<C: crate::channel::Channel> Agent<C> {
             .first()
             .map_or_default(|n| n.as_str().to_owned());
         let conv_id_bg = conv_id;
+        let verdict_id = uuid::Uuid::new_v4();
         let gate = self.services.learning_engine.config.as_ref().map_or_else(
             || {
                 zeph_llm::classifier::llm::FeedbackGate::uncalibrated(
@@ -174,10 +190,10 @@ impl<C: crate::channel::Channel> Agent<C> {
                     conv_id_bg,
                     skill_name,
                 )
-                .instrument(tracing::info_span!(
-                    "core.feedback.classify",
-                    source = "llm_classifier",
-                    conversation_id = ?conv_id_bg.map(|c| c.0),
+                .instrument(classify_span(
+                    "llm_classifier",
+                    conv_id_bg,
+                    verdict_id,
                 )),
             );
         } else {
@@ -200,11 +216,7 @@ impl<C: crate::channel::Channel> Agent<C> {
                     conv_id_bg,
                     skill_name,
                 )
-                .instrument(tracing::info_span!(
-                    "core.feedback.classify",
-                    source = "judge",
-                    conversation_id = ?conv_id_bg.map(|c| c.0),
-                )),
+                .instrument(classify_span("judge", conv_id_bg, verdict_id)),
             );
         }
     }
@@ -585,7 +597,7 @@ mod tests {
     use zeph_llm::mock::MockProvider;
     use zeph_memory::semantic::SemanticMemory;
 
-    use super::evaluate_with_llm_classifier;
+    use super::{classify_span, evaluate_with_llm_classifier};
 
     /// A verdict that, if not discarded by the timeout, would be recorded as a correction.
     fn correction_verdict_json() -> String {
@@ -717,5 +729,16 @@ mod tests {
 
         assert_eq!(before, after);
         assert!(after.iter().all(|m| !m.contains("NOTE-MARKER")));
+    }
+
+    #[tracing_test::traced_test]
+    #[test]
+    fn classify_span_carries_verdict_id_for_both_sources() {
+        for source in ["llm_classifier", "judge"] {
+            let id = uuid::Uuid::new_v4();
+            classify_span(source, None, id).in_scope(|| tracing::info!("verdict"));
+            assert!(logs_contain(&format!("source=\"{source}\"")));
+            assert!(logs_contain(&format!("verdict_id={id}")));
+        }
     }
 }

@@ -39,6 +39,8 @@ jobs:
       impact-suites: ${{ steps.scope.outputs.impact-suites }}
       impact-postgres: ${{ steps.scope.outputs.impact-postgres }}
       impact-test-filter: ${{ steps.scope.outputs.impact-test-filter }}
+      impact-shards: ${{ steps.scope.outputs.impact-shards }}
+      ast-rules: ${{ steps.filter.outputs.ast-rules }}
       renovate: ${{ steps.filter.outputs.renovate }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -77,6 +79,9 @@ jobs:
               - 'Cargo.lock'
               - '.cargo/**'
               - '.github/workflows/**'
+            ast-rules:
+              - '.github/ast-grep/**'
+              - 'mise.toml'
             renovate:
               - '.github/renovate.json'
               - '.github/workflows/renovate.yml'
@@ -153,7 +158,7 @@ jobs:
             # run every unit test (#7246).
             full_tests=()
             [[ "$MANIFESTS" == "true" ]] && full_tests=(--full-tests)
-            python3 -I .github/scripts/ci_impact.py --changed "$RUNNER_TEMP/changed.txt" "${full_tests[@]}" >> "$GITHUB_OUTPUT"
+            python3 -I .github/scripts/ci_impact.py --changed "$RUNNER_TEMP/changed.txt" --root . "${full_tests[@]}" >> "$GITHUB_OUTPUT"
           fi
 
   cla:
@@ -194,7 +199,8 @@ jobs:
     # Rules and their positive/negative fixtures live in .github/ast-grep.
     name: Lint (ast-grep)
     needs: detect-changes
-    if: needs.detect-changes.outputs.run-full-ci == 'true'
+    # A rule, fixture or ast-grep version edit alone does not start the full build (#7258).
+    if: needs.detect-changes.outputs.run-full-ci == 'true' || needs.detect-changes.outputs.ast-rules == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -258,9 +264,6 @@ jobs:
             label: desktop-ide-server-chat-pdf-scheduler
           - args: --workspace --all-targets --features bench
             label: bench
-          # Non-default feature sets that ship code outside the curated set (#7026).
-          - args: --workspace --all-targets --features zeph-skills/miner
-            label: miner
           # Mirror the build-tests-postgres archive invocations: plain
           # `-p <crate> --features test-utils` trips zeph-db's compile_error!
           # (sqlite + postgres both enabled).
@@ -520,23 +523,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Increased from 8 (issue #6737) — real timing data showed ~23%
-        # avoidable tail from hash-partition skew.
-        partition:
-          [
-            "1/12",
-            "2/12",
-            "3/12",
-            "4/12",
-            "5/12",
-            "6/12",
-            "7/12",
-            "8/12",
-            "9/12",
-            "10/12",
-            "11/12",
-            "12/12",
-          ]
+        # 12 shards for full runs (issue #6737: ~23% tail from hash-partition skew); fewer for
+        # impact-scoped PRs, computed by ci_impact.py (#7259).
+        partition: ${{ fromJSON(needs.detect-changes.outputs.impact-shards) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
