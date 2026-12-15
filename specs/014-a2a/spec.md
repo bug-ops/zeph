@@ -65,7 +65,7 @@ AgentRegistry
   evaluated: any 4xx, or a 2xx body that is not JSON or not an `AgentCard`. It never happens on a
   trust-check failure, 5xx, timeout, transport error or oversized body. One overall
   `request_timeout` covers both attempts, and the path that worked is cached per peer and tried first
-  next time. The Zeph server still serves only `agent.json` (see `A2A_PROTOCOL_VERSION` below).
+  next time. The Zeph server serves its card at `/.well-known/agent-card.json` and keeps `/.well-known/agent.json` as an alias, both unauthenticated (#7197; see `A2A_PROTOCOL_VERSION` below).
 - `AgentCard`: describes capabilities, supported methods, authentication requirements, and
   (A2A 1.0.0 §4.4.7) an optional `signatures: Vec<AgentCardSignature>` — `#[serde(default)]`,
   so unsigned/pre-1.0.0 peers deserialize with an empty vec (backward-compatible).
@@ -156,7 +156,7 @@ Terminal states: `completed | failed | canceled | rejected`
 
 ## Key Invariants
 
-- `/.well-known/agent.json` must be served for agent discovery — cannot be disabled
+- `/.well-known/agent-card.json` and its alias `/.well-known/agent.json` must be served unauthenticated for agent discovery — cannot be disabled
 - All responses must include `"jsonrpc": "2.0"` and echo the request `id`
 - `AgentCard` must accurately reflect supported capabilities — no undeclared methods
 - `cancel` fails with `-32002` if task is in a terminal state — never silently succeed
@@ -327,7 +327,6 @@ verification (§8.4, one 1.0.0 feature) has been added. Bumping the advertised v
 over-claim full 1.0.0 conformance. Other 1.0.0 deltas remain unimplemented and are explicitly
 deferred, not silently dropped:
 
-- Serving our own card at `/.well-known/agent-card.json` (client discovery already tries it first)
 - gRPC/REST transport bindings (JSON-RPC only today)
 - Method-name/field-shape reconciliation against the 1.0.0 spec text
 

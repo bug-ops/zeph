@@ -23,7 +23,7 @@ All feature and system specifications live in `specs/`. **Compliance is non-nego
 `AGENTS.md` is the primary instruction file for all coding agents (Codex, Copilot, etc.). `.claude/CLAUDE.md` and `.claude/rules/*` are Claude-specific or supplemental context — not the primary source of operating rules.
 Path-specific instructions for GitHub Copilot live in `.github/instructions/*.instructions.md` with `applyTo` frontmatter.
 
-- Use `cargo nextest run` as the default test runner.
+- Use `cargo nextest run` as the default test runner. `mise.toml` pins tool versions and defines the CI-matching tasks (`mise run fmt|clippy|test-unit|rustdoc|deny|ast-lint|hygiene`); see CONTRIBUTING.md.
 - Keep Rust changes compatible with Edition 2024 and MSRV `1.100`.
 - Prefer zero-warning `clippy`; avoid `unwrap`/`expect` in production code when proper error propagation is possible.
 - Any user-facing change must update relevant docs, config defaults, and `CHANGELOG.md` (`[Unreleased]` section).
