@@ -665,6 +665,7 @@ mod tests {
             resume_token_counter: Arc::new(resume_token_counter),
             provider_pool: Vec::new(),
             provider_config_snapshot: zeph_core::ProviderConfigSnapshot::default(),
+            cost_config: zeph_config::CostConfig::default(),
             shadow_sentinel_config: zeph_config::ShadowSentinelConfig::default(),
             shadow_sentinel_probe_provider: AnyProvider::Mock(
                 zeph_llm::mock::MockProvider::default(),

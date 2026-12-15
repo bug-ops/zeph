@@ -62,4 +62,6 @@ regexes = [
   # #6905 batch (#7184/#7185): dummy JWT and AWS secret fixtures in the split-secret glue tests.
   '''eyJhbGciOiJIUzI1NiJ9\.eyJzdWIiOiIxMjM0NTY3ODkwIn0\.dBjftJeZ4CVP''',
   '''wJalrXUtnFEMIbK7MDENG''',
+  # #7201: test fixture, dummy AWS secret split across lines in the zeph-llm error-body log test.
+  '''wJalrXUtnFEMI/K7MDENG''',
 ]

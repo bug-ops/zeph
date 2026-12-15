@@ -6,8 +6,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- `acp`: accept client system prompts in append mode (text blocks, up to 16 KiB) and advertise the `systemPrompt` session capability. (#7251)
+- `a2a`: the server serves its agent card at `/.well-known/agent-card.json`; `agent.json` remains as an alias. (#7251)
+- `ci`: PR change tiering (`ci_impact.py`), `ci:full` and `automerge` labels, sccache backend setup, repository hygiene and ast-grep invariant gates, `mise.toml` tool pins and tasks, opt-in AI spec review and issue dedup workflows. (#7251)
+
 ### Fixed
 
+- `deps`: `libsqlite3-sys` 0.40.0 (RUSTSEC-2026-0459) and `ecdsa` 0.17.1 (RUSTSEC-2026-0675). (#7251)
+- `tui`: the elicitation dialog inserts spaces in text, integer and number fields. (#7251)
+- `acp`: the IDE shell executor is built only when the client advertises `terminal`; without it the `bash` tool is withheld and blocked instead of running unprompted locally. (#7251)
+- `sub-agents`: `/agent spawn` and `/agent resume` right after a cancelled turn no longer start already cancelled. (#7251)
+- `llm`: the API error body debug log redacts secrets wrapped across lines. (#7251)
+- `security`: `sanitize_upstream_text` redacts line-wrapped secrets whose anchor is up to 8192 bytes back (was 512 characters) and bounds probe work per call; several long keys in one window and decoy anchors can still exhaust the budget (see spec 043). (#7251)
+- `serve`: each serve session attaches a cost tracker from `[cost]`; `max_daily_cents` is enforced per session, not as a shared daily budget (#7243). (#7251)
+- `ci`: `labeler.yml` no longer checks out the repository under `pull_request_target`; the Renovate validator version is defined once and a failing validation blocks merge. (#7251)
 - `ci`: the Renovate workflow validates the config with Renovate 44, matching the version that runs it. (#7207)
 - `ci`: `taiki-e/install-action` steps name their `tool`, so cargo-hack, nextest, cargo-llvm-cov, cargo-deny and cross are installed again. (#7229)
 - `deps`: `cargo deny` ignores RUSTSEC-2026-0620 (`curve25519-dalek` AVX-512 backend, not reachable through `age`) until upstream upgrades, tracked in #7231. (#7232)

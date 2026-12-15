@@ -381,3 +381,16 @@
 - name: M35
   color: "5319e7"
   description: "Milestone 35: context integrity"
+
+# CI tiering labels (#7235)
+- name: ci:full
+  color: "0e8a16"
+  description: "Run the full feature-combinatorics CI suite on this PR"
+
+- name: automerge
+  color: "0e8a16"
+  description: "Run the full feature-combinatorics CI suite on this PR (same as ci:full)"
+
+- name: review:ai
+  color: "5319e7"
+  description: "Run the advisory spec-compliance review on this PR"

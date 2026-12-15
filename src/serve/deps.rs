@@ -189,6 +189,9 @@ pub(crate) struct ServeAgentDeps {
     /// as `memory.graph.extract_provider`) can find named providers (#5450).
     pub(crate) provider_pool: Vec<zeph_core::config::ProviderEntry>,
     pub(crate) provider_config_snapshot: zeph_core::ProviderConfigSnapshot,
+    /// `[cost]` snapshot: each session attaches its own budget-enforcing `CostTracker` when
+    /// `enabled = true`, matching the CLI/TUI runner and the daemon (#7195).
+    pub(crate) cost_config: zeph_config::CostConfig,
     /// Spec 050 Phase 2 (#5913): `[security.shadow_sentinel]` snapshot, paired with
     /// `shadow_sentinel_probe_provider` below. `build_agent_factory` builds a fresh
     /// `ShadowSentinel`/`ShadowProbeExecutor` per session (keyed by that session's own
@@ -653,6 +656,7 @@ pub(crate) async fn assemble_serve_deps(
         resume_token_counter,
         provider_pool: config.llm.providers.clone(),
         provider_config_snapshot,
+        cost_config: config.cost.clone(),
         shadow_sentinel_config,
         shadow_sentinel_probe_provider,
         trajectory_sentinel_config,

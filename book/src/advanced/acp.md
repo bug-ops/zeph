@@ -313,7 +313,37 @@ Zeph advertises the following capabilities in the `initialize` response:
 
 `session_capabilities` is always present regardless of whether the `unstable_session_*` features are compiled in. The actual `list_sessions`, `fork_session`, `resume_session`, and `delete_session` handlers are available when the corresponding features are enabled (all three are on by default — see [Feature Flags](../reference/feature-flags.md#acp-session-management-unstable)).
 
+`session_capabilities` also contains `system_prompt`, advertised in `append` mode only. See [Client system prompts](#client-system-prompts).
+
 `mcp_capabilities` is present when an `McpManager` is available (i.e., MCP servers are configured). It advertises support for the HTTP MCP transport, allowing IDEs to pass MCP server definitions that use HTTP endpoints.
+
+### Client system prompts
+
+An IDE can attach a `systemPrompt` to `session/new`, `session/load`, `session/fork` and `session/resume`. Zeph appends the text to its own instructions for that session; it never replaces them.
+
+```json
+{
+  "method": "session/new",
+  "params": {
+    "cwd": "/home/user/project",
+    "mcpServers": [],
+    "systemPrompt": { "mode": "append", "content": [{ "type": "text", "text": "Answer in German." }] }
+  }
+}
+```
+
+Zeph rejects the request with `invalid_params` when:
+
+- `mode` is anything other than `append` (for example `override`)
+- a content block is not a text block
+- the content is empty after sanitization
+- the content exceeds 16 KiB
+
+Control characters other than newline and tab are stripped from the text before it is applied.
+
+### IDE terminal capability
+
+Zeph routes `bash` tool calls through the IDE terminal only when the client advertises the `terminal` capability in `initialize`. Without it, Zeph fails closed: the `bash` tool is hidden from the tool definitions and blocked at dispatch, so the agent cannot run shell commands for that session. Zeph does not fall back to its local shell executor, because that would run commands without an IDE permission prompt.
 
 ## Providers API
 
@@ -576,7 +606,7 @@ The output text in the `Completed` update goes through the same redaction and ou
 
 ### Terminal tool calls
 
-When a bash tool call is routed through the IDE terminal (rather than Zeph's internal shell executor), Zeph attaches a `ToolCallContent::Terminal` entry to the tool call update. This carries the terminal ID so the IDE can display the output in the correct terminal pane.
+When a bash tool call is routed through the IDE terminal, Zeph attaches a `ToolCallContent::Terminal` entry to the tool call update. This carries the terminal ID so the IDE can display the output in the correct terminal pane.
 
 The ACP specification requires the terminal to remain alive until the IDE processes the `ToolCallContent::Terminal` notification. Zeph defers `terminal/release` until after `ToolCallUpdate` is dispatched — the `SessionEntry` retains a handle to the shell executor for exactly this purpose.
 
@@ -1211,7 +1241,7 @@ When the process exits (or the timeout fires), a final `ToolCallUpdate` carries 
 
 Terminal streaming is automatic when the IDE advertises the `terminal` capability. No configuration is required. The existing `terminal_timeout_secs` setting still applies — if a command exceeds the timeout, `kill_terminal` is sent and the exit notification carries exit code `124`.
 
-> **Note:** Streaming is only active when a `stream_tx` channel is provided to `execute_in_terminal`. Commands that do not use the ACP terminal path (for example, those executed by Zeph's internal shell executor) do not produce streaming notifications.
+> **Note:** Streaming is only active when a `stream_tx` channel is provided to `execute_in_terminal`. Commands that do not use the ACP terminal path do not produce streaming notifications.
 
 ### File following (ToolCallLocation)
 

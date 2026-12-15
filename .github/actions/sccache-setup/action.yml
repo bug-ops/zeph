@@ -1,0 +1,70 @@
+name: sccache setup
+description: >-
+  Install sccache and pick its remote backend. An S3-compatible bucket (for example
+  Cloudflare R2) is used when the bucket and credentials are provided; otherwise sccache
+  falls back to the GitHub Actions cache. Callers pass read-write credentials only on
+  push to main, so untrusted pull request builds cannot poison the shared cache (#7241).
+
+inputs:
+  bucket:
+    description: S3 bucket name (repository variable); empty selects the GitHub Actions cache.
+    required: false
+    default: ""
+  endpoint:
+    description: S3 endpoint URL, for example https://<account>.r2.cloudflarestorage.com.
+    required: false
+    default: ""
+  access-key-id:
+    description: S3 access key id (read-only key unless the caller is a push to main). Step-scoped, never exported.
+    required: false
+    default: ""
+  secret-access-key:
+    description: S3 secret access key matching access-key-id.
+    required: false
+    default: ""
+  read-only:
+    description: Use the S3 backend in read-only mode ("true" or "false").
+    required: false
+    default: "true"
+
+runs:
+  using: composite
+  steps:
+    - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+    - name: Select sccache remote backend
+      shell: bash
+      # The S3 credentials exist only in this step's environment, inherited by the sccache
+      # server started below. They are never written to $GITHUB_ENV, so later steps (build
+      # scripts, proc macros, tests) do not receive them through the environment. Clients
+      # talk to the already running server and need no credentials.
+      env:
+        BUCKET: ${{ inputs.bucket }}
+        ENDPOINT: ${{ inputs.endpoint }}
+        READ_ONLY: ${{ inputs.read-only }}
+        AWS_ACCESS_KEY_ID: ${{ inputs.access-key-id }}
+        AWS_SECRET_ACCESS_KEY: ${{ inputs.secret-access-key }}
+      run: |
+        if [[ -n "$BUCKET" && -n "$AWS_ACCESS_KEY_ID" && -n "$AWS_SECRET_ACCESS_KEY" ]]; then
+          mode=READ_WRITE
+          [[ "$READ_ONLY" == "true" ]] && mode=READ_ONLY
+          {
+            echo "SCCACHE_GHA_ENABLED=false"
+            echo "SCCACHE_BUCKET=$BUCKET"
+            echo "SCCACHE_ENDPOINT=$ENDPOINT"
+            echo "SCCACHE_REGION=auto"
+            echo "SCCACHE_S3_USE_SSL=true"
+            echo "SCCACHE_S3_KEY_PREFIX=zeph"
+            echo "SCCACHE_S3_RW_MODE=$mode"
+            echo "SCCACHE_IDLE_TIMEOUT=0"
+          } >> "$GITHUB_ENV"
+          # Same values for the server process started here (GITHUB_ENV applies to later steps only).
+          export SCCACHE_GHA_ENABLED=false SCCACHE_BUCKET="$BUCKET" SCCACHE_ENDPOINT="$ENDPOINT" \
+            SCCACHE_REGION=auto SCCACHE_S3_USE_SSL=true SCCACHE_S3_KEY_PREFIX=zeph \
+            SCCACHE_S3_RW_MODE="$mode" SCCACHE_IDLE_TIMEOUT=0
+          sccache --stop-server >/dev/null 2>&1 || true
+          sccache --start-server
+          echo "sccache backend: S3 ($mode)"
+        else
+          echo "SCCACHE_GHA_ENABLED=true" >> "$GITHUB_ENV"
+          echo "sccache backend: GitHub Actions cache (S3 not configured)"
+        fi

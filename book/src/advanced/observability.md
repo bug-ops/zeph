@@ -71,6 +71,8 @@ max_daily_cents = 2500   # Daily spending limit in cents (default: 2500 = $25.00
 
 Budget resets at UTC midnight. When `max_daily_cents` is reached, LLM calls are blocked until the next reset.
 
+In `zeph serve`, each session gets its own cost tracker built from `[cost]` and observes `max_daily_cents` within that session only; a shared daily limit across all sessions is not implemented. No tracker is attached when `enabled = false`.
+
 Current spend is exposed as `cost_spent_cents` in `MetricsSnapshot` and visible in the TUI dashboard.
 
 ### Per-Provider Cost Breakdown

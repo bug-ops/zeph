@@ -49,6 +49,16 @@
     "minimumReleaseAge": "0 days",
     "schedule": ["at any time"]
   },
+  "customManagers": [
+    {
+      "description": "Single Renovate version shared by the validator and the runner (#7208).",
+      "customType": "regex",
+      "managerFilePatterns": ["/^\\.github/workflows/renovate\\.yml$/"],
+      "matchStrings": [
+        "RENOVATE_VERSION: \"(?<currentValue>[^\"]+)\" # renovate: datasource=(?<datasource>[a-z-]+) depName=(?<depName>[^\\s]+)"
+      ]
+    }
+  ],
   "packageRules": [
     {
       "description": "Group minor+patch Rust updates into a single rolling PR",
@@ -120,6 +130,12 @@
       "description": "Dated nightly Rust toolchain pins (dtolnay/rust-toolchain `toolchain:` input) in ci.yml are deliberately frozen (issues #6737/#6739) so a new nightly lint or rustfmt rule can't silently break CI on a day nobody touched the code. Renovate must never bump these — do it manually and re-verify the full check suite.",
       "matchManagers": ["github-actions"],
       "matchDepTypes": ["uses-with"],
+      "matchPackageNames": ["rust"],
+      "enabled": false
+    },
+    {
+      "description": "mise.toml `rust` is tied to the MSRV and the workflow toolchain pins; bump it deliberately with them.",
+      "matchManagers": ["mise"],
       "matchPackageNames": ["rust"],
       "enabled": false
     },

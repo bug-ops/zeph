@@ -170,3 +170,58 @@ fn test_sanitize_upstream_text_unanchored_lines_are_not_consumed_by_glue() {
     );
     assert!(out.ends_with("tail"), "{out:?}");
 }
+
+fn wrap(text: &str, width: usize) -> String {
+    text.as_bytes()
+        .chunks(width)
+        .map(|c| std::str::from_utf8(c).expect("ascii"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn long_key(body_len: usize) -> String {
+    let body: String = (0..body_len)
+        .map(|i| char::from(b'A' + u8::try_from((i * 7 + i / 26) % 26).expect("below 26")))
+        .collect();
+    format!("sk-proj-{body}")
+}
+
+#[test]
+fn test_sanitize_upstream_text_issue_7204_long_wrapped_key_is_fully_redacted() {
+    for body_len in [300, 900, 3000] {
+        let key = long_key(body_len);
+        let text = format!("error: upstream said {}\nend", wrap(&key, 40));
+        let out = sanitize_upstream_text(&text, 1_000_000);
+        let bad = leaks(&out, &key[key.len() - 40..]);
+        assert!(bad.is_none(), "{body_len}: leaked {bad:?} in {out:?}");
+        assert!(out.contains("[REDACTED"), "{out:?}");
+    }
+}
+
+#[test]
+fn test_sanitize_upstream_text_issue_7204_many_anchored_keys_each_get_their_own_budget() {
+    let keys: Vec<String> = (0..3).map(|i| long_key(800 + i)).collect();
+    let text = keys
+        .iter()
+        .map(|k| wrap(k, 40))
+        .collect::<Vec<_>>()
+        .join("\nsep\n");
+    let out = sanitize_upstream_text(&text, 1_000_000);
+    for key in &keys {
+        let bad = leaks(&out, &key[key.len() - 40..]);
+        assert!(bad.is_none(), "leaked {bad:?} in {out:?}");
+    }
+}
+
+#[test]
+fn test_sanitize_upstream_text_issue_7204_anchor_dense_text_redacts_every_key_within_budget() {
+    let text = (0..5_000).fold(String::new(), |mut acc, i| {
+        use std::fmt::Write as _;
+        writeln!(acc, "sk-proj-{i:06}abcdef\nGHIJKLMNOPQRSTUV").expect("writing to a String");
+        acc
+    });
+    let out = sanitize_upstream_text(&text, usize::MAX);
+    assert!(!out.contains("sk-proj-"), "an anchor survived");
+    assert!(!out.contains("abcdef"), "a key body survived");
+    assert!(out.len() < text.len());
+}

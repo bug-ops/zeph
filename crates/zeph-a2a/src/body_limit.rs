@@ -16,7 +16,7 @@ use zeph_common::http::{BodyLimit, BodyReadError};
 
 use crate::error::A2aError;
 
-/// Agent card served at `/.well-known/agent.json`: 256 KiB.
+/// Agent card served at `/.well-known/agent-card.json` (alias `/.well-known/agent.json`): 256 KiB.
 pub const AGENT_CARD: BodyLimit = BodyLimit::from_const(256 * 1024);
 /// JSON-RPC response body: 16 MiB.
 pub const RPC_RESPONSE: BodyLimit = BodyLimit::from_const(16 * 1024 * 1024);

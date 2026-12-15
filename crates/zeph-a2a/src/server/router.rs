@@ -232,6 +232,7 @@ pub fn build_router_with_full_config(
         .layer(RequestBodyLimitLayer::new(max_body_size));
 
     Router::new()
+        .route("/.well-known/agent-card.json", get(agent_card_handler))
         .route("/.well-known/agent.json", get(agent_card_handler))
         .merge(protected)
         .with_state(state)
@@ -331,6 +332,27 @@ mod tests {
 
         let resp = app.oneshot(req).await.unwrap();
         assert_eq!(resp.status(), 200);
+    }
+
+    #[tokio::test]
+    async fn agent_card_served_at_both_well_known_paths() {
+        let app = build_router_with_config(test_state(), Some("secret-token"), 0);
+
+        let mut bodies = Vec::new();
+        for path in ["/.well-known/agent-card.json", "/.well-known/agent.json"] {
+            let req = axum::http::Request::builder()
+                .uri(path)
+                .body(Body::empty())
+                .unwrap();
+            let resp = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), 200, "{path}");
+            bodies.push(
+                axum::body::to_bytes(resp.into_body(), usize::MAX)
+                    .await
+                    .unwrap(),
+            );
+        }
+        assert_eq!(bodies[0], bodies[1]);
     }
 
     #[tokio::test]

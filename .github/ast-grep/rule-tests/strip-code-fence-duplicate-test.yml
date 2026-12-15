@@ -1,0 +1,10 @@
+id: strip-code-fence-duplicate
+valid:
+  - |
+    fn strip_prefix_ws(s: &str) -> &str { s.trim() }
+  - let x = zeph_common::llm_response::strip_code_fence(s);
+invalid:
+  - |
+    fn strip_code_fence(s: &str) -> &str { s }
+  - |
+    fn strip_markdown_fences(s: &str) -> String { s.to_string() }

@@ -106,13 +106,29 @@ pub(crate) async fn check_response(
     Ok(text)
 }
 
+/// Redact an API error body for logging with the same sanitizer as the user-visible error text,
+/// so secrets echoed over several lines do not survive in the log.
+fn redact_error_body_for_log(body: &str) -> String {
+    zeph_common::secret_redact::sanitize_upstream_text(body, usize::MAX)
+}
+
 /// Log a raw API error body at `debug` level with secret shapes scrubbed.
 ///
 /// The user-visible cause travels in [`LlmError::ApiError`]; the raw body is diagnostic only, so
 /// it must not add an ERROR line per layer.
 pub(crate) fn log_api_error_body(provider: &str, status: reqwest::StatusCode, body: &str) {
-    let scrubbed = zeph_common::secret_redact::scrub_secret_shapes(body);
-    tracing::debug!(%provider, %status, body = %scrubbed, "API error response");
+    log_api_error_body_with(provider, status, body, redact_error_body_for_log);
+}
+
+/// The `tracing` macro evaluates field expressions only when the `debug` callsite is enabled, so
+/// `redact` costs nothing while debug logging is off.
+fn log_api_error_body_with(
+    provider: &str,
+    status: reqwest::StatusCode,
+    body: &str,
+    redact: impl FnOnce(&str) -> String,
+) {
+    tracing::debug!(%provider, %status, body = %redact(body), "API error response");
 }
 
 /// Log the scrubbed `body` at debug level and map the non-2xx `status` through
@@ -168,6 +184,43 @@ pub(crate) fn map_error_response(
 mod tests {
     use super::*;
     use std::assert_matches;
+
+    #[test]
+    fn error_body_log_redacts_secret_split_across_lines() {
+        let body =
+            "bad creds aws_secret_access_key = wJalrXUtnFEMI/K7MDENG\n/bPxRfiCYEXAMPLEKEY12 end";
+        let out = redact_error_body_for_log(body);
+        assert!(!out.contains("wJalrXUtnFEMI"), "{out}");
+        assert!(!out.contains("bPxRfiCYEXAMPLEKEY12"), "{out}");
+    }
+
+    #[test]
+    fn error_body_redaction_runs_only_when_debug_is_enabled() {
+        use std::cell::Cell;
+        let calls = Cell::new(0_u32);
+        let redact = |body: &str| {
+            calls.set(calls.get() + 1);
+            body.to_uppercase()
+        };
+
+        let info_only = tracing_subscriber::fmt()
+            .with_writer(std::io::sink)
+            .with_max_level(tracing::Level::INFO)
+            .finish();
+        tracing::subscriber::with_default(info_only, || {
+            log_api_error_body_with("p", reqwest::StatusCode::BAD_REQUEST, "quiet", redact);
+        });
+        assert_eq!(calls.get(), 0);
+
+        let capture = crate::testing::LogCapture::start();
+        log_api_error_body_with("p", reqwest::StatusCode::BAD_REQUEST, "loud", redact);
+        assert_eq!(calls.get(), 1);
+        assert!(
+            capture.contents().contains("LOUD"),
+            "{}",
+            capture.contents()
+        );
+    }
 
     #[tokio::test]
     async fn read_body_rejects_body_over_limit() {

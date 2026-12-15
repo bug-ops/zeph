@@ -1676,6 +1676,32 @@ async fn seed_session_mcp(
     (rx, tools)
 }
 
+#[cfg(feature = "acp")]
+/// Local shell tools hidden when the IDE did not advertise `terminal` (#7202).
+const LOCAL_SHELL_TOOLS: &[&str] = &["bash"];
+
+#[cfg(feature = "acp")]
+/// Layers the IDE-proxied shell over `base`, or removes the local shell when the IDE has none.
+///
+/// Fail-closed: without the `terminal` capability the local `ShellExecutor` would run commands
+/// with no IDE permission prompt (`LoopbackChannel::confirm` auto-approves), so the shell tool is
+/// withheld from both the tool definitions and dispatch instead of falling back.
+fn compose_ide_shell(
+    base: std::sync::Arc<dyn ErasedToolExecutor>,
+    shell: Option<zeph_acp::AcpShellExecutor>,
+) -> std::sync::Arc<dyn ErasedToolExecutor> {
+    match shell {
+        Some(shell) => std::sync::Arc::new(zeph_tools::CompositeExecutor::new(
+            shell,
+            zeph_tools::DynExecutor(base),
+        )),
+        None => std::sync::Arc::new(zeph_tools::ToolFilter::new(
+            zeph_tools::DynExecutor(base),
+            LOCAL_SHELL_TOOLS,
+        )),
+    }
+}
+
 /// Spawn an `Agent` from shared deps and per-session context, then run its loop.
 ///
 /// Called once per ACP session. Each invocation creates independent per-session state:
@@ -1803,6 +1829,10 @@ async fn spawn_acp_agent(
     // hydration hits `AlreadyLocked` — reaching the client without waiting for this session's
     // next `session/prompt` drain (#5519).
     let status_notifier = acp_ctx.as_ref().map(|ctx| ctx.status_notifier.clone());
+    let client_instruction = acp_ctx
+        .as_mut()
+        .and_then(|ctx| ctx.client_system_prompt.take())
+        .map(zeph_acp::ClientSystemPrompt::into_instruction_block);
 
     // Per-session receivers: each session gets its own mpsc::Receiver forwarded from the
     // shared broadcast senders. The CancellationToken is derived from the AcpContext cancel
@@ -1952,12 +1982,7 @@ async fn spawn_acp_agent(
             );
             base = Arc::new(zeph_tools::CompositeExecutor::new(fs, filtered));
         }
-        if let Some(shell) = ctx.shell_executor {
-            base = Arc::new(zeph_tools::CompositeExecutor::new(
-                shell,
-                zeph_tools::DynExecutor(base),
-            ));
-        }
+        base = compose_ide_shell(base, ctx.shell_executor);
         base = Arc::new(zeph_tools::CompositeExecutor::new(
             skill_loader_executor,
             zeph_tools::CompositeExecutor::new(
@@ -2291,6 +2316,9 @@ async fn spawn_acp_agent(
     let mut agent = Box::pin(build_acp_agent(build_params, channel)).await;
 
     agent = agent.with_acp_session(true);
+    if let Some(block) = client_instruction {
+        agent = agent.with_instruction_blocks(vec![block]);
+    }
 
     // #7189: display-only (no daily budget) so `usage_update` carries session cost.
     agent = agent_setup::apply_display_cost_tracker(agent, d.display_cost_providers.as_deref());
@@ -4385,6 +4413,34 @@ mod tests {
              signal queue after a scope-denied tool call, proving spawn_acp_agent's new \
              `.with_signal_queue(...)` call on the ScopedToolExecutor branch is reachable"
         );
+    }
+
+    /// #7202: without the IDE `terminal` capability the local shell must be neither offered
+    /// to the model nor dispatchable.
+    #[tokio::test]
+    async fn no_terminal_capability_hides_and_blocks_local_bash() {
+        let shell = zeph_tools::ShellExecutor::new(&zeph_config::tools::ShellConfig::default());
+        let base: Arc<dyn ErasedToolExecutor> = Arc::new(shell);
+        assert!(
+            base.tool_definitions_erased()
+                .iter()
+                .any(|d| d.id == "bash"),
+            "precondition: local shell offers bash"
+        );
+
+        let composed = compose_ide_shell(base, None);
+
+        assert!(
+            composed
+                .tool_definitions_erased()
+                .iter()
+                .all(|d| d.id != "bash")
+        );
+        let out = composed
+            .execute_tool_call_erased(&acp_bash_call("echo should-not-run"))
+            .await
+            .unwrap();
+        assert!(out.is_none(), "bash must not execute without terminal");
     }
 
     fn acp_bash_call(command: &str) -> zeph_tools::ToolCall {

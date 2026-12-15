@@ -627,6 +627,62 @@ fn open_elicitation(
     rx
 }
 
+fn type_into_dialog(app: &mut App, text: &str) {
+    for c in text.chars() {
+        app.handle_event(AppEvent::Key(KeyEvent::new(
+            KeyCode::Char(c),
+            KeyModifiers::NONE,
+        )));
+    }
+}
+
+fn open_single_field_dialog(app: &mut App, field_type: zeph_core::channel::ElicitationFieldType) {
+    let (tx, _rx) = tokio::sync::oneshot::channel();
+    let req = zeph_core::channel::ElicitationRequest {
+        server_name: "assistant question".into(),
+        message: "q".into(),
+        fields: vec![zeph_core::channel::ElicitationField {
+            name: "answer".into(),
+            description: None,
+            field_type,
+            required: true,
+        }],
+    };
+    app.elicitation_state = Some(ElicitationState {
+        dialog: crate::widgets::elicitation::ElicitationDialogState::new(req),
+        response_tx: Some(tx),
+    });
+}
+
+#[test]
+fn elicitation_space_is_a_character_in_text_fields() {
+    use zeph_core::channel::ElicitationFieldType as T;
+    for ty in [T::String, T::Integer, T::Number] {
+        let (mut app, _rx, _tx) = make_app();
+        open_single_field_dialog(&mut app, ty);
+        type_into_dialog(&mut app, "hello world");
+        let dialog = &app.elicitation_state.as_ref().unwrap().dialog;
+        assert_eq!(dialog.text_buffers[0], "hello world");
+        assert!(!dialog.bool_values[0]);
+    }
+}
+
+#[test]
+fn elicitation_space_still_toggles_bool_and_multiselect() {
+    use zeph_core::channel::ElicitationFieldType as T;
+    let (mut app, _rx, _tx) = make_app();
+    open_single_field_dialog(&mut app, T::Boolean);
+    type_into_dialog(&mut app, " ");
+    assert!(app.elicitation_state.as_ref().unwrap().dialog.bool_values[0]);
+
+    open_single_field_dialog(&mut app, T::MultiSelect(vec!["a".into(), "b".into()]));
+    type_into_dialog(&mut app, " ");
+    assert_eq!(
+        app.elicitation_state.as_ref().unwrap().dialog.multi_marks[0],
+        vec![true, false]
+    );
+}
+
 #[test]
 fn tick_closes_a_dialog_whose_requester_gave_up() {
     let (mut app, _rx, _tx) = make_app();

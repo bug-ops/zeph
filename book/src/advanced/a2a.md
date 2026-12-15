@@ -12,17 +12,18 @@ ZEPH_A2A_ENABLED=true ZEPH_A2A_AUTH_TOKEN=secret ./target/release/zeph
 
 | Endpoint | Description | Auth |
 |----------|-------------|------|
-| `/.well-known/agent.json` | Agent discovery | Public (no auth) |
+| `/.well-known/agent-card.json` | Agent discovery (A2A 1.0.0 path) | Public (no auth) |
+| `/.well-known/agent.json` | Agent discovery (alias, same card) | Public (no auth) |
 | `/a2a` | JSON-RPC endpoint (`message/send`, `tasks/get`, `tasks/cancel`) | Bearer token |
 | `/a2a/stream` | SSE streaming endpoint | Bearer token |
 
-The client side tries `/.well-known/agent-card.json` (A2A 1.0.0) first and falls back to `/.well-known/agent.json` on any 4xx or a 2xx body that is not an agent card. It never falls back on a trust-check failure, 5xx, timeout, transport error or oversized body, and it remembers the path that worked for each peer. The Zeph server itself serves only `agent.json`.
+The client side tries `/.well-known/agent-card.json` (A2A 1.0.0) first and falls back to `/.well-known/agent.json` on any 4xx or a 2xx body that is not an agent card. It never falls back on a trust-check failure, 5xx, timeout, transport error or oversized body, and it remembers the path that worked for each peer. The Zeph server serves the same agent card at both paths, so peers using either convention can discover it.
 
 > Set `ZEPH_A2A_AUTH_TOKEN` to secure the server with bearer token authentication. The agent card endpoint remains public per A2A spec.
 
 ### Agent Card
 
-The `/.well-known/agent.json` response includes a `protocolVersion` field set to `"0.2.1"`. This allows discovery clients to verify compatibility before sending requests.
+The agent card response (from either well-known path) includes a `protocolVersion` field set to `"0.2.1"`. This allows discovery clients to verify compatibility before sending requests.
 
 ## Configuration
 

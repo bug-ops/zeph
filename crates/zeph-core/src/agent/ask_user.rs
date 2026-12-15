@@ -807,4 +807,22 @@ mod tests {
         assert_eq!(agent.runtime.ask_user.questions_this_turn, 0);
         assert_eq!(agent.runtime.ask_user.origin, TurnOrigin::User);
     }
+
+    #[tokio::test]
+    async fn a_slash_command_after_a_cancelled_turn_gets_a_live_cancel_token() {
+        use crate::testing::{MockChannel, MockToolExecutor, mock_provider};
+        let mut agent = Agent::new(
+            mock_provider(vec![]),
+            MockChannel::new(vec!["/agent list"]),
+            zeph_skills::registry::SkillRegistry::empty(),
+            None,
+            5,
+            MockToolExecutor::no_tools(),
+        );
+        agent.runtime.lifecycle.cancel_token.cancel();
+
+        agent.run().await.unwrap();
+
+        assert!(!agent.runtime.lifecycle.cancel_token.is_cancelled());
+    }
 }

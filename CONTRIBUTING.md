@@ -59,6 +59,35 @@ cargo clippy --all-targets
 
 CI also lints `--features full` (the required `lint-clippy-full` job) and builds on the MSRV, Rust 1.100. Run `cargo clippy --profile ci --workspace --all-targets --features full -- -D warnings` before pushing changes that touch feature-gated code.
 
+### Pinned tools with mise
+
+`mise.toml` pins the Rust toolchain, the dated nightly used for `rustfmt`, and the CI tools (nextest, cargo-deny, cargo-hack, cargo-llvm-cov, mdBook, lychee, ast-grep). Install them once and run the same checks as CI:
+
+```bash
+mise install
+mise run fmt         # cargo +$NIGHTLY fmt --check (fmt-fix rewrites files)
+mise run clippy      # CI feature set; clippy-full uses --features full
+mise run test-unit   # unit and binary tests
+mise run rustdoc     # rustdoc gate
+mise run deny        # cargo-deny advisories, licenses, bans
+mise run ast-lint    # structural rules in .github/ast-grep
+mise run hygiene     # repo-hygiene guards
+```
+
+The first time you use mise in a cloned repository, run `mise trust` once; otherwise the tool shims fail with "config not trusted".
+
+`mise run docs` builds the mdBook. The `repo-hygiene` CI job fails when the toolchain pins in the workflows drift from `mise.toml`.
+
+### Pull request labels
+
+| Label | Effect |
+|-------|--------|
+| `ci:full` | Runs the full feature-combination checks (MSRV, bundle check, feature matrix), which otherwise run only for manifest, workflow or `cfg` changes |
+| `automerge` | Identical to `ci:full`: runs the full feature-combination checks. It does not enable merging and does not update the branch from `main` |
+| `review:ai` | Requests an advisory AI review of the diff against `specs/`; same-repository PRs only, never blocking. Remove and re-add the label to review a newer push |
+
+Applying `ci:full` or `automerge` re-runs the latest CI run for the PR; only collaborators with write access trigger the re-run.
+
 ### Coverage
 
 ```bash

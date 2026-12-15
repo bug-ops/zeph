@@ -329,8 +329,16 @@ const LINE_BREAK: char = '\u{2028}';
 /// Longest word fragment on each side of a line break considered when probing for a split shape.
 const GLUE_PROBE_CHARS: usize = 512;
 
-/// Most line breaks probed per text; later ones render as plain spaces so cost stays bounded.
-const MAX_GLUE_PROBES: usize = 256;
+/// Longest shape, in bytes of text without line breaks and separators, that glue can reassemble:
+/// an anchor farther than this before a break no longer opens it.
+const MAX_SHAPE_BYTES: usize = 8192;
+
+/// Most probes spent per anchor; later breaks of that anchor render as plain spaces.
+const MAX_GLUE_PROBES_PER_ANCHOR: usize = 256;
+
+/// Total probe context, in bytes, scrubbed per text; once spent, later breaks render as spaces so
+/// the cost of anchor-dense text stays bounded.
+const MAX_GLUE_WORK_BYTES: usize = 256 * 1024;
 
 /// Most escape sequences probed per text, separate from the line-break budget; later ones keep
 /// the characters after their introducer instead of eating them.
@@ -394,9 +402,21 @@ fn first_word(text: &str) -> &str {
     text.split(char::is_whitespace).next().unwrap_or("")
 }
 
-fn tail_chars(text: &str, n: usize) -> String {
-    let tail: Vec<char> = text.chars().rev().take(n).collect();
-    tail.into_iter().rev().collect()
+/// Tail of `out` that reaches back `lead` bytes of joined text (line breaks and separators do not
+/// count) and at least `GLUE_PROBE_CHARS` characters, so the probe sees the anchor of its shape.
+fn context_tail(out: &str, lead: usize) -> &str {
+    let (mut joined, mut chars, mut start) = (0, 0, out.len());
+    for (idx, c) in out.char_indices().rev() {
+        if joined >= lead && chars >= GLUE_PROBE_CHARS {
+            break;
+        }
+        if c != LINE_BREAK && c != SPLITTER {
+            joined += c.len_utf8();
+        }
+        chars += 1;
+        start = idx;
+    }
+    out.get(start..).unwrap_or(out)
 }
 
 fn head_chars(text: &str, n: usize) -> String {
@@ -408,14 +428,13 @@ fn head_chars(text: &str, n: usize) -> String {
 /// Glue is allowed only if it keeps every redaction the words get on their own and removes more
 /// text, so gluing can never un-redact a shape that ends exactly at the break.
 fn break_splits_shape(before: &str, after: &[&str]) -> bool {
-    let before = tail_chars(before, GLUE_PROBE_CHARS);
     let pieces: Vec<String> = after
         .iter()
         .map(|p| head_chars(p, GLUE_PROBE_CHARS))
         .collect();
-    let alone: Vec<String> = std::iter::once(&before)
-        .chain(&pieces)
-        .map(|w| scrub_marked(w))
+    let alone: Vec<String> = std::iter::once(before)
+        .chain(pieces.iter().map(String::as_str))
+        .map(scrub_marked)
         .collect();
     let glued = scrub_marked(&format!("{before}{}", pieces.concat()));
     redaction_count(&glued) >= alone.iter().map(|r| redaction_count(r)).sum::<usize>()
@@ -431,7 +450,7 @@ fn glue_split_shapes(marked: &str) -> String {
         return marked.to_owned();
     }
     let mut out = String::with_capacity(marked.len());
-    let mut probes = 0;
+    let mut budget = GlueBudget::default();
     let mut i = 0;
     out.push_str(segments.first().copied().unwrap_or(""));
     while i + 1 < segments.len() {
@@ -444,7 +463,7 @@ fn glue_split_shapes(marked: &str) -> String {
             break;
         };
         let before = last_word(&out);
-        let glued_to = if is_token_like(before) && probes < MAX_GLUE_PROBES {
+        let glued_to = if is_token_like(before) && !budget.is_exhausted() {
             let before_len = before.len();
             find_glue_end(
                 &segments,
@@ -452,7 +471,7 @@ fn glue_split_shapes(marked: &str) -> String {
                 &gate,
                 &out,
                 before_len,
-                &mut probes,
+                &mut budget,
             )
         } else {
             None
@@ -484,10 +503,6 @@ struct AnchorGate {
 }
 
 impl AnchorGate {
-    /// Bytes before a break in which an anchor still counts as nearby: `GLUE_PROBE_CHARS`
-    /// characters of at most 4 bytes each, so the window is never narrower than the probe's.
-    const LOOKBACK: usize = GLUE_PROBE_CHARS * 4;
-
     fn new(segments: &[&str]) -> Self {
         let mut starts = Vec::with_capacity(segments.len() + 1);
         let mut joined = String::new();
@@ -509,17 +524,60 @@ impl AnchorGate {
         self.spans.is_empty()
     }
 
-    /// Whether an anchor lies within the lookback window before the break that precedes segment
-    /// `after_break` or inside segments `after_break..=last`.
-    fn is_open(&self, after_break: usize, last: usize) -> bool {
-        let (Some(&break_at), Some(&end)) =
-            (self.starts.get(after_break), self.starts.get(last + 1))
-        else {
+    /// The oldest anchor within `MAX_SHAPE_BYTES` before the break that precedes segment
+    /// `after_break`, or inside segments `after_break..=last`.
+    ///
+    /// The oldest one governs so that an anchor-like substring inside a long body never shortens
+    /// the context.
+    fn governing(&self, after_break: usize, last: usize) -> Option<Anchor> {
+        let (&break_at, &end) = (self.starts.get(after_break)?, self.starts.get(last + 1)?);
+        let from = break_at.saturating_sub(MAX_SHAPE_BYTES);
+        let id = self.spans.partition_point(|r| r.end <= from);
+        let span = self.spans.get(id).filter(|r| r.start < end)?;
+        Some(Anchor {
+            id,
+            lead: break_at.saturating_sub(span.start),
+        })
+    }
+}
+
+/// A shape anchor that opens a break for probing.
+struct Anchor {
+    /// Index in the gate's anchor list, the key of the per-anchor probe budget.
+    id: usize,
+    /// Bytes of joined text from the anchor's start to the break.
+    lead: usize,
+}
+
+/// Probe budget: a count per anchor, so one long secret cannot starve the next, and a global cap
+/// on scrubbed context so anchor-dense text stays linear.
+#[derive(Default)]
+struct GlueBudget {
+    anchor: Option<usize>,
+    anchor_probes: usize,
+    work_bytes: usize,
+}
+
+impl GlueBudget {
+    fn is_exhausted(&self) -> bool {
+        self.work_bytes >= MAX_GLUE_WORK_BYTES
+    }
+
+    /// Charge one probe of `cost` bytes to `anchor`; `false` when either budget is spent.
+    fn spend(&mut self, anchor: usize, cost: usize) -> bool {
+        if self.is_exhausted() {
             return false;
-        };
-        let from = break_at.saturating_sub(Self::LOOKBACK);
-        let idx = self.spans.partition_point(|r| r.end <= from);
-        self.spans.get(idx).is_some_and(|r| r.start < end)
+        }
+        if self.anchor != Some(anchor) {
+            self.anchor = Some(anchor);
+            self.anchor_probes = 0;
+        }
+        if self.anchor_probes >= MAX_GLUE_PROBES_PER_ANCHOR {
+            return false;
+        }
+        self.anchor_probes += 1;
+        self.work_bytes += cost;
+        true
     }
 }
 
@@ -528,8 +586,8 @@ impl AnchorGate {
 ///
 /// `(boundary, start)` are the index of the segment right after the break (where the break sits
 /// in the joined text) and the index of the first segment to join. `out` is the
-/// text emitted so far; its tail (up to `GLUE_PROBE_CHARS` characters, earlier line breaks
-/// included) is the probe context so marker-anchored shapes see their marker. A piece is probed,
+/// text emitted so far; its tail back to the governing anchor (earlier line breaks included) is
+/// the probe context so the shape sees its anchor however long it has grown. A piece is probed,
 /// and spends budget, only when `gate` finds an anchor near it; unrelated token-like lines cost
 /// one binary search.
 fn find_glue_end(
@@ -538,10 +596,9 @@ fn find_glue_end(
     gate: &AnchorGate,
     out: &str,
     before_len: usize,
-    probes: &mut usize,
+    budget: &mut GlueBudget,
 ) -> Option<usize> {
     let mut pieces: Vec<&str> = Vec::new();
-    let mut context: Option<String> = None;
     let window = segments
         .iter()
         .enumerate()
@@ -554,9 +611,13 @@ fn find_glue_end(
         }
         pieces.push(word);
         let total = before_len + pieces.iter().map(|p| p.len()).sum::<usize>();
-        if total >= MIN_GLUE_CHARS && gate.is_open(boundary, j) {
-            *probes += 1;
-            let context = context.get_or_insert_with(|| tail_chars(out, GLUE_PROBE_CHARS));
+        if total >= MIN_GLUE_CHARS
+            && let Some(anchor) = gate.governing(boundary, j)
+        {
+            let context = context_tail(out, anchor.lead);
+            if !budget.spend(anchor.id, context.len() + total - before_len) {
+                return None;
+            }
             if break_splits_shape(context, &pieces) {
                 return Some(j);
             }
@@ -632,10 +693,11 @@ fn escape_replacement(text: &str, matched: &regex::Match<'_>, probes: &mut usize
 /// secret split across lines does not survive and a shape ending at the break stays redacted.
 /// Probing is gated on shape anchors (literal prefixes and markers such as `sk-` or
 /// `Authorization: Bearer`), searched once in the text with line breaks removed, so an anchor cut
-/// by a break is found too; this can open a few more probes, still within the 256 budget.
-/// Text without any anchor is never glued. Anchor-dense text can still exhaust the budget, an
-/// anchor farther than 512 characters before the break is not seen, and glue can over-redact
-/// the lines after a complete `Authorization: Bearer` value.
+/// by a break is found too. The probe context reaches back to the anchor, so a secret wrapped over up
+/// to 8192 bytes is glued whole while the budget lasts; each anchor has its own 256-probe budget. Text without any anchor
+/// is never glued. Anchor-dense text can still exhaust the total probe budget (256 KiB of scrubbed
+/// context), a shape longer than 8192 bytes is not reassembled, and glue can over-redact the
+/// lines after a complete `Authorization: Bearer` value.
 /// The cap runs last so a secret is never cut before it is scrubbed.
 ///
 /// # Examples
@@ -717,8 +779,8 @@ mod tests {
         let marked = text.replace('\n', &LINE_BREAK.to_string());
         let segments: Vec<&str> = marked.split(LINE_BREAK).collect();
         let gate = AnchorGate::new(&segments);
-        assert!(!gate.is_open(1, 2));
-        assert!(gate.is_open(2000, 2001));
+        assert!(gate.governing(1, 2).is_none());
+        assert!(gate.governing(2000, 2001).is_some());
     }
 
     #[test]

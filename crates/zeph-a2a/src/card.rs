@@ -5,7 +5,7 @@
 
 use crate::types::{AgentCapabilities, AgentCard, AgentProvider, AgentSkill};
 
-/// Builder for [`AgentCard`] — the capability document served at `/.well-known/agent.json`.
+/// Builder for [`AgentCard`] — the capability document served at `/.well-known/agent-card.json` (alias `/.well-known/agent.json`).
 ///
 /// [`AgentCard`] has many optional fields and nested structs. `AgentCardBuilder` provides
 /// sensible defaults (streaming disabled, no skills, current protocol version) and a

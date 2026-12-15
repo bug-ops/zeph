@@ -1,0 +1,7 @@
+# Structural lint gate (#7237). Run from the repository root:
+#   ast-grep scan -c .github/ast-grep/sgconfig.yml
+#   ast-grep test -c .github/ast-grep/sgconfig.yml
+ruleDirs:
+  - rules
+testConfigs:
+  - testDir: rule-tests

@@ -1,0 +1,22 @@
+id: acp-permission-gate-none
+snapshots:
+  ? |
+    AcpPermissionGate::new(
+        conn,
+        None,
+    );
+  : labels:
+    - source: |-
+        AcpPermissionGate::new(
+            conn,
+            None,
+        )
+      style: primary
+      start: 0
+      end: 45
+  AcpPermissionGate::new(conn, None);:
+    labels:
+    - source: AcpPermissionGate::new(conn, None)
+      style: primary
+      start: 0
+      end: 34

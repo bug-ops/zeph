@@ -359,7 +359,7 @@ pub(crate) async fn build_agent_factory(
         )
         .with_session_sink(session_sink)
         .with_session_persistence_config(Some(deps.session_persistence_config))
-        .with_provider_pool(deps.provider_pool, deps.provider_config_snapshot)
+        .with_provider_pool(deps.provider_pool.clone(), deps.provider_config_snapshot)
         // #7056: `[memory.store_routing]`, matching src/runner.rs/src/acp.rs/src/daemon.rs.
         .with_routing(deps.store_routing)
         // #5951: wire the self-check quality pipeline, matching src/runner.rs/src/acp.rs/
@@ -376,6 +376,13 @@ pub(crate) async fn build_agent_factory(
         // actually suppresses tool definitions, matching src/runner.rs/src/acp.rs/src/daemon.rs.
         .with_tools_enabled(deps.tools_enabled)
         .with_interaction_config(deps.interaction);
+        // #7195: record cost and enforce `[cost] max_daily_cents`, matching src/runner.rs and
+        // src/daemon.rs.
+        if let Some(tracker) =
+            crate::agent_setup::cost_tracker_from_config(&deps.cost_config, &deps.provider_pool)
+        {
+            agent = agent.with_cost_tracker(tracker);
+        }
         // #6580/#6582: wire the sanitizer/classifier security pipeline — quarantine, guardrail,
         // ML injection classification, PII detection, causal-IPI, NLI, VIGIL, and secret masking
         // — onto this session's Agent, using the same `_with_cfg` helpers and ordering
@@ -1072,6 +1079,7 @@ mod tests {
             resume_token_counter: Arc::new(token_counter),
             provider_pool: Vec::new(),
             provider_config_snapshot: zeph_core::ProviderConfigSnapshot::default(),
+            cost_config: zeph_config::CostConfig::default(),
             shadow_sentinel_config: zeph_config::ShadowSentinelConfig::default(),
             shadow_sentinel_probe_provider: AnyProvider::Mock(
                 zeph_llm::mock::MockProvider::default(),
@@ -1183,6 +1191,7 @@ mod tests {
             resume_token_counter: Arc::new(token_counter),
             provider_pool: Vec::new(),
             provider_config_snapshot: zeph_core::ProviderConfigSnapshot::default(),
+            cost_config: zeph_config::CostConfig::default(),
             shadow_sentinel_config: zeph_config::ShadowSentinelConfig::default(),
             shadow_sentinel_probe_provider: AnyProvider::Mock(
                 zeph_llm::mock::MockProvider::default(),
@@ -1291,6 +1300,7 @@ mod tests {
                 ..zeph_core::config::ProviderEntry::default()
             }],
             provider_config_snapshot: zeph_core::ProviderConfigSnapshot::default(),
+            cost_config: zeph_config::CostConfig::default(),
             shadow_sentinel_config: zeph_config::ShadowSentinelConfig::default(),
             shadow_sentinel_probe_provider: AnyProvider::Mock(
                 zeph_llm::mock::MockProvider::default(),
@@ -1395,6 +1405,10 @@ mod tests {
     /// unlike `two_stage_matching`'s `bool` — would also be caught. A real `SkillMatcherBackend`
     /// with one skill is needed for `handle_skills("confusability")` to reach the
     /// threshold-printing branch instead of its "matcher not available" short-circuit.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "exhaustive ServeAgentDeps literal; adding a field pushes it just past the limit"
+    )]
     #[tokio::test]
     async fn build_agent_factory_wires_skill_matching_config() {
         use zeph_commands::SkillAccess as _;
@@ -1462,6 +1476,7 @@ mod tests {
             resume_token_counter: Arc::new(token_counter),
             provider_pool: Vec::new(),
             provider_config_snapshot: zeph_core::ProviderConfigSnapshot::default(),
+            cost_config: zeph_config::CostConfig::default(),
             shadow_sentinel_config: zeph_config::ShadowSentinelConfig::default(),
             shadow_sentinel_probe_provider: AnyProvider::Mock(
                 zeph_llm::mock::MockProvider::default(),
@@ -1587,6 +1602,7 @@ mod tests {
             resume_token_counter: Arc::new(token_counter),
             provider_pool: Vec::new(),
             provider_config_snapshot: zeph_core::ProviderConfigSnapshot::default(),
+            cost_config: zeph_config::CostConfig::default(),
             shadow_sentinel_config: zeph_config::ShadowSentinelConfig::default(),
             shadow_sentinel_probe_provider: AnyProvider::Mock(
                 zeph_llm::mock::MockProvider::default(),
@@ -1646,6 +1662,10 @@ mod tests {
     /// `.with_rl_routing(...)` call would also be caught. `rl_head: Some(..)` also exercises
     /// the RL-head wiring path (`deps.rl_head.clone()`, see #5974: the head is now loaded once
     /// in `crate::acp::build_shared_core` rather than per session here).
+    #[expect(
+        clippy::too_many_lines,
+        reason = "exhaustive ServeAgentDeps literal; adding a field pushes it just past the limit"
+    )]
     #[tokio::test]
     async fn build_agent_factory_wires_trust_and_rl_config() {
         use zeph_commands::SkillAccess as _;
@@ -1709,6 +1729,7 @@ mod tests {
             resume_token_counter: Arc::new(token_counter),
             provider_pool: Vec::new(),
             provider_config_snapshot: zeph_core::ProviderConfigSnapshot::default(),
+            cost_config: zeph_config::CostConfig::default(),
             shadow_sentinel_config: zeph_config::ShadowSentinelConfig::default(),
             shadow_sentinel_probe_provider: AnyProvider::Mock(
                 zeph_llm::mock::MockProvider::default(),
@@ -1828,6 +1849,7 @@ mod tests {
             resume_token_counter: Arc::new(token_counter),
             provider_pool: Vec::new(),
             provider_config_snapshot: zeph_core::ProviderConfigSnapshot::default(),
+            cost_config: zeph_config::CostConfig::default(),
             shadow_sentinel_config: zeph_config::ShadowSentinelConfig::default(),
             shadow_sentinel_probe_provider: AnyProvider::Mock(
                 zeph_llm::mock::MockProvider::default(),
@@ -1930,6 +1952,7 @@ mod tests {
             resume_token_counter: Arc::new(resume_token_counter),
             provider_pool: Vec::new(),
             provider_config_snapshot: zeph_core::ProviderConfigSnapshot::default(),
+            cost_config: zeph_config::CostConfig::default(),
             shadow_sentinel_config: zeph_config::ShadowSentinelConfig::default(),
             shadow_sentinel_probe_provider: AnyProvider::Mock(
                 zeph_llm::mock::MockProvider::default(),

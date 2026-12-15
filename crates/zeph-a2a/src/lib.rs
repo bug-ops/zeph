@@ -86,14 +86,14 @@ mod testing;
 /// A2A protocol version implemented by this crate.
 ///
 /// This crate implements A2A **0.2.1** for wire compatibility (method names, well-known
-/// discovery path `/.well-known/agent.json`, field shapes), plus one additive 1.0.0
-/// feature: [`AgentCard::signatures`](crate::AgentCard::signatures) / [`card_signing`]
-/// (A2A 1.0.0 §8.4). This constant is intentionally **not** bumped to `"1.0"` — doing so
+/// discovery path `/.well-known/agent.json`, field shapes), plus two additive 1.0.0
+/// features: [`AgentCard::signatures`](crate::AgentCard::signatures) / [`card_signing`]
+/// (A2A 1.0.0 §8.4) and serving the card at `/.well-known/agent-card.json` (the legacy
+/// `agent.json` path stays as an alias; client discovery tries `agent-card.json` first, see
+/// `discovery.rs`). This constant is intentionally **not** bumped to `"1.0"` — doing so
 /// would over-claim conformance the Key Invariant "`AgentCard` must accurately reflect
 /// supported capabilities" forbids. Deferred 1.0.0 items, tracked as follow-ups to #5928:
 ///
-/// - Serving our own card at `/.well-known/agent-card.json` (client discovery already tries it
-///   first and falls back to `agent.json`, see `discovery.rs`).
 /// - gRPC / HTTP-REST transport bindings (JSON-RPC only today).
 /// - Signing our own served card (`server`/`card.rs` emitting `signatures`).
 /// - `jku`/JWKS key retrieval and `x5c` certificate-chain trust anchoring.

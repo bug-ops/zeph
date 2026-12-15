@@ -1,0 +1,24 @@
+id: strip-code-fence-duplicate
+snapshots:
+  ? |
+    fn strip_code_fence(s: &str) -> &str { s }
+  : labels:
+    - source: 'fn strip_code_fence(s: &str) -> &str { s }'
+      style: primary
+      start: 0
+      end: 42
+    - source: strip_code_fence
+      style: secondary
+      start: 3
+      end: 19
+  ? |
+    fn strip_markdown_fences(s: &str) -> String { s.to_string() }
+  : labels:
+    - source: 'fn strip_markdown_fences(s: &str) -> String { s.to_string() }'
+      style: primary
+      start: 0
+      end: 61
+    - source: strip_markdown_fences
+      style: secondary
+      start: 3
+      end: 24

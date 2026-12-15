@@ -57,8 +57,8 @@ impl App {
         }
 
         // Elicitation dialog
-        if self.elicitation_state.is_some() {
-            return Self::decode_elicitation_key(key);
+        if let Some(state) = &self.elicitation_state {
+            return Self::decode_elicitation_key(key, state.dialog.focused_accepts_text());
         }
 
         // Command palette
@@ -90,7 +90,7 @@ impl App {
         }
     }
 
-    fn decode_elicitation_key(key: KeyEvent) -> Option<Action> {
+    fn decode_elicitation_key(key: KeyEvent, text_focused: bool) -> Option<Action> {
         match key.code {
             KeyCode::Esc => Some(Action::ElicitationCancel),
             KeyCode::Enter => Some(Action::ElicitationSubmit),
@@ -101,7 +101,9 @@ impl App {
             KeyCode::BackTab => Some(Action::ElicitationField(ElicitationEdit::PrevField)),
             KeyCode::Up => Some(Action::ElicitationField(ElicitationEdit::EnumPrev)),
             KeyCode::Down => Some(Action::ElicitationField(ElicitationEdit::EnumNext)),
-            KeyCode::Char(' ') => Some(Action::ElicitationField(ElicitationEdit::ToggleBool)),
+            KeyCode::Char(' ') if !text_focused => {
+                Some(Action::ElicitationField(ElicitationEdit::ToggleBool))
+            }
             KeyCode::Char(c) => Some(Action::ElicitationField(ElicitationEdit::PushChar(c))),
             KeyCode::Backspace => Some(Action::ElicitationField(ElicitationEdit::PopChar)),
             _ => None,

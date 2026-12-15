@@ -127,6 +127,10 @@ session_idle_ttl_secs = 1800               # idle eviction TTL (30 minutes)
 max_queued_prompts = 8                     # per-session prompt mailbox capacity
 ```
 
+## Cost Budget
+
+Each session attaches its own cost tracker built from the `[cost]` section and observes `max_daily_cents` within that session. A shared daily limit across all sessions of the process is not implemented. When `[cost] enabled = false`, no tracker is attached. See [Observability](observability.md) for the budget settings.
+
 ## See Also
 
 - [Session Persistence and Resume](session-persistence.md) — the durable event log every session
