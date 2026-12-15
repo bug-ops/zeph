@@ -371,7 +371,7 @@ impl<C: Channel> Agent<C> {
         let provider_top_p = entry
             .candle
             .as_ref()
-            .and_then(|c| c.generation.top_p.map(|v| v as f32));
+            .and_then(|c| c.generation.top_p.map(|v| v.get() as f32));
         let switched_model = self.runtime.config.model_name.clone();
         let name = configured_name.to_owned();
         // Re-derive the settings-view provider list (issue #6024) so its `active` marker

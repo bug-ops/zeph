@@ -44,22 +44,13 @@ impl<C: Channel> Agent<C> {
         self.services.skill.min_injection_score = config.skills.min_injection_score;
         self.services.skill.cosine_weight = config.skills.cosine_weight.clamp(0.0, 1.0);
         self.services.skill.hybrid_search = config.skills.hybrid_search;
-        {
-            let alpha = config.skills.bm25_alpha;
-            if !(0.0..=1.0).contains(&alpha) {
-                tracing::warn!(
-                    bm25_alpha = alpha,
-                    "bm25_alpha is outside [0.0, 1.0]; clamping to valid range"
-                );
-            }
-            self.services.skill.bm25_alpha = alpha.clamp(0.0, 1.0);
-        }
+        self.services.skill.bm25_alpha = config.skills.bm25_alpha.get();
         self.services.skill.two_stage_matching = config.skills.two_stage_matching;
         self.services.skill.confusability_threshold =
             config.skills.confusability_threshold.clamp(0.0, 1.0);
         self.services.skill.group_structured = config.skills.group_structured;
         self.services.skill.support_similarity_threshold =
-            config.skills.support_similarity_threshold;
+            config.skills.support_similarity_threshold.get();
         config
             .skills
             .query_rewrite_provider
@@ -306,8 +297,8 @@ mod tests {
         let mut config = Config::default();
         // Inverted fidelity thresholds: full_threshold must be >= compressed_threshold.
         config.memory.fidelity = Some(zeph_config::fidelity::FidelityConfig {
-            full_threshold: 0.2,
-            compressed_threshold: 0.5,
+            full_threshold: zeph_config::UnitClosed::literal(0.2),
+            compressed_threshold: zeph_config::UnitClosed::literal(0.5),
             ..Default::default()
         });
         assert!(
@@ -346,8 +337,8 @@ mod tests {
     fn reload_config_preserves_runtime_state_on_validation_failure() {
         let mut config = Config::default();
         config.memory.fidelity = Some(zeph_config::fidelity::FidelityConfig {
-            full_threshold: 0.2,
-            compressed_threshold: 0.5,
+            full_threshold: zeph_config::UnitClosed::literal(0.2),
+            compressed_threshold: zeph_config::UnitClosed::literal(0.5),
             ..Default::default()
         });
         assert!(
@@ -370,6 +361,30 @@ mod tests {
             agent.services.skill.max_active_skills, 999,
             "prior runtime state must be preserved when the reloaded config fails validate()"
         );
+    }
+
+    #[test]
+    fn reload_config_keeps_previous_state_on_out_of_range_fraction() {
+        let mut table = toml::Table::try_from(Config::default()).unwrap();
+        table
+            .get_mut("skills")
+            .and_then(toml::Value::as_table_mut)
+            .unwrap()
+            .insert("bm25_alpha".into(), toml::Value::Float(1.5));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, toml::to_string_pretty(&table).unwrap()).unwrap();
+
+        let mut agent = QuickTestAgent::minimal("ok").agent;
+        agent.runtime.lifecycle.plugins_dir = std::path::PathBuf::new();
+        agent.runtime.lifecycle.config_path = Some(path);
+        agent.services.skill.max_active_skills = 999;
+        agent.services.skill.bm25_alpha = 0.25;
+
+        agent.reload_config();
+
+        assert_eq!(agent.services.skill.max_active_skills, 999);
+        assert!((agent.services.skill.bm25_alpha - 0.25).abs() < f32::EPSILON);
     }
 
     // ── Settings-view metrics refresh on hot-reload (issue #6024) ──────────────────

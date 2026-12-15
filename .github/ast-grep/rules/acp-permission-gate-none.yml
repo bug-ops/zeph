@@ -7,6 +7,18 @@ message: AcpPermissionGate::new must not receive a literal None permission path.
 note: |
   A None second argument falls back to the developer's real acp-permissions.toml and pollutes
   it across test runs (#6515, #6512). Pass Some(path) with a per-test tempdir-backed path.
-  Variable indirection (`let p = None; new(conn, p)`) is not detected; that needs data flow.
+  A `None` bound to a variable anywhere in the same file (`let p = None; new(conn, p)`) is
+  detected; the match is per file, not per scope, so a shadowed `let p = Some(..)` can over-report.
+  `None` passed across files is not detected (needs data flow).
 rule:
-  pattern: AcpPermissionGate::new($CONN, None)
+  any:
+    - pattern: AcpPermissionGate::new($CONN, None)
+    - all:
+        - pattern: AcpPermissionGate::new($CONN, $PATH)
+        - inside:
+            stopBy: end
+            has:
+              stopBy: end
+              any:
+                - pattern: let $PATH = None;
+                - pattern: 'let $PATH: $T = None;'

@@ -378,9 +378,11 @@ pub(crate) async fn build_agent_factory(
         .with_interaction_config(deps.interaction);
         // #7195: record cost and enforce `[cost] max_daily_cents`, matching src/runner.rs and
         // src/daemon.rs.
-        if let Some(tracker) =
-            crate::agent_setup::cost_tracker_from_config(&deps.cost_config, &deps.provider_pool)
-        {
+        if let Some(tracker) = crate::agent_setup::cost_tracker_from_config(
+            &deps.cost_config,
+            &deps.provider_pool,
+            deps.cost_ledger.clone(),
+        ) {
             agent = agent.with_cost_tracker(tracker);
         }
         // #6580/#6582: wire the sanitizer/classifier security pipeline — quarantine, guardrail,
@@ -1080,6 +1082,7 @@ mod tests {
             provider_pool: Vec::new(),
             provider_config_snapshot: zeph_core::ProviderConfigSnapshot::default(),
             cost_config: zeph_config::CostConfig::default(),
+            cost_ledger: zeph_core::cost::DailyLedger::new(),
             shadow_sentinel_config: zeph_config::ShadowSentinelConfig::default(),
             shadow_sentinel_probe_provider: AnyProvider::Mock(
                 zeph_llm::mock::MockProvider::default(),
@@ -1192,6 +1195,7 @@ mod tests {
             provider_pool: Vec::new(),
             provider_config_snapshot: zeph_core::ProviderConfigSnapshot::default(),
             cost_config: zeph_config::CostConfig::default(),
+            cost_ledger: zeph_core::cost::DailyLedger::new(),
             shadow_sentinel_config: zeph_config::ShadowSentinelConfig::default(),
             shadow_sentinel_probe_provider: AnyProvider::Mock(
                 zeph_llm::mock::MockProvider::default(),
@@ -1301,6 +1305,7 @@ mod tests {
             }],
             provider_config_snapshot: zeph_core::ProviderConfigSnapshot::default(),
             cost_config: zeph_config::CostConfig::default(),
+            cost_ledger: zeph_core::cost::DailyLedger::new(),
             shadow_sentinel_config: zeph_config::ShadowSentinelConfig::default(),
             shadow_sentinel_probe_provider: AnyProvider::Mock(
                 zeph_llm::mock::MockProvider::default(),
@@ -1364,7 +1369,7 @@ mod tests {
         deps.store_routing = zeph_core::config::StoreRoutingConfig {
             enabled: true,
             strategy: StoreRoutingStrategy::Hybrid,
-            confidence_threshold: 0.42,
+            confidence_threshold: zeph_config::UnitClosed::literal(0.42),
             ..zeph_core::config::StoreRoutingConfig::default()
         };
 
@@ -1378,7 +1383,7 @@ mod tests {
             "store_routing.enabled must reach the Agent"
         );
         assert_eq!(routing.strategy, StoreRoutingStrategy::Hybrid);
-        assert!((routing.confidence_threshold - 0.42).abs() < f32::EPSILON);
+        assert!((routing.confidence_threshold.get() - 0.42).abs() < f32::EPSILON);
     }
 
     fn embed_fn_constant(text: &str) -> zeph_skills::matcher::EmbedFuture {
@@ -1477,6 +1482,7 @@ mod tests {
             provider_pool: Vec::new(),
             provider_config_snapshot: zeph_core::ProviderConfigSnapshot::default(),
             cost_config: zeph_config::CostConfig::default(),
+            cost_ledger: zeph_core::cost::DailyLedger::new(),
             shadow_sentinel_config: zeph_config::ShadowSentinelConfig::default(),
             shadow_sentinel_probe_provider: AnyProvider::Mock(
                 zeph_llm::mock::MockProvider::default(),
@@ -1603,6 +1609,7 @@ mod tests {
             provider_pool: Vec::new(),
             provider_config_snapshot: zeph_core::ProviderConfigSnapshot::default(),
             cost_config: zeph_config::CostConfig::default(),
+            cost_ledger: zeph_core::cost::DailyLedger::new(),
             shadow_sentinel_config: zeph_config::ShadowSentinelConfig::default(),
             shadow_sentinel_probe_provider: AnyProvider::Mock(
                 zeph_llm::mock::MockProvider::default(),
@@ -1730,6 +1737,7 @@ mod tests {
             provider_pool: Vec::new(),
             provider_config_snapshot: zeph_core::ProviderConfigSnapshot::default(),
             cost_config: zeph_config::CostConfig::default(),
+            cost_ledger: zeph_core::cost::DailyLedger::new(),
             shadow_sentinel_config: zeph_config::ShadowSentinelConfig::default(),
             shadow_sentinel_probe_provider: AnyProvider::Mock(
                 zeph_llm::mock::MockProvider::default(),
@@ -1850,6 +1858,7 @@ mod tests {
             provider_pool: Vec::new(),
             provider_config_snapshot: zeph_core::ProviderConfigSnapshot::default(),
             cost_config: zeph_config::CostConfig::default(),
+            cost_ledger: zeph_core::cost::DailyLedger::new(),
             shadow_sentinel_config: zeph_config::ShadowSentinelConfig::default(),
             shadow_sentinel_probe_provider: AnyProvider::Mock(
                 zeph_llm::mock::MockProvider::default(),
@@ -1953,6 +1962,7 @@ mod tests {
             provider_pool: Vec::new(),
             provider_config_snapshot: zeph_core::ProviderConfigSnapshot::default(),
             cost_config: zeph_config::CostConfig::default(),
+            cost_ledger: zeph_core::cost::DailyLedger::new(),
             shadow_sentinel_config: zeph_config::ShadowSentinelConfig::default(),
             shadow_sentinel_probe_provider: AnyProvider::Mock(
                 zeph_llm::mock::MockProvider::default(),
@@ -2917,5 +2927,65 @@ mod tests {
              assertion above proves construction, this proves the wrap is actually reachable; \
              got {result:?}"
         );
+    }
+
+    /// #7243: sessions built from one `ServeAgentDeps` ledger share the daily spend (and so
+    /// `max_daily_cents`), while each session keeps its own `session_spend`.
+    #[tokio::test]
+    async fn build_agent_factory_sessions_share_one_daily_ledger() {
+        use zeph_common::money::Cents;
+        use zeph_llm::provider::TokenUsage;
+
+        let memory = make_memory().await;
+        let ledger = zeph_core::cost::DailyLedger::new();
+        let mut agents = Vec::new();
+        for name in ["ledger-session-a", "ledger-session-b"] {
+            let cid = memory.sqlite().create_conversation().await.unwrap();
+            let config = zeph_core::config::Config::default();
+            let session_config = zeph_core::AgentSessionConfig::from_config(&config, 4096);
+            let (condenser, token_counter) = make_test_condenser();
+            let mut deps = make_gate_test_deps(
+                Arc::clone(&memory),
+                session_config,
+                condenser,
+                token_counter,
+                crate::agent_setup::PolicyGatePieces::default(),
+            );
+            deps.cost_config = zeph_config::CostConfig {
+                enabled: true,
+                max_daily_cents: 1,
+            };
+            deps.cost_ledger = ledger.clone();
+            let (_, build_agent) = Box::pin(build_agent_factory(
+                deps,
+                zeph_common::SessionId::new(name),
+                cid,
+                false,
+            ))
+            .await;
+            let (channel, _handle) = zeph_core::LoopbackChannel::pair(8);
+            agents.push(build_agent(channel));
+        }
+
+        let first = agents[0].cost_tracker().expect("cost tracking enabled");
+        let second = agents[1].cost_tracker().expect("cost tracking enabled");
+        assert!(second.check_budget().is_ok());
+
+        let usage = TokenUsage {
+            input: 10_000_000,
+            ..TokenUsage::default()
+        };
+        first.record_usage(
+            "p",
+            "cloud",
+            "claude-opus-4-6",
+            usage,
+            zeph_config::ServiceSpeed::Standard,
+        );
+
+        assert!(first.session_spend() > Cents::ZERO);
+        assert_eq!(second.session_spend(), Cents::ZERO);
+        assert_eq!(second.current_spend(), first.current_spend());
+        assert!(second.check_budget().is_err());
     }
 }

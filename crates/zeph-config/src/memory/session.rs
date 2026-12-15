@@ -7,6 +7,7 @@
 //! toggle surface, and context-strategy selection.
 
 use crate::defaults::default_true;
+use crate::fraction::UnitClosed64;
 use crate::providers::ProviderName;
 use serde::{Deserialize, Serialize};
 
@@ -60,29 +61,8 @@ fn default_keyword_weight() -> f64 {
     0.3
 }
 
-fn validate_importance_weight<'de, D>(deserializer: D) -> Result<f64, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let value = <f64 as serde::Deserialize>::deserialize(deserializer)?;
-    if value.is_nan() || value.is_infinite() {
-        return Err(serde::de::Error::custom(
-            "importance_weight must be a finite number",
-        ));
-    }
-    if value < 0.0 {
-        return Err(serde::de::Error::custom(
-            "importance_weight must be non-negative",
-        ));
-    }
-    if value > 1.0 {
-        return Err(serde::de::Error::custom("importance_weight must be <= 1.0"));
-    }
-    Ok(value)
-}
-
-fn default_importance_weight() -> f64 {
-    0.15
+fn default_importance_weight() -> UnitClosed64 {
+    const { UnitClosed64::literal(0.15) }
 }
 
 /// Context assembly strategy (#2288).
@@ -217,11 +197,8 @@ pub struct SemanticConfig {
     pub mmr_lambda: f32,
     #[serde(default = "default_true")]
     pub importance_enabled: bool,
-    #[serde(
-        default = "default_importance_weight",
-        deserialize_with = "validate_importance_weight"
-    )]
-    pub importance_weight: f64,
+    #[serde(default = "default_importance_weight")]
+    pub importance_weight: UnitClosed64,
     /// Name of a `[[llm.providers]]` entry to use exclusively for embedding calls during
     /// memory write and backfill operations. A dedicated provider prevents `embed_backfill`
     /// from contending with the guardrail at the API server level (rate limits, Ollama

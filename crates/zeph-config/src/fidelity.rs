@@ -6,6 +6,7 @@
 //! [`FidelityConfig`] is serialised from the `[memory.fidelity]` section in `config.toml`.
 //! When `enabled = false` (the default) the fidelity scorer is a complete no-op.
 
+use crate::fraction::UnitClosed;
 use crate::providers::ProviderName;
 use serde::{Deserialize, Serialize};
 
@@ -44,9 +45,9 @@ pub struct FidelityConfig {
     /// Plan-hint relevance weight (active only when `planned_tools` is non-empty).
     pub w_plan: f32,
     /// Score threshold above which a message retains `Full` fidelity.
-    pub full_threshold: f32,
+    pub full_threshold: UnitClosed,
     /// Score threshold above which a message is `Compressed` (not `Placeholder`).
-    pub compressed_threshold: f32,
+    pub compressed_threshold: UnitClosed,
     /// Maximum tokens kept when rendering a `Compressed` message.
     pub compressed_max_tokens: usize,
     /// Budget ratio at which `AgeMem` triggers a proactive regrade.
@@ -127,7 +128,9 @@ impl FidelityConfig {
         3
     }
 
-    /// Validate threshold ordering: `full_threshold >= compressed_threshold >= 0.0`.
+    /// Validate threshold ordering: `full_threshold >= compressed_threshold`.
+    ///
+    /// The `[0, 1]` range of each threshold is enforced by the [`UnitClosed`] type at load.
     ///
     /// Call this at config load time to catch inverted thresholds before they silently
     /// misclassify messages (score in `compressed_threshold..full_threshold` becomes Full
@@ -140,22 +143,17 @@ impl FidelityConfig {
     /// # Examples
     ///
     /// ```
+    /// use zeph_config::UnitClosed;
     /// use zeph_config::fidelity::FidelityConfig;
     ///
     /// let valid = FidelityConfig::default();
     /// assert!(valid.validate().is_ok());
     ///
-    /// let invalid = FidelityConfig { full_threshold: 0.2, compressed_threshold: 0.5, ..FidelityConfig::default() };
+    /// let invalid = FidelityConfig { full_threshold: UnitClosed::literal(0.2), compressed_threshold: UnitClosed::literal(0.5), ..FidelityConfig::default() };
     /// assert!(invalid.validate().is_err());
     /// ```
     #[must_use = "validation result must be checked"]
     pub fn validate(&self) -> Result<(), String> {
-        if self.compressed_threshold < 0.0 {
-            return Err("memory.fidelity: compressed_threshold must be >= 0.0".into());
-        }
-        if self.full_threshold > 1.0 {
-            return Err("memory.fidelity: full_threshold must be <= 1.0".into());
-        }
         if self.full_threshold < self.compressed_threshold {
             return Err(format!(
                 "memory.fidelity: full_threshold ({}) must be >= compressed_threshold ({})",
@@ -192,8 +190,8 @@ impl Default for FidelityConfig {
             w_temporal: 0.3,
             w_importance: 0.2,
             w_plan: 0.2,
-            full_threshold: 0.7,
-            compressed_threshold: 0.3,
+            full_threshold: const { UnitClosed::literal(0.7) },
+            compressed_threshold: const { UnitClosed::literal(0.3) },
             compressed_max_tokens: 50,
             regrade_threshold: 0.6,
             min_query_length: 8,
@@ -275,8 +273,8 @@ mod tests {
     #[test]
     fn validate_inverted_thresholds_err() {
         let cfg = FidelityConfig {
-            full_threshold: 0.2,
-            compressed_threshold: 0.5,
+            full_threshold: UnitClosed::literal(0.2),
+            compressed_threshold: UnitClosed::literal(0.5),
             ..FidelityConfig::default()
         };
         let err = cfg.validate().unwrap_err();
@@ -287,21 +285,10 @@ mod tests {
     }
 
     #[test]
-    fn validate_negative_compressed_threshold_err() {
-        let cfg = FidelityConfig {
-            compressed_threshold: -0.1,
-            ..FidelityConfig::default()
-        };
-        assert!(cfg.validate().is_err());
-    }
-
-    #[test]
-    fn validate_full_threshold_above_one_err() {
-        let cfg = FidelityConfig {
-            full_threshold: 1.1,
-            ..FidelityConfig::default()
-        };
-        assert!(cfg.validate().is_err());
+    fn out_of_range_thresholds_are_rejected_at_load() {
+        for toml in ["compressed_threshold = -0.1", "full_threshold = 1.1"] {
+            assert!(toml::from_str::<FidelityConfig>(toml).is_err(), "{toml}");
+        }
     }
 
     #[test]

@@ -6,6 +6,7 @@
 //! ACON budget compaction, ARC compaction, typed pages, optical forgetting,
 //! eviction policy, pruning strategy, and compression guidelines.
 
+use crate::fraction::{UnitClosed, UnitOpen};
 use crate::providers::ProviderName;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -184,12 +185,12 @@ impl std::str::FromStr for PruningStrategy {
     }
 }
 
-fn default_high_density_budget() -> f32 {
-    0.7
+fn default_high_density_budget() -> UnitClosed {
+    const { UnitClosed::literal(0.7) }
 }
 
-fn default_low_density_budget() -> f32 {
-    0.3
+fn default_low_density_budget() -> UnitClosed {
+    const { UnitClosed::literal(0.3) }
 }
 
 /// Configuration for the `SleepGate` forgetting sweep (#2397).
@@ -203,9 +204,9 @@ pub struct ForgettingConfig {
     /// Enable the `SleepGate` forgetting sweep. Default: `false`.
     pub enabled: bool,
     /// Per-sweep decay rate applied to importance scores. Range: (0.0, 1.0). Default: `0.1`.
-    pub decay_rate: f32,
+    pub decay_rate: UnitOpen,
     /// Importance floor below which memories are pruned. Range: [0.0, 1.0]. Default: `0.05`.
-    pub forgetting_floor: f32,
+    pub forgetting_floor: UnitClosed,
     /// How often the forgetting sweep runs, in seconds. Default: `7200`.
     pub sweep_interval_secs: u64,
     /// Maximum messages to process per sweep. Default: `500`.
@@ -224,8 +225,8 @@ impl Default for ForgettingConfig {
     fn default() -> Self {
         Self {
             enabled: false,
-            decay_rate: 0.1,
-            forgetting_floor: 0.05,
+            decay_rate: const { UnitOpen::literal(0.1) },
+            forgetting_floor: const { UnitClosed::literal(0.05) },
             sweep_interval_secs: 7200,
             sweep_batch_size: 500,
             replay_window_hours: 24,
@@ -237,7 +238,7 @@ impl Default for ForgettingConfig {
 }
 
 /// Configuration for active context compression (#1161).
-#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default)]
 pub struct CompressionConfig {
     /// Compression strategy.
@@ -272,11 +273,11 @@ pub struct CompressionConfig {
     /// Token-budget fraction for high-density content in density-aware compression (#2481).
     /// Must sum to 1.0 with `low_density_budget`. Default: `0.7`.
     #[serde(default = "default_high_density_budget")]
-    pub high_density_budget: f32,
+    pub high_density_budget: UnitClosed,
     /// Token-budget fraction for low-density content in density-aware compression (#2481).
     /// Must sum to 1.0 with `high_density_budget`. Default: `0.3`.
     #[serde(default = "default_low_density_budget")]
-    pub low_density_budget: f32,
+    pub low_density_budget: UnitClosed,
     /// Typed-page classification and batch-level assertion checking (#3630).
     #[serde(default)]
     pub typed_pages: TypedPagesConfig,
@@ -293,6 +294,25 @@ pub struct CompressionConfig {
     /// internal tool to trigger context summarization on demand.
     #[serde(default)]
     pub arc: ArcCompactionConfig,
+}
+
+impl Default for CompressionConfig {
+    fn default() -> Self {
+        Self {
+            strategy: CompressionStrategy::default(),
+            pruning_strategy: PruningStrategy::default(),
+            model: String::new(),
+            compress_provider: ProviderName::default(),
+            probe: CompactionProbeConfig::default(),
+            archive_tool_outputs: false,
+            focus_scorer_provider: ProviderName::default(),
+            high_density_budget: default_high_density_budget(),
+            low_density_budget: default_low_density_budget(),
+            typed_pages: TypedPagesConfig::default(),
+            acon: AconConfig::default(),
+            arc: ArcCompactionConfig::default(),
+        }
+    }
 }
 
 fn default_acon_passthrough_threshold() -> usize {

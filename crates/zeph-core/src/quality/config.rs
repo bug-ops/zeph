@@ -175,7 +175,7 @@ impl From<&zeph_config::QualityConfig> for QualityConfig {
                 zeph_config::TriggerPolicy::Manual => TriggerPolicy::Manual,
                 _ => TriggerPolicy::HasRetrieval,
             },
-            min_evidence: c.min_evidence,
+            min_evidence: c.min_evidence.get(),
             async_run: c.async_run,
             latency_budget_ms: c.latency_budget_ms,
             per_call_timeout_ms: c.per_call_timeout_ms,

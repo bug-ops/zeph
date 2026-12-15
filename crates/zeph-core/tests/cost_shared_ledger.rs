@@ -1,10 +1,5 @@
 // SPDX-FileCopyrightText: 2026 Andrei G <bug-ops>
 // SPDX-License-Identifier: MIT OR Apache-2.0
-#![expect(
-    clippy::large_futures,
-    reason = "The test exercises the concrete async path without boxing its future."
-)]
-
 //! Acceptance tests (tests-first) for #7243: trackers built on one `DailyLedger` share the
 //! daily spend (and so the daily budget) while keeping per-tracker session spend, and
 //! `Agent::cost_tracker` exposes the tracker an agent was built with.

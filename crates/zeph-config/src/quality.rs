@@ -12,6 +12,7 @@
 //! async_run = false
 //! ```
 
+use crate::fraction::UnitClosed;
 use serde::{Deserialize, Serialize};
 
 use crate::providers::ProviderName;
@@ -51,7 +52,7 @@ pub struct QualityConfig {
 
     /// Minimum evidence strength to avoid flagging an assertion (0.0–1.0).
     #[serde(default = "default_min_evidence")]
-    pub min_evidence: f32,
+    pub min_evidence: UnitClosed,
 
     /// If `false` (default), pipeline blocks response until done.
     #[serde(default)]
@@ -82,8 +83,8 @@ pub struct QualityConfig {
     pub flag_marker: String,
 }
 
-fn default_min_evidence() -> f32 {
-    0.6
+fn default_min_evidence() -> UnitClosed {
+    const { UnitClosed::literal(0.6) }
 }
 fn default_latency_budget_ms() -> u64 {
     4_000

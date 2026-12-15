@@ -129,7 +129,7 @@ max_queued_prompts = 8                     # per-session prompt mailbox capacity
 
 ## Cost Budget
 
-Each session attaches its own cost tracker built from the `[cost]` section and observes `max_daily_cents` within that session. A shared daily limit across all sessions of the process is not implemented. When `[cost] enabled = false`, no tracker is attached. See [Observability](observability.md) for the budget settings.
+Each session attaches its own cost tracker built from the `[cost]` section. All trackers share one daily ledger per serve process, so `max_daily_cents` is a single daily cap across every session. The ledger resets at UTC midnight and is not persisted: restarting `zeph serve` starts the day at zero. `session_spend` stays per session. When `[cost] enabled = false`, no tracker is attached. See [Observability](observability.md) for the budget settings.
 
 ## See Also
 

@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Andrei G <bug-ops>
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+use crate::fraction::UnitClosed;
 use std::num::NonZeroUsize;
 
 use serde::{Deserialize, Serialize};
@@ -42,8 +43,8 @@ fn default_hybrid_search() -> bool {
     true
 }
 
-fn default_bm25_alpha() -> f32 {
-    0.7
+fn default_bm25_alpha() -> UnitClosed {
+    const { UnitClosed::literal(0.7) }
 }
 
 fn default_max_active_skills() -> NonZeroUsize {
@@ -388,10 +389,10 @@ pub struct SkillsConfig {
     pub hybrid_search: bool,
     /// Blend weight for BM25 hybrid retrieval: `score = bm25_alpha * cosine_clamped + (1 - bm25_alpha) * bm25_norm`.
     ///
-    /// Only used when `hybrid_search = true`. Valid range: `[0.0, 1.0]`. Values outside this
-    /// range are clamped at load time with a warning. Default: `0.7` (cosine-dominant).
+    /// Only used when `hybrid_search = true`. Valid range: `[0.0, 1.0]`; values outside it are
+    /// rejected at load. Default: `0.7` (cosine-dominant).
     #[serde(default = "default_bm25_alpha")]
-    pub bm25_alpha: f32,
+    pub bm25_alpha: UnitClosed,
     #[serde(default)]
     pub learning: LearningConfig,
     #[serde(default)]
@@ -512,7 +513,7 @@ pub struct SkillsConfig {
     ///
     /// Default: `0.50`.
     #[serde(default = "default_support_similarity_threshold")]
-    pub support_similarity_threshold: f32,
+    pub support_similarity_threshold: UnitClosed,
 
     /// Token budget for skill bodies injected into a sub-agent's one-shot system prompt.
     ///
@@ -575,8 +576,8 @@ fn default_generation_timeout_ms() -> u64 {
     60_000
 }
 
-fn default_support_similarity_threshold() -> f32 {
-    0.50
+fn default_support_similarity_threshold() -> UnitClosed {
+    const { UnitClosed::literal(0.50) }
 }
 
 // --- SkillEvaluationConfig defaults ---

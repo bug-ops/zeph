@@ -1212,7 +1212,7 @@ async fn build_acp_deps(
         skill_two_stage_matching: config.skills.two_stage_matching,
         skill_confusability_threshold: config.skills.confusability_threshold,
         skill_group_structured: config.skills.group_structured,
-        skill_support_similarity_threshold: config.skills.support_similarity_threshold,
+        skill_support_similarity_threshold: config.skills.support_similarity_threshold.get(),
         skill_min_injection_score: config.skills.min_injection_score,
         skill_generation_provider: config.skills.generation_provider.as_str().to_owned(),
         skill_disambiguate_provider: config.skills.disambiguate_provider.as_str().to_owned(),
@@ -5145,7 +5145,7 @@ mod tests {
         config.skills.two_stage_matching = true;
         config.skills.confusability_threshold = 0.65;
         config.skills.group_structured = true;
-        config.skills.support_similarity_threshold = 0.73;
+        config.skills.support_similarity_threshold = zeph_config::UnitClosed::literal(0.73);
         config.skills.min_injection_score = 0.35;
         config.skills.generation_provider = zeph_common::ProviderName::new("gen-test");
         config.skills.disambiguate_provider = zeph_common::ProviderName::new("disamb-test");
@@ -5782,7 +5782,7 @@ mod tests {
             skill_two_stage_matching: config.skills.two_stage_matching,
             skill_confusability_threshold: config.skills.confusability_threshold,
             skill_group_structured: config.skills.group_structured,
-            skill_support_similarity_threshold: config.skills.support_similarity_threshold,
+            skill_support_similarity_threshold: config.skills.support_similarity_threshold.get(),
             skill_min_injection_score: config.skills.min_injection_score,
             skill_generation_provider: config.skills.generation_provider.as_str().to_owned(),
             skill_disambiguate_provider: config.skills.disambiguate_provider.as_str().to_owned(),

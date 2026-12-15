@@ -1,0 +1,37 @@
+id: trusted-history-reader
+valid:
+  - let w = TranscriptWriter::create(path);
+  - let x = SessionEventLogger::open(path);
+  - let x = ReplayEngineConfig::fold(a);
+  - let x = other::ReplayEngine2::replay(a);
+  - let x = log.read_all();
+  - "// ReplayEngine::replay is mentioned only in a comment"
+invalid:
+  - let s = ReplayEngine::replay(dir, None).await;
+  - let s = ReplayEngine::fold(events, None);
+  - let s = zeph_session::ReplayEngine::replay(dir, None).await;
+  - let t = TranscriptReader::load(&path);
+  - let t = zeph_subagent::TranscriptReader::load_strict(&path);
+  - let t = crate::transcript::TranscriptReader::load_meta(&dir, &id);
+  - let l = SessionEventLog::open(&path).await;
+  - let l = zeph_session::SessionEventLog::open_exclusive(&path).await;
+  - let l = zeph_session::SessionEventLog::open_allow_unverified(&path).await;
+  - let c = log.read_chunked(1024);
+  - let c = read_chunked(&log, 1024);
+  - let h = backend.open_execution(id).await;
+  - let h = backend.open_execution_exclusive(id).await;
+  - let r = backend.read_execution_range(id, 0, 10).await;
+  - "let c: ReplayCursor = make();"
+  - let c = ReplayCursor::new(journal);
+  - |
+    fn f() {
+        tokio::select! { r = SessionEventLog::open(p) => drop(r) }
+    }
+  - |
+    fn f() {
+        let _ = tokio::join!(zeph_session::SessionEventLog::open(p), other());
+    }
+  - |
+    fn f() {
+        let _ = format!("{:?}", TranscriptReader::load(p));
+    }

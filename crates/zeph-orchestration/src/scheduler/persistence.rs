@@ -291,7 +291,7 @@ mod tests {
         let config = zeph_config::OrchestrationConfig {
             topology_selection: true,
             cascade_routing: true,
-            cascade_failure_threshold: 0.4,
+            cascade_failure_threshold: zeph_config::UnitUpperClosed::literal(0.4),
             max_parallel: 4,
             ..make_config()
         };

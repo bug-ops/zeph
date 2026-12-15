@@ -666,6 +666,7 @@ mod tests {
             provider_pool: Vec::new(),
             provider_config_snapshot: zeph_core::ProviderConfigSnapshot::default(),
             cost_config: zeph_config::CostConfig::default(),
+            cost_ledger: zeph_core::cost::DailyLedger::new(),
             shadow_sentinel_config: zeph_config::ShadowSentinelConfig::default(),
             shadow_sentinel_probe_provider: AnyProvider::Mock(
                 zeph_llm::mock::MockProvider::default(),

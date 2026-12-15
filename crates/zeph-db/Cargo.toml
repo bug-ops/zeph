@@ -24,7 +24,7 @@ test-utils = ["dep:testcontainers", "postgres"]
 
 [dependencies]
 # "macros" required for sqlx::migrate! in driver implementations.
-sqlx = { workspace = true, features = ["macros", "migrate", "runtime-tokio", "tls-rustls"] }
+sqlx = { workspace = true, features = ["macros", "migrate", "runtime-tokio", "tls-rustls-aws-lc-rs"] }
 thiserror.workspace = true
 tokio = { workspace = true, features = ["rt"] }
 tracing.workspace = true
@@ -36,15 +36,15 @@ zeph-common = { workspace = true, optional = true }
 # which is not built on Windows (signal-hook gates it `cfg(not(windows))`),
 # breaking builds with `test-utils` enabled on windows-latest CI.
 [target.'cfg(not(windows))'.dependencies]
-testcontainers = { workspace = true, features = ["watchdog"], optional = true }
+testcontainers = { workspace = true, features = ["aws-lc-rs", "watchdog"], optional = true }
 
 [target.'cfg(windows)'.dependencies]
-testcontainers = { workspace = true, optional = true }
+testcontainers = { workspace = true, features = ["aws-lc-rs"], optional = true }
 
 [dev-dependencies]
 regex = { workspace = true }
 tempfile.workspace = true
-testcontainers-modules = { workspace = true, features = ["postgres"] }
+testcontainers-modules = { workspace = true, features = ["postgres", "aws-lc-rs"] }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 
 [lints]

@@ -195,6 +195,7 @@ fn guard_url_open_depth() {
 }
 
 fn main() -> anyhow::Result<()> {
+    tls_provider::install_process_crypto_provider()?;
     let cli = Cli::parse();
     if matches!(cli.command, Some(cli::Command::UrlOpen { .. })) {
         guard_url_open_depth();

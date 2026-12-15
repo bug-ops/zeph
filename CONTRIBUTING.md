@@ -83,10 +83,25 @@ The first time you use mise in a cloned repository, run `mise trust` once; other
 | Label | Effect |
 |-------|--------|
 | `ci:full` | Runs the full feature-combination checks (MSRV, bundle check, feature matrix), which otherwise run only for manifest, workflow or `cfg` changes |
-| `automerge` | Identical to `ci:full`: runs the full feature-combination checks. It does not enable merging and does not update the branch from `main` |
+| `automerge` | Runs the full test suite and the feature-combination checks like `ci:full`, merges `main` into the branch when it is behind, and enables squash auto-merge, which completes once `CI Status` is green. A merge conflict fails the label job visibly. Removing the label disables auto-merge |
 | `review:ai` | Requests an advisory AI review of the diff against `specs/`; same-repository PRs only, never blocking. Remove and re-add the label to review a newer push |
 
 Applying `ci:full` or `automerge` re-runs the latest CI run for the PR; only collaborators with write access trigger the re-run.
+
+#### Automerge setup and cost
+
+- The `automerge` label needs the repository secret `AUTOMERGE_TOKEN`: a fine-grained personal access token limited to this repository with read and write access to Contents, Pull requests and Workflows. Without it the label job fails with a setup message; it never falls back to `GITHUB_TOKEN`, because merges made with that token do not start CI.
+- Every push to `main` updates the branch of each open, non-draft PR that has `automerge` and auto-merge enabled (`automerge-sync` workflow). The label also forces the full suite, so N labelled PRs cost N full CI runs per merge to `main`. Apply the label only to PRs that are ready to merge.
+
+#### Impact-scoped unit tests
+
+On pull requests, the unit-test shards run only the tests of crates affected by the diff (a nextest filterset computed by `.github/scripts/ci_impact.py`). Pushes to `main`, the `ci:full` and `automerge` labels, manifest changes and changes to global paths run every test.
+
+A test that reads files outside its own crate must be registered in `EXTRA_OWNERS` or `CROSS_READERS` in `ci_impact.py`; otherwise `python3 .github/scripts/ci_impact.py --self-test` fails.
+
+#### Structural lint rules
+
+`mise run ast-lint` runs the ast-grep rules in `.github/ast-grep`. The `trusted-history-reader` rule replaces the former `check_integrity_audit.sh` script: a new reader of persisted session history must be audited, then its file added to the rule's `ignores` with a one-line verdict comment. The `money-raw-f64` rule rejects raw `f64` fields for money amounts, and `env-var-secret` rejects reading secrets from environment variables, including through a local variable.
 
 ### Coverage
 

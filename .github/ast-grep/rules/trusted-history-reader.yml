@@ -1,0 +1,131 @@
+id: trusted-history-reader
+language: rust
+severity: error
+files:
+  - crates/zeph-core/**/*.rs
+  - crates/zeph-session/**/*.rs
+  - crates/zeph-subagent/**/*.rs
+  - crates/zeph-agent-persistence/**/*.rs
+  - crates/zeph-acp/**/*.rs
+  - crates/zeph-orchestration/**/*.rs
+  - crates/zeph-a2a/**/*.rs
+  - crates/zeph-commands/**/*.rs
+  - crates/zeph-durable/**/*.rs
+  - src/**/*.rs
+ignores:
+  - "**/tests/**"
+  - "**/tests.rs"
+  - "**/benches/**"
+  # Audited readers (#6360), each with its verdict. A new reader must be audited and added here.
+  # Files that only mention a reader in comments are not listed: the rule does not match them.
+  - crates/zeph-acp/src/agent/session.rs # VERIFIED - opens SessionEventLog via chain-verifying open()/open_exclusive() in load_session_replay_events; relocated verbatim from mod.rs (#6546 ZephAcpAgentState god-object split), same code, same verdict
+  - crates/zeph-acp/src/transport/http.rs # VERIFIED - session inspection endpoint, open() verifies chain
+  - crates/zeph-agent-persistence/src/condense.rs # VERIFIED - reads via SessionEventLog, chain-verified on open/read
+  - crates/zeph-agent-persistence/src/hydrate.rs # VERIFIED - INV-SP-1 log-first hydration path, primary session-resume reader
+  - crates/zeph-agent-persistence/src/legacy_bootstrap.rs # FOLLOW_UP - verify it cannot resurrect unverified history as trusted (critic S-new-3)
+  - crates/zeph-agent-persistence/src/reconcile.rs # VERIFIED - projection reconcile reads through SessionEventLog
+  - crates/zeph-agent-persistence/src/session_sink.rs # VERIFIED - log-first append path; reads for reconciliation are chain-verified
+  - crates/zeph-core/src/agent/context/assembly.rs # DISPLAY_ONLY - match is a #[cfg(test)] StatusScope cancellation test that opens a SessionEventLog fixture; production code in this file does not read persisted history
+  - crates/zeph-core/src/agent/durable_bootstrap.rs # CALLER_CONTEXT - durable backend construction, not a JSONL reader
+  - crates/zeph-core/src/agent/plan.rs # VERIFIED - orchestration plan replay reads TranscriptReader::load
+  - crates/zeph-core/src/agent/scheduler_loop.rs # VERIFIED - scheduler-triggered subagent transcript reload via TranscriptReader
+  - crates/zeph-core/src/agent/slash_commands.rs # VERIFIED - /conv fork/resume test coverage open() chain-verified logs; relocated verbatim from agent_access_impl.rs (#6488 AgentAccess trait split), same code, same verdict
+  - crates/zeph-core/src/agent/persistence/history.rs # FOLLOW_UP - /history command's history load — verify it routes through a chain-verified read (critic S-new-3)
+  - crates/zeph-acp/src/agent/handlers/resume_session.rs # FOLLOW_UP - ACP session restore — critic-named risk path, calls through a helper this pattern does not match yet
+  - crates/zeph-orchestration/src/scheduler/persistence.rs # CALLER_CONTEXT - unattended scheduled restore trigger; must fail-closed into whatever resume path it invokes, not itself a content reader (critic S-new-3 scope clarification)
+  - crates/zeph-a2a/src/ibct.rs # FOLLOW_UP - cross-check whether this reads projection state for trust (critic S4 seed list) — not yet classified
+  - crates/zeph-commands/src/handlers/session.rs # FOLLOW_UP - session command handler surface — not yet classified
+  - crates/zeph-durable/src/backend.rs # VERIFIED - durable backend trait surface, HWM-verified on open (see durable adapter)
+  - crates/zeph-durable/src/backend/local.rs # VERIFIED - LocalBackend open_execution/open_execution_exclusive verify HWM before replay
+  - crates/zeph-durable/src/handle.rs # VERIFIED - execution handle surface over the HWM-verified backend
+  - crates/zeph-durable/src/journal.rs # VERIFIED - journal entry types; read paths verified at the backend layer
+  - crates/zeph-durable/src/replay.rs # VERIFIED - ReplayCursor — HWM-verified before replay begins
+  - crates/zeph-durable/src/writer.rs # CALLER_CONTEXT - write path, not a trust-bearing reader
+  - crates/zeph-orchestration/src/durable.rs # VERIFIED - P2 durable adapter, HWM-verified via open_durable_backend
+  - crates/zeph-session/src/fork.rs # VERIFIED - verifies parent chain pre-fork via ReplayEngine::replay before deriving the child log (history-laundering defense)
+  - crates/zeph-session/src/llm_condenser.rs # VERIFIED - operates on already chain-verified SessionEventEnvelope slices
+  - crates/zeph-session/src/log.rs # VERIFIED - the SessionEventLog chain-verification implementation itself
+  - crates/zeph-session/src/replay.rs # VERIFIED - ReplayEngine::replay/fold — the chunked, chain-verified replay path
+  - crates/zeph-subagent/src/durable.rs # CALLER_CONTEXT - durable-promise adapter, not a JSONL reader
+  - crates/zeph-subagent/src/manager/collect.rs # VERIFIED - collection-time transcript load via TranscriptReader
+  - crates/zeph-subagent/src/manager/spawn.rs # VERIFIED - resume-on-spawn transcript load via TranscriptReader
+  - crates/zeph-subagent/src/transcript.rs # VERIFIED - the TranscriptReader/TranscriptWriter chain-verification implementation itself
+  - src/acp.rs # VERIFIED - ACP session-lock/open path, chain-verified
+  - src/commands/durable.rs # VERIFIED - zeph durable CLI, HWM-verified reads
+  - src/commands/scheduler_daemon.rs # VERIFIED - open_execution calls are test-only (#[cfg(test)] mod tests), exercising the already-HWM-verified LocalBackend read path (see local.rs); no production trust-reading in this file
+  - src/commands/sessions.rs # VERIFIED - zeph sessions resume/show CLI, chain-verified reads
+  - src/runner.rs # VERIFIED - main CLI dispatch; configures history-integrity key rings before any reader opens
+  - src/serve/agent_factory.rs # VERIFIED - serve-mode session bootstrap, chain-verified opens
+  - src/serve/handlers.rs # VERIFIED - HTTP serve handlers, chain-verified opens
+message: Unaudited trusted-history reader; audit the call site, then list the file under this rule's ignores (#6360).
+note: |
+  Readers of persisted transcripts, session event logs and durable journals must verify the
+  integrity chain before treating content as prior context (issue #6360). Add the file to
+  `ignores` with a VERIFIED, DISPLAY_ONLY, CALLER_CONTEXT or FOLLOW_UP verdict comment after
+  auditing it. Calls routed through an intermediate helper are not detected (needs data flow),
+  nor are aliases (`use ... as L; L::open`, `type A = SessionEventLog; A::open`, `<SessionEventLog>::open`).
+  Method names match by prefix on purpose: `SessionEventLog::open_allow_unverified` and
+  `TranscriptReader::load_meta` are readers too (parity with the retired grep gate).
+  The lint-ast step "guarded readers still exist" fails when a guarded definition is renamed.
+rule:
+  any:
+    # Calls inside macro token trees (tokio::select!, join!, format!) are not parsed as
+    # expressions, so match the innermost token tree by text.
+    - all:
+        - kind: token_tree
+        - regex: 'ReplayEngine\s*::\s*(replay|fold)|TranscriptReader\s*::\s*load|SessionEventLog\s*::\s*open|read_chunked|ReplayCursor|open_execution|read_execution_range'
+        - not:
+            has:
+              kind: token_tree
+              regex: 'ReplayEngine\s*::\s*(replay|fold)|TranscriptReader\s*::\s*load|SessionEventLog\s*::\s*open|read_chunked|ReplayCursor|open_execution|read_execution_range'
+    - all:
+        - kind: scoped_identifier
+        - has:
+            field: name
+            kind: identifier
+            regex: '^(replay|fold)'
+        - has:
+            field: path
+            any:
+              - kind: identifier
+                regex: '^ReplayEngine$'
+              - kind: scoped_identifier
+                has:
+                  field: name
+                  regex: '^ReplayEngine$'
+    - all:
+        - kind: scoped_identifier
+        - has:
+            field: name
+            kind: identifier
+            regex: '^load'
+        - has:
+            field: path
+            any:
+              - kind: identifier
+                regex: '^TranscriptReader$'
+              - kind: scoped_identifier
+                has:
+                  field: name
+                  regex: '^TranscriptReader$'
+    - all:
+        - kind: scoped_identifier
+        - has:
+            field: name
+            kind: identifier
+            regex: '^open'
+        - has:
+            field: path
+            any:
+              - kind: identifier
+                regex: '^SessionEventLog$'
+              - kind: scoped_identifier
+                has:
+                  field: name
+                  regex: '^SessionEventLog$'
+    - kind: type_identifier
+      regex: '^ReplayCursor'
+    - kind: identifier
+      regex: '^(ReplayCursor|read_chunked$|open_execution|read_execution_range)'
+    - kind: field_identifier
+      regex: '^(read_chunked$|open_execution|read_execution_range)'

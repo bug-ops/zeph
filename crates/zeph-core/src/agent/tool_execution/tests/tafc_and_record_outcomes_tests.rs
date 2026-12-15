@@ -2215,7 +2215,7 @@ fn strip_tafc_fields_only_think_returns_err() {
 fn tafc_config_default_disabled() {
     let config = zeph_tools::TafcConfig::default();
     assert!(!config.enabled);
-    assert!((config.complexity_threshold - 0.6).abs() < f64::EPSILON);
+    assert!((config.complexity_threshold.get() - 0.6).abs() < f64::EPSILON);
 }
 
 #[test]
@@ -2227,7 +2227,7 @@ fn tafc_config_parse_from_toml() {
     ";
     let config: zeph_tools::ToolsConfig = toml::from_str(toml_str).unwrap();
     assert!(config.tafc.enabled);
-    assert!((config.tafc.complexity_threshold - 0.7).abs() < f64::EPSILON);
+    assert!((config.tafc.complexity_threshold.get() - 0.7).abs() < f64::EPSILON);
 }
 
 #[test]
@@ -2248,7 +2248,7 @@ fn tool_def_to_definition_with_tafc_augments_when_enabled() {
     };
     let tafc = TafcConfig {
         enabled: true,
-        complexity_threshold: 0.6,
+        complexity_threshold: zeph_config::UnitClosed64::literal(0.6),
     };
     let result = tool_def_to_definition_with_tafc(&def, &tafc);
     let props = result.parameters["properties"]
@@ -2275,7 +2275,7 @@ fn tool_def_to_definition_with_tafc_skips_when_disabled() {
     };
     let tafc = TafcConfig {
         enabled: false,
-        complexity_threshold: 0.6,
+        complexity_threshold: zeph_config::UnitClosed64::literal(0.6),
     };
     let result = tool_def_to_definition_with_tafc(&def, &tafc);
     let map = result.parameters.as_object().expect("should be object");
@@ -2379,48 +2379,14 @@ fn strip_tafc_fields_empty_params_map() {
 }
 
 #[test]
-fn tafc_config_validated_clamps_out_of_range() {
-    use zeph_tools::TafcConfig;
-
-    let over = TafcConfig {
-        enabled: true,
-        complexity_threshold: 1.5,
+fn tafc_config_rejects_out_of_range_complexity_threshold() {
+    for bad in ["1.5", "-0.5", "nan", "inf"] {
+        let toml_str = format!("complexity_threshold = {bad}");
+        assert!(
+            toml::from_str::<zeph_tools::TafcConfig>(&toml_str).is_err(),
+            "{bad} must be rejected at load"
+        );
     }
-    .validated();
-    assert!(
-        (over.complexity_threshold - 1.0).abs() < f64::EPSILON,
-        "must clamp to 1.0"
-    );
-
-    let under = TafcConfig {
-        enabled: true,
-        complexity_threshold: -0.5,
-    }
-    .validated();
-    assert!(
-        (under.complexity_threshold - 0.0).abs() < f64::EPSILON,
-        "must clamp to 0.0"
-    );
-
-    let nan = TafcConfig {
-        enabled: true,
-        complexity_threshold: f64::NAN,
-    }
-    .validated();
-    assert!(
-        (nan.complexity_threshold - 0.6).abs() < f64::EPSILON,
-        "NaN must reset to default"
-    );
-
-    let inf = TafcConfig {
-        enabled: true,
-        complexity_threshold: f64::INFINITY,
-    }
-    .validated();
-    assert!(
-        (inf.complexity_threshold - 0.6).abs() < f64::EPSILON,
-        "Inf must reset to default"
-    );
 }
 
 #[test]

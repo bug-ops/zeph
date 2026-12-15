@@ -1,0 +1,217 @@
+id: trusted-history-reader
+snapshots:
+  ? |
+    fn f() {
+        let _ = format!("{:?}", TranscriptReader::load(p));
+    }
+  : labels:
+    - source: ("{:?}", TranscriptReader::load(p))
+      style: primary
+      start: 28
+      end: 63
+  ? |
+    fn f() {
+        let _ = tokio::join!(zeph_session::SessionEventLog::open(p), other());
+    }
+  : labels:
+    - source: (zeph_session::SessionEventLog::open(p), other())
+      style: primary
+      start: 33
+      end: 82
+  ? |
+    fn f() {
+        tokio::select! { r = SessionEventLog::open(p) => drop(r) }
+    }
+  : labels:
+    - source: '{ r = SessionEventLog::open(p) => drop(r) }'
+      style: primary
+      start: 28
+      end: 71
+  let c = ReplayCursor::new(journal);:
+    labels:
+    - source: ReplayCursor
+      style: primary
+      start: 8
+      end: 20
+  let c = log.read_chunked(1024);:
+    labels:
+    - source: read_chunked
+      style: primary
+      start: 12
+      end: 24
+  let c = read_chunked(&log, 1024);:
+    labels:
+    - source: read_chunked
+      style: primary
+      start: 8
+      end: 20
+  'let c: ReplayCursor = make();':
+    labels:
+    - source: ReplayCursor
+      style: primary
+      start: 7
+      end: 19
+  let h = backend.open_execution(id).await;:
+    labels:
+    - source: open_execution
+      style: primary
+      start: 16
+      end: 30
+  let h = backend.open_execution_exclusive(id).await;:
+    labels:
+    - source: open_execution_exclusive
+      style: primary
+      start: 16
+      end: 40
+  let l = SessionEventLog::open(&path).await;:
+    labels:
+    - source: SessionEventLog::open
+      style: primary
+      start: 8
+      end: 29
+    - source: open
+      style: secondary
+      start: 25
+      end: 29
+    - source: SessionEventLog
+      style: secondary
+      start: 8
+      end: 23
+  let l = zeph_session::SessionEventLog::open_allow_unverified(&path).await;:
+    labels:
+    - source: zeph_session::SessionEventLog::open_allow_unverified
+      style: primary
+      start: 8
+      end: 60
+    - source: open_allow_unverified
+      style: secondary
+      start: 39
+      end: 60
+    - source: SessionEventLog
+      style: secondary
+      start: 22
+      end: 37
+    - source: zeph_session::SessionEventLog
+      style: secondary
+      start: 8
+      end: 37
+  let l = zeph_session::SessionEventLog::open_exclusive(&path).await;:
+    labels:
+    - source: zeph_session::SessionEventLog::open_exclusive
+      style: primary
+      start: 8
+      end: 53
+    - source: open_exclusive
+      style: secondary
+      start: 39
+      end: 53
+    - source: SessionEventLog
+      style: secondary
+      start: 22
+      end: 37
+    - source: zeph_session::SessionEventLog
+      style: secondary
+      start: 8
+      end: 37
+  let r = backend.read_execution_range(id, 0, 10).await;:
+    labels:
+    - source: read_execution_range
+      style: primary
+      start: 16
+      end: 36
+  let s = ReplayEngine::fold(events, None);:
+    labels:
+    - source: ReplayEngine::fold
+      style: primary
+      start: 8
+      end: 26
+    - source: fold
+      style: secondary
+      start: 22
+      end: 26
+    - source: ReplayEngine
+      style: secondary
+      start: 8
+      end: 20
+  let s = ReplayEngine::replay(dir, None).await;:
+    labels:
+    - source: ReplayEngine::replay
+      style: primary
+      start: 8
+      end: 28
+    - source: replay
+      style: secondary
+      start: 22
+      end: 28
+    - source: ReplayEngine
+      style: secondary
+      start: 8
+      end: 20
+  let s = zeph_session::ReplayEngine::replay(dir, None).await;:
+    labels:
+    - source: zeph_session::ReplayEngine::replay
+      style: primary
+      start: 8
+      end: 42
+    - source: replay
+      style: secondary
+      start: 36
+      end: 42
+    - source: ReplayEngine
+      style: secondary
+      start: 22
+      end: 34
+    - source: zeph_session::ReplayEngine
+      style: secondary
+      start: 8
+      end: 34
+  let t = TranscriptReader::load(&path);:
+    labels:
+    - source: TranscriptReader::load
+      style: primary
+      start: 8
+      end: 30
+    - source: load
+      style: secondary
+      start: 26
+      end: 30
+    - source: TranscriptReader
+      style: secondary
+      start: 8
+      end: 24
+  let t = crate::transcript::TranscriptReader::load_meta(&dir, &id);:
+    labels:
+    - source: crate::transcript::TranscriptReader::load_meta
+      style: primary
+      start: 8
+      end: 54
+    - source: load_meta
+      style: secondary
+      start: 45
+      end: 54
+    - source: TranscriptReader
+      style: secondary
+      start: 27
+      end: 43
+    - source: crate::transcript::TranscriptReader
+      style: secondary
+      start: 8
+      end: 43
+  let t = zeph_subagent::TranscriptReader::load_strict(&path);:
+    labels:
+    - source: zeph_subagent::TranscriptReader::load_strict
+      style: primary
+      start: 8
+      end: 52
+    - source: load_strict
+      style: secondary
+      start: 41
+      end: 52
+    - source: TranscriptReader
+      style: secondary
+      start: 23
+      end: 39
+    - source: zeph_subagent::TranscriptReader
+      style: secondary
+      start: 8
+      end: 39

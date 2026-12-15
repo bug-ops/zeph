@@ -121,7 +121,7 @@ Issues #3110 / #3118. `migrate-config --in-place` is fully idempotent: running i
 
 ### Unit-Interval Values (#6989)
 
-Unit-interval config floats (thresholds, ratios, rates) are validated while the TOML is deserialized (`Fraction`, spec `[[037-config-schema/spec]]`), not in `Config::validate()`. An out-of-range value therefore fails at load with a parse error naming the field and interval, and an out-of-range `ZEPH_*` env override is ignored with a `warn!` and the configured value stays. An omitted key keeps its pre-change default via explicit per-field default functions.
+Unit-interval config floats (thresholds, ratios, rates) are validated while the TOML is deserialized (`Fraction`, spec `[[037-config-schema/spec]]`), not in `Config::validate()`. An out-of-range value therefore fails at load with a parse error naming the field and interval, and an out-of-range `ZEPH_*` env override is ignored with a `warn!` and the configured value stays. An omitted key keeps its pre-change default via explicit per-field default functions. Since #7054 this covers 27 further fields (list in spec 037); a hot-reload whose new config has an out-of-range fraction is rejected and the previous config stays active.
 
 ### Key Invariants
 

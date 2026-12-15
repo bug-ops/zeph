@@ -90,7 +90,7 @@ AnyProvider { Ollama, Claude, OpenAi, Gemini, Candle (feature "candle"),
 |---|---|---|
 | Claude | `claude.rs` | Anthropic API, prompt caching (4 breakpoints), thinking blocks |
 | OpenAI | `openai.rs` | OpenAI API + compatible endpoints |
-| Ollama | `ollama.rs` | Local via `ollama-rs`, streaming; HTTP-status + transport-level retry (#6531) |
+| Ollama | `ollama.rs` | Local via `ollama-rs` 0.3.7 (shares the workspace reqwest 0.13 client, no reqwest 0.12), streaming; HTTP-status + transport-level retry (#6531) |
 | Compatible | `compatible.rs` | OpenAI-compatible HTTP (LM Studio, vLLM, etc.); also used for GonkaGate Phase 1 |
 | Candle | `candle.rs` | Local inference via HuggingFace candle (feature-gated) |
 | Gemini | `gemini.rs` | Google Gemini API |

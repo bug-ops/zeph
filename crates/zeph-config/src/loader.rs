@@ -1390,7 +1390,7 @@ weight = 0.3
 ",
         )
         .expect("RouterConfig with float fields must deserialise");
-        assert!((router.reputation.unwrap().decay_factor - 0.95).abs() < f64::EPSILON);
+        assert!((router.reputation.unwrap().decay_factor.get() - 0.95).abs() < f64::EPSILON);
 
         let bandit: crate::providers::BanditConfig =
             toml::from_str("cost_weight = 0.3\nalpha = 1.0\n")
@@ -1811,8 +1811,8 @@ weight = 0.3
     fn validate_rejects_fidelity_threshold_ordering() {
         let mut cfg = Config::default();
         cfg.memory.fidelity = Some(crate::fidelity::FidelityConfig {
-            full_threshold: 0.2,
-            compressed_threshold: 0.5,
+            full_threshold: crate::UnitClosed::literal(0.2),
+            compressed_threshold: crate::UnitClosed::literal(0.5),
             ..Default::default()
         });
         let err = cfg.validate().unwrap_err().to_string();

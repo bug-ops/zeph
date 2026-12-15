@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Andrei G <bug-ops>
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-use crate::fraction::{UnitUpperClosed, UnitUpperClosed64};
+use crate::fraction::{UnitClosed, UnitUpperClosed, UnitUpperClosed64};
 use crate::providers::ProviderName;
 use serde::{Deserialize, Serialize};
 
@@ -39,7 +39,7 @@ pub struct EmbeddingGuardConfig {
     /// resistant to slow drift attacks but slower to adapt to legitimate distribution
     /// changes. Default: 0.01 (1% per sample).
     #[serde(default = "default_ema_floor")]
-    pub ema_floor: f32,
+    pub ema_floor: UnitClosed,
 }
 
 fn validate_min_samples<'de, D>(deserializer: D) -> Result<usize, D::Error>
@@ -63,8 +63,8 @@ fn default_embedding_min_samples() -> usize {
     10
 }
 
-fn default_ema_floor() -> f32 {
-    0.01
+fn default_ema_floor() -> UnitClosed {
+    const { UnitClosed::literal(0.01) }
 }
 
 impl Default for EmbeddingGuardConfig {

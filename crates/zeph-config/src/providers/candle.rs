@@ -7,6 +7,7 @@
 //! variant ([`CandleInlineConfig`]) used inside `[[llm.providers]]`, plus the shared
 //! sampling parameters ([`GenerationParams`]) and device/source selectors.
 
+use crate::fraction::UnitUpperClosed64;
 use serde::{Deserialize, Serialize};
 
 fn default_chat_template() -> String {
@@ -139,7 +140,7 @@ pub struct GenerationParams {
     /// Nucleus sampling threshold. When set, tokens with cumulative probability above
     /// this value are excluded. Default: `None` (disabled).
     #[serde(default)]
-    pub top_p: Option<f64>,
+    pub top_p: Option<UnitUpperClosed64>,
     /// Top-k sampling. When set, only the top-k most probable tokens are considered.
     /// Default: `None` (disabled).
     #[serde(default)]

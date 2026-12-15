@@ -3,14 +3,16 @@
 
 //! `zeph-skills-miner` — automated skill mining from GitHub repositories.
 //!
-//! Reads config from a Zeph `config.toml`, resolves the GitHub token from the vault,
+//! Reads config from a Zeph `config.toml`, reads the GitHub token from stdin,
 //! searches GitHub for repositories matching configured queries, generates SKILL.md candidates
 //! via LLM, deduplicates against existing skills, and writes novel skills to `output_dir`.
+//!
+//! The token is never read from the environment: pipe it in on stdin.
 //!
 //! # Usage
 //!
 //! ```text
-//! zeph-skills-miner [OPTIONS]
+//! zeph vault get ZEPH_GITHUB_TOKEN | zeph-skills-miner [OPTIONS]
 //!   --config <PATH>     Path to config.toml (default: ~/.config/zeph/config.toml)
 //!   --query <QUERY>     Override search queries from config (repeatable)
 //!   --output <DIR>      Override output directory from config
@@ -18,6 +20,7 @@
 //!   --verbose           Enable debug logging
 //! ```
 
+use std::io::IsTerminal as _;
 use std::path::PathBuf;
 
 use anyhow::{Context, bail};
@@ -29,7 +32,7 @@ use zeph_llm::ollama::OllamaProvider;
 use zeph_llm::openai::OpenAiProvider;
 
 use zeph_skills::loader::{SkillMeta, load_skill_meta};
-use zeph_skills::miner::{MiningConfig, SkillMiner};
+use zeph_skills::miner::{GithubToken, MiningConfig, SkillMiner};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -76,7 +79,7 @@ async fn main() -> anyhow::Result<()> {
     let config: zeph_config::Config = toml::from_str(&config_str)
         .with_context(|| format!("failed to parse config from {}", config_path.display()))?;
 
-    let github_token = resolve_github_token()?;
+    let github_token = read_github_token()?;
 
     let generation_provider_name = config.skills.mining.generation_provider.as_str().to_owned();
     let embed_provider_name = config.skills.mining.embedding_provider.as_str().to_owned();
@@ -171,20 +174,18 @@ fn default_config_path() -> PathBuf {
         .join("config.toml")
 }
 
-/// Resolve GitHub token from `ZEPH_GITHUB_TOKEN` environment variable.
+/// Read the GitHub token from piped stdin.
 ///
-/// Production use: store the token in the Zeph age vault via `zeph vault set ZEPH_GITHUB_TOKEN`.
-/// The miner binary cannot access the vault directly (no `zeph-core` dependency), so the token
-/// must be exported to the environment before running the binary:
-///   `export ZEPH_GITHUB_TOKEN=$(zeph vault get ZEPH_GITHUB_TOKEN)`
-fn resolve_github_token() -> anyhow::Result<String> {
-    match std::env::var("ZEPH_GITHUB_TOKEN") {
-        Ok(token) if !token.is_empty() => Ok(token),
-        _ => bail!(
-            "GitHub token not found. Export it before running:\n  \
-             export ZEPH_GITHUB_TOKEN=$(zeph vault get ZEPH_GITHUB_TOKEN)"
-        ),
+/// A terminal stdin is rejected so the token is never typed into the shell or echoed.
+fn read_github_token() -> anyhow::Result<GithubToken> {
+    let stdin = std::io::stdin();
+    if stdin.is_terminal() {
+        bail!(
+            "GitHub token must be piped on stdin, e.g.:\n  \
+             zeph vault get ZEPH_GITHUB_TOKEN | zeph-skills-miner [OPTIONS]"
+        );
     }
+    GithubToken::read_from(stdin.lock()).context("failed to read GitHub token from stdin")
 }
 
 /// Build an `AnyProvider` from config, selecting by name (or primary if name is empty).

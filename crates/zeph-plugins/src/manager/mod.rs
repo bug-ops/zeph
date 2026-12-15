@@ -277,7 +277,7 @@ impl PluginManager {
             return self;
         }
         let source: Arc<dyn ReputationSource> = Arc::new(LocalTyposquatCheck::new(
-            cfg.similarity_threshold,
+            cfg.similarity_threshold.get(),
             cfg.min_name_len,
         ));
         let enforcement = if force_block {

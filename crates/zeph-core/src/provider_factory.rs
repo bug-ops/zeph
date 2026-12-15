@@ -246,7 +246,7 @@ pub fn build_resume_condenser(
             structured_summaries: config.memory.structured_summaries,
             on_anchored_summary: None,
         },
-        condense_config.threshold,
+        condense_config.threshold.get(),
         condense_config.keep_recent,
     );
     (condenser, token_counter_adapter)

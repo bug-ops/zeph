@@ -1,15 +1,20 @@
-name: CI label re-run
+name: CI label actions
 
-# Applying `ci:full` or `automerge` re-runs the latest CI run of the PR head so
-# detect-changes (which reads labels live) schedules the full feature-combinatorics
-# suite (#7235). Both labels only trigger full CI: this workflow does not merge or
-# update the branch (a GITHUB_TOKEN merge or push would not start push-CI on main;
-# that needs a PAT or App token). Runs on pull_request_target without checking out
-# any code, and acts only when the label was applied by a collaborator with write access.
+# `ci:full` re-runs the latest CI run of the PR head so detect-changes (which reads labels
+# live) schedules the full feature-combinatorics suite (#7235).
+#
+# `automerge` additionally syncs the branch with main and enables squash auto-merge (#7244).
+# Those writes use AUTOMERGE_TOKEN (a PAT or App token), never GITHUB_TOKEN: a push or merge
+# made with GITHUB_TOKEN starts no workflow runs, so the updated head would never get CI and
+# `main` would miss its push-CI. Removing the `automerge` label disables auto-merge again.
+# Pushes to main re-sync the other labelled PRs in automerge-sync.yml.
+#
+# Runs on pull_request_target without checking out any code, and acts only when the label was
+# applied or removed by a collaborator with write access.
 
 on:
   pull_request_target:
-    types: [labeled]
+    types: [labeled, unlabeled]
 
 permissions: {}
 
@@ -18,9 +23,11 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  rerun:
-    name: Re-run CI for ${{ github.event.label.name }}
-    if: github.event.label.name == 'ci:full' || github.event.label.name == 'automerge'
+  label-action:
+    name: ${{ github.event.label.name }} ${{ github.event.action }}
+    if: >-
+      (github.event.action == 'labeled' && (github.event.label.name == 'ci:full' || github.event.label.name == 'automerge'))
+      || (github.event.action == 'unlabeled' && github.event.label.name == 'automerge')
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -29,8 +36,11 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
       REPO: ${{ github.repository }}
+      PR_NUMBER: ${{ github.event.pull_request.number }}
       HEAD_SHA: ${{ github.event.pull_request.head.sha }}
       ACTOR: ${{ github.event.sender.login }}
+      LABEL: ${{ github.event.label.name }}
+      ACTION: ${{ github.event.action }}
     steps:
       - name: Require write access for the actor
         run: |
@@ -40,7 +50,66 @@ jobs:
             *) echo "::notice::$ACTOR has '$perm' permission; label ignored"; exit 1 ;;
           esac
 
+      - name: Require AUTOMERGE_TOKEN
+        if: env.LABEL == 'automerge'
+        env:
+          MERGE_TOKEN: ${{ secrets.AUTOMERGE_TOKEN }}
+        run: |
+          if [[ -z "$MERGE_TOKEN" ]]; then
+            echo "::error::AUTOMERGE_TOKEN is not set. Create a fine-grained PAT for this repository only (Contents, Pull requests and Workflows: read and write), store it as the AUTOMERGE_TOKEN repository secret, then re-apply the label. GITHUB_TOKEN is never used for merging or pushing."
+            exit 1
+          fi
+
+      - name: Disable auto-merge
+        if: env.LABEL == 'automerge' && env.ACTION == 'unlabeled'
+        env:
+          GH_TOKEN: ${{ secrets.AUTOMERGE_TOKEN }}
+        run: |
+          gh pr merge --disable-auto "$PR_NUMBER" --repo "$REPO" \
+            || echo "::notice::auto-merge was not enabled for #$PR_NUMBER"
+
+      - name: Sync the branch with the base branch
+        id: sync
+        if: env.LABEL == 'automerge' && env.ACTION == 'labeled'
+        env:
+          GH_TOKEN: ${{ secrets.AUTOMERGE_TOKEN }}
+        run: |
+          view() {
+            gh pr view "$PR_NUMBER" --repo "$REPO" --json mergeStateStatus,headRefOid \
+              --jq '[.mergeStateStatus, .headRefOid] | @tsv'
+          }
+          # Mergeability is computed lazily: re-poll while UNKNOWN.
+          for _ in $(seq 1 6); do
+            read -r state head_before < <(view)
+            [[ "$state" != "UNKNOWN" ]] && break
+            sleep 5
+          done
+          if [[ "$state" == "DIRTY" ]]; then
+            echo "::error::The branch conflicts with the base branch; resolve the conflicts and re-apply the label"
+            exit 1
+          fi
+          changed=false
+          # CLEAN and HAS_HOOKS mean up to date; any other state (BEHIND, BLOCKED while checks
+          # are pending, a still-UNKNOWN one) tries the update and tolerates "nothing to merge".
+          if [[ "$state" != "CLEAN" && "$state" != "HAS_HOOKS" ]] \
+            && gh pr update-branch "$PR_NUMBER" --repo "$REPO"; then
+            for _ in $(seq 1 12); do
+              head_after="$(gh pr view "$PR_NUMBER" --repo "$REPO" --json headRefOid --jq .headRefOid)"
+              if [[ "$head_after" != "$head_before" ]]; then
+                changed=true
+                break
+              fi
+              sleep 5
+            done
+          fi
+          echo "changed=$changed" >> "$GITHUB_OUTPUT"
+
       - name: Re-run the latest CI run of the PR head
+        # After a branch update the push-triggered CI run reads the label live, so only an
+        # unchanged head needs an explicit re-run.
+        if: >-
+          env.ACTION == 'labeled'
+          && (env.LABEL == 'ci:full' || (env.LABEL == 'automerge' && steps.sync.outputs.changed != 'true'))
         run: |
           run_id="$(gh run list --repo "$REPO" --workflow ci.yml --event pull_request \
             --commit "$HEAD_SHA" --limit 1 --json databaseId --jq '.[0].databaseId // empty')"
@@ -58,3 +127,9 @@ jobs:
             done
           fi
           gh run rerun "$run_id" --repo "$REPO"
+
+      - name: Enable squash auto-merge
+        if: env.LABEL == 'automerge' && env.ACTION == 'labeled'
+        env:
+          GH_TOKEN: ${{ secrets.AUTOMERGE_TOKEN }}
+        run: gh pr merge --auto --squash "$PR_NUMBER" --repo "$REPO"

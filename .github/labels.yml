@@ -389,7 +389,7 @@
 
 - name: automerge
   color: "0e8a16"
-  description: "Run the full feature-combinatorics CI suite on this PR (same as ci:full)"
+  description: "Sync with main, run the full CI suite, and enable squash auto-merge (needs AUTOMERGE_TOKEN)"
 
 - name: review:ai
   color: "5319e7"

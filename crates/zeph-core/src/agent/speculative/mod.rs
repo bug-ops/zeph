@@ -170,7 +170,7 @@ impl SpeculationEngine {
     /// Minimum confidence score `[0.0, 1.0]` required to dispatch a speculative task.
     #[must_use]
     pub fn confidence_threshold(&self) -> f32 {
-        self.config.confidence_threshold
+        self.config.confidence_threshold.get()
     }
 
     /// Try to dispatch `prediction` speculatively.

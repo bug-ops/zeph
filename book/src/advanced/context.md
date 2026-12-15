@@ -402,6 +402,8 @@ Three additional knobs in `[memory.compression]` control how tool outputs are pr
 | `low_density_budget` | `0.3` | Fraction allocated to low-density content (prose, reasoning, conversational turns); must sum to `1.0` with `high_density_budget`. |
 | `focus_scorer_provider` | `""` | Named provider used for segment scoring in the Focus compression strategy; empty string falls back to the primary provider. |
 
+Both budgets must be finite numbers in `0.0..=1.0`; out-of-range values fail config load. When the whole `[memory.compression]` section is omitted, the budgets default to `0.7` and `0.3`, the same as when only the individual keys are omitted (an omitted section previously produced `0.0`/`0.0`, which shows up in dumped default configs).
+
 ```toml
 [memory.compression]
 archive_tool_outputs = false

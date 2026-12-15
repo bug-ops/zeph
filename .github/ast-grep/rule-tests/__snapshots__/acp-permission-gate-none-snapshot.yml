@@ -20,3 +20,39 @@ snapshots:
       style: primary
       start: 0
       end: 34
+  ? |
+    fn f() {
+        let p = None;
+        AcpPermissionGate::new(conn, p);
+    }
+  : labels:
+    - source: AcpPermissionGate::new(conn, p)
+      style: primary
+      start: 31
+      end: 62
+    - source: let p = None;
+      style: secondary
+      start: 13
+      end: 26
+    - source: let p = None;
+      style: secondary
+      start: 13
+      end: 26
+  ? |
+    fn f() {
+        let p: Option<PathBuf> = None;
+        AcpPermissionGate::new(conn, p);
+    }
+  : labels:
+    - source: AcpPermissionGate::new(conn, p)
+      style: primary
+      start: 48
+      end: 79
+    - source: 'let p: Option<PathBuf> = None;'
+      style: secondary
+      start: 13
+      end: 43
+    - source: 'let p: Option<PathBuf> = None;'
+      style: secondary
+      start: 13
+      end: 43

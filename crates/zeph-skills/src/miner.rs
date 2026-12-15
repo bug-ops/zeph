@@ -10,6 +10,7 @@
 //! 4. Deduplicate against existing skills using cosine similarity on embeddings.
 //! 5. Write novel skills to `output_dir`.
 
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -19,6 +20,7 @@ use zeph_llm::provider::{LlmProvider, Message, Role};
 use zeph_common::http::{BodyLimit, read_capped, read_prefix};
 use zeph_common::secret::Secret;
 use zeph_common::secret_redact::sanitize_upstream_text;
+use zeroize::Zeroizing;
 
 use crate::embedding::{SkillEmbedding, embed_skills_with_timeout};
 use crate::error::SkillError;
@@ -113,8 +115,59 @@ impl GithubToken {
     ///
     /// Returns [`GithubTokenError`] when the stream is empty, too long, not UTF-8,
     /// contains control characters, or fails to read.
-    pub fn read_from(_reader: impl std::io::Read) -> Result<Self, GithubTokenError> {
-        todo!("#7249: implement GithubToken::read_from")
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use zeph_skills::miner::{GithubToken, GithubTokenError};
+    ///
+    /// let token = GithubToken::read_from(&b"ghp_abc123\r\n"[..])?;
+    /// assert_eq!(token.expose(), "ghp_abc123");
+    ///
+    /// let err = GithubToken::read_from(&b"a\nb"[..]).err();
+    /// assert!(matches!(err, Some(GithubTokenError::ControlChar)));
+    /// # Ok::<(), GithubTokenError>(())
+    /// ```
+    pub fn read_from(reader: impl std::io::Read) -> Result<Self, GithubTokenError> {
+        // Room for the token plus a CRLF, and one byte more to detect an oversized token.
+        const READ_LIMIT: usize = MAX_TOKEN_BYTES + 3;
+
+        // Preallocated so the buffer never reallocates and leaves token copies behind.
+        let mut bytes = Zeroizing::new(Vec::with_capacity(READ_LIMIT));
+        reader.take(READ_LIMIT as u64).read_to_end(&mut bytes)?;
+
+        let ending_len = if bytes.ends_with(b"\r\n") {
+            2
+        } else {
+            usize::from(bytes.ends_with(b"\n"))
+        };
+        let kept = bytes.len() - ending_len;
+        bytes.truncate(kept);
+
+        if bytes.len() > MAX_TOKEN_BYTES {
+            return Err(GithubTokenError::TooLong);
+        }
+        let text = std::str::from_utf8(&bytes).map_err(|_| GithubTokenError::InvalidUtf8)?;
+        if text.chars().any(char::is_control) {
+            return Err(GithubTokenError::ControlChar);
+        }
+        if text.is_empty() {
+            return Err(GithubTokenError::Empty);
+        }
+        // Validated above, so this conversion reuses the buffer without copying it.
+        let token = String::from_utf8(std::mem::take(&mut *bytes))
+            .map_err(|_| GithubTokenError::InvalidUtf8)?;
+        Ok(Self(Secret::new(token)))
+    }
+
+    /// Builds the `Authorization: Bearer` header value, marked sensitive so `reqwest` and
+    /// `hyper` keep it out of `Debug` output and HPACK indexing.
+    fn bearer_header(&self) -> Result<reqwest::header::HeaderValue, SkillError> {
+        let text = Zeroizing::new(format!("Bearer {}", self.expose()));
+        let mut value = reqwest::header::HeaderValue::from_str(&text)
+            .map_err(|_| SkillError::Other("GitHub token is not a valid header value".into()))?;
+        value.set_sensitive(true);
+        Ok(value)
     }
 
     /// Returns the token text for use in an `Authorization` header.
@@ -177,7 +230,7 @@ pub struct MiningConfig {
 pub struct SkillMiner {
     generator: SkillGenerator,
     embed_provider: AnyProvider,
-    github_token: Secret,
+    github_token: GithubToken,
     config: MiningConfig,
     http: reqwest::Client,
 }
@@ -191,7 +244,7 @@ impl SkillMiner {
     pub fn new(
         generation_provider: AnyProvider,
         embed_provider: AnyProvider,
-        github_token: impl Into<String>,
+        github_token: GithubToken,
         config: MiningConfig,
     ) -> Result<Self, SkillError> {
         let http = reqwest::Client::builder()
@@ -205,7 +258,7 @@ impl SkillMiner {
         Ok(Self {
             generator,
             embed_provider,
-            github_token: Secret::new(github_token),
+            github_token,
             config,
             http,
         })
@@ -515,8 +568,8 @@ impl SkillMiner {
             .http
             .get(&url)
             .header(
-                "Authorization",
-                format!("Bearer {}", self.github_token.expose()),
+                reqwest::header::AUTHORIZATION,
+                self.github_token.bearer_header()?,
             )
             .header("Accept", "application/vnd.github.v3+json")
             .send()
@@ -599,8 +652,8 @@ impl SkillMiner {
             .http
             .get(&url)
             .header(
-                "Authorization",
-                format!("Bearer {}", self.github_token.expose()),
+                reqwest::header::AUTHORIZATION,
+                self.github_token.bearer_header()?,
             )
             .header("Accept", "application/vnd.github.raw")
             .send()
@@ -712,7 +765,7 @@ mod tests {
             embed_provider: zeph_llm::any::AnyProvider::Mock(
                 zeph_llm::mock::MockProvider::default(),
             ),
-            github_token: Secret::new(String::new()),
+            github_token: GithubToken(Secret::new(String::new())),
             config,
             http: reqwest::Client::new(),
         };
@@ -765,7 +818,7 @@ mod tests {
         SkillMiner {
             generator: SkillGenerator::new(mock.clone(), PathBuf::from(output_dir)),
             embed_provider: mock,
-            github_token: Secret::new(String::new()),
+            github_token: GithubToken(Secret::new(String::new())),
             config,
             http: reqwest::Client::new(),
         }
@@ -873,7 +926,7 @@ mod tests {
         let miner = SkillMiner {
             generator: SkillGenerator::new(mock.clone(), dir.path().to_path_buf()),
             embed_provider: mock,
-            github_token: Secret::new(String::new()),
+            github_token: GithubToken(Secret::new(String::new())),
             config,
             http: reqwest::Client::new(),
         };
@@ -939,7 +992,7 @@ mod tests {
             embed_provider: zeph_llm::any::AnyProvider::Mock(
                 zeph_llm::mock::MockProvider::default(),
             ),
-            github_token: Secret::new(String::new()),
+            github_token: GithubToken(Secret::new(String::new())),
             config,
             http: reqwest::Client::new(),
         };
@@ -973,7 +1026,7 @@ mod tests {
                 PathBuf::from("/tmp"),
             ),
             embed_provider: slow_mock,
-            github_token: Secret::new(String::new()),
+            github_token: GithubToken(Secret::new(String::new())),
             config,
             http: reqwest::Client::new(),
         };
@@ -1009,7 +1062,7 @@ mod tests {
         let miner = SkillMiner {
             generator: SkillGenerator::new(llm_provider, PathBuf::from("/tmp")),
             embed_provider,
-            github_token: Secret::new(String::new()),
+            github_token: GithubToken(Secret::new(String::new())),
             config,
             http: reqwest::Client::new(),
         };

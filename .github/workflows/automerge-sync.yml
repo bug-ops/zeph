@@ -1,0 +1,41 @@
+name: Automerge branch sync
+
+# A merge to main makes every other open PR behind, and the ruleset requires up-to-date
+# branches, so auto-merge would stall. Update each non-draft PR that carries the `automerge`
+# label and has auto-merge enabled, using AUTOMERGE_TOKEN so the push starts CI (a
+# GITHUB_TOKEN push would not). Every update runs the full CI suite for that PR, so keep the
+# label on PRs that are ready to merge (#7244). No code is checked out.
+
+on:
+  push:
+    branches: [main]
+
+permissions: {}
+
+concurrency:
+  group: automerge-sync
+  cancel-in-progress: true
+
+jobs:
+  sync:
+    name: Update automerge PR branches
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ secrets.AUTOMERGE_TOKEN }}
+      REPO: ${{ github.repository }}
+    steps:
+      - name: Update branches
+        run: |
+          if [[ -z "$GH_TOKEN" ]]; then
+            echo "::warning::AUTOMERGE_TOKEN is not set; automerge branch sync skipped"
+            exit 0
+          fi
+          mapfile -t prs < <(gh pr list --repo "$REPO" --label automerge --state open --limit 100 \
+            --json number,autoMergeRequest,isDraft \
+            --jq '.[] | select(.isDraft | not) | select(.autoMergeRequest != null) | .number')
+          for pr in "${prs[@]}"; do
+            if ! gh pr update-branch "$pr" --repo "$REPO"; then
+              echo "::warning::PR #$pr was not updated (conflict or already up to date)"
+            fi
+          done

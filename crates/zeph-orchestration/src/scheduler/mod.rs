@@ -707,7 +707,7 @@ impl DagScheduler {
 
         let cascade_detector = if config.cascade_routing && config.topology_selection {
             Some(CascadeDetector::new(CascadeConfig {
-                failure_threshold: config.cascade_failure_threshold,
+                failure_threshold: config.cascade_failure_threshold.get(),
             }))
         } else {
             None
@@ -977,7 +977,7 @@ mod tests {
             completeness_threshold: zeph_config::UnitClosed::literal(0.7),
             tool_provider: Default::default(),
             cascade_routing: false,
-            cascade_failure_threshold: 0.5,
+            cascade_failure_threshold: zeph_config::UnitUpperClosed::literal(0.5),
             tree_optimized_dispatch: false,
             adaptorch: Default::default(),
             cascade_chain_threshold: 3,

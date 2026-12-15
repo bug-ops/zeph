@@ -11,9 +11,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `acp`: accept client system prompts in append mode (text blocks, up to 16 KiB) and advertise the `systemPrompt` session capability. (#7251)
 - `a2a`: the server serves its agent card at `/.well-known/agent-card.json`; `agent.json` remains as an alias. (#7251)
 - `ci`: PR change tiering (`ci_impact.py`), `ci:full` and `automerge` labels, sccache backend setup, repository hygiene and ast-grep invariant gates, `mise.toml` tool pins and tasks, opt-in AI spec review and issue dedup workflows. (#7251)
+- `ci`: `automerge` label syncs the branch and enables squash auto-merge (needs the `AUTOMERGE_TOKEN` secret), `automerge-sync` refreshes labelled PRs after each push to main, PR unit-test shards run only impacted crates, three ast-grep rules replace the integrity-audit script. (#PR)
+- `scripts`: `fit_feedback_calibration.py` fits a monotone calibration curve for `correction_confidence_calibration` from labelled `core.feedback.classify` events. (#PR)
 
 ### Fixed
 
+- `deps`: `ring` is off the `testcontainers`, `sqlx` and `ollama-rs` paths and the process installs the aws-lc-rs crypto provider first, so TLS prefers `X25519MLKEM768`; `ring` remains through `teloxide` and `qdrant-client`. (#PR)
+- `serve`: `max_daily_cents` is one shared daily ledger across all serve sessions per process, while session spend stays per session; `Agent::cost_tracker()` added. (#PR)
+- `skills`: the skill miner reads the GitHub token from stdin instead of `ZEPH_GITHUB_TOKEN`. **BREAKING:** `SkillMiner::new` takes a `GithubToken`; pipe `zeph vault get ZEPH_GITHUB_TOKEN` into `zeph-skills-miner`. (#PR)
+- `config`: 27 unit-interval fields use `Fraction` types, so out-of-range values are rejected at load (hot reload keeps the previous config) instead of clamped; `CompressionConfig::default()` budgets are now 0.7/0.3. **BREAKING:** the config field types changed. (#PR)
 - `deps`: `libsqlite3-sys` 0.40.0 (RUSTSEC-2026-0459) and `ecdsa` 0.17.1 (RUSTSEC-2026-0675). (#7251)
 - `tui`: the elicitation dialog inserts spaces in text, integer and number fields. (#7251)
 - `acp`: the IDE shell executor is built only when the client advertises `terminal`; without it the `bash` tool is withheld and blocked instead of running unprompted locally. (#7251)

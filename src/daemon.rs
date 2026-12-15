@@ -1305,8 +1305,8 @@ pub(crate) async fn run_daemon(
     let agent = if config.tools.anomaly.enabled {
         agent.with_anomaly_detector(zeph_tools::AnomalyDetector::new(
             config.tools.anomaly.window_size,
-            config.tools.anomaly.error_threshold,
-            config.tools.anomaly.critical_threshold,
+            config.tools.anomaly.error_threshold.get(),
+            config.tools.anomaly.critical_threshold.get(),
         ))
     } else {
         agent
@@ -1753,7 +1753,7 @@ mod tests {
 
         let mut config = Config::default();
         config.skills.group_structured = true;
-        config.skills.support_similarity_threshold = 0.73;
+        config.skills.support_similarity_threshold = zeph_config::UnitClosed::literal(0.73);
         config.skills.min_injection_score = 0.35;
 
         let skill_meta = zeph_skills::loader::SkillMeta::new(

@@ -29,6 +29,7 @@ Priority: `--config` > `ZEPH_CONFIG` > `config/default.toml`.
 | `memory.context_budget_tokens` | <= 1,000,000 (when > 0) |
 | `memory.soft_compaction_threshold` | 0.0–1.0, must be < `hard_compaction_threshold` |
 | `memory.hard_compaction_threshold` | 0.0–1.0, must be > `soft_compaction_threshold` |
+| Unit-interval fields (for example `skills.bm25_alpha`, `memory.forgetting.forgetting_floor`, `memory.compression.high_density_budget`, `memory.compression.low_density_budget`) | finite and within the documented interval; NaN and out-of-range values fail config load instead of being clamped, and hot-reload keeps the previous config. The error reads "must be a finite number in the interval" |
 | `memory.graph.temporal_decay_rate` | finite, in [0.0, 10.0]; NaN and Inf rejected at deserialization |
 | `memory.compression.threshold_tokens` | >= 1,000 (proactive only) |
 | `memory.compression.max_summary_tokens` | >= 128 (proactive only) |

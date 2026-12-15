@@ -3,6 +3,11 @@ valid:
   - AcpPermissionGate::new(conn, Some(path));
   - AcpPermissionGate::new(resolve(x, None), Some(path));
   - AcpPermissionGate::new(Arc::clone(&conn), self.permission_file.clone());
+  - |
+    fn f() {
+        let p = Some(path);
+        AcpPermissionGate::new(conn, p);
+    }
 invalid:
   - AcpPermissionGate::new(conn, None);
   - |
@@ -10,3 +15,13 @@ invalid:
         conn,
         None,
     );
+  - |
+    fn f() {
+        let p = None;
+        AcpPermissionGate::new(conn, p);
+    }
+  - |
+    fn f() {
+        let p: Option<PathBuf> = None;
+        AcpPermissionGate::new(conn, p);
+    }
