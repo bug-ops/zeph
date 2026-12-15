@@ -3,9 +3,9 @@ name: Docs
 on:
   push:
     branches: [main]
-    paths: [book/**, README.md, "crates/*/README.md", ".github/lychee.toml", ".github/workflows/docs.yml"]
+    paths: [book/**, README.md, "crates/*/README.md", ".github/lychee.toml", ".github/workflows/docs.yml", mise.toml]
   pull_request:
-    paths: [book/**, README.md, "crates/*/README.md", ".github/lychee.toml", ".github/workflows/docs.yml"]
+    paths: [book/**, README.md, "crates/*/README.md", ".github/lychee.toml", ".github/workflows/docs.yml", mise.toml]
   schedule:
     - cron: "0 6 * * 1"  # every Monday 06:00 UTC
   workflow_dispatch:
@@ -24,12 +24,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - name: Install mdBook
-        run: |
-          mkdir -p $HOME/.local/bin
-          curl -sSL https://github.com/rust-lang/mdBook/releases/download/v0.5.2/mdbook-v0.5.2-x86_64-unknown-linux-gnu.tar.gz \
-            | tar xz -C $HOME/.local/bin
-          echo "$HOME/.local/bin" >> $GITHUB_PATH
+      - name: Install mdBook (version pinned in mise.toml)
+        uses: jdx/mise-action@ea69a564b0fc6275e517b0f8e00bb1c5cb3cbedd # v5.6.1
+        with:
+          install_args: mdbook
+          version: 2026.12.6
+          sha256: 78c52668fc94bc7e4b82a902f9a192f80296edd7a04990c4ff4da47d174ccdef
       - name: Build
         run: mdbook build book
       - uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6

@@ -35,8 +35,16 @@ jobs:
       docs-only: ${{ steps.classify.outputs.docs-only }}
       specs-only: ${{ steps.classify.outputs.specs-only }}
       run-full-ci: ${{ steps.classify.outputs.run-full-ci }}
+      run-feature-gates: ${{ steps.scope.outputs.run-feature-gates }}
+      impact-suites: ${{ steps.scope.outputs.impact-suites }}
+      impact-postgres: ${{ steps.scope.outputs.impact-postgres }}
+      renovate: ${{ steps.filter.outputs.renovate }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          # Depth 2 keeps both parents of the PR merge commit so `git diff HEAD^1 HEAD`
+          # is the PR diff (used by the scope step below, #7235/#7236).
+          fetch-depth: 2
       - name: Filter changed paths
         uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
         id: filter
@@ -63,6 +71,14 @@ jobs:
               - '.cargo/**'
             shell:
               - 'install/**'
+            manifests:
+              - '**/Cargo.toml'
+              - 'Cargo.lock'
+              - '.cargo/**'
+              - '.github/workflows/**'
+            renovate:
+              - '.github/renovate.json'
+              - '.github/workflows/renovate.yml'
       - name: Classify changes
         id: classify
         run: |
@@ -91,6 +107,48 @@ jobs:
             echo "run-full-ci=true" >> "$GITHUB_OUTPUT"
           else
             echo "run-full-ci=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      # Two-tier PR gating (#7235) and crate-graph scoping of the container suites (#7236).
+      # Everything is evaluated in full on push to main, for manifest/workflow/cfg changes,
+      # and for PRs labeled `ci:full` or `automerge` (labels are read live so a re-run of
+      # this workflow picks up a label added after the run started).
+      - name: Compute feature-gate and crate-impact scope
+        id: scope
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          MANIFESTS: ${{ steps.filter.outputs.manifests }}
+        run: |
+          gates=false
+          full=false
+          if [[ "$EVENT" != "pull_request" ]]; then
+            gates=true
+            full=true
+          else
+            labels="$(gh pr view "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --json labels --jq '.labels[].name')"
+            if grep -qxE 'ci:full|automerge' <<<"$labels"; then
+              gates=true
+              full=true
+            fi
+            [[ "$MANIFESTS" == "true" ]] && gates=true
+            if git rev-parse --verify --quiet HEAD^1 >/dev/null; then
+              git diff --no-renames -U0 HEAD^1 HEAD -- '*.rs' > "$RUNNER_TEMP/rs.diff"
+              if grep -qE '^[+-].*\bcfg(_attr)?!?\(' "$RUNNER_TEMP/rs.diff"; then
+                gates=true
+              fi
+              git -c core.quotePath=false diff --no-renames --name-only HEAD^1 HEAD > "$RUNNER_TEMP/changed.txt"
+            else
+              gates=true
+              full=true
+            fi
+          fi
+          echo "run-feature-gates=$gates" >> "$GITHUB_OUTPUT"
+          if [[ "$full" == "true" ]]; then
+            python3 -I .github/scripts/ci_impact.py --full >> "$GITHUB_OUTPUT"
+          else
+            python3 -I .github/scripts/ci_impact.py --changed "$RUNNER_TEMP/changed.txt" >> "$GITHUB_OUTPUT"
           fi
 
   cla:
@@ -126,8 +184,28 @@ jobs:
           scandir: install
       - name: Transcript-integrity audit gate (issue #6360)
         run: bash .github/scripts/check_integrity_audit.sh
-      - name: ACP permission-gate test-isolation guard (issue #6515)
-        run: bash .github/scripts/check_acp_permission_gate.sh
+
+  lint-ast:
+    # Structural (AST) invariants, replacing the line-based ACP permission-gate grep (#7237).
+    # Rules and their positive/negative fixtures live in .github/ast-grep.
+    name: Lint (ast-grep)
+    needs: detect-changes
+    if: needs.detect-changes.outputs.run-full-ci == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: jdx/mise-action@ea69a564b0fc6275e517b0f8e00bb1c5cb3cbedd # v5.6.1
+        with:
+          install_args: ast-grep
+          version: 2026.12.6
+          sha256: 78c52668fc94bc7e4b82a902f9a192f80296edd7a04990c4ff4da47d174ccdef
+      - name: Rule fixtures
+        run: ast-grep test -c .github/ast-grep/sgconfig.yml
+      - name: Scan workspace
+        run: ast-grep scan -c .github/ast-grep/sgconfig.yml
+      - name: Guarded constructor still exists (guards against a silent rename)
+        run: grep -rq 'AcpPermissionGate::new' crates/zeph-acp/src
 
   lint-fmt:
     name: Lint (fmt)
@@ -208,14 +286,25 @@ jobs:
         with:
           cache-targets: "false"
           shared-key: "ci-clippy-full"
-      - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+      - uses: ./.github/actions/sccache-setup
+        with:
+          bucket: ${{ vars.SCCACHE_BUCKET }}
+          endpoint: ${{ vars.SCCACHE_ENDPOINT }}
+          access-key-id: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && secrets.SCCACHE_S3_RW_ACCESS_KEY_ID || secrets.SCCACHE_S3_RO_ACCESS_KEY_ID }}
+          secret-access-key: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && secrets.SCCACHE_S3_RW_SECRET_ACCESS_KEY || secrets.SCCACHE_S3_RO_SECRET_ACCESS_KEY }}
+          read-only: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/main') }}
       - name: Clippy
         run: cargo clippy --profile ci --workspace --all-targets --features full -- -D warnings
+      - name: sccache statistics
+        if: always()
+        run: |
+          { echo '### sccache'; echo '```'; sccache --show-stats; echo '```'; } >> "$GITHUB_STEP_SUMMARY" || true
 
   msrv:
     name: MSRV check (1.100, ${{ matrix.label }})
     needs: detect-changes
-    if: needs.detect-changes.outputs.run-full-ci == 'true'
+    # Feature-combinatorics gate (#7235): see detect-changes `scope` step.
+    if: needs.detect-changes.outputs.run-full-ci == 'true' && needs.detect-changes.outputs.run-feature-gates == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     strategy:
@@ -278,7 +367,13 @@ jobs:
         with:
           cache-targets: "false"
           shared-key: "ci-nightly-threads"
-      - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+      - uses: ./.github/actions/sccache-setup
+        with:
+          bucket: ${{ vars.SCCACHE_BUCKET }}
+          endpoint: ${{ vars.SCCACHE_ENDPOINT }}
+          access-key-id: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && secrets.SCCACHE_S3_RW_ACCESS_KEY_ID || secrets.SCCACHE_S3_RO_ACCESS_KEY_ID }}
+          secret-access-key: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && secrets.SCCACHE_S3_RW_SECRET_ACCESS_KEY || secrets.SCCACHE_S3_RO_SECRET_ACCESS_KEY }}
+          read-only: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/main') }}
       - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
           tool: nextest
@@ -302,6 +397,10 @@ jobs:
           name: zeph-binary
           path: target/ci/zeph
           retention-days: 1
+      - name: sccache statistics
+        if: always()
+        run: |
+          { echo '### sccache'; echo '```'; sccache --show-stats; echo '```'; } >> "$GITHUB_STEP_SUMMARY" || true
 
   build-tests-postgres:
     # The four postgres archives build RUNNABLE test binaries (with
@@ -313,7 +412,8 @@ jobs:
     # start as soon as the slower of the two build jobs finishes.
     name: Build Tests (postgres archives)
     needs: detect-changes
-    if: needs.detect-changes.outputs.run-full-ci == 'true'
+    # Skipped when no postgres-backed crate is in the affected closure (#7236).
+    if: needs.detect-changes.outputs.run-full-ci == 'true' && needs.detect-changes.outputs.impact-postgres == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     env:
@@ -328,7 +428,13 @@ jobs:
         with:
           cache-targets: "false"
           shared-key: "ci"
-      - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+      - uses: ./.github/actions/sccache-setup
+        with:
+          bucket: ${{ vars.SCCACHE_BUCKET }}
+          endpoint: ${{ vars.SCCACHE_ENDPOINT }}
+          access-key-id: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && secrets.SCCACHE_S3_RW_ACCESS_KEY_ID || secrets.SCCACHE_S3_RO_ACCESS_KEY_ID }}
+          secret-access-key: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && secrets.SCCACHE_S3_RW_SECRET_ACCESS_KEY || secrets.SCCACHE_S3_RO_SECRET_ACCESS_KEY }}
+          read-only: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/main') }}
       - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
           tool: nextest
@@ -382,6 +488,10 @@ jobs:
           path: nextest-archive-zeph-orchestration-postgres.tar.zst
           retention-days: 1
           compression-level: 0 # already zstd-compressed, see build-tests upload step (#6738)
+      - name: sccache statistics
+        if: always()
+        run: |
+          { echo '### sccache'; echo '```'; sccache --show-stats; echo '```'; } >> "$GITHUB_STEP_SUMMARY" || true
 
   test:
     name: "Test (shard ${{ matrix.partition }})"
@@ -426,6 +536,15 @@ jobs:
             --workspace-remap . \
             --profile ci-partition \
             --partition hash:${{ matrix.partition }}
+      - name: Verify the worktree is clean (#7238)
+        run: |
+          # The downloaded nextest archive is an expected untracked file.
+          status="$(git status --porcelain -- . ':(exclude)nextest-archive.tar.zst')"
+          if [[ -n "$status" ]]; then
+            echo "::error::build or tests left changes in the working tree"
+            echo "$status"
+            exit 1
+          fi
 
   integration:
     # One job per container-backed suite so the suites run in parallel instead
@@ -434,7 +553,16 @@ jobs:
     # in the sharded test job; only #[ignore]d container-backed tests run here.
     name: Integration Tests (${{ matrix.suite }})
     needs: [detect-changes, lint-fmt, lint-clippy, build-tests, build-tests-postgres]
-    if: needs.detect-changes.outputs.run-full-ci == 'true'
+    # Runs when at least one suite's target crate is in the affected closure (#7236);
+    # unaffected matrix legs skip every step. build-tests-postgres may be skipped.
+    if: >-
+      !cancelled() &&
+      needs.detect-changes.outputs.run-full-ci == 'true' &&
+      needs.detect-changes.outputs.impact-suites != ',' &&
+      needs.lint-fmt.result == 'success' &&
+      needs.lint-clippy.result == 'success' &&
+      needs.build-tests.result == 'success' &&
+      (needs.build-tests-postgres.result == 'success' || needs.build-tests-postgres.result == 'skipped')
     runs-on: ubuntu-latest
     timeout-minutes: 15
     strategy:
@@ -476,21 +604,25 @@ jobs:
             run_args: "-E 'binary(postgres_integration)'"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        if: contains(needs.detect-changes.outputs.impact-suites, format(',{0},', matrix.suite))
       - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        if: contains(needs.detect-changes.outputs.impact-suites, format(',{0},', matrix.suite))
         with:
           tool: nextest
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
+        if: contains(needs.detect-changes.outputs.impact-suites, format(',{0},', matrix.suite))
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
       - name: Restore testcontainer image cache
+        if: contains(needs.detect-changes.outputs.impact-suites, format(',{0},', matrix.suite))
         id: tc-image-cache
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: /tmp/testcontainer-images
           key: testcontainer-images-${{ hashFiles('.github/testcontainers-images.txt') }}
       - name: Pull and save testcontainer images (cache miss)
-        if: steps.tc-image-cache.outputs.cache-hit != 'true'
+        if: steps.tc-image-cache.outputs.cache-hit != 'true' && contains(needs.detect-changes.outputs.impact-suites, format(',{0},', matrix.suite))
         run: |
           mkdir -p /tmp/testcontainer-images
           while IFS= read -r image; do
@@ -502,7 +634,7 @@ jobs:
           done < .github/testcontainers-images.txt
           ls -lh /tmp/testcontainer-images/
       - name: Load testcontainer images (cache hit)
-        if: steps.tc-image-cache.outputs.cache-hit == 'true'
+        if: steps.tc-image-cache.outputs.cache-hit == 'true' && contains(needs.detect-changes.outputs.impact-suites, format(',{0},', matrix.suite))
         run: |
           for f in /tmp/testcontainer-images/*.tar.zst; do
             echo "Loading $f"
@@ -510,13 +642,15 @@ jobs:
           done
           docker image ls
       - name: Download test archive
+        if: contains(needs.detect-changes.outputs.impact-suites, format(',{0},', matrix.suite))
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: ${{ matrix.archive }}
       - name: Run integration tests (testcontainers)
+        if: contains(needs.detect-changes.outputs.impact-suites, format(',{0},', matrix.suite))
         run: cargo nextest run --config-file .github/nextest.toml --archive-file ${{ matrix.file }} --workspace-remap . --profile ci --run-ignored ignored-only ${{ matrix.run_args }}
       - name: Run zeph-memory postgres unit tests (#5540)
-        if: matrix.suite == 'zeph-memory-postgres'
+        if: matrix.suite == 'zeph-memory-postgres' && contains(needs.detect-changes.outputs.impact-suites, format(',{0},', matrix.suite))
         # Runs the --lib/--bins portion of the same archive (built postgres-only
         # via test-utils, see the archive step in build-tests-postgres), so
         # cfg!(feature = "postgres") branches inside src/ get unit-test coverage in
@@ -533,7 +667,7 @@ jobs:
         # Defense-in-depth, not a fix: testcontainers-rs 0.27.3 (pinned) has no Ryuk
         # reaper and can leak containers on SIGKILL or a StartupTimeout cancel under
         # concurrent load (#5546, #5547). Runs even if a prior step failed/timed out.
-        if: always()
+        if: always() && contains(needs.detect-changes.outputs.impact-suites, format(',{0},', matrix.suite))
         run: docker ps -aq --filter "label=org.testcontainers.managed-by=testcontainers" | xargs -r docker rm -f
 
   coverage:
@@ -572,7 +706,13 @@ jobs:
         with:
           cache-targets: "false"
           shared-key: "coverage"
-      - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+      - uses: ./.github/actions/sccache-setup
+        with:
+          bucket: ${{ vars.SCCACHE_BUCKET }}
+          endpoint: ${{ vars.SCCACHE_ENDPOINT }}
+          access-key-id: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && secrets.SCCACHE_S3_RW_ACCESS_KEY_ID || secrets.SCCACHE_S3_RO_ACCESS_KEY_ID }}
+          secret-access-key: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && secrets.SCCACHE_S3_RW_SECRET_ACCESS_KEY || secrets.SCCACHE_S3_RO_SECRET_ACCESS_KEY }}
+          read-only: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/main') }}
       - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
           tool: cargo-llvm-cov
@@ -587,6 +727,10 @@ jobs:
           token: ${{ secrets.CODECOV_TOKEN }}
           files: lcov.info
           fail_ci_if_error: false
+      - name: sccache statistics
+        if: always()
+        run: |
+          { echo '### sccache'; echo '```'; sccache --show-stats; echo '```'; } >> "$GITHUB_STEP_SUMMARY" || true
 
   docker-build-and-scan:
     name: Docker Build and Security Scan
@@ -637,7 +781,8 @@ jobs:
   bundle-check:
     name: Bundle Check (${{ matrix.bundle }})
     needs: detect-changes
-    if: needs.detect-changes.outputs.run-full-ci == 'true'
+    # Feature-combinatorics gate (#7235): see detect-changes `scope` step.
+    if: needs.detect-changes.outputs.run-full-ci == 'true' && needs.detect-changes.outputs.run-feature-gates == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     strategy:
@@ -779,7 +924,8 @@ jobs:
     # persists.
     name: "Feature Matrix (cargo-hack, shard ${{ matrix.partition }})"
     needs: detect-changes
-    if: needs.detect-changes.outputs.run-full-ci == 'true'
+    # Feature-combinatorics gate (#7235): see detect-changes `scope` step.
+    if: needs.detect-changes.outputs.run-full-ci == 'true' && needs.detect-changes.outputs.run-feature-gates == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 25
     strategy:
@@ -830,7 +976,13 @@ jobs:
         with:
           cache-targets: "false"
           shared-key: "release-build"
-      - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+      - uses: ./.github/actions/sccache-setup
+        with:
+          bucket: ${{ vars.SCCACHE_BUCKET }}
+          endpoint: ${{ vars.SCCACHE_ENDPOINT }}
+          access-key-id: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && secrets.SCCACHE_S3_RW_ACCESS_KEY_ID || secrets.SCCACHE_S3_RO_ACCESS_KEY_ID }}
+          secret-access-key: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && secrets.SCCACHE_S3_RW_SECRET_ACCESS_KEY || secrets.SCCACHE_S3_RO_SECRET_ACCESS_KEY }}
+          read-only: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/main') }}
       - name: cargo build (release, --all-targets)
         # `cargo check --release` does not reproduce the release-profile query-depth overflow
         # class of bug fixed by #5407/#5408 (verified empirically: it passes even without the
@@ -838,6 +990,10 @@ jobs:
         # real `cargo build --release` with this workspace's `[profile.release]` (lto = true,
         # codegen-units = 1) exercises the same query depth CI is meant to gate on.
         run: cargo build --release --workspace --all-targets --features "desktop,ide,server,chat,pdf,scheduler,testing"
+      - name: sccache statistics
+        if: always()
+        run: |
+          { echo '### sccache'; echo '```'; sccache --show-stats; echo '```'; } >> "$GITHUB_STEP_SUMMARY" || true
 
   release-build-full:
     name: Release Build Check (full)
@@ -857,7 +1013,13 @@ jobs:
         with:
           cache-targets: "false"
           shared-key: "release-build-full"
-      - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+      - uses: ./.github/actions/sccache-setup
+        with:
+          bucket: ${{ vars.SCCACHE_BUCKET }}
+          endpoint: ${{ vars.SCCACHE_ENDPOINT }}
+          access-key-id: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && secrets.SCCACHE_S3_RW_ACCESS_KEY_ID || secrets.SCCACHE_S3_RO_ACCESS_KEY_ID }}
+          secret-access-key: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && secrets.SCCACHE_S3_RW_SECRET_ACCESS_KEY || secrets.SCCACHE_S3_RO_SECRET_ACCESS_KEY }}
+          read-only: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/main') }}
       - name: cargo build (release, --all-targets, full)
         # Best-effort candle/ml coverage under the release profile, mirroring the
         # bundle-check `ml` matrix leg (#5418): step-level continue-on-error keeps
@@ -865,6 +1027,10 @@ jobs:
         # still surfacing genuine full-feature release-build breakage in the logs.
         continue-on-error: true
         run: cargo build --release --workspace --all-targets --features full
+      - name: sccache statistics
+        if: always()
+        run: |
+          { echo '### sccache'; echo '```'; sccache --show-stats; echo '```'; } >> "$GITHUB_STEP_SUMMARY" || true
 
   build-postgres:
     name: Build (postgres)
@@ -949,6 +1115,15 @@ jobs:
       # `qdrant` feature request never applies here.
       - name: Build zeph-skills docs (default features, no qdrant)
         run: cargo doc --no-deps -p zeph-skills
+      - name: Verify the worktree is clean (#7238)
+        run: |
+          # The downloaded nextest archive is an expected untracked file.
+          status="$(git status --porcelain -- . ':(exclude)nextest-archive.tar.zst')"
+          if [[ -n "$status" ]]; then
+            echo "::error::build or tests left changes in the working tree"
+            echo "$status"
+            exit 1
+          fi
 
   validate-specs:
     name: Validate Specs
@@ -966,10 +1141,59 @@ jobs:
           # Verify README index exists
           test -f specs/README.md || (echo "::error::specs/README.md index is missing" && exit 1)
 
+  repo-hygiene:
+    name: Repo Hygiene
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 2
+      - name: Forbidden artifacts and oversized blobs in the diff (#7238)
+        run: |
+          bash .github/scripts/check_repo_hygiene.sh --self-test
+          bash .github/scripts/check_repo_hygiene.sh
+      - name: Unused root workspace dependencies (#7238)
+        run: python3 -I .github/scripts/check_workspace_deps.py
+      - name: Toolchain pins match mise.toml (#7234)
+        run: |
+          nightly="$(sed -n 's/^NIGHTLY = "\(.*\)"/\1/p' mise.toml)"
+          rust="$(sed -n 's/^rust = { version = "\([^"]*\)".*/\1/p' mise.toml)"
+          test -n "$nightly" && test -n "$rust"
+          status=0
+          while read -r found; do
+            [[ "$found" == "$nightly" ]] || { echo "::error::workflow nightly pin $found != mise.toml $nightly"; status=1; }
+          done < <(grep -rhoE 'nightly-[0-9]{4}-[0-9]{2}-[0-9]{2}' .github/workflows | sort -u)
+          while read -r found; do
+            [[ "$found" == "$rust" ]] || { echo "::error::workflow rust pin $found != mise.toml $rust"; status=1; }
+          done < <(grep -rhE 'toolchain: *"[0-9]+\.[0-9]+"' .github/workflows | sed -E 's/.*"([0-9.]+)".*/\1/' | sort -u)
+          exit "$status"
+      - name: CI impact helper self-test (#7236)
+        run: python3 -I .github/scripts/ci_impact.py --self-test
+
+  validate-renovate:
+    # Required through ci-status (#7209); renovate.yml no longer validates PRs itself.
+    name: Validate Renovate config
+    needs: detect-changes
+    if: needs.detect-changes.outputs.renovate == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: "26.13.1"
+      - name: Validate Renovate config against the version the runner uses
+        run: |
+          version="$(sed -n 's/^  RENOVATE_VERSION: "\([^"]*\)".*/\1/p' .github/workflows/renovate.yml)"
+          test -n "$version" || { echo "::error::RENOVATE_VERSION not found in renovate.yml"; exit 1; }
+          npx --yes --package="renovate@${version}" -- \
+            renovate-config-validator --strict --no-global .github/renovate.json
+
   ci-status:
     name: CI Status
     if: always()
-    needs: [detect-changes, cla, lint-shellcheck, lint-fmt, lint-clippy, lint-clippy-full, msrv, build-tests, build-tests-postgres, test, integration, coverage, docker-build-and-scan, bundle-check, default-build-check, feature-matrix, validate-specs, build-postgres, rustdoc, release-build, release-build-full]
+    needs: [detect-changes, cla, lint-shellcheck, lint-ast, lint-fmt, lint-clippy, lint-clippy-full, msrv, build-tests, build-tests-postgres, test, integration, coverage, docker-build-and-scan, bundle-check, default-build-check, feature-matrix, validate-specs, build-postgres, rustdoc, release-build, release-build-full, validate-renovate, repo-hygiene]
     runs-on: ubuntu-latest
     timeout-minutes: 1
     steps:
@@ -979,6 +1203,7 @@ jobs:
             "${{ needs.detect-changes.result }}"
             "${{ needs.cla.result }}"
             "${{ needs.lint-shellcheck.result }}"
+            "${{ needs.lint-ast.result }}"
             "${{ needs.lint-fmt.result }}"
             "${{ needs.lint-clippy.result }}"
             "${{ needs.lint-clippy-full.result }}"
@@ -997,6 +1222,8 @@ jobs:
             "${{ needs.rustdoc.result }}"
             "${{ needs.release-build.result }}"
             "${{ needs.release-build-full.result }}"
+            "${{ needs.validate-renovate.result }}"
+            "${{ needs.repo-hygiene.result }}"
           )
           for r in "${results[@]}"; do
             if [[ "$r" != "success" && "$r" != "skipped" ]]; then

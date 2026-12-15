@@ -1,0 +1,12 @@
+id: acp-permission-gate-none
+language: rust
+severity: error
+files:
+  - crates/zeph-acp/src/**
+message: AcpPermissionGate::new must not receive a literal None permission path.
+note: |
+  A None second argument falls back to the developer's real acp-permissions.toml and pollutes
+  it across test runs (#6515, #6512). Pass Some(path) with a per-test tempdir-backed path.
+  Variable indirection (`let p = None; new(conn, p)`) is not detected; that needs data flow.
+rule:
+  pattern: AcpPermissionGate::new($CONN, None)

@@ -1,0 +1,72 @@
+# Single source of truth for tool versions and standard tasks shared by developers,
+# local agents and CI (#7234). `mise install && mise run fmt` reproduces the CI checks.
+# CI still resolves toolchains through dtolnay/rust-toolchain and taiki-e/install-action;
+# the repo-hygiene job in ci.yml fails when the pins below drift from the workflows.
+
+[env]
+# Dated nightly for rustfmt, `-Z threads` builds and fuzzing. Frozen on purpose (#6737,
+# #6739, #6804): Renovate must not bump it. Install: rustup toolchain install $NIGHTLY -c rustfmt
+NIGHTLY = "nightly-2026-09-24"
+
+[tools]
+# Matches rust-version in Cargo.toml and the `toolchain:` pin in every workflow.
+rust = { version = "1.100", components = "clippy,rustfmt" }
+cargo-nextest = "0.9.152"
+cargo-deny = "0.22.3"
+"github:taiki-e/cargo-hack" = "0.6.48"
+"github:taiki-e/cargo-llvm-cov" = "0.9.4"
+mdbook = "0.5.2"
+lychee = "0.24.2"
+ast-grep = "0.42.1"
+
+[tasks.fmt]
+description = "Check formatting with the pinned nightly rustfmt"
+run = "cargo +$NIGHTLY fmt --check"
+
+[tasks.fmt-fix]
+description = "Rewrite formatting with the pinned nightly rustfmt"
+run = "cargo +$NIGHTLY fmt"
+
+[tasks.clippy]
+description = "Clippy over the CI feature set (matches the lint-clippy CI job)"
+run = "cargo clippy --profile ci --workspace --all-targets --features desktop,ide,server,chat,pdf,scheduler,testing -- -D warnings"
+
+[tasks.clippy-full]
+description = "Clippy with every feature (matches lint-clippy-full)"
+run = "cargo clippy --profile ci --workspace --all-targets --features full -- -D warnings"
+
+[tasks.test-unit]
+description = "Unit and binary tests over the CI feature set"
+run = "cargo nextest run --config-file .github/nextest.toml --workspace --features desktop,ide,server,chat,pdf,scheduler --lib --bins"
+
+[tasks.test-ci]
+description = "Full suite incl. #[ignore]d container-backed tests, CI nextest config (Docker required)"
+run = "cargo nextest run --config-file .github/nextest.toml --workspace --profile ci --run-ignored all --features full"
+
+[tasks.rustdoc]
+description = "Rustdoc gate (matches the rustdoc CI job)"
+env = { RUSTFLAGS = "-D warnings", RUSTDOCFLAGS = "--deny rustdoc::broken_intra_doc_links" }
+run = "cargo doc --no-deps --workspace --features desktop,ide,server,chat,pdf,scheduler"
+
+[tasks.docs]
+description = "Build the mdBook documentation"
+run = "mdbook build book"
+
+[tasks.deny]
+description = "cargo-deny advisories, licenses and bans"
+run = "cargo deny --config .github/deny.toml check"
+
+[tasks.ast-lint]
+description = "Structural invariant rules and their fixtures (lint-ast CI job)"
+run = [
+  "ast-grep test -c .github/ast-grep/sgconfig.yml",
+  "ast-grep scan -c .github/ast-grep/sgconfig.yml",
+]
+
+[tasks.hygiene]
+description = "Repository hygiene guards from the repo-hygiene CI job"
+run = [
+  "bash .github/scripts/check_repo_hygiene.sh --self-test",
+  "python3 -I .github/scripts/check_workspace_deps.py",
+  "python3 -I .github/scripts/ci_impact.py --self-test",
+]

@@ -1,0 +1,15 @@
+id: strip-code-fence-duplicate
+language: rust
+severity: error
+files:
+  - crates/**/*.rs
+  - src/**/*.rs
+ignores:
+  - crates/zeph-common/src/llm_response.rs
+message: Use zeph_common::llm_response::strip_code_fence instead of a local code-fence stripper.
+note: Local copies drift from the shared implementation (CONTRIBUTING.md, DRY rule).
+rule:
+  kind: function_item
+  has:
+    field: name
+    regex: '^(strip_code_fences?|strip_markdown_(code_)?fences?|remove_code_fences?|strip_fences?)$'

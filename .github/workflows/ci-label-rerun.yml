@@ -1,0 +1,60 @@
+name: CI label re-run
+
+# Applying `ci:full` or `automerge` re-runs the latest CI run of the PR head so
+# detect-changes (which reads labels live) schedules the full feature-combinatorics
+# suite (#7235). Both labels only trigger full CI: this workflow does not merge or
+# update the branch (a GITHUB_TOKEN merge or push would not start push-CI on main;
+# that needs a PAT or App token). Runs on pull_request_target without checking out
+# any code, and acts only when the label was applied by a collaborator with write access.
+
+on:
+  pull_request_target:
+    types: [labeled]
+
+permissions: {}
+
+concurrency:
+  group: ci-label-rerun-${{ github.event.pull_request.number }}-${{ github.event.label.name }}
+  cancel-in-progress: false
+
+jobs:
+  rerun:
+    name: Re-run CI for ${{ github.event.label.name }}
+    if: github.event.label.name == 'ci:full' || github.event.label.name == 'automerge'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: write
+      contents: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+      ACTOR: ${{ github.event.sender.login }}
+    steps:
+      - name: Require write access for the actor
+        run: |
+          perm="$(gh api "repos/$REPO/collaborators/$ACTOR/permission" --jq .permission)"
+          case "$perm" in
+            admin|maintain|write) ;;
+            *) echo "::notice::$ACTOR has '$perm' permission; label ignored"; exit 1 ;;
+          esac
+
+      - name: Re-run the latest CI run of the PR head
+        run: |
+          run_id="$(gh run list --repo "$REPO" --workflow ci.yml --event pull_request \
+            --commit "$HEAD_SHA" --limit 1 --json databaseId --jq '.[0].databaseId // empty')"
+          if [[ -z "$run_id" ]]; then
+            echo "::notice::No CI run for $HEAD_SHA yet; the next push or run picks the label up"
+            exit 0
+          fi
+          status="$(gh run view "$run_id" --repo "$REPO" --json status --jq .status)"
+          if [[ "$status" != "completed" ]]; then
+            gh run cancel "$run_id" --repo "$REPO"
+            for _ in $(seq 1 24); do
+              status="$(gh run view "$run_id" --repo "$REPO" --json status --jq .status)"
+              [[ "$status" == "completed" ]] && break
+              sleep 5
+            done
+          fi
+          gh run rerun "$run_id" --repo "$REPO"

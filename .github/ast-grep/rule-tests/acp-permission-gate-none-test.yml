@@ -1,0 +1,12 @@
+id: acp-permission-gate-none
+valid:
+  - AcpPermissionGate::new(conn, Some(path));
+  - AcpPermissionGate::new(resolve(x, None), Some(path));
+  - AcpPermissionGate::new(Arc::clone(&conn), self.permission_file.clone());
+invalid:
+  - AcpPermissionGate::new(conn, None);
+  - |
+    AcpPermissionGate::new(
+        conn,
+        None,
+    );

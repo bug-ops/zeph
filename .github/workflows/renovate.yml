@@ -26,13 +26,17 @@ on:
   push:
     branches: [main]
     paths: [".github/renovate.json"]
-  pull_request:
-    paths: [".github/renovate.json", ".github/workflows/renovate.yml"]
 
 # The workflow itself only needs read access. RENOVATE_TOKEN (PAT with repo+workflow
 # scopes) provides write access for branch creation and PR management.
 permissions:
   contents: read
+
+# Single source for the validator and the runner (#7208). Kept current by the
+# custom regex manager in .github/renovate.json. ci.yml (validate-renovate, #7209)
+# reads this value, so PRs are validated there as a required check.
+env:
+  RENOVATE_VERSION: "44.264.1" # renovate: datasource=npm depName=renovate
 
 jobs:
   validate-config:
@@ -46,7 +50,7 @@ jobs:
 
       - name: Validate Renovate config
         run: |
-          npx --yes --package=renovate@44 -- \
+          npx --yes --package="renovate@${RENOVATE_VERSION}" -- \
             renovate-config-validator --strict --no-global .github/renovate.json
 
   renovate:
@@ -63,4 +67,5 @@ jobs:
           RENOVATE_DRY_RUN: ${{ inputs.dryRun == 'disabled' && 'null' || inputs.dryRun }}
         with:
           token: ${{ secrets.RENOVATE_TOKEN }}
+          renovate-version: ${{ env.RENOVATE_VERSION }}
           configurationFile: .github/renovate.json
