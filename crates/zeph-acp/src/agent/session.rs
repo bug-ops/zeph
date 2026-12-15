@@ -29,6 +29,20 @@ use crate::terminal::AcpShellExecutor;
 use super::SessionUsageAccumulator;
 #[cfg(feature = "unstable-elicitation")]
 use super::elicitation;
+
+/// A live session keeps the system prompt it was created with; the protocol requires an error
+/// when a client supplies another one the agent cannot apply.
+fn reject_prompt_for_live_session(
+    prompt: Option<&crate::client_prompt::ClientSystemPrompt>,
+) -> acp::Result<()> {
+    if prompt.is_some() {
+        return Err(acp::Error::invalid_params().data(
+            "system prompt cannot be applied to a session that is already loaded".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 use super::{AgentSpawner, ZephAcpAgent};
 use super::{
@@ -249,6 +263,8 @@ impl ZephAcpAgentState {
         args: acp::v1::schema::NewSessionRequest,
         cx: &acp::v1::ConnectionTo<acp::Client>,
     ) -> acp::Result<acp::v1::schema::NewSessionResponse> {
+        let client_system_prompt =
+            crate::client_prompt::ClientSystemPrompt::from_request(args.system_prompt.as_ref())?;
         self.validate_additional_directories(&args.additional_directories)
             .await?;
         self.evict_oldest_idle_session_if_full()?;
@@ -284,6 +300,7 @@ impl ZephAcpAgentState {
                 elicitation_tx,
             )
             .await;
+        acp_ctx.client_system_prompt = client_system_prompt;
         let shell_executor = acp_ctx.shell_executor.clone();
         let initial_model = self.initial_model();
         self.prime_provider_override(
@@ -443,9 +460,12 @@ impl ZephAcpAgentState {
         args: acp::v1::schema::LoadSessionRequest,
         cx: &acp::v1::ConnectionTo<acp::Client>,
     ) -> acp::Result<acp::v1::schema::LoadSessionResponse> {
+        let client_system_prompt =
+            crate::client_prompt::ClientSystemPrompt::from_request(args.system_prompt.as_ref())?;
         self.validate_additional_directories(&args.additional_directories)
             .await?;
         if self.sessions.lock().contains_key(&args.session_id) {
+            reject_prompt_for_live_session(client_system_prompt.as_ref())?;
             return Ok(acp::v1::schema::LoadSessionResponse::new());
         }
 
@@ -498,6 +518,7 @@ impl ZephAcpAgentState {
                 elicitation_tx,
             )
             .await;
+        acp_ctx.client_system_prompt = client_system_prompt;
         let shell_executor = acp_ctx.shell_executor.clone();
         let initial_model = self.initial_model();
         self.prime_provider_override(
@@ -700,6 +721,8 @@ impl ZephAcpAgentState {
         args: acp::v1::schema::ForkSessionRequest,
         cx: &acp::v1::ConnectionTo<acp::Client>,
     ) -> acp::Result<acp::v1::schema::ForkSessionResponse> {
+        let client_system_prompt =
+            crate::client_prompt::ClientSystemPrompt::from_request(args.system_prompt.as_ref())?;
         self.validate_additional_directories(&args.additional_directories)
             .await?;
         let in_memory = self.sessions.lock().contains_key(&args.session_id);
@@ -775,6 +798,7 @@ impl ZephAcpAgentState {
                 elicitation_tx,
             )
             .await;
+        acp_ctx.client_system_prompt = client_system_prompt;
         let shell_executor = acp_ctx.shell_executor.clone();
         let initial_model = inherited_model;
         self.prime_provider_override(&provider_override, &initial_model, inherited_preset);
@@ -849,9 +873,12 @@ impl ZephAcpAgentState {
         args: acp::v1::schema::ResumeSessionRequest,
         cx: &acp::v1::ConnectionTo<acp::Client>,
     ) -> acp::Result<acp::v1::schema::ResumeSessionResponse> {
+        let client_system_prompt =
+            crate::client_prompt::ClientSystemPrompt::from_request(args.system_prompt.as_ref())?;
         self.validate_additional_directories(&args.additional_directories)
             .await?;
         if self.sessions.lock().contains_key(&args.session_id) {
+            reject_prompt_for_live_session(client_system_prompt.as_ref())?;
             return Ok(acp::v1::schema::ResumeSessionResponse::new());
         }
 
@@ -923,6 +950,7 @@ impl ZephAcpAgentState {
                 elicitation_tx,
             )
             .await;
+        acp_ctx.client_system_prompt = client_system_prompt;
         let shell_executor = acp_ctx.shell_executor.clone();
         let initial_model = inherited_model;
         self.prime_provider_override(&provider_override, &initial_model, inherited_preset);

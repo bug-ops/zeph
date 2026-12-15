@@ -209,7 +209,7 @@ pub struct Artifact {
     pub metadata: Option<serde_json::Value>,
 }
 
-/// Capability advertisement document served at `/.well-known/agent.json`.
+/// Capability advertisement document served at `/.well-known/agent-card.json` (alias `/.well-known/agent.json`).
 ///
 /// [`AgentCard`] describes an agent's identity, endpoint, skills, and protocol capabilities.
 /// It is the primary discovery mechanism — callers fetch the card before sending messages.

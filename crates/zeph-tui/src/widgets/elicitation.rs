@@ -72,6 +72,20 @@ impl ElicitationDialogState {
         self.field_idx = (self.field_idx + n - 1) % n;
     }
 
+    /// Whether the focused field is free text (String, Integer or Number), so a space key
+    /// is a literal character rather than a toggle.
+    #[must_use]
+    pub fn focused_accepts_text(&self) -> bool {
+        self.request.fields.get(self.field_idx).is_some_and(|f| {
+            matches!(
+                f.field_type,
+                ElicitationFieldType::String
+                    | ElicitationFieldType::Integer
+                    | ElicitationFieldType::Number
+            )
+        })
+    }
+
     /// Handle a character input for the current field.
     pub fn push_char(&mut self, c: char) {
         let idx = self.field_idx;
@@ -649,6 +663,30 @@ mod tests {
             ),
             required: true,
         }])
+    }
+
+    #[test]
+    fn focused_accepts_text_only_for_free_text_fields() {
+        let field = |field_type| ElicitationField {
+            name: "f".to_owned(),
+            description: None,
+            field_type,
+            required: false,
+        };
+        for (ty, expected) in [
+            (ElicitationFieldType::String, true),
+            (ElicitationFieldType::Integer, true),
+            (ElicitationFieldType::Number, true),
+            (ElicitationFieldType::Boolean, false),
+            (ElicitationFieldType::Enum(vec!["a".to_owned()]), false),
+            (
+                ElicitationFieldType::MultiSelect(vec!["a".to_owned()]),
+                false,
+            ),
+        ] {
+            let state = ElicitationDialogState::new(make_request(vec![field(ty)]));
+            assert_eq!(state.focused_accepts_text(), expected);
+        }
     }
 
     #[test]

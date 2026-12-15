@@ -943,15 +943,23 @@ fn build_cost_tracker(
     tracker
 }
 
+/// Builds the budget-enforcing tracker for `[cost]`, or `None` when cost tracking is disabled.
+pub(crate) fn cost_tracker_from_config(
+    cost: &zeph_config::CostConfig,
+    providers: &[zeph_config::ProviderEntry],
+) -> Option<CostTracker> {
+    cost.enabled
+        .then(|| build_cost_tracker(providers, DailyBudget::from_config(cost.max_daily_cents)))
+}
+
 pub(crate) fn apply_cost_tracker<C: Channel>(
     agent: Agent<C>,
     config: &zeph_core::config::Config,
 ) -> Agent<C> {
-    if !config.cost.enabled {
-        return agent;
+    match cost_tracker_from_config(&config.cost, &config.llm.providers) {
+        Some(tracker) => agent.with_cost_tracker(tracker),
+        None => agent,
     }
-    let budget = DailyBudget::from_config(config.cost.max_daily_cents);
-    agent.with_cost_tracker(build_cost_tracker(&config.llm.providers, budget))
 }
 
 /// Attaches a tracker that records cost for display only: `check_budget` always passes, so
@@ -3628,6 +3636,39 @@ mod tests {
         config.cost.max_daily_cents = 500;
         let result = apply_cost_tracker(agent, &config);
         drop(result);
+    }
+
+    #[test]
+    fn cost_tracker_from_config_none_when_disabled() {
+        let cost = zeph_config::CostConfig {
+            enabled: false,
+            max_daily_cents: 1,
+        };
+        assert!(cost_tracker_from_config(&cost, &[]).is_none());
+    }
+
+    #[test]
+    fn cost_tracker_from_config_enforces_daily_budget() {
+        use zeph_llm::provider::TokenUsage;
+        let cost = zeph_config::CostConfig {
+            enabled: true,
+            max_daily_cents: 1,
+        };
+        let tracker = cost_tracker_from_config(&cost, &[]).expect("enabled");
+        assert!(tracker.check_budget().is_ok());
+        let usage = TokenUsage {
+            input: 10_000_000,
+            ..TokenUsage::default()
+        };
+        tracker.record_usage(
+            "p",
+            "cloud",
+            "claude-opus-4-6",
+            usage,
+            zeph_config::ServiceSpeed::Standard,
+        );
+        assert!(tracker.session_spend() > zeph_common::money::Cents::ZERO);
+        assert!(tracker.check_budget().is_err());
     }
 
     #[test]

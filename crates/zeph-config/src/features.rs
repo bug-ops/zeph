@@ -959,7 +959,7 @@ impl Default for VaultConfig {
 /// enabled = true
 /// max_daily_cents = 2500  # $25.00 per day (the default)
 /// ```
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct CostConfig {
     /// Track and display token costs. Default: `true`.
     #[serde(default = "default_true")]

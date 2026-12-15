@@ -17,7 +17,7 @@ use crate::types::{AgentCard, Artifact, Message, Task, TaskState, TaskStatus};
 /// All mutable state (tasks) is behind an `Arc<RwLock<_>>` inside [`TaskManager`].
 #[derive(Clone)]
 pub struct AppState {
-    /// This server's capability card, served at `/.well-known/agent.json`.
+    /// This server's capability card, served at `/.well-known/agent-card.json` and `/.well-known/agent.json`.
     pub card: AgentCard,
     /// In-memory task store shared across all handlers.
     pub task_manager: TaskManager,

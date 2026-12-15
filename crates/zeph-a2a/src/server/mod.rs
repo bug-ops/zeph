@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Andrei G <bug-ops>
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! A2A HTTP server — serves `/.well-known/agent.json`, `POST /a2a`, and `POST /a2a/stream`.
+//! A2A HTTP server — serves `/.well-known/agent-card.json` (and the legacy `agent.json`), `POST /a2a`, and `POST /a2a/stream`.
 //!
 //! The server accepts JSON-RPC 2.0 requests on `/a2a` and SSE streaming requests on
 //! `/a2a/stream`. It delegates task processing to a user-supplied [`TaskProcessor`]
@@ -12,7 +12,7 @@
 //! ```text
 //! A2aServer
 //!   └─ axum Router
-//!        ├─ GET  /.well-known/agent.json  →  agent_card_handler
+//!        ├─ GET  /.well-known/agent-card.json, agent.json  →  agent_card_handler
 //!        ├─ POST /a2a                     →  jsonrpc_handler  (+ auth + rate-limit)
 //!        └─ POST /a2a/stream              →  stream_handler   (+ auth + rate-limit)
 //! ```
@@ -50,7 +50,7 @@ pub use state::{AppState, ProcessorEvent, TaskManager, TaskProcessor};
 /// An A2A protocol HTTP server.
 ///
 /// `A2aServer` wraps an axum router and binds to a TCP port. It serves:
-/// - `GET /.well-known/agent.json` — agent capability card (unauthenticated).
+/// - `GET /.well-known/agent-card.json` and legacy `GET /.well-known/agent.json` — agent capability card (unauthenticated).
 /// - `POST /a2a` — JSON-RPC 2.0 endpoint for blocking task operations.
 /// - `POST /a2a/stream` — SSE endpoint for real-time streaming task execution.
 ///

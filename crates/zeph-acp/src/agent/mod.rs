@@ -89,6 +89,10 @@ pub struct AcpContext {
     ///
     /// `None` when the IDE did not advertise terminal capability.
     pub shell_executor: Option<AcpShellExecutor>,
+    /// Client system prompt from the session request, appended to the agent's own prompt.
+    ///
+    /// `None` when the client sent none.
+    pub client_system_prompt: Option<crate::client_prompt::ClientSystemPrompt>,
     /// Permission gate for tool-call approval requests sent to the IDE.
     ///
     /// `None` when the IDE did not advertise permission capability.
@@ -531,14 +535,12 @@ impl ZephAcpAgentState {
         >,
     ) -> AcpContext {
         // Use actual IDE capabilities from initialize(); default to false (deny by default).
-        let (can_read, can_write, ide_supports_lsp) = {
-            let caps = self.client_caps.read();
-            let r = caps.fs.read_text_file;
-            let w = caps.fs.write_text_file;
-            let lsp = self.lsp_config.enabled
-                && caps.meta.as_ref().is_some_and(|m| m.contains_key("lsp"));
-            (r, w, lsp)
-        };
+        let NegotiatedCaps {
+            can_read,
+            can_write,
+            ide_supports_terminal,
+            ide_supports_lsp,
+        } = NegotiatedCaps::from_client(&self.client_caps.read(), self.lsp_config.enabled);
 
         let conn = Arc::new(cx.clone());
 
@@ -561,14 +563,19 @@ impl ZephAcpAgentState {
         // EXEMPT(#5144): per-session handler, same reasoning as perm_handler above.
         tokio::spawn(fs_handler);
 
-        let (shell_exec, shell_handler) = AcpShellExecutor::new(
-            Arc::clone(&conn),
-            session_id.clone(),
-            Some(perm_gate.clone()),
-            self.timeouts.terminal_secs,
-        );
-        // EXEMPT(#5144): per-session handler, same reasoning as perm_handler above.
-        tokio::spawn(shell_handler);
+        let shell_exec = if ide_supports_terminal {
+            let (shell_exec, shell_handler) = AcpShellExecutor::new(
+                Arc::clone(&conn),
+                session_id.clone(),
+                Some(perm_gate.clone()),
+                self.timeouts.terminal_secs,
+            );
+            // EXEMPT(#5144): per-session handler, same reasoning as perm_handler above.
+            tokio::spawn(shell_handler);
+            Some(shell_exec)
+        } else {
+            None
+        };
 
         let lsp_provider = if ide_supports_lsp {
             let (provider, lsp_handler) = crate::lsp::AcpLspProvider::new(
@@ -587,7 +594,8 @@ impl ZephAcpAgentState {
 
         AcpContext {
             file_executor: Some(fs_exec),
-            shell_executor: Some(shell_exec),
+            shell_executor: shell_exec,
+            client_system_prompt: None,
             permission_gate: Some(perm_gate),
             cancel_signal,
             provider_override,
@@ -727,6 +735,8 @@ impl ZephAcpAgentState {
                 session_caps =
                     session_caps.resume(acp::v1::schema::SessionResumeCapabilities::default());
             }
+            session_caps =
+                session_caps.system_prompt(acp::v1::schema::SessionSystemPromptCapabilities::new());
             caps.session_capabilities(session_caps)
         };
 
@@ -1210,6 +1220,81 @@ pub async fn run_agent(
         )
         .connect_to(transport)
         .await
+}
+
+/// Per-session view of the IDE capabilities negotiated in `initialize()`; every flag is
+/// `false` unless the client advertised it (deny by default).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "one flag per independently negotiated IDE capability"
+)]
+struct NegotiatedCaps {
+    can_read: bool,
+    can_write: bool,
+    ide_supports_terminal: bool,
+    ide_supports_lsp: bool,
+}
+
+impl NegotiatedCaps {
+    fn from_client(caps: &acp::v1::schema::ClientCapabilities, lsp_enabled: bool) -> Self {
+        Self {
+            can_read: caps.fs.read_text_file,
+            can_write: caps.fs.write_text_file,
+            ide_supports_terminal: caps.terminal,
+            ide_supports_lsp: lsp_enabled
+                && caps.meta.as_ref().is_some_and(|m| m.contains_key("lsp")),
+        }
+    }
+}
+
+#[cfg(test)]
+mod negotiated_caps_tests {
+    use super::*;
+
+    #[test]
+    fn empty_client_capabilities_deny_everything() {
+        let caps =
+            NegotiatedCaps::from_client(&acp::v1::schema::ClientCapabilities::default(), true);
+        assert_eq!(
+            caps,
+            NegotiatedCaps {
+                can_read: false,
+                can_write: false,
+                ide_supports_terminal: false,
+                ide_supports_lsp: false,
+            }
+        );
+    }
+
+    #[test]
+    fn fs_and_lsp_capabilities_follow_client_flags() {
+        let mut meta = acp::v1::schema::Meta::new();
+        meta.insert("lsp".to_owned(), serde_json::json!({}));
+        let client = acp::v1::schema::ClientCapabilities::new()
+            .fs(acp::v1::schema::FileSystemCapabilities::new().read_text_file(true))
+            .meta(meta);
+
+        let on = NegotiatedCaps::from_client(&client, true);
+        assert!(on.can_read && !on.can_write && on.ide_supports_lsp);
+        assert!(!on.ide_supports_terminal);
+
+        let disabled = NegotiatedCaps::from_client(&client, false);
+        assert!(!disabled.ide_supports_lsp, "lsp config off must win");
+
+        let write = acp::v1::schema::ClientCapabilities::new()
+            .fs(acp::v1::schema::FileSystemCapabilities::new().write_text_file(true));
+        let caps = NegotiatedCaps::from_client(&write, true);
+        assert!(!caps.can_read && caps.can_write && !caps.ide_supports_lsp);
+    }
+
+    #[test]
+    fn terminal_capability_is_forwarded() {
+        let client = acp::v1::schema::ClientCapabilities::new().terminal(true);
+        let caps = NegotiatedCaps::from_client(&client, false);
+        assert!(caps.ide_supports_terminal);
+        assert!(!caps.ide_supports_lsp);
+    }
 }
 
 /// Compile-time assertions that ACP state and executors are `Send + Sync`.

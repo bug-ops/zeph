@@ -75,6 +75,7 @@
 
 pub mod agent;
 pub mod client;
+pub mod client_prompt;
 pub(crate) mod custom;
 pub mod error;
 pub mod fs;
@@ -91,6 +92,7 @@ pub use agent::{
 pub use client::{
     AcpClientError, RunOutcome, SubagentConfig, SubagentHandle, run_session, spawn_subagent,
 };
+pub use client_prompt::ClientSystemPrompt;
 pub use error::AcpError;
 pub use fs::AcpFileExecutor;
 pub use lsp::{AcpLspProvider, DiagnosticsCache, LspProvider};

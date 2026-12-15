@@ -676,6 +676,11 @@ impl<C: Channel> Agent<C> {
             // A slash command is its own ask scope: a fresh question counter and this input's
             // origin, so a foreground sub-agent's ask_user is not governed by the previous turn.
             self.ask_user_on_turn_start(origin);
+            // The lifecycle token stays cancelled after a cancelled turn; a sub-agent would inherit it.
+            if self.runtime.lifecycle.cancel_token.is_cancelled() {
+                let fresh = CancellationToken::new();
+                self.wire_cancel_bridge(&fresh);
+            }
 
             // Agent-command registry: handlers access Agent<C> directly.
             // Null sentinels declared here so they outlive ctx regardless of whether the `if`

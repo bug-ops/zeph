@@ -301,6 +301,193 @@ async fn new_session_returns_session_id() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn client_system_prompt_is_advertised_and_validated() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let workdir = temp_workdir();
+            let (sw, sr, cw, cr) = duplex_pair();
+            let server_fut = serve_connection(
+                noop_spawner(),
+                test_config("test-agent"),
+                sw,
+                sr,
+                "acp-local".to_owned(),
+            );
+            let client_fut =
+                acp::Client
+                    .v1()
+                    .connect_with(acp::ByteStreams::new(cw, cr), async |cx| {
+                        let init = cx
+                            .send_request(acp::v1::schema::InitializeRequest::new(
+                                acp::schema::ProtocolVersion::LATEST,
+                            ))
+                            .block_task()
+                            .await?;
+                        assert!(
+                            init.agent_capabilities
+                                .session_capabilities
+                                .system_prompt
+                                .is_some(),
+                            "systemPrompt capability must be advertised"
+                        );
+
+                        let overriding = acp::v1::schema::SystemPrompt::new(vec!["x".into()])
+                            .mode(acp::v1::schema::SystemPromptMode::Override);
+                        let rejected = cx
+                            .send_request(
+                                acp::v1::schema::NewSessionRequest::new(workdir.path())
+                                    .system_prompt(overriding),
+                            )
+                            .block_task()
+                            .await;
+                        assert!(rejected.is_err(), "override mode must be rejected");
+
+                        let appending =
+                            acp::v1::schema::SystemPrompt::new(vec!["Be terse.".into()]);
+                        let accepted = cx
+                            .send_request(
+                                acp::v1::schema::NewSessionRequest::new(workdir.path())
+                                    .system_prompt(appending),
+                            )
+                            .block_task()
+                            .await?;
+                        assert!(!accepted.session_id.0.is_empty());
+                        Ok(())
+                    });
+            tokio::select! {
+                res = server_fut => panic!("server exited before client: {res:?}"),
+                result = client_fut => {
+                    assert!(result.is_ok(), "system prompt flow failed: {result:?}");
+                }
+            }
+        })
+        .await;
+}
+
+/// Spawner that reports what the session context carries (#7202, #7198).
+fn probe_spawner(tx: tokio::sync::mpsc::UnboundedSender<(bool, Option<String>)>) -> AgentSpawner {
+    Arc::new(move |channel, ctx, _session| {
+        let tx = tx.clone();
+        Box::pin(async move {
+            let ctx = ctx.expect("ACP context");
+            let _ = tx.send((
+                ctx.shell_executor.is_some(),
+                ctx.client_system_prompt.map(|p| p.as_str().to_owned()),
+            ));
+            drop(channel);
+        })
+    })
+}
+
+async fn probe_session(
+    init: acp::v1::schema::InitializeRequest,
+    prompt: Option<acp::v1::schema::SystemPrompt>,
+) -> (bool, Option<String>) {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let local = tokio::task::LocalSet::new();
+    Box::pin(local.run_until(async {
+        let workdir = temp_workdir();
+        let (sw, sr, cw, cr) = duplex_pair();
+        let server_fut = serve_connection(
+            probe_spawner(tx),
+            test_config("test-agent"),
+            sw,
+            sr,
+            "acp-local".to_owned(),
+        );
+        let client_fut = acp::Client
+            .v1()
+            .connect_with(acp::ByteStreams::new(cw, cr), async |cx| {
+                cx.send_request(init).block_task().await?;
+                let req = acp::v1::schema::NewSessionRequest::new(workdir.path());
+                cx.send_request(req.system_prompt(prompt))
+                    .block_task()
+                    .await?;
+                Ok(rx.recv().await.expect("spawner ran"))
+            });
+        tokio::select! {
+            res = server_fut => panic!("server exited before client: {res:?}"),
+            result = client_fut => result.expect("session flow"),
+        }
+    }))
+    .await
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn shell_executor_is_none_without_terminal_capability() {
+    let init = acp::v1::schema::InitializeRequest::new(acp::schema::ProtocolVersion::LATEST);
+    let (has_shell, _) = Box::pin(probe_session(init, None)).await;
+    assert!(!has_shell, "no terminal capability, no IDE shell executor");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn shell_executor_present_with_terminal_capability() {
+    let init = acp::v1::schema::InitializeRequest::new(acp::schema::ProtocolVersion::LATEST)
+        .client_capabilities(acp::v1::schema::ClientCapabilities::new().terminal(true));
+    let (has_shell, _) = Box::pin(probe_session(init, None)).await;
+    assert!(has_shell);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn client_system_prompt_reaches_session_context() {
+    let init = acp::v1::schema::InitializeRequest::new(acp::schema::ProtocolVersion::LATEST);
+    let prompt = acp::v1::schema::SystemPrompt::new(vec!["Be terse.".into()]);
+    let (_, got) = Box::pin(probe_session(init, Some(prompt))).await;
+    assert_eq!(got.as_deref(), Some("Be terse."));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn load_of_live_session_with_system_prompt_is_rejected() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let workdir = temp_workdir();
+            let (sw, sr, cw, cr) = duplex_pair();
+            let server_fut = serve_connection(
+                noop_spawner(),
+                test_config("test-agent"),
+                sw,
+                sr,
+                "acp-local".to_owned(),
+            );
+            let client_fut =
+                acp::Client
+                    .v1()
+                    .connect_with(acp::ByteStreams::new(cw, cr), async |cx| {
+                        cx.send_request(acp::v1::schema::InitializeRequest::new(
+                            acp::schema::ProtocolVersion::LATEST,
+                        ))
+                        .block_task()
+                        .await?;
+                        let created = cx
+                            .send_request(acp::v1::schema::NewSessionRequest::new(workdir.path()))
+                            .block_task()
+                            .await?;
+                        let prompt = acp::v1::schema::SystemPrompt::new(vec!["x".into()]);
+                        let load = |p: Option<acp::v1::schema::SystemPrompt>| {
+                            acp::v1::schema::LoadSessionRequest::new(
+                                created.session_id.clone(),
+                                workdir.path(),
+                            )
+                            .system_prompt(p)
+                        };
+                        let rejected = cx.send_request(load(Some(prompt))).block_task().await;
+                        assert!(rejected.is_err(), "live session cannot take a new prompt");
+                        cx.send_request(load(None)).block_task().await?;
+                        Ok(())
+                    });
+            tokio::select! {
+                res = server_fut => panic!("server exited before client: {res:?}"),
+                result = client_fut => {
+                    assert!(result.is_ok(), "load flow failed: {result:?}");
+                }
+            }
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn cancel_notification_does_not_panic() {
     let local = tokio::task::LocalSet::new();
     local
