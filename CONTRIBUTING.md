@@ -88,6 +88,8 @@ The first time you use mise in a cloned repository, run `mise trust` once; other
 
 Applying `ci:full` or `automerge` re-runs the latest CI run for the PR; only collaborators with write access trigger the re-run.
 
+The label workflows (`labeler` and `ci-label-rerun`) run on `pull_request`, so GitHub skips them in two cases. A PR with merge conflicts gets no automatic labels, and `ci:full` and `automerge` do nothing on it: resolve the conflict, then remove and re-apply the label. A PR from a fork gets no labels either, and its labels are never acted on.
+
 #### Automerge setup and cost
 
 - The `automerge` label needs the repository secret `AUTOMERGE_TOKEN`: a fine-grained personal access token limited to this repository with read and write access to Contents, Pull requests and Workflows. Without it the label job fails with a setup message; it never falls back to `GITHUB_TOKEN`, because merges made with that token do not start CI.
@@ -97,11 +99,13 @@ Applying `ci:full` or `automerge` re-runs the latest CI run for the PR; only col
 
 On pull requests, the unit-test shards run only the tests of crates affected by the diff (a nextest filterset computed by `.github/scripts/ci_impact.py`). Pushes to `main`, the `ci:full` and `automerge` labels, manifest changes and changes to global paths run every test.
 
+The number of unit-test shards scales with the impact set: `ci_impact.py` prints `impact-shards` (between 1 and 12, proportional to the share of selected tests), and full runs use all 12.
+
 A test that reads files outside its own crate must be registered in `EXTRA_OWNERS` or `CROSS_READERS` in `ci_impact.py`; otherwise `python3 .github/scripts/ci_impact.py --self-test` fails.
 
 #### Structural lint rules
 
-`mise run ast-lint` runs the ast-grep rules in `.github/ast-grep`. The `trusted-history-reader` rule replaces the former `check_integrity_audit.sh` script: a new reader of persisted session history must be audited, then its file added to the rule's `ignores` with a one-line verdict comment. The `money-raw-f64` rule rejects raw `f64` fields for money amounts, and `env-var-secret` rejects reading secrets from environment variables, including through a local variable.
+`mise run ast-lint` runs the ast-grep rules in `.github/ast-grep`. The `trusted-history-reader` rule replaces the former `check_integrity_audit.sh` script: a new reader of persisted session history must be audited, then its file added to the rule's `ignores` with a one-line verdict comment. The `money-raw-f64` rule rejects raw `f64` fields for money amounts, and `env-var-secret` rejects reading secrets from environment variables, including through a local variable, raw string literals, `::std::env::var`, bare `var`/`var_os` imported from `std::env`, `env!`/`option_env!`, and literals nested in call arguments such as `String::from`. Edits under `.github/ast-grep/` or to `mise.toml` also run the `lint-ast` job.
 
 ### Coverage
 

@@ -17,6 +17,53 @@ use zeph_core::vault::{AgeVaultProvider, EnvVaultProvider, Secret, VaultProvider
 use zeph_plugins::marketplace::RegistryClient;
 use zeph_plugins::marketplace::skills_sh::{DEFAULT_BASE_URL, SkillsShClient};
 
+/// Open the vault selected by `--vault`/`ZEPH_VAULT_BACKEND`/config, with the same precedence
+/// as every other vault-backed CLI command ([`crate::bootstrap::parse_vault_args`]).
+///
+/// Shared by the registry token lookup and `zeph skill mine`, so both fail loudly on a vault
+/// they cannot open instead of continuing without credentials.
+///
+/// # Errors
+///
+/// Returns an error when the backend name is unknown, the age vault cannot be loaded (the
+/// cause is kept), or the backend is keyring or otherwise unsupported.
+pub(crate) async fn open_vault(
+    config: &Config,
+    vault_override: Option<&str>,
+    vault_key_override: Option<&Path>,
+    vault_path_override: Option<&Path>,
+) -> anyhow::Result<Box<dyn VaultProvider>> {
+    let args = crate::bootstrap::parse_vault_args(
+        config,
+        vault_override,
+        vault_key_override,
+        vault_path_override,
+    )
+    .map_err(|e| anyhow::anyhow!("invalid vault backend: {e}"))?;
+
+    match args.backend {
+        zeph_config::VaultBackend::Env => Ok(Box::new(EnvVaultProvider)),
+        zeph_config::VaultBackend::Age => {
+            let (key_path, secrets_path) = crate::bootstrap::resolve_vault_paths(
+                config,
+                vault_override,
+                vault_key_override,
+                vault_path_override,
+            );
+            let provider = AgeVaultProvider::load_async(&key_path, &secrets_path)
+                .await
+                .map_err(|e| anyhow::anyhow!("failed to load vault: {e}"))?;
+            Ok(Box::new(provider))
+        }
+        zeph_config::VaultBackend::Keyring => {
+            anyhow::bail!("keyring vault backend is not yet implemented");
+        }
+        // VaultBackend is #[non_exhaustive]; future backends fail loudly here rather than
+        // silently resolving no token.
+        other => anyhow::bail!("unsupported vault backend: {other}"),
+    }
+}
+
 /// Resolve the registry's bearer credential from the vault, honoring the opt-in gate.
 ///
 /// Returns `Ok(None)` without touching the vault when the registry is disabled or no
@@ -53,27 +100,13 @@ pub(crate) async fn resolve_registry_token(
         return Ok(None);
     };
 
-    let vault: Box<dyn VaultProvider> = match config.vault.backend {
-        zeph_config::VaultBackend::Env => Box::new(EnvVaultProvider),
-        zeph_config::VaultBackend::Age => {
-            let (vault_key_path, vault_secrets_path) = crate::bootstrap::resolve_vault_paths(
-                config,
-                vault_override,
-                vault_key_override,
-                vault_path_override,
-            );
-            let provider = AgeVaultProvider::load_async(&vault_key_path, &vault_secrets_path)
-                .await
-                .map_err(|e| anyhow::anyhow!("failed to load vault: {e}"))?;
-            Box::new(provider)
-        }
-        zeph_config::VaultBackend::Keyring => {
-            anyhow::bail!("keyring vault backend is not yet implemented");
-        }
-        // VaultBackend is #[non_exhaustive]; future backends fail loudly here rather than
-        // silently resolving no token.
-        other => anyhow::bail!("unsupported vault backend: {other}"),
-    };
+    let vault = open_vault(
+        config,
+        vault_override,
+        vault_key_override,
+        vault_path_override,
+    )
+    .await?;
 
     let value = vault
         .get_secret(key_name)
@@ -154,6 +187,22 @@ pub(crate) fn print_search_results(entries: &[zeph_plugins::marketplace::Registr
 mod tests {
     use super::*;
     use zeph_plugins::marketplace::RegistryEntry;
+
+    #[tokio::test]
+    async fn open_vault_cli_backend_overrides_config() {
+        let mut config = Config::default();
+        config.vault.backend = zeph_config::VaultBackend::Keyring;
+        assert!(open_vault(&config, Some("env"), None, None).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn open_vault_rejects_unknown_backend() {
+        let err = open_vault(&Config::default(), Some("aeg"), None, None)
+            .await
+            .err()
+            .expect("unknown backend must fail");
+        assert!(err.to_string().contains("invalid vault backend"));
+    }
 
     #[tokio::test]
     async fn resolve_registry_token_returns_none_without_vault_access_when_disabled() {

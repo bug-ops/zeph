@@ -87,12 +87,9 @@ impl<C: Channel> Agent<C> {
             }
             Ok(Ok(Some(stored_name))) => {
                 // Validate against the provider pool before switching (invariant #2).
-                let found = self
-                    .runtime
-                    .providers
-                    .provider_pool
-                    .iter()
-                    .any(|e| e.effective_name().eq_ignore_ascii_case(&stored_name));
+                let found =
+                    zeph_config::find_provider(&self.runtime.providers.provider_pool, &stored_name)
+                        .is_some();
                 if found {
                     // F1: set restoring guard AFTER early-return guards, around the switch only.
                     // While true, persist_channel_provider is a no-op so restore cannot clobber
@@ -190,18 +187,15 @@ impl<C: Channel> Agent<C> {
         // reasoning_effort applies to OpenAI and OpenAI-compatible providers.
         if let Some(ref effort) = overrides.reasoning_effort {
             let provider_name = self.provider.name();
-            let supports_reasoning_effort = self
-                .runtime
-                .providers
-                .provider_pool
-                .iter()
-                .find(|e| e.effective_name().eq_ignore_ascii_case(provider_name))
-                .is_some_and(|e| {
-                    matches!(
-                        e.provider_type,
-                        zeph_config::ProviderKind::OpenAi | zeph_config::ProviderKind::Compatible
-                    )
-                });
+            let supports_reasoning_effort =
+                zeph_config::find_provider(&self.runtime.providers.provider_pool, provider_name)
+                    .is_some_and(|e| {
+                        matches!(
+                            e.provider_type,
+                            zeph_config::ProviderKind::OpenAi
+                                | zeph_config::ProviderKind::Compatible
+                        )
+                    });
 
             if supports_reasoning_effort {
                 self.provider.set_reasoning_effort(Some(effort.clone()));
@@ -439,13 +433,9 @@ impl<C: Channel> Agent<C> {
     /// rejection and the API-reported `usage.speed`. Nothing is written for standard-speed
     /// providers that have not answered yet.
     fn write_speed_line(&self, out: &mut String, provider_name: &str) {
-        let configured = self
-            .runtime
-            .providers
-            .provider_pool
-            .iter()
-            .find(|e| e.effective_name().eq_ignore_ascii_case(provider_name))
-            .map_or(zeph_config::ServiceSpeed::Standard, |e| e.speed);
+        let configured =
+            zeph_config::find_provider(&self.runtime.providers.provider_pool, provider_name)
+                .map_or(zeph_config::ServiceSpeed::Standard, |e| e.speed);
         let last = self.provider.last_response_usage().map(|u| u.speed);
         if configured.is_standard() && last.is_none_or(|s| s.is_standard()) {
             return;
@@ -484,13 +474,8 @@ impl<C: Channel> Agent<C> {
     }
 
     async fn provider_switch_as_string(&mut self, name: &str) -> String {
-        let entry_clone = self
-            .runtime
-            .providers
-            .provider_pool
-            .iter()
-            .find(|e| e.effective_name().eq_ignore_ascii_case(name))
-            .cloned();
+        let entry_clone =
+            zeph_config::find_provider(&self.runtime.providers.provider_pool, name).cloned();
 
         let Some(entry) = entry_clone else {
             let names: Vec<_> = self

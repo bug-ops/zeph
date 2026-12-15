@@ -99,7 +99,7 @@ pub enum GithubTokenError {
     Io(#[from] std::io::Error),
 }
 
-/// A validated GitHub API token read from a byte stream such as stdin.
+/// A validated GitHub API token read from a byte stream.
 ///
 /// Construction through [`GithubToken::read_from`] is the only way to obtain one, so a
 /// value is always non-empty, bounded, valid UTF-8 and free of control characters.
@@ -248,7 +248,7 @@ impl SkillMiner {
         config: MiningConfig,
     ) -> Result<Self, SkillError> {
         let http = reqwest::Client::builder()
-            .user_agent("zeph-skills-miner/1.0")
+            .user_agent(concat!("zeph/", env!("CARGO_PKG_VERSION")))
             .timeout(Duration::from_secs(30))
             .build()
             .map_err(|e| SkillError::Other(format!("HTTP client build failed: {e}")))?;

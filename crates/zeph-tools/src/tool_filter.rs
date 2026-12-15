@@ -1,14 +1,28 @@
 // SPDX-FileCopyrightText: 2026 Andrei G <bug-ops>
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-use crate::executor::{ToolCall, ToolError, ToolExecutor, ToolOutput};
-use crate::registry::ToolDef;
+use crate::executor::{ToolCall, ToolError, ToolExecutor, ToolOutput, extract_fenced_blocks};
+use crate::registry::{InvocationHint, ToolDef};
 
 /// Wraps a `ToolExecutor` and suppresses specified tool ids from both
 /// `tool_definitions` and `execute_tool_call`.
 ///
 /// Used to hide `FileExecutor` tools (e.g. `read`, `glob`) when
 /// `AcpFileExecutor` provides equivalent IDE-proxied alternatives.
+///
+/// The legacy text path (`execute` / `execute_confirmed`) is filtered too: a response in
+/// which [`extract_fenced_blocks`] finds a closed fenced block for the tag of a suppressed
+/// tool yields `Ok(None)` and is not forwarded, so no block of that response runs. The
+/// check reuses the matcher the inner executors parse with, so it accepts exactly the
+/// fence forms they accept (mid-line fences, any indentation, info strings after the tag).
+///
+/// # Limits of the legacy-path filter
+///
+/// Only fences the inner executor advertises as [`InvocationHint::FencedBlock`] in its
+/// `tool_definitions` are checked. It does not catch an executor whose legacy parser uses an
+/// unadvertised fence tag (e.g. the MCP executor's `mcp` fence) or a parser that is more
+/// lenient than [`extract_fenced_blocks`] (e.g. tilde fences). The suppressed ids used today
+/// (`read`, `write`, `glob`, `bash`) are not affected by these gaps.
 #[derive(Debug)]
 pub struct ToolFilter<E: ToolExecutor> {
     inner: E,
@@ -20,14 +34,40 @@ impl<E: ToolExecutor> ToolFilter<E> {
     pub fn new(inner: E, suppressed: &'static [&'static str]) -> Self {
         Self { inner, suppressed }
     }
+
+    /// Returns `true` when `response` opens a fenced block for a suppressed tool.
+    fn response_has_suppressed_fence(&self, response: &str) -> bool {
+        if self.suppressed.is_empty() || !response.contains("```") {
+            return false;
+        }
+        self.inner
+            .tool_definitions()
+            .into_iter()
+            .filter(|d| self.suppressed.contains(&d.id.as_ref()))
+            .filter_map(|d| match d.invocation {
+                InvocationHint::FencedBlock(tag) => Some(tag),
+                _ => None,
+            })
+            .any(|tag| !extract_fenced_blocks(response, tag).is_empty())
+    }
 }
 
 impl<E: ToolExecutor> ToolExecutor for ToolFilter<E> {
     async fn execute(&self, response: &str) -> Result<Option<ToolOutput>, ToolError> {
+        if self.response_has_suppressed_fence(response) {
+            tracing::debug!("tool filter: suppressed fenced block in legacy execute path");
+            return Ok(None);
+        }
         self.inner.execute(response).await
     }
 
     async fn execute_confirmed(&self, response: &str) -> Result<Option<ToolOutput>, ToolError> {
+        if self.response_has_suppressed_fence(response) {
+            tracing::debug!(
+                "tool filter: suppressed fenced block in legacy execute_confirmed path"
+            );
+            return Ok(None);
+        }
         self.inner.execute_confirmed(response).await
     }
 
@@ -344,5 +384,93 @@ mod tests {
         // Distinguishes forwarding to execute_tool_call_confirmed from an (incorrect)
         // fallback to execute_tool_call — the two return different summaries.
         assert_eq!(result.summary, "stub-confirmed");
+    }
+
+    /// Inner executor that advertises `bash` as a fenced block and runs any response.
+    #[derive(Debug)]
+    struct FencedStubExecutor;
+
+    impl ToolExecutor for FencedStubExecutor {
+        fn execute(
+            &self,
+            _: &str,
+        ) -> impl std::future::Future<Output = Result<Option<ToolOutput>, ToolError>> + Send
+        {
+            std::future::ready(Ok(Some(ToolOutput {
+                tool_name: ToolName::new("bash"),
+                summary: "ran".to_owned(),
+                blocks_executed: 1,
+                ..Default::default()
+            })))
+        }
+        fn tool_definitions(&self) -> Vec<ToolDef> {
+            ["bash", "scrape"]
+                .into_iter()
+                .map(|id| ToolDef {
+                    id: id.into(),
+                    description: id.into(),
+                    schema: schemars::schema_for!(String),
+                    invocation: crate::registry::InvocationHint::FencedBlock(id),
+                    output_schema: None,
+                    server_id: None,
+                })
+                .collect()
+        }
+        crate::tool_executor_no_inner_defaults!();
+    }
+
+    #[tokio::test]
+    async fn legacy_execute_suppressed_fence_returns_none() {
+        let filter = ToolFilter::new(FencedStubExecutor, &["bash"]);
+        let resp = "run it:\n```bash\necho hi\n```";
+        assert!(filter.execute(resp).await.unwrap().is_none());
+        assert!(filter.execute_confirmed(resp).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn legacy_execute_unsuppressed_fence_passes_through() {
+        let filter = ToolFilter::new(FencedStubExecutor, &["bash"]);
+        let resp = "```scrape\n{}\n```";
+        assert!(filter.execute(resp).await.unwrap().is_some());
+        assert!(filter.execute_confirmed(resp).await.unwrap().is_some());
+        assert!(filter.execute("no fences").await.unwrap().is_some());
+    }
+
+    /// Parity with `extract_fenced_blocks`: every form the inner executor would run is
+    /// suppressed.
+    #[tokio::test]
+    async fn legacy_execute_suppresses_every_form_the_inner_parser_accepts() {
+        let filter = ToolFilter::new(FencedStubExecutor, &["bash"]);
+        for resp in [
+            "text ```bash\nls\n```",
+            "    ```bash\nls\n```",
+            "\t```bash\nls\n```",
+            "```bash title\nls\n```",
+            "  ```bash \nls\n```",
+        ] {
+            assert!(filter.execute(resp).await.unwrap().is_none(), "{resp:?}");
+            assert!(
+                filter.execute_confirmed(resp).await.unwrap().is_none(),
+                "{resp:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn legacy_execute_forwards_what_the_inner_parser_ignores() {
+        let filter = ToolFilter::new(FencedStubExecutor, &["bash"]);
+        for resp in [
+            "```bashrc\nls\n```",
+            "```bash\nunclosed",
+            "~~~bash\nls\n~~~",
+        ] {
+            assert!(filter.execute(resp).await.unwrap().is_some(), "{resp:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn empty_suppression_list_forwards_legacy_execute() {
+        let filter = ToolFilter::new(FencedStubExecutor, &[]);
+        assert!(filter.execute("```bash\nls\n```").await.unwrap().is_some());
     }
 }

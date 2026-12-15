@@ -15,7 +15,6 @@ readme = "README.md"
 [features]
 profiling = []
 default = ["sqlite"]
-miner = ["dep:anyhow", "dep:clap", "dep:dirs", "dep:toml", "dep:tracing-subscriber"]
 qdrant = ["dep:zeph-memory", "dep:qdrant-client"]
 # `zeph-memory` is optional (pulled in by `qdrant`); when present it requires a backend.
 # These no-op unless `qdrant` activates `zeph-memory`, then select its backend (#4956).
@@ -23,10 +22,7 @@ sqlite = ["zeph-memory?/sqlite"]
 postgres = ["zeph-memory?/postgres"]
 
 [dependencies]
-anyhow = { workspace = true, optional = true }
 blake3.workspace = true
-clap = { workspace = true, features = ["derive", "env"], optional = true }
-dirs = { workspace = true, optional = true }
 futures.workspace = true
 include_dir = { workspace = true, features = ["glob"] }
 notify.workspace = true
@@ -40,9 +36,7 @@ serde_json.workspace = true
 serde_norway.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["sync", "rt", "time", "fs"] }
-toml = { workspace = true, optional = true }
 tracing.workspace = true
-tracing-subscriber = { workspace = true, features = ["env-filter", "fmt"], optional = true }
 uuid = { workspace = true, features = ["v5"] }
 walkdir = { workspace = true }
 zeroize = { workspace = true, features = ["alloc"] }
@@ -51,11 +45,6 @@ zeph-config.workspace = true
 zeph-llm.workspace = true
 zeph-memory = { workspace = true, optional = true }
 # See https://github.com/bug-ops/zeph (workspace dependencies only contain versions)
-
-[[bin]]
-name = "zeph-skills-miner"
-path = "src/bin/miner.rs"
-required-features = ["miner"]
 
 [[bench]]
 name = "matcher"

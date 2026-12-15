@@ -29,6 +29,7 @@ pub(crate) mod search;
 #[cfg(any(feature = "acp", feature = "session"))]
 pub(crate) mod sessions;
 pub(crate) mod skill;
+pub(crate) mod skill_mine;
 pub(crate) mod store;
 pub(crate) mod vault;
 pub(crate) mod worktree;

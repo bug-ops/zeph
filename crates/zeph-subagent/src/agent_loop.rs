@@ -1261,7 +1261,9 @@ async fn handle_tool_step(
                             output.tool_name,
                             protect(&output.summary)
                         ),
-                        false,
+                        // `NonZeroExit` stays a success on the wire (spec 044/006): the
+                        // exit code is part of the output the model reads.
+                        matches!(output.status, zeph_tools::ToolStatus::Failed),
                     ),
                     Ok(None) => (String::new(), false),
                     Err(e) => {
@@ -2544,6 +2546,7 @@ mod handle_tool_step_granted_secrets_tests {
         pub(super) definitions: Vec<ToolDef>,
         pub(super) fail: bool,
         pub(super) replayed_from: Option<zeph_common::trust_level::ToolResultSource>,
+        pub(super) status: zeph_tools::ToolStatus,
     }
 
     impl ErasedToolExecutor for RecordingExecutor {
@@ -2599,6 +2602,7 @@ mod handle_tool_step_granted_secrets_tests {
                 raw_response: None,
                 claim_source: self.claim_source,
                 replayed_from: self.replayed_from.clone(),
+                status: self.status,
                 ..Default::default()
             }))))
         }
@@ -4210,6 +4214,59 @@ mod tool_gates_tests {
         };
         let calls = recorder.calls.lock().unwrap().clone();
         (calls, content, is_error)
+    }
+
+    async fn wire_is_error_for(status: zeph_tools::ToolStatus) -> bool {
+        let executor = FilteredToolExecutor::new(
+            Arc::new(RecordingExecutor {
+                status,
+                ..Default::default()
+            }) as Arc<dyn ErasedToolExecutor>,
+            ToolPolicy::InheritAll,
+        );
+        let response = ChatResponse::tool_use(
+            None,
+            vec![ToolUseRequest {
+                id: "call-1".into(),
+                name: "read".into(),
+                input: serde_json::json!({"file_path": "src/main.rs"}),
+            }],
+        );
+        let mut messages = Vec::new();
+        let sanitizer = ContentSanitizer::new(&zeph_config::ContentIsolationConfig::default());
+        handle_tool_step(
+            &executor,
+            response,
+            &mut messages,
+            &SubagentHooks::default(),
+            "task-1",
+            "bot",
+            &sanitizer,
+            CredentialScrub::Enabled,
+            &mut HashMap::new(),
+            None,
+            &Arc::new(Mutex::new(PermissionGrants::default())),
+            &mut std::collections::HashSet::new(),
+            &mut ToolGates::default(),
+            None,
+        )
+        .await;
+        match messages.last().unwrap().parts.first() {
+            Some(MessagePart::ToolResult { is_error, .. }) => *is_error,
+            other => panic!("expected a ToolResult part, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_status_output_is_wire_error() {
+        assert!(wire_is_error_for(zeph_tools::ToolStatus::Failed).await);
+    }
+
+    #[tokio::test]
+    async fn success_and_non_zero_exit_outputs_are_not_wire_errors() {
+        let non_zero = zeph_tools::ToolStatus::NonZeroExit(std::num::NonZeroI32::new(2).unwrap());
+        assert!(!wire_is_error_for(zeph_tools::ToolStatus::Success).await);
+        assert!(!wire_is_error_for(non_zero).await);
     }
 
     #[tokio::test]

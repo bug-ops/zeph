@@ -80,7 +80,7 @@ embedding_provider  = ""      # provider for embedding dedup; falls back to prim
 rate_limit_rpm      = 25      # max GitHub search requests per minute
 ```
 
-Mining searches GitHub using the configured `queries`, fetches each repo's documentation, calls the `generation_provider` to produce a SKILL.md, then deduplicates against existing skills using embedding similarity. Skills with similarity above `dedup_threshold` to an existing skill are skipped. The GitHub API caps `max_repos_per_query` at 100.
+Mining searches GitHub using the configured `queries`, fetches each repo's documentation, calls the `generation_provider` to produce a SKILL.md, then deduplicates against existing skills using embedding similarity. Skills with similarity above `dedup_threshold` to an existing skill are skipped. The GitHub API caps `max_repos_per_query` at 100. Run it with `zeph skill mine [--query Q]... [--output DIR] [--dry-run]`; the GitHub token is read from the vault key `ZEPH_GITHUB_TOKEN`. See [NL Skill Generation](../advanced/nl-skill-generation.md).
 
 ## External Skill Management
 

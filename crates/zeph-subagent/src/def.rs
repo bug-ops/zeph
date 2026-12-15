@@ -1015,14 +1015,27 @@ impl<'a> WritablePermissions<'a> {
     }
 
     fn is_default(&self) -> bool {
-        self.secrets.is_empty()
-            && self.max_turns == default_max_turns()
-            && !self.background
-            && self.timeout_secs == default_timeout()
-            && self.ttl_secs == default_ttl()
-            && self.permission_mode == PermissionMode::Default
-            && self.instructions.is_none()
-            && self.ask_user == AskUserGrant::Deny
+        // Exhaustive destructure: a new field is a compile error until handled here.
+        let Self {
+            secrets,
+            max_turns,
+            background,
+            timeout_secs,
+            ttl_secs,
+            permission_mode,
+            worktree,
+            instructions,
+            ask_user,
+        } = self;
+        secrets.is_empty()
+            && *max_turns == default_max_turns()
+            && !*background
+            && *timeout_secs == default_timeout()
+            && *ttl_secs == default_ttl()
+            && *permission_mode == PermissionMode::Default
+            && !*worktree
+            && instructions.is_none()
+            && *ask_user == AskUserGrant::Deny
     }
 }
 
@@ -1917,6 +1930,16 @@ mod tests {
         let parsed = SubAgentDef::parse(&markdown).unwrap();
         assert_eq!(parsed.name, "tester");
         assert_eq!(parsed.description, "Runs tests");
+    }
+
+    #[test]
+    fn serialize_roundtrip_keeps_worktree_only_permissions() {
+        let mut def = SubAgentDef::default_template("wt", "Worktree agent");
+        def.permissions.worktree = true;
+        let md = def.serialize_to_markdown();
+        assert!(md.contains("permissions:"), "{md}");
+        let reparsed = SubAgentDef::parse(&md).unwrap();
+        assert!(reparsed.permissions.worktree);
     }
 
     #[test]

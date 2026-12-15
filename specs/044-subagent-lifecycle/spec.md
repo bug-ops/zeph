@@ -802,7 +802,7 @@ Every sub-agent tool result (the `Ok(Some)` summary and the `Err` text) is prote
 5. `ContentSanitizer::sanitize(raw, resolved.content_source(tool_name))` (`ResolvedToolSource::resolve`) (injection flags logged at `warn`); provenance is resolved per batch from `SpawnContext.mcp_tool_ids` (`snapshot()` of the parent's live registry when `Some`) joined with the live executor's MCP definitions, then joined with the result's `ClaimSource` and, for a replayed `read_overflow` body, its stored source (`ToolOutput.replayed_from`)
 6. `[tool output: name]` fence for results, `[tool error]:` prefix for errors
 
-`SpawnContext.credential_scrub: CredentialScrub { Enabled, Disabled }` (`Default = Enabled`, `From<bool>`) is set from `runtime.config.redact_credentials` when the context is built in `subagent_commands.rs` and threaded into `AgentLoopArgs`. The sub-agent wire `is_error` stays `Err`-only: a non-zero exit is not a sub-agent tool error (`[[006-tools/spec]]`).
+`SpawnContext.credential_scrub: CredentialScrub { Enabled, Disabled }` (`Default = Enabled`, `From<bool>`) is set from `runtime.config.redact_credentials` when the context is built in `subagent_commands.rs` and threaded into `AgentLoopArgs`. The sub-agent wire `is_error` is `true` for `Err(_)` and for `Ok(Some(output))` with `output.status == ToolStatus::Failed` (#7194); `NonZeroExit` and `Synthetic(_)` outputs are `false` (a non-zero exit is not a sub-agent tool error), and sub-agent gate refusals are emitted as `is_error: true` parts before dispatch. The main tier loop stays `Err`-only, so the two loops differ for `Failed` (`[[006-tools/spec]]`).
 
 ### Block recording and inherited trust (#7055, #7027)
 

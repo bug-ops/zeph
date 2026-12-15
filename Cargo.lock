@@ -11438,11 +11438,8 @@ dependencies = [
 name = "zeph-skills"
 version = "0.25.0"
 dependencies = [
- "anyhow",
  "blake3",
- "clap",
  "criterion",
- "dirs 7.0.0",
  "futures",
  "include_dir",
  "notify",
@@ -11459,9 +11456,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tokio-util",
- "toml 1.2.3+spec-1.1.0",
  "tracing",
- "tracing-subscriber",
  "tracing-test",
  "uuid",
  "walkdir",

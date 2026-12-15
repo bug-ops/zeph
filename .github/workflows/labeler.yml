@@ -1,7 +1,11 @@
 name: Labeler
 
+# Runs on `pull_request`, never `pull_request_target` (startup_failure, #7263). Limits: GitHub
+# starts no `pull_request` run while the PR has merge conflicts, and fork PRs (read-only token)
+# are skipped, so they get no path, title or size labels.
+
 on:
-  pull_request_target:
+  pull_request:
     types: [opened, synchronize, reopened, edited]
   issues:
     types: [opened, edited]
@@ -11,7 +15,7 @@ permissions: {}
 jobs:
   label-pr-paths:
     name: Label PR (Paths)
-    if: github.event_name == 'pull_request_target'
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -26,7 +30,7 @@ jobs:
 
   label-pr-title-size:
     name: Label PR (Title & Size)
-    if: github.event_name == 'pull_request_target'
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:

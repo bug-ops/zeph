@@ -10,15 +10,21 @@ dependents, and prints GITHUB_OUTPUT-style `impact-<key>=value` lines:
   postgres=true|false    any postgres archive/suite is needed
   test-filter=EXPR       nextest filterset for the unit-test shards (#7246); empty means
                          run every test (full result, nothing affected, or --full-tests)
+  shards=["1/N",..]      JSON array for the unit-test shard matrix: 12 entries for a full run,
+                         else scaled to the share of tests in the affected packages (#7259)
+
+Test counts come from `#[test]`-style attribute lines per owning package. Macro-generated
+tests (rstest cases, proptest!) are under-counted, which only costs speed, never coverage.
 
 Unknown paths fall back to `full=true`, so a missed mapping only costs time, never coverage.
 Usage:
-  ci_impact.py --changed FILE [--metadata FILE] [--full-tests]
+  ci_impact.py --changed FILE [--metadata FILE] [--root DIR] [--full-tests]
   ci_impact.py --full
   ci_impact.py --self-test
 """
 import argparse
 import json
+import math
 import os
 import re
 import subprocess
@@ -32,6 +38,8 @@ SUITES = {
     "zeph-index-postgres": "zeph-index",
     "zeph-orchestration-postgres": "zeph-orchestration",
 }
+MAX_SHARDS = 12
+TEST_ATTR_RE = re.compile(r"^\s*#\[(?:\w+::)*test(?=[\]\(\s])", re.MULTILINE)
 POSTGRES_SUITES = [s for s in SUITES if s.endswith("-postgres")]
 
 # Paths that cannot influence compiled code or tests.
@@ -164,7 +172,18 @@ def test_filter(result, full_tests):
     return " | ".join(f"package(={name})" for name in sorted(result["affected"]))
 
 
-def render(result, full_tests=False):
+def shard_count(result, full_tests, test_counts):
+    """Shards for the unit-test job: MAX_SHARDS unless the filterset selects a small share."""
+    if not test_filter(result, full_tests) or not test_counts:
+        return MAX_SHARDS
+    total = sum(test_counts.values())
+    if total == 0:
+        return MAX_SHARDS
+    selected = sum(test_counts.get(name, 0) for name in result["affected"])
+    return min(max(math.ceil(MAX_SHARDS * selected / total), 1), MAX_SHARDS)
+
+
+def render(result, full_tests=False, test_counts=None):
     full = result["full"]
     affected = result["affected"]
     suites = [s for s, crate in SUITES.items() if full or crate in affected]
@@ -174,7 +193,23 @@ def render(result, full_tests=False):
         "suites": "," + ",".join(suites) + "," if suites else ",",
         "postgres": str(postgres).lower(),
         "test-filter": test_filter(result, full_tests),
+        "shards": json.dumps(
+            [f"{i}/{n}" for n in [shard_count(result, full_tests, test_counts)] for i in range(1, n + 1)],
+            separators=(",", ":"),
+        ),
     }
+
+
+def count_tests(root, packages):
+    """Test attribute lines per owning workspace package."""
+    counts = dict.fromkeys(packages, 0)
+    for rel in source_files(root):
+        owner = owner_of(rel, packages)
+        if owner is None:
+            continue
+        with open(os.path.join(root, rel), encoding="utf-8") as f:
+            counts[owner] += len(TEST_ATTR_RE.findall(f.read()))
+    return counts
 
 
 def source_files(root):
@@ -265,6 +300,7 @@ def self_test():
         ],
     }
     all_suites = "," + ",".join(SUITES) + ","
+    FULL_SHARDS = json.dumps([f"{i}/{MAX_SHARDS}" for i in range(1, MAX_SHARDS + 1)], separators=(",", ":"))
 
     def run(files, full_tests=False):
         return render(compute(files, meta), full_tests)
@@ -275,6 +311,7 @@ def self_test():
         "suites": ",",
         "postgres": "false",
         "test-filter": "package(=zeph) | package(=zeph-tui)",
+        "shards": FULL_SHARDS,
     }, leaf
     assert run(["crates/zeph-tui/src/app.rs"], full_tests=True)["test-filter"] == "", "--full-tests keeps suites, drops filter"
     vault = run(["crates/zeph-vault/src/lib.rs", "README.md"])
@@ -297,8 +334,9 @@ def self_test():
     moved = run(["crates/zeph-vault/src/a.rs", "crates/zeph-index/src/a.rs"])
     assert moved["suites"] == ",zeph-index-postgres,", moved
     docs = run(["book/src/a.md", "specs/x/spec.md"])
-    assert docs == {"full": "false", "suites": ",", "postgres": "false", "test-filter": ""}, docs
+    assert docs == {"full": "false", "suites": ",", "postgres": "false", "test-filter": "", "shards": FULL_SHARDS}, docs
     assert render({"full": True, "affected": set()})["test-filter"] == ""
+    shard_self_test(meta)
 
     # A .md inside a package is owned by it (zeph-skills embeds skills/**/SKILL.md).
     skill = run(["crates/zeph-vault/skills/x/SKILL.md"])
@@ -321,6 +359,30 @@ def self_test():
 
     audit_self_test(meta)
     print("ci_impact self-test OK")
+
+
+def shard_self_test(meta):
+    counts = {"zeph": 100, "zeph-vault": 20, "zeph-core": 300, "zeph-tui": 80, "zeph-common": 500}
+    total = sum(counts.values())
+
+    def shards(files, full_tests=False, test_counts=counts):
+        out = render(compute(files, meta), full_tests, test_counts)["shards"]
+        parsed = json.loads(out)
+        n = len(parsed)
+        assert parsed == [f"{i}/{n}" for i in range(1, n + 1)], out
+        return n
+
+    assert "\n" not in render({"full": True, "affected": set()})["shards"]
+    assert shards(["crates/zeph-vault/src/lib.rs"]) == 1, "20/1000 of 12 rounds up to 1"
+    assert shards(["crates/zeph-tui/src/a.rs"]) == math.ceil(MAX_SHARDS * (100 + 80) / total)
+    assert shards(["crates/zeph-core/src/a.rs"]) == math.ceil(MAX_SHARDS * (300 + 100 + 80) / total)
+    assert shards(["crates/zeph-common/src/a.rs"]) == MAX_SHARDS, "closure covering everything"
+    assert shards(["crates/zeph-vault/src/lib.rs"], full_tests=True) == MAX_SHARDS
+    assert shards(["crates/zeph-vault/src/lib.rs"], test_counts=None) == MAX_SHARDS
+    assert shards(["crates/zeph-vault/src/lib.rs"], test_counts={"zeph": 0}) == MAX_SHARDS, "zero total"
+    assert shards(["Cargo.toml"]) == MAX_SHARDS, "global path"
+    assert shards(["book/src/a.md"]) == MAX_SHARDS, "empty affected set"
+    assert len(TEST_ATTR_RE.findall("#[test]\n  #[tokio::test(flavor = \"x\")]\n#[cfg(test)]\n#[test_case(1)]\n")) == 2
 
 
 def audit_self_test(meta):
@@ -393,6 +455,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--changed")
     parser.add_argument("--metadata")
+    parser.add_argument("--root", default=".", help="workspace root used to count tests per package")
     parser.add_argument("--full", action="store_true", help="emit the all-suites result without inspecting paths")
     parser.add_argument(
         "--full-tests",
@@ -404,15 +467,18 @@ def main():
     if args.self_test:
         self_test()
         return
+    test_counts = None
     if args.full:
         result = {"full": True, "affected": set()}
     elif args.changed:
         with open(args.changed, encoding="utf-8") as f:
             changed = f.read().splitlines()
-        result = compute(changed, load_metadata(args.metadata))
+        metadata = load_metadata(args.metadata)
+        result = compute(changed, metadata)
+        test_counts = count_tests(args.root, workspace_packages(metadata))
     else:
         parser.error("--changed or --full is required")
-    for key, value in render(result, args.full_tests).items():
+    for key, value in render(result, args.full_tests, test_counts).items():
         print(f"impact-{key}={value}")
 
 

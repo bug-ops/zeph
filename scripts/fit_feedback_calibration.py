@@ -4,9 +4,10 @@
 """Fit `[skills.learning] correction_confidence_calibration` from annotated feedback logs (#6921).
 
 Inputs: session logs containing `feedback_calibration:` events emitted inside the
-`core.feedback.classify{... conversation_id=Some(N)}` span, and a labels CSV with the header
-`timestamp,conversation_id,is_correction` (1/0) annotated by hand. Events and labels are joined on
-(timestamp, conversation_id). The curve is an isotonic (PAV) fit of label rate against raw
+`core.feedback.classify{... conversation_id=Some(N) verdict_id=<uuid>}` span, and a hand-annotated
+labels CSV (1/0) with header `verdict_id,is_correction` (joined on the span's `verdict_id`, also for
+events without a conversation id) or the legacy `timestamp,conversation_id,is_correction` (joined on
+(timestamp, conversation_id); events without `conversation_id` are skipped). The curve is an isotonic (PAV) fit of label rate against raw
 confidence, shaped to satisfy `crates/zeph-config/src/calibration.rs`.
 
 Exit codes: 0 ok, 1 usage error, 2 too few joined samples.
@@ -23,11 +24,14 @@ from pathlib import Path
 
 DECIMALS = 4
 EVENT_RE = re.compile(
-    r"^(?P<ts>\S+)\s.*?conversation_id=(?P<conv>Some\((?P<cid>\d+)\)|None).*?"
-    r"feedback_calibration:.*?raw_confidence=(?P<raw>[-+0-9.eE]+)"
+    r"^(?P<ts>\S+)\s(?P<span>.*?)feedback_calibration:.*?raw_confidence=(?P<raw>[-+0-9.eE]+)"
 )
+CID_RE = re.compile(r"conversation_id=Some\((?P<cid>\d+)\)")
+VERDICT_RE = re.compile(r"verdict_id=(?P<vid>[0-9a-fA-F-]{36})")
 
 Key = tuple[str, str]
+VERDICT_HEADER = ("verdict_id", "is_correction")
+LEGACY_HEADER = ("timestamp", "conversation_id", "is_correction")
 Knot = tuple[float, float]
 
 
@@ -40,35 +44,60 @@ class _Parser(argparse.ArgumentParser):
         raise UsageError(message)
 
 
-def parse_events(lines: list[str]) -> tuple[dict[Key, float], int]:
-    """Return `{(timestamp, conversation_id): raw}` and the count of events without an id."""
-    events: dict[Key, float] = {}
+def parse_events(
+    lines: list[str],
+) -> tuple[dict[Key, float], dict[str, float], int]:
+    """Return legacy `{(timestamp, conversation_id): raw}`, `{verdict_id: raw}`, and the count of
+    events without a conversation id (these only join by `verdict_id`)."""
+    by_key: dict[Key, float] = {}
+    by_id: dict[str, float] = {}
     skipped = 0
     for line in lines:
         m = EVENT_RE.match(line)
         if not m:
             continue
-        if m["cid"] is None:
-            skipped += 1
-            continue
         raw = float(m["raw"])
         if raw != raw:
             continue
-        events[(m["ts"], m["cid"])] = min(1.0, max(0.0, raw))
-    return events, skipped
+        raw = min(1.0, max(0.0, raw))
+        cid = CID_RE.search(m["span"])
+        vid = VERDICT_RE.search(m["span"])
+        if vid:
+            by_id[vid["vid"].lower()] = raw
+        if cid:
+            by_key[(m["ts"], cid["cid"])] = raw
+        else:
+            skipped += 1
+    return by_key, by_id, skipped
 
 
-def parse_labels(rows: list[dict[str, str]]) -> dict[Key, int]:
-    labels: dict[Key, int] = {}
+def parse_labels(rows: list[dict[str, str]], by_id: bool) -> dict:
+    labels: dict = {}
     for row in rows:
         value = row["is_correction"].strip()
         if value not in ("0", "1"):
             raise UsageError(f"is_correction must be 0 or 1, got {value!r}")
-        labels[(row["timestamp"].strip(), row["conversation_id"].strip())] = int(value)
+        if by_id:
+            labels[row["verdict_id"].strip().lower()] = int(value)
+        else:
+            labels[(row["timestamp"].strip(), row["conversation_id"].strip())] = int(value)
     return labels
 
 
-def join(events: dict[Key, float], labels: dict[Key, int]) -> list[tuple[float, int]]:
+def label_mode(fieldnames: list[str]) -> bool:
+    """Return True for the `verdict_id` header, False for the legacy one; else UsageError."""
+    header = tuple(f.strip() for f in fieldnames)
+    if header == VERDICT_HEADER:
+        return True
+    if header == LEGACY_HEADER:
+        return False
+    raise UsageError(
+        "labels CSV header must be verdict_id,is_correction or "
+        "timestamp,conversation_id,is_correction"
+    )
+
+
+def join(events: dict, labels: dict) -> list[tuple[float, int]]:
     return [(raw, labels[key]) for key, raw in events.items() if key in labels]
 
 
@@ -137,8 +166,26 @@ def self_test() -> None:
         '2026-12-15T10:00:01.000000Z  INFO core.feedback.classify{source="llm_classifier" '
         "conversation_id=Some(7)}: feedback_calibration: feedback verdict gate raw_confidence=0.8"
     )
-    events, skipped = parse_events([line, line.replace("Some(7)", "None"), "noise"])
-    assert events == {("2026-12-15T10:00:01.000000Z", "7"): 0.8} and skipped == 1, events
+    by_key, by_id, skipped = parse_events([line, line.replace("Some(7)", "None"), "noise"])
+    assert by_key == {("2026-12-15T10:00:01.000000Z", "7"): 0.8} and skipped == 1, by_key
+    assert by_id == {}, by_id
+
+    vid = "0b6f1c1e-3f1a-4d6e-9a54-6a1d2f3c4b5a"
+    with_id = line.replace("Some(7)}", f"Some(7) verdict_id={vid}}}")
+    no_conv = line.replace("Some(7)}", f"None verdict_id={vid}}}").replace("0.8", "0.6")
+    by_key, by_id, skipped = parse_events([with_id])
+    assert by_id == {vid: 0.8} and len(by_key) == 1 and skipped == 0, (by_key, by_id)
+    by_key, by_id, skipped = parse_events([no_conv])
+    assert by_id == {vid: 0.6} and not by_key and skipped == 1, (by_key, by_id)
+    assert join(by_id, {vid: 1, "other": 0}) == [(0.6, 1)]
+    assert label_mode(["verdict_id", "is_correction"]) is True
+    assert label_mode(["timestamp", "conversation_id", "is_correction"]) is False
+    try:
+        label_mode(["id", "is_correction"])
+    except UsageError:
+        pass
+    else:
+        raise AssertionError("bad header accepted")
 
 
 def run(args: argparse.Namespace) -> int:
@@ -147,14 +194,14 @@ def run(args: argparse.Namespace) -> int:
         lines.extend(Path(path).read_text().splitlines())
     with open(args.labels, newline="") as fh:
         reader = csv.DictReader(fh)
-        required = {"timestamp", "conversation_id", "is_correction"}
-        if not required <= set(reader.fieldnames or ()):
-            raise UsageError("labels CSV needs header timestamp,conversation_id,is_correction")
-        labels = parse_labels(list(reader))
-    events, skipped = parse_events(lines)
+        by_id = label_mode(list(reader.fieldnames or ()))
+        labels = parse_labels(list(reader), by_id)
+    by_key, by_verdict, skipped = parse_events(lines)
+    events = by_verdict if by_id else by_key
     samples = join(events, labels)
     print(
-        f"events={len(events)} skipped_no_conversation_id={skipped} labels={len(labels)} "
+        f"events={len(events)} skipped_no_conversation_id={0 if by_id else skipped} "
+        f"labels={len(labels)} "
         f"joined={len(samples)}",
         file=sys.stderr,
     )
@@ -173,7 +220,7 @@ def run(args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     parser = _Parser(description="Fit correction_confidence_calibration from annotated logs.")
     parser.add_argument("--log", nargs="+", help="session log file(s) with feedback_calibration lines")
-    parser.add_argument("--labels", help="CSV: timestamp,conversation_id,is_correction")
+    parser.add_argument("--labels", help="CSV: verdict_id,is_correction or timestamp,conversation_id,is_correction")
     parser.add_argument("--min-samples", type=int, default=50)
     parser.add_argument("--self-test", action="store_true")
     return parser
