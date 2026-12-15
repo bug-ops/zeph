@@ -1,0 +1,86 @@
+id: money-raw-f64
+snapshots:
+  'fn f(cost: f64) {}':
+    labels:
+    - source: 'cost: f64'
+      style: primary
+      start: 5
+      end: 14
+    - source: cost
+      style: secondary
+      start: 5
+      end: 9
+    - source: f64
+      style: secondary
+      start: 11
+      end: 14
+  'fn f(spent_cents: Option<f64>) {}':
+    labels:
+    - source: 'spent_cents: Option<f64>'
+      style: primary
+      start: 5
+      end: 29
+    - source: spent_cents
+      style: secondary
+      start: 5
+      end: 16
+    - source: Option<f64>
+      style: secondary
+      start: 18
+      end: 29
+  'struct S { max_daily_cents: f64 }':
+    labels:
+    - source: 'max_daily_cents: f64'
+      style: primary
+      start: 11
+      end: 31
+    - source: max_daily_cents
+      style: secondary
+      start: 11
+      end: 26
+    - source: f64
+      style: secondary
+      start: 28
+      end: 31
+  'struct S { price: Option<f64> }':
+    labels:
+    - source: 'price: Option<f64>'
+      style: primary
+      start: 11
+      end: 29
+    - source: price
+      style: secondary
+      start: 11
+      end: 16
+    - source: Option<f64>
+      style: secondary
+      start: 18
+      end: 29
+  'struct S { spend_usd: f64 }':
+    labels:
+    - source: 'spend_usd: f64'
+      style: primary
+      start: 11
+      end: 25
+    - source: spend_usd
+      style: secondary
+      start: 11
+      end: 20
+    - source: f64
+      style: secondary
+      start: 22
+      end: 25
+  'struct S { total_cost: f64 }':
+    labels:
+    - source: 'total_cost: f64'
+      style: primary
+      start: 11
+      end: 26
+    - source: total_cost
+      style: secondary
+      start: 11
+      end: 21
+    - source: f64
+      style: secondary
+      start: 23
+      end: 26

@@ -38,6 +38,7 @@ jobs:
       run-feature-gates: ${{ steps.scope.outputs.run-feature-gates }}
       impact-suites: ${{ steps.scope.outputs.impact-suites }}
       impact-postgres: ${{ steps.scope.outputs.impact-postgres }}
+      impact-test-filter: ${{ steps.scope.outputs.impact-test-filter }}
       renovate: ${{ steps.filter.outputs.renovate }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -148,7 +149,11 @@ jobs:
           if [[ "$full" == "true" ]]; then
             python3 -I .github/scripts/ci_impact.py --full >> "$GITHUB_OUTPUT"
           else
-            python3 -I .github/scripts/ci_impact.py --changed "$RUNNER_TEMP/changed.txt" >> "$GITHUB_OUTPUT"
+            # Manifest changes can alter any package's test set: keep the suite scoping but
+            # run every unit test (#7246).
+            full_tests=()
+            [[ "$MANIFESTS" == "true" ]] && full_tests=(--full-tests)
+            python3 -I .github/scripts/ci_impact.py --changed "$RUNNER_TEMP/changed.txt" "${full_tests[@]}" >> "$GITHUB_OUTPUT"
           fi
 
   cla:
@@ -182,11 +187,10 @@ jobs:
         uses: ludeeus/action-shellcheck@00cae500b08a931fb5698e11e79bfbd38e612a38 # 2.0.0
         with:
           scandir: install
-      - name: Transcript-integrity audit gate (issue #6360)
-        run: bash .github/scripts/check_integrity_audit.sh
 
   lint-ast:
-    # Structural (AST) invariants, replacing the line-based ACP permission-gate grep (#7237).
+    # Structural (AST) invariants, replacing the line-based ACP permission-gate grep (#7237)
+    # and the transcript-integrity audit grep (#6360, #7245).
     # Rules and their positive/negative fixtures live in .github/ast-grep.
     name: Lint (ast-grep)
     needs: detect-changes
@@ -206,6 +210,20 @@ jobs:
         run: ast-grep scan -c .github/ast-grep/sgconfig.yml
       - name: Guarded constructor still exists (guards against a silent rename)
         run: grep -rq 'AcpPermissionGate::new' crates/zeph-acp/src
+      - name: Guarded readers still exist (a rename would silently blind trusted-history-reader, #6360)
+        run: |
+          has() { grep -qF -- "$2" "$1" || { echo "::error file=$1::definition '$2' not found; update the trusted-history-reader rule"; exit 1; }; }
+          has crates/zeph-session/src/replay.rs 'pub async fn replay('
+          has crates/zeph-session/src/replay.rs 'pub fn fold('
+          has crates/zeph-subagent/src/transcript.rs 'pub fn load('
+          has crates/zeph-subagent/src/transcript.rs 'pub fn load_strict('
+          has crates/zeph-session/src/log.rs 'pub async fn open('
+          has crates/zeph-session/src/log.rs 'pub async fn open_exclusive('
+          has crates/zeph-session/src/log.rs 'async fn read_chunked('
+          has crates/zeph-durable/src/replay.rs 'struct ReplayCursor'
+          has crates/zeph-durable/src/backend/local.rs 'pub async fn open_execution('
+          has crates/zeph-durable/src/backend/local.rs 'pub async fn open_execution_exclusive('
+          has crates/zeph-durable/src/backend.rs 'async fn read_execution_range('
 
   lint-fmt:
     name: Lint (fmt)
@@ -529,13 +547,23 @@ jobs:
         with:
           name: nextest-archive-ubuntu-latest
       - name: "Run tests (shard ${{ matrix.partition }})"
+        env:
+          # Empty runs every test (push to main, manifests, ci:full/automerge, global paths);
+          # otherwise a filterset of the PR's affected packages (#7246).
+          TEST_FILTER: ${{ needs.detect-changes.outputs.impact-test-filter }}
+          PARTITION: ${{ matrix.partition }}
         run: |
+          filter_args=()
+          if [[ -n "$TEST_FILTER" ]]; then
+            filter_args=(-E "$TEST_FILTER" --no-tests=pass)
+          fi
           cargo nextest run \
             --config-file .github/nextest.toml \
             --archive-file nextest-archive.tar.zst \
             --workspace-remap . \
             --profile ci-partition \
-            --partition hash:${{ matrix.partition }}
+            --partition "hash:$PARTITION" \
+            "${filter_args[@]}"
       - name: Verify the worktree is clean (#7238)
         run: |
           # The downloaded nextest archive is an expected untracked file.
@@ -1170,6 +1198,10 @@ jobs:
           exit "$status"
       - name: CI impact helper self-test (#7236)
         run: python3 -I .github/scripts/ci_impact.py --self-test
+      - name: Calibration fit script self-test (#6921)
+        run: |
+          python3 -I scripts/fit_feedback_calibration.py --self-test
+          python3 -I -m unittest discover -s scripts/tests
 
   validate-renovate:
     # Required through ci-status (#7209); renovate.yml no longer validates PRs itself.

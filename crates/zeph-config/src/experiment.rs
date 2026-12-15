@@ -4,7 +4,7 @@
 use std::fmt;
 use std::str::FromStr;
 
-use crate::fraction::{UnitClosed, UnitClosed64};
+use crate::fraction::{UnitClosed, UnitClosed64, UnitUpperClosed};
 use crate::providers::ProviderName;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -153,8 +153,8 @@ fn default_completeness_threshold() -> UnitClosed {
     const { UnitClosed::literal(0.7) }
 }
 
-fn default_cascade_failure_threshold() -> f32 {
-    0.5
+fn default_cascade_failure_threshold() -> UnitUpperClosed {
+    const { UnitUpperClosed::literal(0.5) }
 }
 
 fn default_cascade_chain_threshold() -> usize {
@@ -453,7 +453,7 @@ pub struct OrchestrationConfig {
     /// Failure rate threshold (0.0–1.0) above which a DAG region is considered "cascading".
     /// Must be in (0.0, 1.0]. Default: 0.5.
     #[serde(default = "default_cascade_failure_threshold")]
-    pub cascade_failure_threshold: f32,
+    pub cascade_failure_threshold: UnitUpperClosed,
     /// Enable tree-optimized dispatch for FanOut/FanIn topologies.
     /// Sorts the ready queue by critical-path distance (deepest tasks first) to minimize
     /// end-to-end latency. Default: false (opt-in).

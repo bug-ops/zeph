@@ -10,7 +10,7 @@ use crate::providers::ProviderName;
 use crate::tools::{AutonomyLevel, PreExecutionVerifierConfig};
 
 use crate::defaults::default_true;
-use crate::fraction::UnitUpperClosed;
+use crate::fraction::{UnitClosed, UnitUpperClosed};
 use crate::vigil::VigilConfig;
 
 /// Fine-grained controls for the skill body scanner.
@@ -181,8 +181,8 @@ fn default_alert_threshold() -> f32 {
 fn default_auto_recover_after_turns() -> u32 {
     16
 }
-fn default_subagent_inheritance_factor() -> f32 {
-    0.5
+fn default_subagent_inheritance_factor() -> UnitClosed {
+    const { UnitClosed::literal(0.5) }
 }
 fn default_high_call_rate_threshold() -> u32 {
     12
@@ -244,7 +244,7 @@ pub struct TrajectorySentinelConfig {
     /// Default 0.5 (≈ one decay half-life). Config validator warns when this deviates
     /// more than 0.1 from `decay_per_turn ^ (ln(0.5) / ln(decay_per_turn))`.
     #[serde(default = "default_subagent_inheritance_factor")]
-    pub subagent_inheritance_factor: f32,
+    pub subagent_inheritance_factor: UnitClosed,
     /// Tool-call count per 3-turn window above which `HighCallRate` fires. Default 12.
     #[serde(default = "default_high_call_rate_threshold")]
     pub high_call_rate_threshold: u32,
@@ -301,10 +301,10 @@ impl TrajectorySentinelConfig {
         let decay = self.decay_per_turn.get();
         if decay < 1.0 {
             let ideal = decay.powf(0.5_f32.ln() / decay.ln());
-            if (self.subagent_inheritance_factor - ideal).abs() > 0.1 {
+            if (self.subagent_inheritance_factor.get() - ideal).abs() > 0.1 {
                 // Not a hard error — warn only.
                 tracing::warn!(
-                    configured = self.subagent_inheritance_factor,
+                    configured = self.subagent_inheritance_factor.get(),
                     ideal = ideal,
                     decay = decay,
                     "trajectory.subagent_inheritance_factor deviates from calibrated value by more than 0.1"

@@ -93,6 +93,15 @@ skip = [
     { name = "thiserror-impl", version = "=1.0.69" },
 ]
 
+# `ring` has no post-quantum support (#7247). `wrappers` only blocks new direct dependents of
+# `ring`; a crate that enables `rustls/ring` or reqwest 0.12 `rustls-tls` transitively still
+# passes, so review `cargo tree -i ring -e features` when touching TLS dependencies.
+# Residual linkage: teloxide -> reqwest 0.12 `__rustls-ring` and qdrant-client -> tonic
+# `tls-ring`; at runtime both use the process-default aws-lc-rs provider (src/tls_provider.rs).
+deny = [
+    { crate = "ring", wrappers = ["rustls", "rustls-webpki"], reason = "no post-quantum support (#7247); still enabled via teloxide -> reqwest 0.12 and qdrant-client -> tonic tls-ring, tracked as pqc follow-ups" },
+]
+
 [sources]
 unknown-registry = "warn"
 unknown-git = "warn"

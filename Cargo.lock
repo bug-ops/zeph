@@ -1712,7 +1712,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d045de693cb712d0b22c6a64be5b953f67b3ce00ab5ad3dd5d8b441886ab8e1a"
 dependencies = [
  "quote",
- "syn 2.0.119",
+ "syn 3.0.10",
 ]
 
 [[package]]
@@ -5098,13 +5098,13 @@ dependencies = [
 
 [[package]]
 name = "ollama-rs"
-version = "0.3.6"
+version = "0.3.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fed8739c37da731774bd5b39209bbd9b770f0c1d9a000c4b859c824badac3e8e"
+checksum = "c48d27d57d199f328c3c0a3c6c69aaec327d1b8437eabfa82e9262ab2276d3a9"
 dependencies = [
  "async-stream",
  "log",
- "reqwest 0.12.28",
+ "reqwest 0.13.5",
  "schemars 1.2.3",
  "serde",
  "serde_json",
@@ -7003,9 +7003,9 @@ dependencies = [
 
 [[package]]
 name = "rustls"
-version = "0.23.46"
+version = "0.23.49"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "48e13bd8c0e9365c43cfa5c9e8f9ad49d3c8444926c9aac819e0e4dc503c8fdf"
+checksum = "4f50569e424c72a5b49c9f321ca3ecde65f8eb362d4e4c97d651575eb6bec11f"
 dependencies = [
  "aws-lc-rs",
  "log",
@@ -10654,6 +10654,7 @@ dependencies = [
  "qdrant-client",
  "reqwest 0.13.5",
  "rmcp",
+ "rustls",
  "schemars 1.2.3",
  "serde",
  "serde_json",
@@ -11202,7 +11203,6 @@ dependencies = [
  "proptest",
  "rand 0.10.4",
  "rand_distr 0.6.0",
- "reqwest 0.12.28",
  "reqwest 0.13.5",
  "ripemd",
  "rubato",
@@ -11470,6 +11470,7 @@ dependencies = [
  "zeph-config",
  "zeph-llm",
  "zeph-memory",
+ "zeroize",
 ]
 
 [[package]]

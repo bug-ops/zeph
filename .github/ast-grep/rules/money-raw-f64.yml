@@ -1,0 +1,53 @@
+id: money-raw-f64
+language: rust
+severity: error
+files:
+  - crates/**/*.rs
+  - src/**/*.rs
+ignores:
+  - crates/zeph-common/src/money.rs
+  # Benchmark domain data (retail prices of the evaluated tasks), not agent spend.
+  - crates/zeph-bench/src/loaders/**
+  - "**/tests/**"
+  - "**/tests.rs"
+  - "**/*_tests.rs"
+message: Model monetary amounts and rates with zeph_common::money::{Cents, CentsPer1k}, not raw f64.
+note: |
+  Money-named fields and parameters (cents, usd, dollars, price, cost, spend, spent) must use the
+  typed amounts from zeph-common (CONTRIBUTING.md). Ratios and weights that merely mention
+  `cost` (`*_weight`, `*_fraction`, `*_ratio`) are exempt. Money passed through a differently
+  named binding is not detected; that needs data flow.
+rule:
+  any:
+    - kind: field_declaration
+      all:
+        - has:
+            field: name
+            regex: '^(.*_)?(cents|usd|dollars?|price|cost|spend|spent)(_.*)?$'
+        - not:
+            has:
+              field: name
+              regex: '_(weight|fraction|ratio)$'
+        - has:
+            field: type
+            any:
+              - kind: primitive_type
+                regex: '^f64$'
+              - kind: generic_type
+                regex: '^Option<f64>$'
+    - kind: parameter
+      all:
+        - has:
+            field: pattern
+            regex: '^(.*_)?(cents|usd|dollars?|price|cost|spend|spent)(_.*)?$'
+        - not:
+            has:
+              field: pattern
+              regex: '_(weight|fraction|ratio)$'
+        - has:
+            field: type
+            any:
+              - kind: primitive_type
+                regex: '^f64$'
+              - kind: generic_type
+                regex: '^Option<f64>$'

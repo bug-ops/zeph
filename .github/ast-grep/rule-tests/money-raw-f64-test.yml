@@ -1,0 +1,16 @@
+id: money-raw-f64
+valid:
+  - "struct S { total_cost: Cents, rate: CentsPer1k }"
+  - "struct S { cost_fraction: f64 }"
+  - "struct S { cost_weight: f64, spend_ratio: f64 }"
+  - "struct S { latency_ms: f64 }"
+  - "struct S { price: f32 }"
+  - "fn f(cost: Cents) {}"
+  - "fn f(ratio: f64, cost_weight: f64) {}"
+invalid:
+  - "struct S { total_cost: f64 }"
+  - "struct S { price: Option<f64> }"
+  - "struct S { spend_usd: f64 }"
+  - "struct S { max_daily_cents: f64 }"
+  - "fn f(cost: f64) {}"
+  - "fn f(spent_cents: Option<f64>) {}"

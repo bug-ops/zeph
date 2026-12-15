@@ -500,7 +500,7 @@ impl<C: Channel> Agent<C> {
         let condense_config = &session_persistence_config.condense;
         let condenser = zeph_session::LlmCondenser::new(
             self.build_condense_deps(&condense_config.condense_provider),
-            condense_config.threshold,
+            condense_config.threshold.get(),
             condense_config.keep_recent,
         );
         let context_window = self

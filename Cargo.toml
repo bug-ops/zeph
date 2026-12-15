@@ -70,7 +70,7 @@ nix = { version = "0.32.0", default-features = false }
 notify = "9.0.0"
 notify-debouncer-mini = "0.8.0"
 nucleo-matcher = "0.3.1"
-ollama-rs = { version = "0.3.6", default-features = false }
+ollama-rs = { version = "0.3.7", default-features = false }
 open = "5.4.5"
 opentelemetry = "0.33.1"
 opentelemetry-otlp = { version = "0.33.1", default-features = false }
@@ -93,6 +93,7 @@ reqwest = { version = "0.13.5", default-features = false, features = ["query"] }
 ripemd = "0.2"
 rmcp = "3.11.0"
 rubato = "5.1.0"
+rustls = { version = "0.23.49", default-features = false }
 rustix = { version = "1.1.6", default-features = false }
 schemars = "1.2.3"
 scrape-core = "0.2.14"
@@ -113,7 +114,7 @@ symphonia = { version = "0.6.1", default-features = false }
 sysinfo = { version = "0.40.4", default-features = false }
 teloxide = { version = "0.17", default-features = false }
 tempfile = "3.27"
-testcontainers = "0.27.3"
+testcontainers = { version = "0.27.3", default-features = false }
 tar = "0.4.46"
 testcontainers-modules = { version = "0.15", default-features = false }
 thiserror = "2.0.21"
@@ -364,6 +365,7 @@ pprof = { workspace = true, optional = true, features = ["prost-codec"] }
 prometheus-client = { workspace = true, optional = true }
 reqwest.workspace = true
 rmcp.workspace = true
+rustls = { workspace = true, features = ["aws_lc_rs", "logging", "std", "tls12"] }
 schemars = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true

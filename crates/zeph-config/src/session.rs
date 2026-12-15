@@ -6,6 +6,7 @@
 //! Configures behaviours that shape the user's experience per session, such as
 //! showing a recap of the previous conversation on resume.
 
+use crate::fraction::UnitUpperClosed64;
 use serde::{Deserialize, Serialize};
 
 use crate::providers::ProviderName;
@@ -130,7 +131,7 @@ pub struct CondenseConfig {
     pub condense_provider: ProviderName,
     /// Fraction of the context budget that triggers condensation on resume/mid-session.
     /// Default: `0.85`.
-    pub threshold: f64,
+    pub threshold: UnitUpperClosed64,
     /// Minimum number of recent events to preserve after condensation. Default: `20`.
     pub keep_recent: usize,
 }
@@ -139,7 +140,7 @@ impl Default for CondenseConfig {
     fn default() -> Self {
         Self {
             condense_provider: ProviderName::default(),
-            threshold: 0.85,
+            threshold: const { UnitUpperClosed64::literal(0.85) },
             keep_recent: 20,
         }
     }
@@ -216,7 +217,7 @@ mod tests {
     fn condense_config_empty_section_uses_defaults() {
         let cfg: CondenseConfig = toml::from_str("").unwrap();
         assert!(cfg.condense_provider.is_empty());
-        assert!((cfg.threshold - 0.85).abs() < f64::EPSILON);
+        assert!((cfg.threshold.get() - 0.85).abs() < f64::EPSILON);
         assert_eq!(cfg.keep_recent, 20);
     }
 

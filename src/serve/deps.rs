@@ -192,6 +192,9 @@ pub(crate) struct ServeAgentDeps {
     /// `[cost]` snapshot: each session attaches its own budget-enforcing `CostTracker` when
     /// `enabled = true`, matching the CLI/TUI runner and the daemon (#7195).
     pub(crate) cost_config: zeph_config::CostConfig,
+    /// Daily spend ledger shared by every session's `CostTracker`, so `max_daily_cents` caps the
+    /// whole process per day while session spend stays per session (#7243).
+    pub(crate) cost_ledger: zeph_core::cost::DailyLedger,
     /// Spec 050 Phase 2 (#5913): `[security.shadow_sentinel]` snapshot, paired with
     /// `shadow_sentinel_probe_provider` below. `build_agent_factory` builds a fresh
     /// `ShadowSentinel`/`ShadowProbeExecutor` per session (keyed by that session's own
@@ -612,7 +615,7 @@ pub(crate) async fn assemble_serve_deps(
         skill_two_stage_matching: config.skills.two_stage_matching,
         skill_confusability_threshold: config.skills.confusability_threshold,
         skill_group_structured: config.skills.group_structured,
-        skill_support_similarity_threshold: config.skills.support_similarity_threshold,
+        skill_support_similarity_threshold: config.skills.support_similarity_threshold.get(),
         skill_min_injection_score: config.skills.min_injection_score,
         skill_generation_provider: config.skills.generation_provider.as_str().to_owned(),
         skill_disambiguate_provider: config.skills.disambiguate_provider.as_str().to_owned(),
@@ -657,6 +660,7 @@ pub(crate) async fn assemble_serve_deps(
         provider_pool: config.llm.providers.clone(),
         provider_config_snapshot,
         cost_config: config.cost.clone(),
+        cost_ledger: zeph_core::cost::DailyLedger::new(),
         shadow_sentinel_config,
         shadow_sentinel_probe_provider,
         trajectory_sentinel_config,

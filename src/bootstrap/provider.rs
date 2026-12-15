@@ -36,24 +36,7 @@ fn build_cascade_router_config(
         zeph_core::config::CascadeClassifierMode::Judge => ClassifierMode::Judge,
         _ => ClassifierMode::Heuristic,
     };
-    // SEC-CASCADE-01: clamp quality_threshold to [0.0, 1.0]; reject NaN/Inf.
-    let raw_threshold = cascade_cfg.quality_threshold;
-    let quality_threshold = if raw_threshold.is_finite() {
-        raw_threshold.clamp(0.0, 1.0)
-    } else {
-        tracing::warn!(
-            raw_threshold,
-            "cascade quality_threshold is non-finite, defaulting to 0.5"
-        );
-        0.5
-    };
-    if (quality_threshold - raw_threshold).abs() > f64::EPSILON {
-        tracing::warn!(
-            raw_threshold,
-            clamped = quality_threshold,
-            "cascade quality_threshold out of range [0.0, 1.0], clamped"
-        );
-    }
+    let quality_threshold = cascade_cfg.quality_threshold.get();
     // SEC-CASCADE-02: clamp window_size to minimum 1 to prevent silent no-op tracking.
     let window_size = cascade_cfg.window_size.max(1);
     if window_size != cascade_cfg.window_size {
@@ -230,12 +213,10 @@ fn apply_routing_signals(router: RouterProvider, config: &Config) -> RouterProvi
     if let Some(asi_cfg) = router_cfg.and_then(|r| r.asi.as_ref())
         && asi_cfg.enabled
     {
-        let threshold = asi_cfg.coherence_threshold.clamp(0.0, 1.0);
+        let threshold = asi_cfg.coherence_threshold.get();
         let penalty = asi_cfg.penalty_weight.clamp(0.0, 1.0);
-        if (threshold - asi_cfg.coherence_threshold).abs() > f32::EPSILON
-            || (penalty - asi_cfg.penalty_weight).abs() > f32::EPSILON
-        {
-            tracing::warn!("asi: coherence_threshold/penalty_weight clamped to [0.0, 1.0]");
+        if (penalty - asi_cfg.penalty_weight).abs() > f32::EPSILON {
+            tracing::warn!("asi: penalty_weight clamped to [0.0, 1.0]");
         }
         router = router.with_asi(AsiRouterConfig {
             window: asi_cfg.window,

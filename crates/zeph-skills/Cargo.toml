@@ -45,6 +45,7 @@ tracing.workspace = true
 tracing-subscriber = { workspace = true, features = ["env-filter", "fmt"], optional = true }
 uuid = { workspace = true, features = ["v5"] }
 walkdir = { workspace = true }
+zeroize = { workspace = true, features = ["alloc"] }
 zeph-common = { workspace = true, features = ["http"] }
 zeph-config.workspace = true
 zeph-llm.workspace = true

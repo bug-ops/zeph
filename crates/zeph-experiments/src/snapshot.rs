@@ -102,7 +102,7 @@ impl ConfigSnapshot {
             |c| {
                 (
                     c.generation.temperature,
-                    c.generation.top_p.unwrap_or(0.9),
+                    c.generation.top_p.map_or(0.9, zeph_config::UnitUpperClosed64::get),
                     #[expect(clippy::cast_precision_loss, reason = "apply uses approximate floating-point values for ranking, display, or telemetry, where integer precision is not part of the contract")]
                     c.generation.top_k.map_or(40.0, |k| k as f64),
                 )

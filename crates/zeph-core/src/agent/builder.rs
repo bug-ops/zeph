@@ -227,7 +227,7 @@ impl From<&SkillsConfig> for SkillConfigParams {
             two_stage_matching: skills.two_stage_matching,
             confusability_threshold: skills.confusability_threshold,
             group_structured: skills.group_structured,
-            support_similarity_threshold: skills.support_similarity_threshold,
+            support_similarity_threshold: skills.support_similarity_threshold.get(),
             min_injection_score: skills.min_injection_score,
             generation_provider_name: skills.generation_provider.as_str().to_owned(),
             disambiguate_provider_name: skills.disambiguate_provider.as_str().to_owned(),
@@ -1777,10 +1777,10 @@ impl<C: Channel> Agent<C> {
 
     /// Configure Think-Augmented Function Calling (TAFC).
     ///
-    /// `complexity_threshold` is clamped to [0.0, 1.0]; NaN / Inf are reset to 0.6.
+    /// `complexity_threshold` is range-checked at config load (`[0.0, 1.0]`); it is stored as given.
     #[must_use]
     pub fn with_tafc_config(mut self, config: zeph_tools::TafcConfig) -> Self {
-        self.tool_orchestrator.tafc = config.validated();
+        self.tool_orchestrator.tafc = config;
         self
     }
 
@@ -2576,6 +2576,12 @@ impl<C: Channel> Agent<C> {
         self
     }
 
+    /// Return the cost tracker this agent was built with, if cost tracking is enabled.
+    #[must_use]
+    pub fn cost_tracker(&self) -> Option<&CostTracker> {
+        self.runtime.metrics.cost_tracker.as_deref()
+    }
+
     /// Enable Claude extended-context mode tracking in metrics.
     #[must_use]
     pub fn with_extended_context(mut self, enabled: bool) -> Self {
@@ -3053,8 +3059,8 @@ impl<C: Channel> Agent<C> {
         if anomaly_config.enabled {
             self = self.with_anomaly_detector(zeph_tools::AnomalyDetector::new(
                 anomaly_config.window_size,
-                anomaly_config.error_threshold,
-                anomaly_config.critical_threshold,
+                anomaly_config.error_threshold.get(),
+                anomaly_config.critical_threshold.get(),
             ));
         }
 
@@ -3313,8 +3319,8 @@ mod tests {
             compress_provider: zeph_config::ProviderName::default(),
             archive_tool_outputs: false,
             focus_scorer_provider: zeph_config::ProviderName::default(),
-            high_density_budget: 0.7,
-            low_density_budget: 0.3,
+            high_density_budget: zeph_config::UnitClosed::literal(0.7),
+            low_density_budget: zeph_config::UnitClosed::literal(0.3),
             typed_pages: zeph_config::TypedPagesConfig::default(),
             acon: zeph_config::AconConfig::default(),
             arc: zeph_config::ArcCompactionConfig::default(),
@@ -4047,7 +4053,7 @@ mod tests {
         skills.two_stage_matching = true;
         skills.confusability_threshold = 0.22;
         skills.group_structured = true;
-        skills.support_similarity_threshold = 0.33;
+        skills.support_similarity_threshold = zeph_config::UnitClosed::literal(0.33);
         skills.min_injection_score = 0.44;
         skills.generation_provider = "gen".into();
         skills.disambiguate_provider = "dis".into();

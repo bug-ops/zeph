@@ -42,17 +42,17 @@ zeph-tools.workspace = true
 # which is not built on Windows (signal-hook gates it `cfg(not(windows))`),
 # breaking builds with `test-utils` enabled on windows-latest CI.
 [target.'cfg(not(windows))'.dependencies]
-testcontainers = { workspace = true, features = ["watchdog"], optional = true }
+testcontainers = { workspace = true, features = ["aws-lc-rs", "watchdog"], optional = true }
 
 [target.'cfg(windows)'.dependencies]
-testcontainers = { workspace = true, optional = true }
+testcontainers = { workspace = true, features = ["aws-lc-rs"], optional = true }
 
 [dev-dependencies]
 serial_test.workspace = true
-sqlx = { workspace = true, features = ["runtime-tokio", "tls-rustls", "sqlite"] }
+sqlx = { workspace = true, features = ["runtime-tokio", "tls-rustls-aws-lc-rs", "sqlite"] }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }
-testcontainers-modules = { workspace = true, features = ["postgres"] }
+testcontainers-modules = { workspace = true, features = ["postgres", "aws-lc-rs"] }
 zeph-llm = { workspace = true, features = ["testing"] }
 
 [features]

@@ -29,7 +29,7 @@ zeph-sanitizer.workspace = true
 zeph-skills.workspace = true
 
 [dev-dependencies]
-sqlx = { workspace = true, features = ["runtime-tokio", "sqlite", "tls-rustls"] }
+sqlx = { workspace = true, features = ["runtime-tokio", "sqlite", "tls-rustls-aws-lc-rs"] }
 tempfile.workspace = true
 tokio-util.workspace = true
 zeph-llm = { workspace = true, features = ["testing"] }

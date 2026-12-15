@@ -94,19 +94,19 @@ mod general_config {
     #[test]
     fn importance_weight_default_is_0_15() {
         let cfg = SemanticConfig::default();
-        assert!((cfg.importance_weight - 0.15).abs() < f64::EPSILON);
+        assert!((cfg.importance_weight.get() - 0.15).abs() < f64::EPSILON);
     }
 
     #[test]
     fn importance_weight_valid_zero() {
         let cfg = deserialize_importance_weight("0.0").unwrap();
-        assert!((cfg.importance_weight - 0.0_f64).abs() < f64::EPSILON);
+        assert!((cfg.importance_weight.get() - 0.0_f64).abs() < f64::EPSILON);
     }
 
     #[test]
     fn importance_weight_valid_one() {
         let cfg = deserialize_importance_weight("1.0").unwrap();
-        assert!((cfg.importance_weight - 1.0_f64).abs() < f64::EPSILON);
+        assert!((cfg.importance_weight.get() - 1.0_f64).abs() < f64::EPSILON);
     }
 
     #[test]
@@ -253,16 +253,16 @@ mod general_config {
         // Verify that omitting both fields yields the serde defaults (0.7 / 0.3).
         let toml = r#"strategy = "reactive""#;
         let cfg: CompressionConfig = toml::from_str(toml).unwrap();
-        assert!((cfg.high_density_budget - 0.7).abs() < 1e-6);
-        assert!((cfg.low_density_budget - 0.3).abs() < 1e-6);
+        assert!((cfg.high_density_budget.get() - 0.7).abs() < 1e-6);
+        assert!((cfg.low_density_budget.get() - 0.3).abs() < 1e-6);
     }
 
     #[test]
     fn compression_config_density_budget_round_trip() {
         let toml = "strategy = \"reactive\"\nhigh_density_budget = 0.6\nlow_density_budget = 0.4";
         let cfg: CompressionConfig = toml::from_str(toml).unwrap();
-        assert!((cfg.high_density_budget - 0.6).abs() < f32::EPSILON);
-        assert!((cfg.low_density_budget - 0.4).abs() < f32::EPSILON);
+        assert!((cfg.high_density_budget.get() - 0.6).abs() < f32::EPSILON);
+        assert!((cfg.low_density_budget.get() - 0.4).abs() < f32::EPSILON);
     }
 
     #[test]

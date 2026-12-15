@@ -171,7 +171,7 @@ Quality attributes covered and their relevance:
 | ID | Requirement | Implementation |
 |----|------------|---------------|
 | NFR-SEC-001 | Secrets at rest | All `ZEPH_*` keys encrypted with age (X25519 or scrypt); no plaintext keys on disk |
-| NFR-SEC-002 | Secrets in transit | All outbound API traffic via TLS 1.2+ (rustls); `openssl-sys` banned |
+| NFR-SEC-002 | Secrets in transit | All outbound API traffic via TLS 1.2+ (rustls, aws-lc-rs process-default provider with hybrid `X25519MLKEM768` preferred); `openssl-sys` banned |
 | NFR-SEC-003 | Secret memory lifecycle | `Secret<T>` values zeroized on drop via `zeroize` crate; verified in unit tests |
 | NFR-SEC-004 | PII in conversation | PII is detected via NER classifier and redacted before injection into LLM context or memory |
 | NFR-SEC-005 | Credential env-var scrubbing | `ZEPH_*` and known credential vars are removed from subprocess environments before shell execution |

@@ -86,16 +86,15 @@ fn chat_request_body(
     Ok(body)
 }
 
-/// Build a `reqwest` (workspace version, currently 0.13) HTTP client for the
-/// `chat`/`chat_stream`/`chat_with_tools` request path, matching [`ollama_reqwest_client`]'s
-/// timeout configuration. This is a separate client from `ollama-rs`'s internal one because
-/// it is a different major `reqwest` version — `ollama-rs` depends on `reqwest` 0.12
-/// (aliased `reqwest012` in this crate), while the workspace (and `retry::send_with_retry`)
-/// uses 0.13 — so the two response/error types are not interchangeable. A dedicated client
-/// is needed to reuse `send_with_retry` verbatim rather than going through `ollama-rs`'s
-/// `send_chat_messages`/`send_chat_messages_stream`, which discard the HTTP status code on
-/// non-2xx responses and so cannot support real 429/503 + `Retry-After` retry parity with
-/// the Claude/OpenAI/Gemini backends (#6491).
+/// Build the `reqwest` HTTP client for the `chat`/`chat_stream`/`chat_with_tools` request
+/// path and for the client handed to `ollama-rs`, with a 600-second hard backstop timeout and a
+/// 30-second connect timeout.
+///
+/// `ollama-rs` and the workspace share one `reqwest` major version. The request path builds
+/// its own client so it can reuse `retry::send_with_retry` verbatim instead of going through
+/// `ollama-rs`'s `send_chat_messages`/`send_chat_messages_stream`, which discard the HTTP status
+/// code on non-2xx responses and so cannot support real 429/503 + `Retry-After` retry parity
+/// with the Claude/OpenAI/Gemini backends (#6491).
 fn ollama_http_client() -> reqwest::Client {
     reqwest::Client::builder()
         .connect_timeout(std::time::Duration::from_secs(30))
@@ -224,17 +223,6 @@ where
     Box::pin(mapped)
 }
 
-/// Build a reqwest 0.12 HTTP client (the version used by ollama-rs) with a 600-second hard
-/// backstop timeout and a 30-second connect timeout.
-fn ollama_reqwest_client() -> reqwest012::Client {
-    reqwest012::Client::builder()
-        .connect_timeout(std::time::Duration::from_secs(30))
-        .timeout(std::time::Duration::from_mins(10))
-        .user_agent(concat!("zeph/", env!("CARGO_PKG_VERSION")))
-        .build()
-        .expect("Ollama HTTP client construction must not fail")
-}
-
 /// Body of `GET /api/tags` (the `ollama-rs` counterpart is private).
 #[derive(serde::Deserialize)]
 struct TagsResponse {
@@ -335,7 +323,7 @@ impl OllamaProvider {
             client: Ollama::builder()
                 .host(host)
                 .port(port)
-                .reqwest_client(ollama_reqwest_client())
+                .reqwest_client(ollama_http_client())
                 .build(),
             http_client: ollama_http_client(),
             model,
@@ -1024,7 +1012,9 @@ fn convert_assistant_tool_use(msg: &Message) -> ChatMessage {
         .iter()
         .filter_map(|p| match p {
             MessagePart::ToolUse { name, input, .. } => Some(ToolCall {
+                id: None,
                 function: ToolCallFunction {
+                    index: None,
                     name: name.clone(),
                     arguments: input.clone(),
                 },
@@ -1121,9 +1111,9 @@ mod tests {
     // --- #4729: Ollama HTTP client smoke test ---
 
     #[test]
-    fn ollama_reqwest_client_builds_without_panicking() {
+    fn ollama_http_client_builds_without_panicking() {
         // Verify that constructing the timeout-configured reqwest client does not panic.
-        let _client = ollama_reqwest_client();
+        let _client = ollama_http_client();
     }
 
     #[test]

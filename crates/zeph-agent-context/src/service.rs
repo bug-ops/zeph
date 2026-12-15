@@ -4911,8 +4911,8 @@ mod tests {
             let cfg = zeph_config::FidelityConfig {
                 enabled: true,
                 regrade_threshold: 0.1,
-                full_threshold: 2.0,
-                compressed_threshold: 2.0,
+                full_threshold: zeph_config::UnitClosed::literal(1.0),
+                compressed_threshold: zeph_config::UnitClosed::literal(1.0),
                 ..Default::default()
             };
             let mut fixture = Fixture::new(messages_with_one_tool_output(&body), 700, ctx_mgr);

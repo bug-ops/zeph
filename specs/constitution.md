@@ -52,7 +52,7 @@ related:
 - Logging: `tracing` crate (not `log`)
 - Error handling: `thiserror` in library crates, `anyhow` in application code
 - Config: TOML with `ZEPH_*` env overrides; secrets via VaultProvider
-- TLS: rustls everywhere; openssl-sys is banned
+- TLS: rustls everywhere; openssl-sys is banned. The process default rustls provider is aws-lc-rs, installed first in `main()` (`src/tls_provider.rs`), so hybrid `X25519MLKEM768` is negotiated where the peer supports it (#7247). `ring` is denied in `.github/deny.toml` except as a dependency of `rustls`/`rustls-webpki`; teloxide (via reqwest 0.12) and qdrant-client (tonic `tls-ring`) still enable it and rely on the process default (known PQC risk, tracked as follow-ups)
 - Unsafe: `unsafe_code = "deny"` workspace-wide; the only exceptions are the `#[expect(unsafe_code, reason = "...")]` sites listed in the specs/010-security §unsafe registry, each with a `// SAFETY:` comment; a new site needs a registry row plus an explicit architectural decision, and is allowed only where no maintained safe crate covers the API
 
 ## III. Testing (NON-NEGOTIABLE)

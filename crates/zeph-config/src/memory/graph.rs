@@ -165,7 +165,7 @@ pub struct SpreadingActivationConfig {
     pub max_activated_nodes: usize,
     /// Weight of structural score in hybrid seed ranking. Range: `[0.0, 1.0]`. Default: `0.4`.
     #[serde(default = "default_seed_structural_weight")]
-    pub seed_structural_weight: f32,
+    pub seed_structural_weight: UnitClosed,
     /// Maximum seeds per community. `0` = unlimited. Default: `3`.
     #[serde(default = "default_seed_community_cap")]
     pub seed_community_cap: usize,
@@ -221,8 +221,8 @@ impl SpreadingActivationConfig {
     }
 }
 
-fn default_seed_structural_weight() -> f32 {
-    0.4
+fn default_seed_structural_weight() -> UnitClosed {
+    const { UnitClosed::literal(0.4) }
 }
 
 fn default_seed_community_cap() -> usize {

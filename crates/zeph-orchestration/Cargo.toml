@@ -36,7 +36,7 @@ zeph-llm.workspace = true
 zeph-subagent.workspace = true
 
 [dev-dependencies]
-testcontainers-modules = { workspace = true, features = ["postgres"] }
+testcontainers-modules = { workspace = true, features = ["postgres", "aws-lc-rs"] }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }
 tracing-test.workspace = true
@@ -47,10 +47,10 @@ zeph-memory.workspace = true
 # which is not built on Windows (signal-hook gates it `cfg(not(windows))`),
 # breaking `cargo test`/`nextest archive` on windows-latest CI.
 [target.'cfg(not(windows))'.dev-dependencies]
-testcontainers = { workspace = true, features = ["watchdog"] }
+testcontainers = { workspace = true, features = ["aws-lc-rs", "watchdog"] }
 
 [target.'cfg(windows)'.dev-dependencies]
-testcontainers.workspace = true
+testcontainers = { workspace = true, features = ["aws-lc-rs"] }
 
 [features]
 sqlite = ["zeph-db/sqlite", "zeph-durable/sqlite", "zeph-memory/sqlite", "zeph-subagent/sqlite"]

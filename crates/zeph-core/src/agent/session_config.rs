@@ -385,9 +385,9 @@ mod tests {
             config.plugins.reputation.enabled
         );
         assert!(
-            (sc.plugins_reputation.similarity_threshold
-                - config.plugins.reputation.similarity_threshold)
-                .abs()
+            (sc.plugins_reputation.similarity_threshold.get()
+                - config.plugins.reputation.similarity_threshold.get())
+            .abs()
                 < f32::EPSILON
         );
     }

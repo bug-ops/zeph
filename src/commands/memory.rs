@@ -85,8 +85,8 @@ async fn cmd_forgetting_sweep(
 ) -> anyhow::Result<()> {
     let forgetting_cfg = zeph_memory::ForgettingConfig {
         enabled: true,
-        decay_rate: config.memory.forgetting.decay_rate,
-        forgetting_floor: config.memory.forgetting.forgetting_floor,
+        decay_rate: config.memory.forgetting.decay_rate.get(),
+        forgetting_floor: config.memory.forgetting.forgetting_floor.get(),
         sweep_interval_secs: config.memory.forgetting.sweep_interval_secs,
         sweep_batch_size: config.memory.forgetting.sweep_batch_size,
         replay_window_hours: config.memory.forgetting.replay_window_hours,

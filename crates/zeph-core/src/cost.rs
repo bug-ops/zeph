@@ -112,11 +112,85 @@ pub struct ModelPricing {
 }
 
 struct CostState {
-    spent_cents: Cents,
     session_cents: Cents,
+    /// This tracker's own spend today; the shared budget total lives in the ledger.
+    daily_cents: Cents,
     day: u32,
     providers: HashMap<String, ProviderUsage>,
     successful_tasks: u64,
+}
+
+/// Process-wide daily spend ledger shared by every [`CostTracker`] built on a clone of it,
+/// so the daily budget is enforced across all agents instead of per tracker.
+///
+/// Only the day's spend is shared; session spend, the provider breakdown and the successful
+/// task counter stay per tracker.
+///
+/// # Examples
+///
+/// ```
+/// use zeph_common::money::Cents;
+/// use zeph_core::cost::{CostTracker, DailyBudget, DailyLedger};
+/// use zeph_config::ServiceSpeed;
+/// use zeph_llm::provider::TokenUsage;
+///
+/// let ledger = DailyLedger::new();
+/// let a = CostTracker::with_ledger(DailyBudget::Unlimited, ledger.clone());
+/// let b = CostTracker::with_ledger(DailyBudget::Unlimited, ledger);
+/// let usage = TokenUsage { input: 1_000, ..TokenUsage::default() };
+/// a.record_usage("openai", "cloud", "gpt-4o", usage, ServiceSpeed::Standard);
+/// assert_eq!(a.current_spend(), b.current_spend());
+/// assert_eq!(b.session_spend(), Cents::ZERO);
+/// ```
+#[derive(Clone)]
+pub struct DailyLedger {
+    inner: Arc<Mutex<DailySpend>>,
+}
+
+struct DailySpend {
+    cents: Cents,
+    day: u32,
+}
+
+impl DailySpend {
+    fn reset_if_new_day(&mut self) {
+        let today = current_day();
+        if self.day != today {
+            self.cents = Cents::ZERO;
+            self.day = today;
+        }
+    }
+}
+
+impl DailyLedger {
+    /// Create an empty ledger. Clones share the same underlying daily total.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(DailySpend {
+                cents: Cents::ZERO,
+                day: current_day(),
+            })),
+        }
+    }
+
+    fn add(&self, cost: Cents) {
+        let mut spend = self.inner.lock();
+        spend.reset_if_new_day();
+        spend.cents += cost;
+    }
+
+    fn today(&self) -> Cents {
+        let mut spend = self.inner.lock();
+        spend.reset_if_new_day();
+        spend.cents
+    }
+}
+
+impl Default for DailyLedger {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 pub struct CostTracker {
@@ -126,6 +200,7 @@ pub struct CostTracker {
     fast_unpriced_warned: Mutex<HashSet<String>>,
     state: Arc<Mutex<CostState>>,
     budget: DailyBudget,
+    ledger: DailyLedger,
 }
 
 fn current_day() -> u32 {
@@ -251,8 +326,8 @@ fn default_fast_pricing() -> HashMap<String, ModelPricing> {
 fn reset_if_new_day(state: &mut CostState) {
     let today = current_day();
     if state.day != today {
-        state.spent_cents = Cents::ZERO;
         state.day = today;
+        state.daily_cents = Cents::ZERO;
         state.providers.clear();
         state.successful_tasks = 0;
     }
@@ -276,19 +351,31 @@ impl CostTracker {
     /// ```
     #[must_use]
     pub fn new(budget: DailyBudget) -> Self {
+        Self::with_ledger(budget, DailyLedger::new())
+    }
+
+    /// Build a tracker whose daily spend is accumulated in the shared `ledger`, while session
+    /// spend, provider breakdown and successful tasks stay per tracker.
+    ///
+    /// # Examples
+    ///
+    /// See [`DailyLedger`].
+    #[must_use]
+    pub fn with_ledger(budget: DailyBudget, ledger: DailyLedger) -> Self {
         Self {
             pricing: default_pricing(),
             fast_pricing: default_fast_pricing(),
             unpriced_models_warned: Mutex::new(HashSet::new()),
             fast_unpriced_warned: Mutex::new(HashSet::new()),
             state: Arc::new(Mutex::new(CostState {
-                spent_cents: Cents::ZERO,
                 session_cents: Cents::ZERO,
+                daily_cents: Cents::ZERO,
                 day: current_day(),
                 providers: HashMap::new(),
                 successful_tasks: 0,
             })),
             budget,
+            ledger,
         }
     }
 
@@ -436,9 +523,10 @@ impl CostTracker {
         }
         let cost = self.price_of(model, usage, speed);
 
+        self.ledger.add(cost);
         let mut state = self.state.lock();
         reset_if_new_day(&mut state);
-        state.spent_cents += cost;
+        state.daily_cents += cost;
         state.session_cents += cost;
 
         let entry = state.providers.entry(provider_name.to_owned()).or_default();
@@ -455,13 +543,13 @@ impl CostTracker {
     ///
     /// Returns `BudgetExhausted` when daily spend exceeds the configured limit.
     pub fn check_budget(&self) -> Result<(), BudgetExhausted> {
-        let mut state = self.state.lock();
-        reset_if_new_day(&mut state);
-        if self.budget.is_exhausted(state.spent_cents)
+        reset_if_new_day(&mut self.state.lock());
+        let spent_cents = self.ledger.today();
+        if self.budget.is_exhausted(spent_cents)
             && let Some(budget_cents) = self.budget.limit()
         {
             return Err(BudgetExhausted {
-                spent_cents: state.spent_cents,
+                spent_cents,
                 budget_cents,
             });
         }
@@ -477,7 +565,7 @@ impl CostTracker {
     /// Returns today's accumulated spend.
     #[must_use]
     pub fn current_spend(&self) -> Cents {
-        self.state.lock().spent_cents
+        self.ledger.today()
     }
 
     /// Returns the total cost recorded since the tracker was created.
@@ -501,7 +589,8 @@ impl CostTracker {
     /// Returns cost-per-successful-task, or `None` if no tasks recorded yet.
     #[must_use]
     pub fn cps(&self) -> Option<Cents> {
-        let state = self.state.lock();
+        let mut state = self.state.lock();
+        reset_if_new_day(&mut state);
         if state.successful_tasks == 0 {
             return None;
         }
@@ -510,7 +599,7 @@ impl CostTracker {
             reason = "successful_tasks uses approximate floating-point values for ranking, display, or telemetry, where integer precision is not part of the contract"
         )]
         Some(Cents::new(
-            state.spent_cents.as_f64() / state.successful_tasks as f64,
+            state.daily_cents.as_f64() / state.successful_tasks as f64,
         ))
     }
 
@@ -545,6 +634,11 @@ mod tests {
     #[test]
     fn nan_limit_is_always_exhausted() {
         assert!(DailyBudget::Limited(Cents::new(f64::NAN)).is_exhausted(Cents::ZERO));
+    }
+
+    fn force_past_day(tracker: &CostTracker) {
+        tracker.state.lock().day = 0;
+        tracker.ledger.inner.lock().day = 0;
     }
 
     fn record(tracker: &CostTracker, provider: &str, model: &str, input: u64, output: u64) {
@@ -614,10 +708,7 @@ mod tests {
         record(&tracker, "openai", "gpt-4o", 1000, 1000);
         assert!(tracker.current_spend().as_f64() > 0.0);
         // Simulate day change
-        {
-            let mut state = tracker.state.lock();
-            state.day = 0; // force a past day
-        }
+        force_past_day(&tracker);
         // check_budget should reset
         assert!(tracker.check_budget().is_ok());
         assert!((tracker.current_spend().as_f64() - 0.0).abs() < 0.001);
@@ -629,10 +720,7 @@ mod tests {
         record(&tracker, "openai", "gpt-4o", 1000, 1000);
         assert!(!tracker.provider_breakdown().is_empty());
         // Simulate day change
-        {
-            let mut state = tracker.state.lock();
-            state.day = 0;
-        }
+        force_past_day(&tracker);
         assert!(tracker.check_budget().is_ok());
         assert!(tracker.provider_breakdown().is_empty());
     }
@@ -1140,16 +1228,25 @@ mod tests {
     }
 
     #[test]
+    fn cps_uses_own_spend_not_shared_ledger_total() {
+        let ledger = DailyLedger::new();
+        let a = CostTracker::with_ledger(DailyBudget::Unlimited, ledger.clone());
+        let b = CostTracker::with_ledger(DailyBudget::Unlimited, ledger);
+        record(&a, "openai", "gpt-4o", 1000, 1000);
+        a.record_successful_task();
+        b.record_successful_task();
+        assert_eq!(b.cps(), Some(Cents::ZERO));
+        assert_eq!(a.cps(), Some(a.session_spend()));
+    }
+
+    #[test]
     fn cps_resets_on_new_day() {
         let tracker = CostTracker::new(DailyBudget::Limited(Cents::new(100.0)));
         record(&tracker, "openai", "gpt-4o", 1000, 1000);
         tracker.record_successful_task();
         assert_eq!(tracker.successful_tasks(), 1);
         // Force day change
-        {
-            let mut state = tracker.state.lock();
-            state.day = 0;
-        }
+        force_past_day(&tracker);
         // Any state-touching call triggers reset
         assert!(tracker.check_budget().is_ok());
         assert_eq!(tracker.successful_tasks(), 0);
@@ -1162,7 +1259,7 @@ mod tests {
         record(&tracker, "openai", "gpt-4o", 1000, 1000);
         let before = tracker.session_spend();
         assert!(before > Cents::ZERO);
-        tracker.state.lock().day = 0;
+        force_past_day(&tracker);
         assert!(tracker.check_budget().is_ok());
         assert_eq!(tracker.current_spend(), Cents::ZERO);
         assert_eq!(tracker.session_spend(), before);

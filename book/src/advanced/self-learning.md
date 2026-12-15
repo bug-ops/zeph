@@ -137,6 +137,29 @@ correction_min_similarity = 0.75      # Minimum cosine similarity for correction
 
 > `judge_adaptive_low`, `judge_adaptive_high` and `correction_min_similarity` must be finite and within `0.0..=1.0`, and `judge_adaptive_low` must not exceed `judge_adaptive_high`; otherwise config loading fails.
 
+### Fitting the calibration curve
+
+`correction_confidence_calibration` maps the judge's raw confidence to an observed correction rate. Fit it offline from your own sessions:
+
+1. Run Zeph with logging that captures `feedback_calibration` events (target `feedback_calibration`, inside the feedback classification span) and save the log.
+2. Label events by hand in a CSV. Each row names an event by its log timestamp and conversation id and says whether the user message was a real correction (`1`) or not (`0`):
+
+   ```csv
+   timestamp,conversation_id,is_correction
+   2026-12-15T10:02:11.482Z,42,1
+   2026-12-15T10:05:37.019Z,42,0
+   ```
+
+3. Fit the curve:
+
+   ```bash
+   python3 -I scripts/fit_feedback_calibration.py --log session.log --labels labels.csv
+   ```
+
+   The script joins events and labels on `(timestamp, conversation_id)`, ignores events without a conversation id, fits a monotone (isotonic) curve and prints a `[skills.learning]` block with `correction_confidence_calibration` ready to paste into your config. It exits with code 2 when fewer than 50 events match a label; change the floor with `--min-samples`.
+
+`--self-test` runs the built-in checks. The curve starts at raw `0.0`, ends at `1.0` and never decreases, as config loading requires.
+
 > Setting `detector_mode = "judge"` does not disable regex — regex always runs first. The judge is invoked only for borderline or missed cases, keeping LLM costs minimal.
 
 ## Phase 3 — Bayesian Re-Ranking and Trust Transitions

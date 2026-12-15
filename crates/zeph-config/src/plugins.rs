@@ -3,14 +3,15 @@
 
 //! Plugin subsystem configuration (`[plugins]`).
 
+use crate::fraction::UnitClosed;
 use serde::{Deserialize, Serialize};
 
 fn default_reputation_enabled() -> bool {
     true
 }
 
-fn default_reputation_similarity_threshold() -> f32 {
-    0.65
+fn default_reputation_similarity_threshold() -> UnitClosed {
+    const { UnitClosed::literal(0.65) }
 }
 
 fn default_reputation_min_name_len() -> usize {
@@ -55,7 +56,7 @@ pub struct ReputationConfig {
     /// still catches the motivating `github-pr`/`git-pr` example (similarity 0.667) with a
     /// margin, while producing zero false positives among Zeph's own bundled skill names.
     #[serde(default = "default_reputation_similarity_threshold")]
-    pub similarity_threshold: f32,
+    pub similarity_threshold: UnitClosed,
     /// Skip comparisons where the shorter of the two compared names has fewer than this many
     /// characters. Default `3` — covers the bundled `git` skill (spec-043 M1); 1-2 character
     /// names are always skipped as noise regardless of this setting.
@@ -100,7 +101,7 @@ mod tests {
     fn plugins_config_default_matches_documented_values() {
         let cfg = PluginsConfig::default();
         assert!(cfg.reputation.enabled);
-        assert!((cfg.reputation.similarity_threshold - 0.65).abs() < f32::EPSILON);
+        assert!((cfg.reputation.similarity_threshold.get() - 0.65).abs() < f32::EPSILON);
         assert_eq!(cfg.reputation.min_name_len, 3);
         assert_eq!(cfg.reputation.enforcement, ReputationEnforcement::Warn);
     }
@@ -111,7 +112,7 @@ mod tests {
         let cfg: ReputationConfig = toml::from_str(toml_str).unwrap();
         assert!(!cfg.enabled);
         // Fields absent from the input fall back to defaults, not zero values.
-        assert!((cfg.similarity_threshold - 0.65).abs() < f32::EPSILON);
+        assert!((cfg.similarity_threshold.get() - 0.65).abs() < f32::EPSILON);
         assert_eq!(cfg.min_name_len, 3);
     }
 

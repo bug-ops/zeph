@@ -133,6 +133,7 @@ mod scheduler_executor;
 #[cfg(feature = "session")]
 mod serve;
 mod startup_checks;
+mod tls_provider;
 mod tracing_init;
 mod tui_bridge;
 mod tui_remote;
@@ -194,6 +195,7 @@ fn guard_url_open_depth() {
 }
 
 fn main() -> anyhow::Result<()> {
+    tls_provider::install_process_crypto_provider()?;
     let cli = Cli::parse();
     if matches!(cli.command, Some(cli::Command::UrlOpen { .. })) {
         guard_url_open_depth();

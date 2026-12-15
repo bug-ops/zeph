@@ -520,7 +520,7 @@ impl AppBuilder {
 
         memory = memory.with_importance_options(
             self.config.memory.semantic.importance_enabled.into(),
-            self.config.memory.semantic.importance_weight,
+            self.config.memory.semantic.importance_weight.get(),
         );
 
         memory = memory.with_retrieval_options(
@@ -530,7 +530,7 @@ impl AppBuilder {
 
         memory = memory.with_query_bias(
             self.config.memory.retrieval.query_bias_correction.into(),
-            self.config.memory.retrieval.query_bias_profile_weight,
+            self.config.memory.retrieval.query_bias_profile_weight.get(),
             self.config.memory.retrieval.query_bias_centroid_ttl_secs,
         );
 

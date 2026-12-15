@@ -437,9 +437,9 @@ pub struct RetrievalConfig {
     /// Blend weight for query-bias correction (MM-F3, #3341).
     ///
     /// Controls how much the query embedding shifts towards the profile centroid.
-    /// `0.0` = no shift; `1.0` = full centroid. Clamped to `[0.0, 1.0]`. Default: `0.25`.
+    /// `0.0` = no shift; `1.0` = full centroid. Values outside `[0.0, 1.0]` are rejected at load. Default: `0.25`.
     #[serde(default = "default_query_bias_profile_weight")]
-    pub query_bias_profile_weight: f32,
+    pub query_bias_profile_weight: UnitClosed,
     /// Centroid TTL in seconds (MM-F3, #3341).
     ///
     /// The profile centroid computed from persona facts is cached for this many seconds.
@@ -452,8 +452,8 @@ fn default_query_bias_correction() -> bool {
     true
 }
 
-fn default_query_bias_profile_weight() -> f32 {
-    0.25
+fn default_query_bias_profile_weight() -> UnitClosed {
+    const { UnitClosed::literal(0.25) }
 }
 
 fn default_query_bias_centroid_ttl_secs() -> u64 {
@@ -781,7 +781,7 @@ pub struct StoreRoutingConfig {
     pub fallback_route: MemoryRoute,
     /// Confidence threshold below which `HybridRouter` escalates to LLM.
     /// Range: `[0.0, 1.0]`. Default: `0.7`.
-    pub confidence_threshold: f32,
+    pub confidence_threshold: UnitClosed,
 }
 
 impl Default for StoreRoutingConfig {
@@ -791,7 +791,7 @@ impl Default for StoreRoutingConfig {
             strategy: StoreRoutingStrategy::Heuristic,
             routing_classifier_provider: ProviderName::default(),
             fallback_route: MemoryRoute::Hybrid,
-            confidence_threshold: 0.7,
+            confidence_threshold: const { UnitClosed::literal(0.7) },
         }
     }
 }

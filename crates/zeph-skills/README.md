@@ -131,7 +131,7 @@ The `scanner` module detects prompt injection patterns in SKILL.md content at lo
 | `sqlite` | yes | SQLite backend for `zeph-memory` (only active when `qdrant` pulls `zeph-memory` in) |
 | `postgres` | no | PostgreSQL backend for `zeph-memory` (only active when `qdrant` pulls `zeph-memory` in) |
 | `qdrant` | no | Qdrant-backed semantic skill matching at scale (`qdrant_matcher`); pulls in `zeph-memory` + `qdrant-client` |
-| `miner` | no | Builds the `zeph-skills-miner` binary for GitHub repository skill mining |
+| `miner` | no | Builds the `zeph-skills-miner` binary for GitHub repository skill mining. The GitHub token is read from stdin, not from the environment: `zeph vault get ZEPH_GITHUB_TOKEN \| zeph-skills-miner [OPTIONS]`. A terminal stdin is rejected |
 | `profiling` | no | Enables profiling instrumentation in the matcher hot path |
 
 ## Installation

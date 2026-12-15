@@ -1005,7 +1005,7 @@ pub(crate) fn tool_def_to_definition_with_tafc(
 ) -> ToolDefinition {
     let base = tool_def_to_definition(def);
     if tafc.enabled {
-        augment_with_tafc(base, tafc.complexity_threshold)
+        augment_with_tafc(base, tafc.complexity_threshold.get())
     } else {
         base
     }

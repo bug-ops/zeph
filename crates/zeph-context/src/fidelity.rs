@@ -685,9 +685,9 @@ fn more_restrictive(a: ContextFidelity, b: ContextFidelity) -> ContextFidelity {
 }
 
 fn score_to_level(score: f32, config: &FidelityConfig) -> ContextFidelity {
-    if score >= config.full_threshold {
+    if score >= config.full_threshold.get() {
         ContextFidelity::Full
-    } else if score >= config.compressed_threshold {
+    } else if score >= config.compressed_threshold.get() {
         ContextFidelity::Compressed
     } else {
         ContextFidelity::Placeholder
@@ -1005,8 +1005,8 @@ mod tests {
             w_temporal: 0.3,
             w_importance: 0.2,
             w_plan: 0.2,
-            full_threshold: 0.7,
-            compressed_threshold: 0.3,
+            full_threshold: zeph_config::UnitClosed::literal(0.7),
+            compressed_threshold: zeph_config::UnitClosed::literal(0.3),
             compressed_max_tokens: 50,
             regrade_threshold: 0.6,
             min_query_length: 8,
@@ -1051,8 +1051,8 @@ mod tests {
     async fn compaction_block_and_turn_input_are_never_tagged_or_merged() {
         let scorer = FidelityScorer;
         let cfg = FidelityConfig {
-            full_threshold: 2.0,
-            compressed_threshold: 1.5,
+            full_threshold: zeph_config::UnitClosed::literal(1.0),
+            compressed_threshold: zeph_config::UnitClosed::literal(1.0),
             ..make_cfg()
         };
         let tc = FixedTc(4);
@@ -1112,8 +1112,8 @@ mod tests {
         let scorer = FidelityScorer;
         // Very high thresholds to force Placeholder for older messages.
         let cfg = FidelityConfig {
-            full_threshold: 0.9,
-            compressed_threshold: 0.5,
+            full_threshold: zeph_config::UnitClosed::literal(0.9),
+            compressed_threshold: zeph_config::UnitClosed::literal(0.5),
             ..make_cfg()
         };
         let tc = FixedTc(4);
@@ -1159,8 +1159,8 @@ mod tests {
         let scorer = FidelityScorer;
         // Force all non-system messages to become Placeholder.
         let cfg = FidelityConfig {
-            full_threshold: 2.0,       // impossible to reach
-            compressed_threshold: 1.5, // impossible to reach
+            full_threshold: zeph_config::UnitClosed::literal(1.0), // unreachable in this fixture
+            compressed_threshold: zeph_config::UnitClosed::literal(1.0),
             ..make_cfg()
         };
         let tc = FixedTc(4);
@@ -1324,8 +1324,8 @@ mod tests {
             w_temporal: 0.0,
             w_importance: 0.0,
             w_plan: 0.0,
-            full_threshold: 0.7,
-            compressed_threshold: 0.3,
+            full_threshold: zeph_config::UnitClosed::literal(0.7),
+            compressed_threshold: zeph_config::UnitClosed::literal(0.3),
             compressed_max_tokens: 50,
             regrade_threshold: 0.6,
             min_query_length: 0,
@@ -1353,8 +1353,8 @@ mod tests {
     async fn placeholder_uses_tc_count_tokens() {
         let scorer = FidelityScorer;
         let cfg = FidelityConfig {
-            full_threshold: 2.0,
-            compressed_threshold: 1.5,
+            full_threshold: zeph_config::UnitClosed::literal(1.0),
+            compressed_threshold: zeph_config::UnitClosed::literal(1.0),
             ..make_cfg()
         };
         let tc = FixedTc(1); // every character = 1 token
@@ -1393,8 +1393,8 @@ mod tests {
         let scorer = FidelityScorer;
         let cfg = FidelityConfig {
             // Force all scored messages to Placeholder so we can see which ones got tagged.
-            full_threshold: 2.0,
-            compressed_threshold: 1.5,
+            full_threshold: zeph_config::UnitClosed::literal(1.0),
+            compressed_threshold: zeph_config::UnitClosed::literal(1.0),
             max_scored_messages: 10,
             exempt_tail_messages: 5,
             ..make_cfg()
@@ -1456,8 +1456,8 @@ mod tests {
     async fn exempt_tail_messages_small_window_no_effect() {
         let scorer = FidelityScorer;
         let cfg = FidelityConfig {
-            full_threshold: 2.0,
-            compressed_threshold: 1.5,
+            full_threshold: zeph_config::UnitClosed::literal(1.0),
+            compressed_threshold: zeph_config::UnitClosed::literal(1.0),
             max_scored_messages: 10,
             exempt_tail_messages: 5,
             ..make_cfg()
@@ -1499,8 +1499,8 @@ mod tests {
     async fn compressed_uses_deferred_summary() {
         let scorer = FidelityScorer;
         let cfg = FidelityConfig {
-            full_threshold: 2.0,       // nothing reaches Full
-            compressed_threshold: 0.0, // everything at or above 0 → Compressed
+            full_threshold: zeph_config::UnitClosed::literal(1.0), // nothing reaches Full
+            compressed_threshold: zeph_config::UnitClosed::literal(0.0), // everything at or above 0 → Compressed
             compressed_max_tokens: 5,
             ..make_cfg()
         };
@@ -1543,8 +1543,8 @@ mod tests {
         let scorer = FidelityScorer;
         let cfg = FidelityConfig {
             // Very low thresholds so every message naturally scores Full.
-            full_threshold: 0.0,
-            compressed_threshold: -1.0,
+            full_threshold: zeph_config::UnitClosed::literal(0.0),
+            compressed_threshold: zeph_config::UnitClosed::literal(0.0),
             ..make_cfg()
         };
         let tc = FixedTc(4);
@@ -1581,8 +1581,8 @@ mod tests {
     async fn floor_prevents_placeholder_upgrade_to_full() {
         let scorer = FidelityScorer;
         let cfg = FidelityConfig {
-            full_threshold: 0.0,
-            compressed_threshold: -1.0,
+            full_threshold: zeph_config::UnitClosed::literal(0.0),
+            compressed_threshold: zeph_config::UnitClosed::literal(0.0),
             ..make_cfg()
         };
         let tc = FixedTc(4);
@@ -1620,8 +1620,8 @@ mod tests {
         let scorer = FidelityScorer;
         // Thresholds: full=2.0 (unreachable), compressed=0.0 (everything Compressed).
         let cfg = FidelityConfig {
-            full_threshold: 2.0,
-            compressed_threshold: 0.0,
+            full_threshold: zeph_config::UnitClosed::literal(1.0),
+            compressed_threshold: zeph_config::UnitClosed::literal(0.0),
             ..make_cfg()
         };
         let tc = FixedTc(4);
@@ -1658,8 +1658,8 @@ mod tests {
     async fn floor_allows_further_downgrade() {
         let scorer = FidelityScorer;
         let cfg = FidelityConfig {
-            full_threshold: 2.0,
-            compressed_threshold: 2.0, // everything Placeholder
+            full_threshold: zeph_config::UnitClosed::literal(1.0),
+            compressed_threshold: zeph_config::UnitClosed::literal(1.0), // everything Placeholder
             ..make_cfg()
         };
         let tc = FixedTc(4);
@@ -1697,8 +1697,8 @@ mod tests {
         let scorer = FidelityScorer;
         // Force every message to Full.
         let cfg = FidelityConfig {
-            full_threshold: 0.0,
-            compressed_threshold: -1.0,
+            full_threshold: zeph_config::UnitClosed::literal(0.0),
+            compressed_threshold: zeph_config::UnitClosed::literal(0.0),
             ..make_cfg()
         };
         let tc = FixedTc(4);
@@ -1731,8 +1731,8 @@ mod tests {
     async fn allow_upgrade_bypasses_floor() {
         let scorer = FidelityScorer;
         let cfg = FidelityConfig {
-            full_threshold: 0.0,
-            compressed_threshold: -1.0,
+            full_threshold: zeph_config::UnitClosed::literal(0.0),
+            compressed_threshold: zeph_config::UnitClosed::literal(0.0),
             ..make_cfg()
         };
         let tc = FixedTc(4);
@@ -1850,8 +1850,8 @@ mod tests {
         let scorer = FidelityScorer;
         // Force everything to Full naturally, so the floor is the only downward pressure.
         let cfg = FidelityConfig {
-            full_threshold: 0.0,
-            compressed_threshold: -1.0,
+            full_threshold: zeph_config::UnitClosed::literal(0.0),
+            compressed_threshold: zeph_config::UnitClosed::literal(0.0),
             ..make_cfg()
         };
         let tc = FixedTc(4);
@@ -1960,8 +1960,8 @@ mod tests {
         let cfg = FidelityConfig {
             enabled: true,
             // Force everything to Compressed.
-            full_threshold: 2.0,
-            compressed_threshold: 0.0,
+            full_threshold: zeph_config::UnitClosed::literal(1.0),
+            compressed_threshold: zeph_config::UnitClosed::literal(0.0),
             compressed_max_tokens: 5,
             compress_provider: Some(ProviderName::new("mock")),
             ..make_cfg()
@@ -2011,8 +2011,8 @@ mod tests {
         let scorer = FidelityScorer;
         let cfg = FidelityConfig {
             enabled: true,
-            full_threshold: 2.0,
-            compressed_threshold: 0.0,
+            full_threshold: zeph_config::UnitClosed::literal(1.0),
+            compressed_threshold: zeph_config::UnitClosed::literal(0.0),
             compressed_max_tokens: 5,
             compress_provider: Some(ProviderName::new("mock")),
             ..make_cfg()
@@ -2104,8 +2104,8 @@ mod tests {
             // Only semantic + temporal active; force Full for all so we can inspect scores
             // by checking which messages survive with Full vs not.
             // Use extreme thresholds so all messages pass through as Full.
-            full_threshold: 0.0,
-            compressed_threshold: 0.0,
+            full_threshold: zeph_config::UnitClosed::literal(0.0),
+            compressed_threshold: zeph_config::UnitClosed::literal(0.0),
             w_semantic: 1.0,
             w_temporal: 0.0,
             w_importance: 0.0,
@@ -2226,8 +2226,8 @@ mod tests {
             w_temporal: 0.0,
             w_importance: 0.0,
             w_plan: 1.0,
-            full_threshold: 0.5,
-            compressed_threshold: 0.1,
+            full_threshold: zeph_config::UnitClosed::literal(0.5),
+            compressed_threshold: zeph_config::UnitClosed::literal(0.1),
             min_query_length: 100, // disable semantic signal
             ..make_cfg()
         };
@@ -2542,8 +2542,8 @@ mod tests {
         // full_threshold=2.0 unreachable, compressed_threshold=0.0 → everything Compressed.
         // compressed_max_tokens=3 (with FixedTc(1): 1 char = 1 token, so 3 tokens = 3 chars).
         let cfg = FidelityConfig {
-            full_threshold: 2.0,
-            compressed_threshold: 0.0,
+            full_threshold: zeph_config::UnitClosed::literal(1.0),
+            compressed_threshold: zeph_config::UnitClosed::literal(0.0),
             compressed_max_tokens: 3,
             ..make_cfg()
         };
@@ -2583,8 +2583,8 @@ mod tests {
         // Force everything to Compressed. max_compress_input_tokens=2 → max_bytes=8.
         // FixedTc(1): 1 byte = 1 token. compressed_max_tokens=100 (no output cap needed here).
         let cfg = FidelityConfig {
-            full_threshold: 2.0,
-            compressed_threshold: 0.0,
+            full_threshold: zeph_config::UnitClosed::literal(1.0),
+            compressed_threshold: zeph_config::UnitClosed::literal(0.0),
             compressed_max_tokens: 100,
             max_compress_input_tokens: Some(2), // 2 * 4 = 8 bytes
             ..make_cfg()

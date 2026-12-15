@@ -600,7 +600,7 @@ pub(crate) async fn build_tool_setup(
             embed_fn,
             guard_config.threshold.get(),
             guard_config.min_samples,
-            guard_config.ema_floor,
+            guard_config.ema_floor.get(),
         );
         mcp_manager_builder = mcp_manager_builder.with_embedding_guard(guard);
         if let Some(sup) = supervisor {
@@ -823,7 +823,7 @@ async fn build_compressed_executor<
 
 use zeph_core::agent::Agent;
 use zeph_core::config::IndexConfig;
-use zeph_core::cost::{CostTracker, DailyBudget};
+use zeph_core::cost::{CostTracker, DailyBudget, DailyLedger};
 use zeph_index::{
     indexer::{CodeIndexer, IndexerConfig},
     store::CodeStore,
@@ -922,8 +922,9 @@ pub(crate) fn apply_response_cache<C: Channel>(
 fn build_cost_tracker(
     providers: &[zeph_config::ProviderEntry],
     budget: DailyBudget,
+    ledger: DailyLedger,
 ) -> CostTracker {
-    let mut tracker = CostTracker::new(budget);
+    let mut tracker = CostTracker::with_ledger(budget, ledger);
     for entry in providers {
         if entry.provider_type == zeph_config::ProviderKind::Cocoon
             && let (Some(pricing), Some(model)) = (&entry.cocoon_pricing, &entry.model)
@@ -944,19 +945,28 @@ fn build_cost_tracker(
 }
 
 /// Builds the budget-enforcing tracker for `[cost]`, or `None` when cost tracking is disabled.
+///
+/// Trackers built on clones of one `ledger` share the day's spend; the CLI, TUI and daemon pass
+/// a fresh ledger, `zeph serve` passes one ledger for all of its sessions.
 pub(crate) fn cost_tracker_from_config(
     cost: &zeph_config::CostConfig,
     providers: &[zeph_config::ProviderEntry],
+    ledger: DailyLedger,
 ) -> Option<CostTracker> {
-    cost.enabled
-        .then(|| build_cost_tracker(providers, DailyBudget::from_config(cost.max_daily_cents)))
+    cost.enabled.then(|| {
+        build_cost_tracker(
+            providers,
+            DailyBudget::from_config(cost.max_daily_cents),
+            ledger,
+        )
+    })
 }
 
 pub(crate) fn apply_cost_tracker<C: Channel>(
     agent: Agent<C>,
     config: &zeph_core::config::Config,
 ) -> Agent<C> {
-    match cost_tracker_from_config(&config.cost, &config.llm.providers) {
+    match cost_tracker_from_config(&config.cost, &config.llm.providers, DailyLedger::new()) {
         Some(tracker) => agent.with_cost_tracker(tracker),
         None => agent,
     }
@@ -970,9 +980,11 @@ pub(crate) fn apply_display_cost_tracker<C: Channel>(
     providers: Option<&[zeph_config::ProviderEntry]>,
 ) -> Agent<C> {
     match providers {
-        Some(providers) => {
-            agent.with_cost_tracker(build_cost_tracker(providers, DailyBudget::Unlimited))
-        }
+        Some(providers) => agent.with_cost_tracker(build_cost_tracker(
+            providers,
+            DailyBudget::Unlimited,
+            DailyLedger::new(),
+        )),
         None => agent,
     }
 }
@@ -3017,8 +3029,8 @@ pub(crate) fn spawn_memory_maintenance_loops(
         let store = std::sync::Arc::new(memory.sqlite().clone());
         let forgetting_cfg = zeph_memory::ForgettingConfig {
             enabled: config.memory.forgetting.enabled,
-            decay_rate: config.memory.forgetting.decay_rate,
-            forgetting_floor: config.memory.forgetting.forgetting_floor,
+            decay_rate: config.memory.forgetting.decay_rate.get(),
+            forgetting_floor: config.memory.forgetting.forgetting_floor.get(),
             sweep_interval_secs: config.memory.forgetting.sweep_interval_secs,
             sweep_batch_size: config.memory.forgetting.sweep_batch_size,
             replay_window_hours: config.memory.forgetting.replay_window_hours,
@@ -3161,7 +3173,7 @@ pub(crate) fn spawn_memory_maintenance_loops(
             .build_optical_forgetting_provider()
             .unwrap_or_else(|| provider.clone());
         let optical_cfg = config.memory.optical_forgetting.clone();
-        let forgetting_floor = config.memory.forgetting.forgetting_floor;
+        let forgetting_floor = config.memory.forgetting.forgetting_floor.get();
         let cancel = supervisor.cancellation_token();
         tracing::info_span!("memory.optical_forgetting.startup", caller = %caller).in_scope(|| {
             supervisor.spawn(zeph_common::TaskDescriptor {
@@ -3644,7 +3656,7 @@ mod tests {
             enabled: false,
             max_daily_cents: 1,
         };
-        assert!(cost_tracker_from_config(&cost, &[]).is_none());
+        assert!(cost_tracker_from_config(&cost, &[], DailyLedger::new()).is_none());
     }
 
     #[test]
@@ -3654,7 +3666,7 @@ mod tests {
             enabled: true,
             max_daily_cents: 1,
         };
-        let tracker = cost_tracker_from_config(&cost, &[]).expect("enabled");
+        let tracker = cost_tracker_from_config(&cost, &[], DailyLedger::new()).expect("enabled");
         assert!(tracker.check_budget().is_ok());
         let usage = TokenUsage {
             input: 10_000_000,
@@ -3674,7 +3686,7 @@ mod tests {
     #[test]
     fn display_cost_tracker_never_exhausts_budget() {
         use zeph_llm::provider::TokenUsage;
-        let tracker = build_cost_tracker(&[], DailyBudget::Unlimited);
+        let tracker = build_cost_tracker(&[], DailyBudget::Unlimited, DailyLedger::new());
         let usage = TokenUsage {
             input: 10_000_000,
             ..TokenUsage::default()

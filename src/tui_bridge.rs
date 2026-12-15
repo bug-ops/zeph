@@ -311,7 +311,7 @@ fn tui_command_context(config: &zeph_core::config::Config, cli_tafc: bool) -> Tu
         autonomy_level: format!("{:?}", config.security.autonomy_level),
         max_tool_iterations: config.agent.max_tool_iterations,
         tafc_enabled: config.tools.tafc.enabled || cli_tafc,
-        tafc_complexity_threshold: config.tools.tafc.complexity_threshold,
+        tafc_complexity_threshold: config.tools.tafc.complexity_threshold.get(),
         sandbox_backend: if config.tools.sandbox.enabled {
             #[cfg(target_os = "macos")]
             {

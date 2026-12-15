@@ -24,7 +24,7 @@ rustix = { workspace = true, features = ["fs", "std"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 sqlx = { workspace = true, features = ["macros"] }
-testcontainers-modules = { workspace = true, features = ["postgres"], optional = true }
+testcontainers-modules = { workspace = true, features = ["postgres", "aws-lc-rs"], optional = true }
 thiserror.workspace = true
 tokio = { workspace = true, features = ["fs", "io-util", "macros", "rt", "sync", "time"] }
 tracing.workspace = true
@@ -37,10 +37,10 @@ zeph-llm.workspace = true
 # which is not built on Windows (signal-hook gates it `cfg(not(windows))`),
 # breaking builds with `test-utils` enabled on windows-latest CI.
 [target.'cfg(not(windows))'.dependencies]
-testcontainers = { workspace = true, features = ["watchdog"], optional = true }
+testcontainers = { workspace = true, features = ["aws-lc-rs", "watchdog"], optional = true }
 
 [target.'cfg(windows)'.dependencies]
-testcontainers = { workspace = true, optional = true }
+testcontainers = { workspace = true, features = ["aws-lc-rs"], optional = true }
 
 [dev-dependencies]
 serial_test.workspace = true

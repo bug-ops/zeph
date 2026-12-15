@@ -436,6 +436,7 @@ the normal first-time "Vault initialized:" success message.
   resolve identically across every vault-touching path: init, subcommands, registry token
   resolution, and durable key-material loading (§9.1)
 - `zeph vault init` never silently overwrites an existing vault — requires `--force` (§9.2)
+- `zeph-skills-miner` takes the GitHub token from piped stdin (`zeph vault get ZEPH_GITHUB_TOKEN | zeph-skills-miner`), never from the environment (#7249). `GithubToken::read_from` reads at most 4096 bytes plus a line ending (`MAX_TOKEN_BYTES`), strips one trailing `\n` or `\r\n`, and rejects empty, oversized, non-UTF-8 and control-character input (`GithubTokenError`); the bin rejects a terminal stdin. `SkillMiner::new` takes a `GithubToken`.
 
 ### Always (doctor, #6994)
 - `zeph doctor` key/vault file-mode failures carry the real file path in the `chmod 600 <path>` fix hint, appended after `scrub_content` (the path is the user's own; masking it would leave an unusable `chmod 600 [PATH]`), in both text and JSON output

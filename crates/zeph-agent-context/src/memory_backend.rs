@@ -558,7 +558,7 @@ pub fn build_memory_router(
             Box::new(zeph_memory::HybridRouter::new(
                 provider,
                 fallback,
-                manager.routing.confidence_threshold,
+                manager.routing.confidence_threshold.get(),
             ))
         }
         _ => Box::new(zeph_memory::HeuristicRouter),

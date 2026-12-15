@@ -12,13 +12,13 @@
 use serde::{Deserialize, Serialize};
 use zeph_common::ProviderName;
 
-use crate::fraction::{UnitClosed64, UnitUpperClosed};
+use crate::fraction::{UnitClosed, UnitClosed64, UnitUpperClosed, UnitUpperClosed64};
 use crate::non_negative::NonNegativeF64;
 
 use super::default_true;
 
-fn default_cascade_quality_threshold() -> f64 {
-    0.5
+fn default_cascade_quality_threshold() -> UnitClosed64 {
+    const { UnitClosed64::literal(0.5) }
 }
 
 fn default_cascade_max_escalations() -> u8 {
@@ -33,12 +33,12 @@ fn default_cascade_judge_timeout_ms() -> u64 {
     5_000
 }
 
-fn default_reputation_decay_factor() -> f64 {
-    0.95
+fn default_reputation_decay_factor() -> UnitUpperClosed64 {
+    const { UnitUpperClosed64::literal(0.95) }
 }
 
-fn default_reputation_weight() -> f64 {
-    0.3
+fn default_reputation_weight() -> UnitClosed64 {
+    const { UnitClosed64::literal(0.3) }
 }
 
 fn default_reputation_min_observations() -> u64 {
@@ -84,7 +84,7 @@ pub struct AsiConfig {
 
     /// Coherence score [0.0, 1.0] below which the provider is penalized. Default: 0.7.
     #[serde(default = "default_asi_coherence_threshold")]
-    pub coherence_threshold: f32,
+    pub coherence_threshold: UnitClosed,
 
     /// Penalty weight applied to Thompson beta / EMA score on low coherence. Default: 0.3.
     ///
@@ -98,8 +98,8 @@ fn default_asi_window() -> usize {
     5
 }
 
-fn default_asi_coherence_threshold() -> f32 {
-    0.7
+fn default_asi_coherence_threshold() -> UnitClosed {
+    const { UnitClosed::literal(0.7) }
 }
 
 fn default_asi_penalty_weight() -> f32 {
@@ -181,7 +181,7 @@ pub struct ReputationConfig {
     /// Session-level decay factor applied on each load. Range: (0.0, 1.0]. Default: 0.95.
     /// Lower values make reputation forget faster; 1.0 = no decay.
     #[serde(default = "default_reputation_decay_factor")]
-    pub decay_factor: f64,
+    pub decay_factor: UnitUpperClosed64,
     /// Weight of reputation in routing score blend. Range: [0.0, 1.0]. Default: 0.3.
     ///
     /// **Warning**: values above 0.5 can aggressively suppress low-reputation providers.
@@ -189,7 +189,7 @@ pub struct ReputationConfig {
     /// drops to zero — the provider becomes unreachable for that session. Stick to
     /// the default (0.3) unless you intentionally want strong reputation gating.
     #[serde(default = "default_reputation_weight")]
-    pub weight: f64,
+    pub weight: UnitClosed64,
     /// Minimum quality observations before reputation influences routing. Default: 5.
     #[serde(default = "default_reputation_min_observations")]
     pub min_observations: u64,
@@ -213,7 +213,7 @@ pub struct CascadeConfig {
     /// Minimum quality score [0.0, 1.0] to accept a response without escalating.
     /// Responses scoring below this threshold trigger escalation.
     #[serde(default = "default_cascade_quality_threshold")]
-    pub quality_threshold: f64,
+    pub quality_threshold: UnitClosed64,
 
     /// Maximum number of quality-based escalations per request.
     /// Network/API errors do not count against this budget.

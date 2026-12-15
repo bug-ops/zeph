@@ -246,7 +246,7 @@ pub fn build_resume_condenser(
             structured_summaries: config.memory.structured_summaries,
             on_anchored_summary: None,
         },
-        condense_config.threshold,
+        condense_config.threshold.get(),
         condense_config.keep_recent,
     );
     (condenser, token_counter_adapter)
@@ -744,7 +744,10 @@ fn resolve_candle_load_params(
         zeph_llm::candle_provider::template::ChatTemplate::parse_str(&candle.chat_template);
     let gen_config = zeph_llm::candle_provider::generate::GenerationConfig {
         temperature: candle.generation.temperature,
-        top_p: candle.generation.top_p,
+        top_p: candle
+            .generation
+            .top_p
+            .map(zeph_config::UnitUpperClosed64::get),
         top_k: candle.generation.top_k,
         max_tokens: candle.generation.capped_max_tokens(),
         seed: candle.generation.seed,

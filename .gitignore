@@ -22,3 +22,7 @@ zeph.log
 
 # Track per-directory agent guides despite the global AGENTS.md ignore
 !AGENTS.md
+
+# Python bytecode
+__pycache__/
+*.pyc

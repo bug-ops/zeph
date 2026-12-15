@@ -40,7 +40,7 @@ rmcp = { workspace = true, features = ["client", "transport-child-process", "tra
 schemars.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
-testcontainers-modules = { workspace = true, features = ["postgres"], optional = true }
+testcontainers-modules = { workspace = true, features = ["postgres", "aws-lc-rs"], optional = true }
 thiserror.workspace = true
 tokio = { workspace = true, features = ["process", "sync", "time", "rt", "net", "io-util"] }
 tokio-util.workspace = true
@@ -67,10 +67,10 @@ zeph-llm = { workspace = true, features = ["testing"] }
 # which is not built on Windows (signal-hook gates it `cfg(not(windows))`),
 # breaking `cargo test`/`nextest archive` on windows-latest CI.
 [target.'cfg(not(windows))'.dev-dependencies]
-testcontainers = { workspace = true, features = ["watchdog"] }
+testcontainers = { workspace = true, features = ["aws-lc-rs", "watchdog"] }
 
 [target.'cfg(windows)'.dev-dependencies]
-testcontainers.workspace = true
+testcontainers = { workspace = true, features = ["aws-lc-rs"] }
 
 [lints]
 workspace = true

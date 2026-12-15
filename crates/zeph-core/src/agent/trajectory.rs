@@ -278,7 +278,7 @@ impl TrajectorySentinel {
         let mut child = TrajectorySentinel::new(self.cfg.clone());
         if self.current_risk() >= RiskLevel::Elevated {
             let parent_score = self.score_now();
-            let damped = parent_score * self.cfg.subagent_inheritance_factor;
+            let damped = parent_score * self.cfg.subagent_inheritance_factor.get();
             child.seed_score(damped);
         }
         child

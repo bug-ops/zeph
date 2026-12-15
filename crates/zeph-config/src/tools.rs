@@ -7,6 +7,7 @@
 //! types (executors, permission policy enforcement) remain in `zeph-tools`. That crate
 //! re-exports the types here so existing import paths continue to resolve.
 
+use crate::fraction::{UnitClosed, UnitClosed64};
 use std::collections::HashMap;
 use std::path::PathBuf;
 
@@ -486,12 +487,12 @@ fn default_anomaly_window() -> usize {
     10
 }
 
-fn default_anomaly_error_threshold() -> f64 {
-    0.5
+fn default_anomaly_error_threshold() -> UnitClosed64 {
+    const { UnitClosed64::literal(0.5) }
 }
 
-fn default_anomaly_critical_threshold() -> f64 {
-    0.8
+fn default_anomaly_critical_threshold() -> UnitClosed64 {
+    const { UnitClosed64::literal(0.8) }
 }
 
 /// Configuration for the sliding-window anomaly detector.
@@ -505,10 +506,10 @@ pub struct AnomalyConfig {
     pub window_size: usize,
     /// Error-rate fraction triggering a WARN. Default: `0.5`.
     #[serde(default = "default_anomaly_error_threshold")]
-    pub error_threshold: f64,
+    pub error_threshold: UnitClosed64,
     /// Error-rate fraction triggering a CRIT. Default: `0.8`.
     #[serde(default = "default_anomaly_critical_threshold")]
-    pub critical_threshold: f64,
+    pub critical_threshold: UnitClosed64,
     /// Emit a WARN when a reasoning model produces a quality failure. Default: `true`.
     #[serde(default = "default_true")]
     pub reasoning_model_warning: bool,
@@ -550,8 +551,8 @@ impl Default for ResultCacheConfig {
     }
 }
 
-fn default_tafc_complexity_threshold() -> f64 {
-    0.6
+fn default_tafc_complexity_threshold() -> UnitClosed64 {
+    const { UnitClosed64::literal(0.6) }
 }
 
 /// Configuration for Think-Augmented Function Calling (TAFC).
@@ -562,7 +563,7 @@ pub struct TafcConfig {
     pub enabled: bool,
     /// Complexity threshold tau in [0.0, 1.0]; tools >= tau are augmented. Default: `0.6`.
     #[serde(default = "default_tafc_complexity_threshold")]
-    pub complexity_threshold: f64,
+    pub complexity_threshold: UnitClosed64,
 }
 
 impl Default for TafcConfig {
@@ -571,19 +572,6 @@ impl Default for TafcConfig {
             enabled: false,
             complexity_threshold: default_tafc_complexity_threshold(),
         }
-    }
-}
-
-impl TafcConfig {
-    /// Validate and clamp `complexity_threshold` to [0.0, 1.0]. Resets NaN/Infinity to 0.6.
-    #[must_use]
-    pub fn validated(mut self) -> Self {
-        if self.complexity_threshold.is_finite() {
-            self.complexity_threshold = self.complexity_threshold.clamp(0.0, 1.0);
-        } else {
-            self.complexity_threshold = 0.6;
-        }
-        self
     }
 }
 
@@ -1324,8 +1312,8 @@ fn default_max_in_flight() -> usize {
     4
 }
 
-fn default_confidence_threshold() -> f32 {
-    0.55
+fn default_confidence_threshold() -> UnitClosed {
+    const { UnitClosed::literal(0.55) }
 }
 
 fn default_max_wasted_per_minute() -> u64 {
@@ -1347,7 +1335,7 @@ pub struct SpeculativeConfig {
     pub max_in_flight: usize,
     /// Minimum confidence score [0, 1] to dispatch a speculative task.
     #[serde(default = "default_confidence_threshold")]
-    pub confidence_threshold: f32,
+    pub confidence_threshold: UnitClosed,
     /// Circuit-breaker: disable speculation for 60 s when wasted ms exceeds this per minute.
     #[serde(default = "default_max_wasted_per_minute")]
     pub max_wasted_per_minute: u64,
