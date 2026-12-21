@@ -143,16 +143,21 @@ fn convert_block(block: BetaContentBlock) -> Option<AnthropicContentBlock> {
 }
 
 fn stop_details(details: Unvalidated<BetaStopDetails>) -> Option<StopDetails> {
-    match BetaStopDetails::try_from(details).ok()? {
+    refusal_details(&BetaStopDetails::try_from(details).ok()?)
+}
+
+/// The refusal category and explanation of `details`; `None` for any other kind.
+pub(crate) fn refusal_details(details: &BetaStopDetails) -> Option<StopDetails> {
+    match details {
         BetaStopDetails::Refusal(r) => Some(StopDetails {
-            category: r.category.map(|c| c.as_str().to_owned()),
-            explanation: r.explanation,
+            category: r.category.as_ref().map(|c| c.as_str().to_owned()),
+            explanation: r.explanation.clone(),
         }),
         _ => None,
     }
 }
 
-fn tokens(value: i64) -> u64 {
+pub(super) fn tokens(value: i64) -> u64 {
     u64::try_from(value).unwrap_or(0)
 }
 
@@ -168,15 +173,19 @@ fn api_usage(usage: &BetaUsage) -> ApiUsage {
             .flatten()
             .filter_map(iteration)
             .collect(),
-        speed: usage.speed.as_ref().map(|speed| match speed {
-            BetaSpeed::Standard => ResponseSpeed::Standard,
-            BetaSpeed::Fast => ResponseSpeed::Fast,
-            _ => ResponseSpeed::Unknown,
-        }),
+        speed: usage.speed.as_ref().map(response_speed),
     }
 }
 
-fn iteration(item: &BetaIterationsUsageItem) -> Option<UsageIteration> {
+pub(super) fn response_speed(speed: &BetaSpeed) -> ResponseSpeed {
+    match speed {
+        BetaSpeed::Standard => ResponseSpeed::Standard,
+        BetaSpeed::Fast => ResponseSpeed::Fast,
+        _ => ResponseSpeed::Unknown,
+    }
+}
+
+pub(super) fn iteration(item: &BetaIterationsUsageItem) -> Option<UsageIteration> {
     let (kind, input, output, creation, read) = match item {
         BetaIterationsUsageItem::Message(m) => (
             IterationKind::Message,
@@ -203,7 +212,7 @@ fn iteration(item: &BetaIterationsUsageItem) -> Option<UsageIteration> {
     })
 }
 
-fn transformation(t: &BetaInputTransformation) -> InputTransformation {
+pub(crate) fn transformation(t: &BetaInputTransformation) -> InputTransformation {
     match t {
         BetaInputTransformation::ThinkingDropped(d) => InputTransformation::ThinkingDropped {
             path: d.path.clone(),

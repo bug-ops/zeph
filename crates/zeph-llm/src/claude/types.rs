@@ -536,22 +536,16 @@ impl Serialize for ApiMessage<'_> {
     }
 }
 
-#[derive(Deserialize, Debug)]
+#[derive(Debug)]
 pub(crate) struct ApiUsage {
-    #[serde(default)]
     pub input_tokens: u64,
-    #[serde(default)]
     pub output_tokens: u64,
-    #[serde(default)]
     pub cache_creation_input_tokens: u64,
-    #[serde(default)]
     pub cache_read_input_tokens: u64,
     /// Per-iteration usage; with server-side compaction the top-level counters cover only the
     /// final message iteration.
-    #[serde(default)]
     pub iterations: Vec<UsageIteration>,
     /// Speed tier the API reports it served the request at.
-    #[serde(default)]
     pub speed: Option<ResponseSpeed>,
 }
 
@@ -560,12 +554,10 @@ pub(crate) struct ApiUsage {
 /// Deserialize-only and lenient: a value this build does not know becomes
 /// [`ResponseSpeed::Unknown`] instead of failing the whole response. It is kept apart from the
 /// request-only [`SpeedWire`], which can only express fast mode.
-#[derive(Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ResponseSpeed {
     Standard,
     Fast,
-    #[serde(other)]
     Unknown,
 }
 
@@ -581,29 +573,21 @@ impl ResponseSpeed {
 }
 
 /// One entry of `usage.iterations`.
-#[derive(Deserialize, Debug, Clone)]
+#[derive(Debug, Clone)]
 pub(crate) struct UsageIteration {
-    #[serde(rename = "type", default)]
     pub kind: IterationKind,
-    #[serde(default, rename = "input_tokens")]
     pub input: u64,
-    #[serde(default, rename = "output_tokens")]
     pub output: u64,
-    #[serde(default, rename = "cache_creation_input_tokens")]
     pub cache_creation: u64,
-    #[serde(default, rename = "cache_read_input_tokens")]
     pub cache_read: u64,
 }
 
 /// Kind of a usage iteration. Only compaction iterations bill outside the top-level counters.
-#[derive(Deserialize, Debug, Clone, Copy, Default, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) enum IterationKind {
     #[default]
     Message,
     Compaction,
-    #[serde(other)]
-    Other,
 }
 
 impl ApiUsage {
@@ -623,9 +607,6 @@ impl ApiUsage {
                     };
                 }
                 IterationKind::Message => {}
-                IterationKind::Other => {
-                    tracing::warn!("unknown usage iteration kind; not billed");
-                }
             }
         }
         total
@@ -637,23 +618,55 @@ impl ApiUsage {
 /// `message_start` reports the input side and `message_delta` the final output side (and, on
 /// newer API versions, the rest too), so every counter is optional and a later event only
 /// overrides what it actually reports.
-#[derive(Deserialize, Debug, Default, Clone)]
+#[derive(Debug, Default, Clone)]
 pub(crate) struct StreamUsage {
-    #[serde(default)]
     input_tokens: Option<u64>,
-    #[serde(default)]
     output_tokens: Option<u64>,
-    #[serde(default)]
     cache_creation_input_tokens: Option<u64>,
-    #[serde(default)]
     cache_read_input_tokens: Option<u64>,
-    #[serde(default)]
     iterations: Vec<UsageIteration>,
-    #[serde(default)]
     speed: Option<ResponseSpeed>,
 }
 
 impl StreamUsage {
+    /// Usage of a `message_start` event.
+    pub(crate) fn from_start(usage: &anthropic::types::beta::messages::BetaUsage) -> Self {
+        use super::reply::{iteration, response_speed, tokens};
+        Self {
+            input_tokens: Some(tokens(usage.input_tokens)),
+            output_tokens: Some(tokens(usage.output_tokens)),
+            cache_creation_input_tokens: usage.cache_creation_input_tokens.map(tokens),
+            cache_read_input_tokens: usage.cache_read_input_tokens.map(tokens),
+            iterations: usage
+                .iterations
+                .iter()
+                .flatten()
+                .filter_map(iteration)
+                .collect(),
+            speed: usage.speed.as_ref().map(response_speed),
+        }
+    }
+
+    /// Usage of a `message_delta` event.
+    pub(crate) fn from_delta(
+        usage: &anthropic::types::beta::messages::BetaMessageDeltaUsage,
+    ) -> Self {
+        use super::reply::{iteration, tokens};
+        Self {
+            input_tokens: usage.input_tokens.map(tokens),
+            output_tokens: Some(tokens(usage.output_tokens)),
+            cache_creation_input_tokens: usage.cache_creation_input_tokens.map(tokens),
+            cache_read_input_tokens: usage.cache_read_input_tokens.map(tokens),
+            iterations: usage
+                .iterations
+                .iter()
+                .flatten()
+                .filter_map(iteration)
+                .collect(),
+            speed: None,
+        }
+    }
+
     /// Fold a later event's usage in: reported counters replace earlier ones, a non-empty
     /// `iterations` list replaces the earlier list.
     pub(crate) fn merge(&mut self, later: Self) {
@@ -707,8 +720,6 @@ pub(super) struct RequestBody<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub output_config: Option<OutputConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub temperature: Option<f64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub context_management: Option<ContextManagement>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub speed: Option<SpeedWire>,
@@ -727,8 +738,6 @@ pub(super) struct VisionRequestBody<'a> {
     pub thinking: Option<ThinkingParam>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub output_config: Option<OutputConfig>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub temperature: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub context_management: Option<ContextManagement>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -749,8 +758,6 @@ pub(super) struct ToolRequestBody<'a> {
     pub thinking: Option<ThinkingParam>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub output_config: Option<OutputConfig>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub temperature: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub context_management: Option<ContextManagement>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -778,8 +785,6 @@ pub(super) struct TypedToolRequestBody<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub output_config: Option<OutputConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub temperature: Option<f64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub context_management: Option<ContextManagement>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub speed: Option<SpeedWire>,
@@ -796,8 +801,6 @@ pub(super) struct StructuredTextRequestBody<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub thinking: Option<ThinkingParam>,
     pub output_config: OutputConfig,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub temperature: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub speed: Option<SpeedWire>,
 }

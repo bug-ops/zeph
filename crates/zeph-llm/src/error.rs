@@ -36,11 +36,9 @@ impl std::fmt::Display for RefusalCategory {
 }
 
 /// `stop_details` of a Claude response; populated when `stop_reason` is `refusal`.
-#[derive(serde::Deserialize, Debug, Clone, Default)]
+#[derive(Debug, Clone, Default)]
 pub(crate) struct StopDetails {
-    #[serde(default)]
     pub category: Option<String>,
-    #[serde(default)]
     pub explanation: Option<String>,
 }
 

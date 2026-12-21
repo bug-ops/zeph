@@ -14,8 +14,9 @@ use std::time::Instant;
 use anthropic::Unvalidated;
 use anthropic::error::CallError;
 use anthropic::middleware::{Middleware, Next, Request, Response};
+use anthropic::streaming::EventStream;
 use anthropic::types::beta::AnthropicBeta;
-use anthropic::types::beta::messages::{BetaMessage, MessageCreateParams};
+use anthropic::types::beta::messages::{BetaMessage, BetaMessageStreamEvent, MessageCreateParams};
 use reqwest::StatusCode;
 
 use crate::error::LlmError;
@@ -152,6 +153,47 @@ impl ClaudeTransport {
     }
 }
 
+impl ClaudeTransport {
+    /// Open a streaming request; the returned stream yields SDK events.
+    ///
+    /// Errors map as in [`post`](Self::post); the stream itself is not retried once it is open.
+    pub(super) async fn post_stream(
+        &self,
+        params: MessageCreateParams,
+        attempt: &Attempt<'_>,
+    ) -> Result<Streamed, LlmError> {
+        if let Some(usage) = attempt.usage {
+            usage.clear_response();
+        }
+        let slot = SpinnerSlot::default();
+        let call = self
+            .clients()?
+            .main
+            .beta()
+            .messages()
+            .create_stream(params)
+            .middleware(AttemptMiddleware {
+                usage: attempt.usage.cloned(),
+                status: attempt.status.cloned(),
+                slot: slot.clone(),
+                attempts: Arc::new(AtomicU32::new(0)),
+                max_retries: self.max_retries,
+            });
+        let result = call.await;
+        slot.clear();
+        match result {
+            Ok(events) => Ok(Streamed::Events(Box::new(events))),
+            Err(error) => api_failure(error).map(|(status, body)| Streamed::Rejected(status, body)),
+        }
+    }
+}
+
+/// Outcome of opening a streaming request.
+pub(super) enum Streamed {
+    Events(Box<EventStream<BetaMessageStreamEvent>>),
+    Rejected(StatusCode, String),
+}
+
 /// Convert a serialized request body to the SDK's typed params, with `beta` as its `betas`.
 ///
 /// # Errors
@@ -168,20 +210,28 @@ pub(super) fn params(
     })
 }
 
-fn into_reply(result: Result<Unvalidated<BetaMessage>, CallError>) -> Result<Posted, LlmError> {
-    match result {
-        Ok(message) => Ok(Posted::Reply(message)),
-        Err(CallError::Api(e)) => match e.status() {
+/// Map a failed call to the typed error, or to the status and body of an error response the
+/// caller classifies itself (beta rejection, context length, ...).
+fn api_failure(error: CallError) -> Result<(StatusCode, String), LlmError> {
+    match error {
+        CallError::Api(e) => match e.status() {
             StatusCode::TOO_MANY_REQUESTS => Err(LlmError::RateLimited),
             StatusCode::SERVICE_UNAVAILABLE => Err(LlmError::Unavailable),
-            status => Ok(Posted::Rejected(status, e.raw_body().to_owned())),
+            status => Ok((status, e.raw_body().to_owned())),
         },
-        Err(CallError::Timeout(_)) => Err(LlmError::Timeout),
-        Err(CallError::Connection(e)) => {
+        CallError::Timeout(_) => Err(LlmError::Timeout),
+        CallError::Connection(e) => {
             tracing::warn!(error = %e, "claude transport failure");
             Err(LlmError::Unavailable)
         }
-        Err(e) => Err(LlmError::Other(format!("claude request failed: {e}"))),
+        e => Err(LlmError::Other(format!("claude request failed: {e}"))),
+    }
+}
+
+fn into_reply(result: Result<Unvalidated<BetaMessage>, CallError>) -> Result<Posted, LlmError> {
+    match result {
+        Ok(message) => Ok(Posted::Reply(message)),
+        Err(error) => api_failure(error).map(|(status, body)| Posted::Rejected(status, body)),
     }
 }
 

@@ -82,8 +82,6 @@ pub(super) struct ModelCapabilities {
     pub prefers_effort: bool,
     /// A trailing assistant message (prefill) is rejected regardless of thinking state.
     pub rejects_prefill: bool,
-    /// `temperature` (and other sampling parameters) are rejected.
-    pub rejects_sampling: bool,
     /// The model thinks even when `thinking` is not configured, so `max_tokens` needs headroom.
     pub thinking_always_on: bool,
     /// A forced `tool_choice` returns 400; only `auto` is accepted.
@@ -133,7 +131,6 @@ impl ModelCapabilities {
     const NONE: Self = Self {
         prefers_effort: false,
         rejects_prefill: false,
-        rejects_sampling: false,
         thinking_always_on: false,
         forbids_forced_tool_choice: false,
         preserved_thinking: false,
@@ -152,7 +149,6 @@ impl ModelCapabilities {
     const STRICT: Self = Self {
         prefers_effort: true,
         rejects_prefill: true,
-        rejects_sampling: true,
         server_compaction: true,
         native_window: Some(WINDOW_1M),
         ..Self::NONE
@@ -296,7 +292,6 @@ impl ClaudeModel {
             Self::Unknown => ModelCapabilities {
                 prefers_effort: true,
                 rejects_prefill: true,
-                rejects_sampling: true,
                 forbids_forced_tool_choice: true,
                 ..none
             },
@@ -418,7 +413,7 @@ mod tests {
     fn unknown_is_conservative() {
         let cap = ClaudeModel::Unknown.capabilities();
         assert!(cap.forbids_forced_tool_choice);
-        assert!(cap.rejects_prefill && cap.rejects_sampling && cap.prefers_effort);
+        assert!(cap.rejects_prefill && cap.prefers_effort);
         assert!(!cap.server_compaction && !cap.needs_1m_beta && !cap.preserved_thinking);
         assert!(cap.native_window.is_none());
     }

@@ -202,7 +202,6 @@ fn request_body_serializes_without_system() {
         stream: false,
         thinking: None,
         output_config: None,
-        temperature: None,
         context_management: None,
         speed: None,
     };
@@ -231,7 +230,6 @@ fn request_body_serializes_with_system_blocks() {
         stream: false,
         thinking: None,
         output_config: None,
-        temperature: None,
         context_management: None,
         speed: None,
     };
@@ -252,7 +250,6 @@ fn request_body_serializes_stream_true() {
         stream: true,
         thinking: None,
         output_config: None,
-        temperature: None,
         context_management: None,
         speed: None,
     };
@@ -322,7 +319,6 @@ fn request_body_serializes_with_stream_false_omits_stream() {
         stream: false,
         thinking: None,
         output_config: None,
-        temperature: None,
         context_management: None,
         speed: None,
     };
@@ -428,16 +424,6 @@ fn split_system_block2_not_padded_when_below_threshold() {
     let blocks = split_system_into_blocks(&system, TEST_CLAUDE_MODEL, None);
     // Block 2 ("short") is below threshold and must NOT contain identity preamble
     assert!(!blocks[1].text.contains("Agent Identity"));
-}
-
-#[test]
-fn api_usage_deserialization() {
-    let json = r#"{"input_tokens":100,"output_tokens":50,"cache_creation_input_tokens":1000,"cache_read_input_tokens":900}"#;
-    let usage: ApiUsage = serde_json::from_str(json).unwrap();
-    assert_eq!(usage.input_tokens, 100);
-    assert_eq!(usage.output_tokens, 50);
-    assert_eq!(usage.cache_creation_input_tokens, 1000);
-    assert_eq!(usage.cache_read_input_tokens, 900);
 }
 
 #[test]
@@ -1392,7 +1378,7 @@ fn build_thinking_param_opus_extended_converts_to_adaptive() {
             budget_tokens: 5_000,
         })
         .unwrap();
-    let (param, _temp, effort) = p.build_thinking_param();
+    let (param, effort) = p.build_thinking_param();
     let param = param.unwrap();
     assert_eq!(param.thinking_type, ThinkingType::Adaptive);
     assert!(param.budget_tokens.is_none());
@@ -1406,7 +1392,7 @@ fn build_thinking_param_opus_adaptive_unchanged() {
             effort: Some(ThinkingEffort::High),
         })
         .unwrap();
-    let (param, _temp, effort) = p.build_thinking_param();
+    let (param, effort) = p.build_thinking_param();
     let param = param.unwrap();
     assert_eq!(param.thinking_type, ThinkingType::Adaptive);
     assert!(param.budget_tokens.is_none());
@@ -1420,7 +1406,7 @@ fn build_thinking_param_sonnet_extended_unchanged() {
             budget_tokens: 5_000,
         })
         .unwrap();
-    let (param, _temp, effort) = p.build_thinking_param();
+    let (param, effort) = p.build_thinking_param();
     let param = param.unwrap();
     assert_eq!(param.thinking_type, ThinkingType::Enabled);
     assert_eq!(param.budget_tokens, Some(5_000));
@@ -1608,11 +1594,10 @@ fn build_thinking_param_extended_returns_enabled_with_budget() {
             budget_tokens: 5000,
         })
         .unwrap();
-    let (param, temp, effort) = provider.build_thinking_param();
+    let (param, effort) = provider.build_thinking_param();
     let param = param.unwrap();
     assert_eq!(param.thinking_type, ThinkingType::Enabled);
     assert_eq!(param.budget_tokens, Some(5000));
-    assert!(temp.is_none());
     assert!(effort.is_none());
 }
 
@@ -1621,11 +1606,10 @@ fn build_thinking_param_adaptive_returns_adaptive_type() {
     let provider = ClaudeProvider::new("k".into(), "m".into(), 16_000)
         .with_thinking(ThinkingConfig::Adaptive { effort: None })
         .unwrap();
-    let (param, temp, effort) = provider.build_thinking_param();
+    let (param, effort) = provider.build_thinking_param();
     let param = param.unwrap();
     assert_eq!(param.thinking_type, ThinkingType::Adaptive);
     assert!(param.budget_tokens.is_none());
-    assert!(temp.is_none());
     assert!(effort.is_none());
 }
 
@@ -1636,11 +1620,10 @@ fn build_thinking_param_adaptive_with_effort_returns_effort() {
             effort: Some(ThinkingEffort::High),
         })
         .unwrap();
-    let (param, temp, effort) = provider.build_thinking_param();
+    let (param, effort) = provider.build_thinking_param();
     let param = param.unwrap();
     assert_eq!(param.thinking_type, ThinkingType::Adaptive);
     assert!(param.budget_tokens.is_none());
-    assert!(temp.is_none());
     assert_eq!(effort, Some(ThinkingEffort::High));
 }
 
@@ -1660,9 +1643,8 @@ fn build_thinking_param_adaptive_serializes_correctly() {
 #[test]
 fn build_thinking_param_no_thinking_returns_none() {
     let provider = ClaudeProvider::new("k".into(), "m".into(), 1024);
-    let (param, temp, effort) = provider.build_thinking_param();
+    let (param, effort) = provider.build_thinking_param();
     assert!(param.is_none());
-    assert!(temp.is_none());
     assert!(effort.is_none());
 }
 
@@ -2525,14 +2507,14 @@ fn no_prefill_true_for_opus_4_6_with_thinking() {
     let provider = ClaudeProvider::new("key".into(), "claude-opus-4-6".into(), 32_000)
         .with_thinking(ThinkingConfig::Adaptive { effort: None })
         .unwrap();
-    let (thinking_param, _, _) = provider.build_thinking_param();
+    let (thinking_param, _) = provider.build_thinking_param();
     assert!(provider.no_prefill(thinking_param.as_ref()));
 }
 
 #[test]
 fn no_prefill_false_for_opus_4_6_without_thinking() {
     let provider = ClaudeProvider::new("key".into(), "claude-opus-4-6".into(), 32_000);
-    let (thinking_param, _, _) = provider.build_thinking_param();
+    let (thinking_param, _) = provider.build_thinking_param();
     assert!(!provider.no_prefill(thinking_param.as_ref()));
 }
 
@@ -2545,7 +2527,7 @@ fn no_prefill_true_for_sonnet_4_6_with_thinking() {
             budget_tokens: 5_000,
         })
         .unwrap();
-    let (thinking_param, _, _) = provider.build_thinking_param();
+    let (thinking_param, _) = provider.build_thinking_param();
     assert!(provider.no_prefill(thinking_param.as_ref()));
 }
 
@@ -2555,7 +2537,7 @@ fn no_prefill_true_for_sonnet_4_6_without_thinking() {
     // true with no thinking configured at all — the case #6145 added and this branch's
     // pre-rebase `no_prefill()` would have missed.
     let provider = ClaudeProvider::new("key".into(), "claude-sonnet-4-6".into(), 32_000);
-    let (thinking_param, _, _) = provider.build_thinking_param();
+    let (thinking_param, _) = provider.build_thinking_param();
     assert!(provider.no_prefill(thinking_param.as_ref()));
 }
 
@@ -2855,7 +2837,7 @@ fn thinking_binding_wire_snapshot() {
             effort: Some(ThinkingEffort::High),
         })
         .unwrap();
-    let (param, _, _) = provider.build_thinking_param();
+    let (param, _) = provider.build_thinking_param();
     let json = serde_json::to_string_pretty(&param.unwrap()).unwrap();
     insta::assert_snapshot!(json);
 }
@@ -3056,7 +3038,7 @@ fn with_server_compaction_requires_model_support() {
 #[test]
 fn preserved_thinking_model_sends_drop_block_with_explicit_adaptive() {
     let provider = ClaudeProvider::new("key".into(), "claude-sonnet-5-5".into(), 4096);
-    let (param, _, effort) = provider.build_thinking_param();
+    let (param, effort) = provider.build_thinking_param();
     let json = serde_json::to_value(param.unwrap()).unwrap();
     assert_eq!(
         json,
@@ -3106,7 +3088,7 @@ fn extended_thinking_on_opus_5_5_converts_to_effort_with_binding() {
             budget_tokens: 20_000,
         })
         .unwrap();
-    let (param, _, effort) = provider.build_thinking_param();
+    let (param, effort) = provider.build_thinking_param();
     let param = param.unwrap();
     assert_eq!(param.thinking_type, ThinkingType::Adaptive);
     assert!(param.budget_tokens.is_none());
@@ -3115,24 +3097,30 @@ fn extended_thinking_on_opus_5_5_converts_to_effort_with_binding() {
 }
 
 #[test]
-fn sampling_models_never_send_temperature() {
+fn sampling_overrides_are_never_sent_and_warn_once() {
     let overrides = GenerationOverrides {
         temperature: Some(0.2),
+        top_p: Some(0.9),
+        top_k: Some(40),
         ..GenerationOverrides::default()
     };
-    for (model, sent) in [
-        ("claude-opus-5-5", false),
-        ("claude-sonnet-5", false),
-        ("claude-haiku-5-5", false),
-        ("claude-future-9", false),
-        ("claude-sonnet-4-6", true),
-        ("claude-haiku-4-5-20251001", true),
+    for model in [
+        "claude-opus-5-5",
+        "claude-sonnet-4-6",
+        "claude-haiku-4-5-20251001",
     ] {
         let provider = ClaudeProvider::new("key".into(), model.into(), 1024)
             .with_generation_overrides(overrides.clone());
-        let body =
-            provider.debug_request_json(&[Message::from_legacy(Role::User, "hi")], &[], false);
-        assert_eq!(body.get("temperature").is_some(), sent, "{model}");
+        let messages = [Message::from_legacy(Role::User, "hi")];
+        let body = provider.debug_request_json(&messages, &[], false);
+        for field in ["temperature", "top_p", "top_k"] {
+            assert!(body.get(field).is_none(), "{model}: {field}");
+        }
+        assert!(
+            provider
+                .sampling_warned
+                .load(std::sync::atomic::Ordering::Relaxed)
+        );
     }
 }
 
@@ -4127,7 +4115,9 @@ fn usage_iterations_sum_only_compaction_and_leave_top_level_alone() {
             {"type": "future_kind", "input_tokens": 999, "output_tokens": 999}
         ]
     }"#;
-    let usage: ApiUsage = serde_json::from_str(json).unwrap();
+    let usage = reply(&format!(r#"{{"content":[],"usage":{json}}}"#))
+        .usage
+        .unwrap();
     let aux = usage.auxiliary().expect("compaction iteration is billed");
     assert_eq!(
         (aux.input, aux.output, aux.cache_write, aux.cache_read),
@@ -4145,8 +4135,9 @@ fn usage_iterations_sum_only_compaction_and_leave_top_level_alone() {
         Some(aux)
     );
 
-    let plain: ApiUsage =
-        serde_json::from_str(r#"{"input_tokens": 1, "output_tokens": 1}"#).unwrap();
+    let plain = reply(r#"{"content":[],"usage":{"input_tokens":1,"output_tokens":1}}"#)
+        .usage
+        .unwrap();
     provider.store_cache_usage(&plain);
     assert_eq!(
         provider.last_response_usage().and_then(|u| u.auxiliary),

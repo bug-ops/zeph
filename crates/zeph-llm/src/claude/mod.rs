@@ -46,8 +46,10 @@ mod keepalive_tests;
 mod model;
 #[cfg(test)]
 mod prefix_tests;
-mod reply;
+pub(crate) mod reply;
 mod request;
+#[cfg(test)]
+mod stream_fallback_tests;
 #[cfg(test)]
 mod stream_usage_tests;
 mod structured;
@@ -72,9 +74,10 @@ use crate::provider::{
     ChatResponse, ChatStream, GenerationOverrides, LlmProvider, Message, MessagePart, Role,
     ToolDefinition,
 };
-use crate::retry::send_with_retry;
-use crate::sse::claude_sse_to_stream;
+use crate::sse::claude_events_to_stream;
 use crate::status::StatusSender;
+use anthropic::streaming::EventStream;
+use anthropic::types::beta::messages::BetaMessageStreamEvent;
 
 use self::beta::{
     BetaFeature, BetaLatches, claude_error, is_mid_conversation_system_rejection,
@@ -110,7 +113,7 @@ const ANTHROPIC_BETA_EXTENDED_CACHE_TTL: &str = "extended-cache-ttl-2025-04-25";
 const MAX_RETRIES: u32 = 3;
 
 use self::types::MIN_MAX_TOKENS_WITH_THINKING;
-use crate::sse::claude_sse_to_tool_stream;
+use crate::sse::claude_events_to_tool_stream;
 
 /// [`LlmProvider`] backend for the Anthropic Claude API.
 ///
@@ -120,7 +123,7 @@ use crate::sse::claude_sse_to_tool_stream;
 /// - [`with_extended_context`](Self::with_extended_context) — 1M-token context window
 /// - [`with_cache_user_messages`](Self::with_cache_user_messages) — prompt caching
 /// - [`with_status_tx`](Self::with_status_tx) — real-time status events for the UI
-/// - [`with_generation_overrides`](Self::with_generation_overrides) — temperature / top-p
+/// - [`with_generation_overrides`](Self::with_generation_overrides) — generation overrides (sampling is ignored)
 #[expect(
     clippy::struct_excessive_bools,
     reason = "These independent flags belong to the same configuration or state object and are set or read together"
@@ -147,6 +150,7 @@ pub struct ClaudeProvider {
     /// Cached pre-serialized tool definitions. Keyed by hash of names+schemas; invalidated when the set changes.
     tool_cache: Mutex<Option<(u64, Vec<serde_json::Value>)>>,
     generation_overrides: Option<GenerationOverrides>,
+    sampling_warned: Arc<std::sync::atomic::AtomicBool>,
     /// When `true`, append a compact JSON hint of the tool's output schema to its description.
     forward_output_schema: bool,
     /// Maximum bytes of the compact JSON appended as the output schema hint.
@@ -203,6 +207,7 @@ impl fmt::Debug for ClaudeProvider {
                 &self.tool_cache.lock().as_ref().map(|(hash, _)| *hash),
             )
             .field("generation_overrides", &self.generation_overrides)
+            .field("sampling_warned", &self.sampling_warned)
             .field("server_compaction", &self.server_compaction)
             .field("server_compaction_trigger", &self.server_compaction_trigger)
             .field("beta_latches", &self.beta_latches)
@@ -241,6 +246,7 @@ impl Clone for ClaudeProvider {
             usage: Arc::new(UsageTracker::default()),
             tool_cache: Mutex::new(None),
             generation_overrides: self.generation_overrides.clone(),
+            sampling_warned: Arc::clone(&self.sampling_warned),
             server_compaction: self.server_compaction,
             server_compaction_trigger: self.server_compaction_trigger,
             beta_latches: Arc::clone(&self.beta_latches),
@@ -271,7 +277,6 @@ enum TypedToolMode {
 /// Thinking, sampling and effort parameters resolved for one request.
 struct ThinkingRequest {
     thinking: Option<ThinkingParam>,
-    temperature: Option<f64>,
     output_config: Option<OutputConfig>,
 }
 
@@ -534,6 +539,7 @@ impl ClaudeProvider {
             usage: Arc::new(UsageTracker::default()),
             tool_cache: Mutex::new(None),
             generation_overrides: None,
+            sampling_warned: Arc::default(),
             forward_output_schema: false,
             output_schema_hint_bytes: 1024,
             max_tool_description_bytes: usize::MAX,
@@ -601,7 +607,10 @@ impl ClaudeProvider {
         self
     }
 
-    /// Override generation parameters (temperature, top-p) for this provider.
+    /// Override generation parameters for this provider.
+    ///
+    /// Claude requests never carry sampling parameters; a set `temperature`, `top_p` or `top_k` is
+    /// reported once and ignored.
     #[must_use]
     pub fn with_generation_overrides(mut self, overrides: GenerationOverrides) -> Self {
         self.generation_overrides = Some(overrides);
@@ -1095,7 +1104,7 @@ impl ClaudeProvider {
     /// Models with preserved thinking get `block_binding: drop_block` (and an explicit
     /// `adaptive` type when thinking is not configured) so a prefix change degrades to dropped
     /// reasoning instead of a 400. Unrecognised models never get an implicit thinking parameter.
-    fn build_thinking_param(&self) -> (Option<ThinkingParam>, Option<f64>, Option<ThinkingEffort>) {
+    fn build_thinking_param(&self) -> (Option<ThinkingParam>, Option<ThinkingEffort>) {
         let cap = self.capabilities();
         let block_binding = self
             .thinking_binding_active()
@@ -1117,7 +1126,7 @@ impl ClaudeProvider {
                     ?effort,
                     "budget_tokens is unsupported for this model; auto-converting to effort"
                 );
-                (Some(adaptive()), None, Some(effort))
+                (Some(adaptive()), Some(effort))
             }
             Some(ThinkingConfig::Extended { budget_tokens }) => (
                 Some(ThinkingParam {
@@ -1127,33 +1136,40 @@ impl ClaudeProvider {
                     display: None,
                 }),
                 None,
-                None,
             ),
-            Some(ThinkingConfig::Adaptive { effort }) => (Some(adaptive()), None, *effort),
+            Some(ThinkingConfig::Adaptive { effort }) => (Some(adaptive()), *effort),
             // Unknown future variants: treat as no thinking.
-            _ if block_binding.is_some() => (Some(adaptive()), None, None),
-            _ => (None, None, None),
+            _ if block_binding.is_some() => (Some(adaptive()), None),
+            _ => (None, None),
         }
     }
 
-    /// Thinking, sampling and effort parameters shared by every request body.
+    /// Thinking and effort parameters shared by every request body.
     ///
-    /// `temperature` is dropped for models that reject sampling parameters; it is also never
-    /// sent beside a thinking parameter.
+    /// Sampling overrides (`temperature`, `top_p`, `top_k`) are never sent: current Claude models
+    /// reject them. A set override is reported once per provider.
     fn thinking_request(&self) -> ThinkingRequest {
-        let (thinking, mut temperature, effort) = self.build_thinking_param();
-        if thinking.is_none()
-            && let Some(Some(t)) = self.generation_overrides.as_ref().map(|ov| ov.temperature)
-        {
-            temperature = Some(t);
-        }
-        if self.capabilities().rejects_sampling {
-            temperature = None;
-        }
+        self.warn_sampling_ignored();
+        let (thinking, effort) = self.build_thinking_param();
         ThinkingRequest {
             thinking,
-            temperature,
             output_config: effort.map(OutputConfig::effort), // lgtm[rust/cleartext-logging]
+        }
+    }
+
+    fn warn_sampling_ignored(&self) {
+        let Some(ov) = &self.generation_overrides else {
+            return;
+        };
+        if (ov.temperature.is_some() || ov.top_p.is_some() || ov.top_k.is_some())
+            && !self
+                .sampling_warned
+                .swap(true, std::sync::atomic::Ordering::Relaxed)
+        {
+            tracing::warn!(
+                model = %self.model,
+                "sampling overrides (temperature, top_p, top_k) are ignored: Claude requests never carry them"
+            );
         }
     }
 
@@ -1515,7 +1531,6 @@ impl ClaudeProvider {
     ) -> Result<(serde_json::Value, Option<String>), serde_json::Error> {
         let ThinkingRequest {
             thinking: thinking_param,
-            temperature,
             output_config,
         } = self.thinking_request();
 
@@ -1535,7 +1550,6 @@ impl ClaudeProvider {
                 stream,
                 thinking: thinking_param,
                 output_config,
-                temperature,
                 context_management: None,
                 speed: self.speed_wire(),
             };
@@ -1552,7 +1566,6 @@ impl ClaudeProvider {
             stream,
             thinking: thinking_param,
             output_config,
-            temperature,
             context_management: None,
             speed: self.speed_wire(),
         };
@@ -1560,7 +1573,8 @@ impl ClaudeProvider {
         Ok((serde_json::to_value(&body)?, beta))
     }
 
-    /// Reqwest request for the streaming path (and request-shape tests).
+    /// Reqwest request used by the request-shape tests.
+    #[cfg(test)]
     #[expect(
         clippy::expect_used,
         reason = "the request DTOs hold only string-keyed maps and always serialize"
@@ -1666,7 +1680,6 @@ impl ClaudeProvider {
         loop {
             let ThinkingRequest {
                 thinking: thinking_param,
-                temperature,
                 output_config,
             } = self.thinking_request();
             let GuardedHistory {
@@ -1683,49 +1696,28 @@ impl ClaudeProvider {
                 stream: true,
                 thinking: thinking_param,
                 output_config,
-                temperature,
                 context_management: self.context_management(),
                 speed: self.speed_wire(),
             };
             let beta = self.beta_header(has_tools);
-            let response = send_with_retry(
-                "Claude",
-                MAX_RETRIES,
-                self.client.request_timeout(),
-                self.status_tx.as_ref(),
-                Some(self.usage.as_ref()),
-                || {
-                    let mut req = self
-                        .client
-                        .post(&self.api_url)
-                        .header("x-api-key", &self.api_key)
-                        .header("anthropic-version", ANTHROPIC_VERSION);
-                    if let Some(ref b) = beta {
-                        req = req.header("anthropic-beta", b);
+            let body_json = serde_json::to_value(&body)?;
+            let events = match self.open_stream(&body_json, beta.as_deref()).await? {
+                Ok(events) => events,
+                Err((status, text)) => {
+                    if self.handle_beta_rejection(status, &text, "tool stream")
+                        || self.latch_mid_conversation_system(status, &text, &history)
+                    {
+                        continue;
                     }
-                    req.header("content-type", "application/json")
-                        .json(&body)
-                        .send()
-                },
-            )
-            .await?;
-
-            let status = response.status();
-            if !status.is_success() {
-                let text = crate::http::read_body(response).await?;
-                if self.handle_beta_rejection(status, &text, "tool stream")
-                    || self.latch_mid_conversation_system(status, &text, &history)
-                {
-                    continue;
+                    crate::http::log_api_error_body("claude", status, &text);
+                    return Err(claude_error(status, &text));
                 }
-                crate::http::log_api_error_body("claude", status, &text);
-                return Err(claude_error(status, &text));
-            }
+            };
 
             let dropped = guard.dropped;
             guard.commit(&self.prefix_guard);
-            let events = claude_sse_to_tool_stream(
-                response,
+            let events = claude_events_to_tool_stream(
+                events,
                 &self.stream_limits,
                 &self.provider_name,
                 Arc::clone(&self.usage),
@@ -1758,7 +1750,6 @@ impl ClaudeProvider {
         };
         let ThinkingRequest {
             thinking: thinking_param,
-            temperature,
             output_config,
         } = self.thinking_request();
         let (mut system_blocks, chat_messages) = self.structured_history(
@@ -1794,7 +1785,6 @@ impl ClaudeProvider {
             tool_choice,
             thinking: thinking_param,
             output_config,
-            temperature,
             context_management: None,
             speed: self.speed_wire(),
         };
@@ -1842,7 +1832,6 @@ impl ClaudeProvider {
     ) -> Result<String, LlmError> {
         let ThinkingRequest {
             thinking: thinking_param,
-            temperature,
             output_config,
         } = self.thinking_request();
         let (system_blocks, chat_messages) = self.structured_history(
@@ -1863,7 +1852,6 @@ impl ClaudeProvider {
             messages: &chat_messages,
             thinking: thinking_param,
             output_config,
-            temperature,
             speed: self.speed_wire(),
         };
         let mut schema_retries_left = STRUCTURED_SCHEMA_RETRIES;
@@ -1918,30 +1906,43 @@ impl ClaudeProvider {
     async fn send_stream_request(
         &self,
         messages: &[Message],
-    ) -> Result<reqwest::Response, LlmError> {
+    ) -> Result<EventStream<BetaMessageStreamEvent>, LlmError> {
         loop {
-            let response = send_with_retry(
-                "Claude",
-                MAX_RETRIES,
-                self.client.request_timeout(),
-                self.status_tx.as_ref(),
-                Some(self.usage.as_ref()),
-                || self.build_request(messages, true).send(),
+            let (body, beta) = self.request_parts(messages, true)?;
+            match self.open_stream(&body, beta.as_deref()).await? {
+                Ok(events) => return Ok(events),
+                Err((status, text)) => {
+                    if self.handle_beta_rejection(status, &text, "streaming") {
+                        continue;
+                    }
+                    crate::http::log_api_error_body("claude", status, &text);
+                    return Err(claude_error(status, &text));
+                }
+            }
+        }
+    }
+
+    /// Open a streaming request through the SDK transport.
+    async fn open_stream(
+        &self,
+        body: &serde_json::Value,
+        beta: Option<&str>,
+    ) -> Result<Result<EventStream<BetaMessageStreamEvent>, (reqwest::StatusCode, String)>, LlmError>
+    {
+        let streamed = self
+            .transport
+            .post_stream(
+                transport::params(body, beta)?,
+                &Attempt {
+                    usage: Some(&self.usage),
+                    status: self.status_tx.as_ref(),
+                },
             )
             .await?;
-
-            let status = response.status();
-            if !status.is_success() {
-                let text = crate::http::read_body(response).await?;
-                if self.handle_beta_rejection(status, &text, "streaming") {
-                    continue;
-                }
-                crate::http::log_api_error_body("claude", status, &text);
-                return Err(claude_error(status, &text));
-            }
-
-            return Ok(response);
-        }
+        Ok(match streamed {
+            transport::Streamed::Events(events) => Ok(*events),
+            transport::Streamed::Rejected(status, text) => Err((status, text)),
+        })
     }
 }
 
@@ -1972,9 +1973,9 @@ impl LlmProvider for ClaudeProvider {
     )]
     async fn chat_stream(&self, messages: &[Message]) -> Result<ChatStream, LlmError> {
         self.usage.clear_response();
-        let response = self.send_stream_request(messages).await?;
-        Ok(claude_sse_to_stream(
-            response,
+        let events = self.send_stream_request(messages).await?;
+        Ok(claude_events_to_stream(
+            events,
             &self.stream_limits,
             &self.provider_name,
             Arc::clone(&self.usage),
@@ -2097,7 +2098,6 @@ impl LlmProvider for ClaudeProvider {
     ) -> serde_json::Value {
         let ThinkingRequest {
             thinking: thinking_param,
-            temperature,
             output_config,
         } = self.thinking_request();
 
@@ -2118,7 +2118,6 @@ impl LlmProvider for ClaudeProvider {
                 stream: false,
                 thinking: thinking_param,
                 output_config,
-                temperature,
                 context_management: self.context_management(),
                 speed: self.speed_wire(),
             };
@@ -2141,7 +2140,6 @@ impl LlmProvider for ClaudeProvider {
                 stream,
                 thinking: thinking_param,
                 output_config,
-                temperature,
                 context_management: None,
                 speed: self.speed_wire(),
             };
@@ -2158,7 +2156,6 @@ impl LlmProvider for ClaudeProvider {
             stream,
             thinking: thinking_param,
             output_config,
-            temperature,
             context_management: None,
             speed: self.speed_wire(),
         };
@@ -2182,7 +2179,6 @@ impl LlmProvider for ClaudeProvider {
         loop {
             let ThinkingRequest {
                 thinking: thinking_param,
-                temperature,
                 output_config,
             } = self.thinking_request();
             let GuardedHistory {
@@ -2199,7 +2195,6 @@ impl LlmProvider for ClaudeProvider {
                 stream: false,
                 thinking: thinking_param,
                 output_config,
-                temperature,
                 context_management: self.context_management(),
                 speed: self.speed_wire(),
             };
@@ -2264,7 +2259,6 @@ impl LlmProvider for ClaudeProvider {
         let api_tools = self.get_or_build_api_tools(&req.tools);
         let ThinkingRequest {
             thinking: thinking_param,
-            temperature,
             output_config,
         } = self.thinking_request();
         let max_tokens = crate::provider::keepalive_output_cap(
@@ -2282,7 +2276,6 @@ impl LlmProvider for ClaudeProvider {
             stream: false,
             thinking: thinking_param,
             output_config,
-            temperature,
             context_management: self.context_management(),
             speed: self.speed_wire(),
         };
