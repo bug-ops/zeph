@@ -5797,7 +5797,7 @@ fn migrate_retired_claude_sonnet_model_rewrites_claude_entries_only() {
     let parsed: toml::Value = toml::from_str(&first.output).unwrap();
     assert_eq!(
         parsed["llm"]["providers"][0]["model"].as_str(),
-        Some("claude-sonnet-5-5")
+        Some("claude-sonnet-5-6")
     );
     assert_eq!(
         parsed["llm"]["providers"][1]["model"].as_str(),

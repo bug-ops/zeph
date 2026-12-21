@@ -8,7 +8,7 @@ use zeroize::Zeroizing;
 
 use super::WizardState;
 
-const DEFAULT_CLAUDE_MODEL: &str = "claude-sonnet-5-5";
+const DEFAULT_CLAUDE_MODEL: &str = "claude-sonnet-5-6";
 
 pub(super) fn supports_embeddings(provider_type: &str) -> bool {
     !matches!(provider_type, "claude" | "candle")

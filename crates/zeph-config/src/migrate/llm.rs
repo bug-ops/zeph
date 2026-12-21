@@ -1418,7 +1418,7 @@ pub fn migrate_claude_speed(toml_src: &str) -> Result<MigrationResult, MigrateEr
 }
 
 /// Step 119: rewrite the retired `claude-sonnet-4-5-20250929` model id in Claude
-/// `[[llm.providers]]` entries to its documented replacement `claude-sonnet-5-5`.
+/// `[[llm.providers]]` entries to its documented replacement `claude-sonnet-5-6`.
 ///
 /// Only the `model` key of entries with `type = "claude"` is rewritten. The step is
 /// idempotent: after the rewrite no entry names the retired id.

@@ -272,9 +272,17 @@ fn default_pricing() -> HashMap<String, ModelPricing> {
     m.insert("claude-haiku-5-5".into(), claude_pricing(0.01, 0.05));
     m.insert("claude-sonnet-5".into(), claude_pricing(0.2, 1.0));
     m.insert("claude-sonnet-5-5".into(), claude_pricing(0.2, 1.0));
+    m.insert(
+        "claude-sonnet-5-6".into(),
+        claude_pricing_with_cache_read(0.2, 1.0, 0.05),
+    );
     m.insert("claude-opus-5".into(), claude_pricing(0.5, 2.5));
     m.insert(
         "claude-opus-5-5".into(),
+        claude_pricing_with_cache_read(0.4, 2.0, 0.05),
+    );
+    m.insert(
+        "claude-opus-5-6".into(),
         claude_pricing_with_cache_read(0.4, 2.0, 0.05),
     );
     m.insert("claude-fable-5".into(), claude_pricing(1.0, 5.0));

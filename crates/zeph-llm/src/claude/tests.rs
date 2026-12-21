@@ -90,7 +90,7 @@ fn new_warns_once_with_replacement_for_retired_model() {
     let out = logs.contents();
     assert_eq!(out.matches("WARN").count(), 1, "{out}");
     assert!(out.contains("claude-sonnet-4-5-20250929"), "{out}");
-    assert!(out.contains("switch to claude-sonnet-5-5"), "{out}");
+    assert!(out.contains("switch to claude-sonnet-5-6"), "{out}");
 }
 
 #[test]
@@ -1662,6 +1662,7 @@ fn build_thinking_param_adaptive_serializes_correctly() {
         thinking_type: ThinkingType::Adaptive,
         budget_tokens: None,
         block_binding: None,
+        display: None,
     };
     let json = serde_json::to_value(&param).unwrap();
     assert_eq!(json, serde_json::json!({"type": "adaptive"}));

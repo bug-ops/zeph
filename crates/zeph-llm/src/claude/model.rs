@@ -49,6 +49,10 @@ pub(super) enum ClaudeModel {
     Opus5,
     /// Claude Opus 5.5.
     Opus55,
+    /// Claude Sonnet 5.6.
+    Sonnet56,
+    /// Claude Opus 5.6.
+    Opus56,
     /// Claude Fable 5.
     Fable5,
     /// Claude Fable 5.1.
@@ -102,6 +106,9 @@ pub(super) struct ModelCapabilities {
     pub needs_1m_beta: bool,
     /// Accepts the top-level `speed: "fast"` request field (fast mode, GA without a beta header).
     pub supports_fast_mode: bool,
+    /// Returns empty thinking text by default; `thinking.display = "summarized"` keeps progress
+    /// text visible.
+    pub summarized_thinking_display: bool,
     /// Context window without any beta, `None` when unknown.
     pub native_window: Option<NonZeroU32>,
 }
@@ -137,6 +144,7 @@ impl ModelCapabilities {
         structured_outputs: false,
         mid_conversation_system: false,
         supports_fast_mode: false,
+        summarized_thinking_display: false,
         native_window: None,
     };
 
@@ -211,6 +219,8 @@ impl ClaudeModel {
             ("opus", (Some(4), Some(8))) => Self::Opus48,
             ("opus", (Some(5), None | Some(0))) => Self::Opus5,
             ("opus", (Some(5), Some(5))) => Self::Opus55,
+            ("sonnet", (Some(5), Some(6))) => Self::Sonnet56,
+            ("opus", (Some(5), Some(6))) => Self::Opus56,
             ("fable", (Some(5), None | Some(0))) => Self::Fable5,
             ("fable", (Some(5), Some(1))) => Self::Fable51,
             ("fable", (Some(5), Some(2))) => Self::Fable52,
@@ -258,6 +268,11 @@ impl ClaudeModel {
             Self::Opus5 | Self::Fable5 | Self::Mythos5 => ModelCapabilities {
                 mid_conversation_system: true,
                 ..ModelCapabilities::GEN5
+            },
+            Self::Sonnet56 | Self::Opus56 => ModelCapabilities {
+                mid_conversation_system: true,
+                summarized_thinking_display: true,
+                ..ModelCapabilities::GEN5_BOUND
             },
             Self::Sonnet55 | Self::Fable51 => ModelCapabilities {
                 mid_conversation_system: true,
@@ -313,6 +328,8 @@ mod tests {
             ("claude-opus-4-1-20250805", ClaudeModel::Legacy),
             ("claude-opus-5", ClaudeModel::Opus5),
             ("claude-opus-5-5", ClaudeModel::Opus55),
+            ("claude-sonnet-5-6", ClaudeModel::Sonnet56),
+            ("claude-opus-5-6", ClaudeModel::Opus56),
             ("claude-haiku-4-5-20251001", ClaudeModel::Haiku45),
             ("claude-haiku-5-5", ClaudeModel::Haiku55),
             ("claude-fable-5", ClaudeModel::Fable5),

@@ -20,7 +20,7 @@ pub const DEFAULT_LOG_FILE: &str = ".zeph/logs/zeph.log";
 /// Single source for the `--migrate-config` rewrite, the startup warning in `zeph-llm` and the
 /// guards that keep shipped defaults off retired models. Add a pair here when a model retires.
 pub const RETIRED_CLAUDE_MODELS: &[(&str, &str)] =
-    &[("claude-sonnet-4-5-20250929", "claude-sonnet-5-5")];
+    &[("claude-sonnet-4-5-20250929", "claude-sonnet-5-6")];
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 const PLATFORM_APP_DIR_NAME: &str = "Zeph";

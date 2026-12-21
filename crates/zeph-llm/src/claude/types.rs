@@ -378,6 +378,16 @@ pub(super) struct ThinkingParam {
     /// `thinking-binding-controls-2026-08-01` beta header.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub block_binding: Option<BlockBinding>,
+    /// `summarized` keeps thinking text visible on models whose default is an empty block.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub display: Option<ThinkingDisplay>,
+}
+
+/// Wire value of `thinking.display`.
+#[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum ThinkingDisplay {
+    Summarized,
 }
 
 /// Wire value of `thinking.type`.

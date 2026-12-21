@@ -87,13 +87,16 @@ use self::request::{
 use self::types::{
     AnthropicContentBlock, AnthropicTool, ApiMessage, BlockBinding, CompactTrigger, ContextEdit,
     ContextManagement, OutputConfig, OutputFormat, RequestBody, SpeedWire, StructuredApiMessage,
-    StructuredTextRequestBody, SystemContentBlock, ThinkingParam, ThinkingType, ToolApiResponse,
-    ToolChoice, ToolRequestBody, TypedToolRequestBody, VisionRequestBody,
+    StructuredTextRequestBody, SystemContentBlock, ThinkingDisplay, ThinkingParam, ThinkingType,
+    ToolApiResponse, ToolChoice, ToolRequestBody, TypedToolRequestBody, VisionRequestBody,
 };
 use crate::error::check_refusal;
 
 use self::types::budget_to_effort;
 use zeph_config::{CacheTtl, CompactionTrigger, ServiceSpeed, ThinkingConfig, ThinkingEffort};
+
+/// Resends of a structured request whose output failed schema enforcement.
+const STRUCTURED_SCHEMA_RETRIES: u8 = 1;
 
 const API_URL: &str = "https://api.anthropic.com/v1/messages";
 const ANTHROPIC_VERSION: &str = "2023-06-01";
@@ -558,8 +561,9 @@ impl ClaudeProvider {
     /// Available under `cfg(test)` and the `testing` feature.
     #[cfg(any(test, feature = "testing"))]
     #[must_use]
-    pub fn with_base_url(self, _base_url: impl Into<String>) -> Self {
-        todo!("#7277: SDK-based base URL override")
+    pub fn with_base_url(mut self, base_url: impl Into<String>) -> Self {
+        self.api_url = format!("{}/v1/messages", base_url.into().trim_end_matches('/'));
+        self
     }
 
     /// Set the name reported by [`LlmProvider::name`].
@@ -1067,6 +1071,9 @@ impl ClaudeProvider {
             thinking_type: ThinkingType::Adaptive,
             budget_tokens: None,
             block_binding,
+            display: cap
+                .summarized_thinking_display
+                .then_some(ThinkingDisplay::Summarized),
         };
         match &self.thinking {
             Some(ThinkingConfig::Extended { budget_tokens }) if cap.prefers_effort => {
@@ -1084,6 +1091,7 @@ impl ClaudeProvider {
                     thinking_type: ThinkingType::Enabled,
                     budget_tokens: Some(*budget_tokens),
                     block_binding: None,
+                    display: None,
                 }),
                 None,
                 None,
@@ -1838,6 +1846,7 @@ impl ClaudeProvider {
             temperature,
             speed: self.speed_wire(),
         };
+        let mut schema_retries_left = STRUCTURED_SCHEMA_RETRIES;
         loop {
             let beta = self.beta_header(false);
             let response = send_with_retry(
@@ -1879,14 +1888,25 @@ impl ClaudeProvider {
                 resp.stop_reason.as_deref(),
                 resp.stop_details.as_ref(),
             )?;
+            if resp.stop_reason.as_deref() == Some("schema_enforcement_failed") {
+                if schema_retries_left == 0 {
+                    return Err(LlmError::StructuredParse(
+                        "schema_enforcement_failed".to_owned(),
+                    ));
+                }
+                schema_retries_left -= 1;
+                tracing::warn!("claude structured output failed schema enforcement; resending");
+                continue;
+            }
             return Ok(resp
                 .content
                 .into_iter()
-                .filter_map(|block| match block {
+                .rev()
+                .find_map(|block| match block {
                     AnthropicContentBlock::Text { text, .. } => Some(text),
                     _ => None,
                 })
-                .collect());
+                .unwrap_or_default());
         }
     }
 
