@@ -85,5 +85,9 @@ tokio = { workspace = true, features = ["test-util"] }
 tower = { workspace = true, features = ["util"] }
 tracing-test.workspace = true
 
+[[test]]
+name = "env_proxy_plan"
+required-features = ["http"]
+
 [lints]
 workspace = true

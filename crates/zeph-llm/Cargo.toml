@@ -75,6 +75,10 @@ wiremock.workspace = true
 name = "keepalive_ping"
 required-features = ["testing"]
 
+[[test]]
+name = "claude_sdk_wire"
+required-features = ["testing"]
+
 [[bench]]
 name = "candle_inference"
 harness = false

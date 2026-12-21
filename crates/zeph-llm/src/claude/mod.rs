@@ -553,6 +553,15 @@ impl ClaudeProvider {
         self
     }
 
+    /// Override the API host base (no path), so wire tests can target a mock server.
+    ///
+    /// Available under `cfg(test)` and the `testing` feature.
+    #[cfg(any(test, feature = "testing"))]
+    #[must_use]
+    pub fn with_base_url(self, _base_url: impl Into<String>) -> Self {
+        todo!("#7277: SDK-based base URL override")
+    }
+
     /// Set the name reported by [`LlmProvider::name`].
     ///
     /// Populate this from the TOML-configured `name` field of the `[[llm.providers]]` entry

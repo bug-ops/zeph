@@ -139,6 +139,23 @@ pub async fn read_prefix(mut resp: reqwest::Response, limit: BodyLimit) -> Vec<u
     body
 }
 
+/// Proxy routing decided from the process environment, mirroring hyper-util `from_env`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct EnvProxyPlan {
+    /// Proxy URL for `http://` destinations.
+    pub http: Option<String>,
+    /// Proxy URL for `https://` destinations.
+    pub https: Option<String>,
+    /// Raw `NO_PROXY` value.
+    pub no: Option<String>,
+}
+
+/// Computes the [`EnvProxyPlan`] from an environment lookup function.
+#[must_use]
+pub fn env_proxy_plan(_get: impl Fn(&str) -> Option<String>) -> EnvProxyPlan {
+    todo!("#7277: env proxy plan")
+}
+
 #[cfg(test)]
 mod tests {
     use std::assert_matches;
