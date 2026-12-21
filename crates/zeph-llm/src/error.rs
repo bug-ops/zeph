@@ -275,6 +275,11 @@ pub enum LlmError {
     #[error("invalid input for {provider}: {message}")]
     InvalidInput { provider: String, message: String },
 
+    /// The API answered successfully but a block the turn depends on (a `tool_use` the model
+    /// stopped for) could not be decoded. Executing a guessed call would be worse than failing.
+    #[error("invalid response from {provider}: {message}")]
+    InvalidResponse { provider: String, message: String },
+
     /// The model declined to answer (`stop_reason: "refusal"`). The same request will be declined
     /// by the same policy elsewhere or on retry, so routers must not fall back and callers must
     /// surface it instead of retrying.

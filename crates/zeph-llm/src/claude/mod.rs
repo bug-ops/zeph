@@ -46,6 +46,7 @@ mod keepalive_tests;
 mod model;
 #[cfg(test)]
 mod prefix_tests;
+mod reply;
 mod request;
 #[cfg(test)]
 mod stream_usage_tests;
@@ -65,7 +66,8 @@ use crate::provider::{CacheUsage, ResponseUsage};
 use crate::tool_desc::build_tool_description;
 use crate::usage::UsageTracker;
 
-use self::transport::{Attempt, ClaudeTransport};
+use self::reply::ClaudeReply;
+use self::transport::{Attempt, ClaudeTransport, Posted};
 use crate::provider::{
     ChatResponse, ChatStream, GenerationOverrides, LlmProvider, Message, MessagePart, Role,
     ToolDefinition,
@@ -90,7 +92,7 @@ use self::types::{
     AnthropicContentBlock, AnthropicTool, ApiMessage, BlockBinding, CompactTrigger, ContextEdit,
     ContextManagement, OutputConfig, OutputFormat, RequestBody, SpeedWire, StructuredApiMessage,
     StructuredTextRequestBody, SystemContentBlock, ThinkingDisplay, ThinkingParam, ThinkingType,
-    ToolApiResponse, ToolChoice, ToolRequestBody, TypedToolRequestBody, VisionRequestBody,
+    ToolChoice, ToolRequestBody, TypedToolRequestBody, VisionRequestBody,
 };
 use crate::error::check_refusal;
 
@@ -1583,58 +1585,44 @@ impl ClaudeProvider {
         &self,
         body: &serde_json::Value,
         beta: Option<&str>,
-    ) -> Result<(reqwest::StatusCode, String), LlmError> {
-        self.transport
+    ) -> Result<Result<ClaudeReply, (reqwest::StatusCode, String)>, LlmError> {
+        let posted = self
+            .transport
             .post(
-                body,
-                beta,
+                transport::params(body, beta)?,
                 &Attempt {
                     usage: Some(&self.usage),
                     status: self.status_tx.as_ref(),
                 },
             )
-            .await
+            .await?;
+        self.decode_posted(posted)
+    }
+
+    fn decode_posted(
+        &self,
+        posted: Posted,
+    ) -> Result<Result<ClaudeReply, (reqwest::StatusCode, String)>, LlmError> {
+        match posted {
+            Posted::Reply(raw) => Ok(Ok(ClaudeReply::decode(&raw, &self.provider_name)?)),
+            Posted::Rejected(status, text) => Ok(Err((status, text))),
+        }
     }
 
     #[tracing::instrument(name = "llm.claude.send_request", skip_all)]
     async fn send_request(&self, messages: &[Message]) -> Result<String, LlmError> {
         loop {
             let (body, beta) = self.request_parts(messages, false)?;
-            let (status, text) = self.post_sdk(&body, beta.as_deref()).await?;
-
-            if !status.is_success() {
-                if self.handle_beta_rejection(status, &text, "") {
-                    continue;
-                }
-                crate::http::log_api_error_body("claude", status, &text);
-                return Err(claude_error(status, &text));
-            }
-
-            if Self::has_image_parts(messages) {
-                let resp: ToolApiResponse = serde_json::from_str(&text)?;
-                if let Some(ref usage) = resp.usage {
-                    log_cache_usage(usage);
-                    self.store_cache_usage(usage);
-                }
-                check_refusal(
-                    &self.provider_name,
-                    resp.stop_reason.as_deref(),
-                    resp.stop_details.as_ref(),
-                )?;
-                let extracted = resp.content.into_iter().find_map(|b| {
-                    if let AnthropicContentBlock::Text { text, .. } = b {
-                        Some(text)
-                    } else {
-                        None
+            let resp = match self.post_sdk(&body, beta.as_deref()).await? {
+                Ok(resp) => resp,
+                Err((status, text)) => {
+                    if self.handle_beta_rejection(status, &text, "") {
+                        continue;
                     }
-                });
-                return extracted.ok_or(LlmError::EmptyResponse {
-                    provider: "claude".into(),
-                });
-            }
-
-            let resp: types::ApiResponse = serde_json::from_str(&text)?;
-
+                    crate::http::log_api_error_body("claude", status, &text);
+                    return Err(claude_error(status, &text));
+                }
+            };
             if let Some(ref usage) = resp.usage {
                 log_cache_usage(usage);
                 self.store_cache_usage(usage);
@@ -1644,11 +1632,9 @@ impl ClaudeProvider {
                 resp.stop_reason.as_deref(),
                 resp.stop_details.as_ref(),
             )?;
-
             return resp
-                .content
-                .first()
-                .map(|c| c.text.clone())
+                .first_text()
+                .map(str::to_owned)
                 .ok_or(LlmError::EmptyResponse {
                     provider: "claude".into(),
                 });
@@ -1814,18 +1800,20 @@ impl ClaudeProvider {
         };
         loop {
             let beta = self.beta_header(true);
-            let (status, text) = self
+            let resp = match self
                 .post_sdk(&serde_json::to_value(&body)?, beta.as_deref())
-                .await?;
-            if !status.is_success() {
-                if self.handle_beta_rejection(status, &text, "typed") {
-                    body.thinking = self.build_thinking_param().0;
-                    continue;
+                .await?
+            {
+                Ok(resp) => resp,
+                Err((status, text)) => {
+                    if self.handle_beta_rejection(status, &text, "typed") {
+                        body.thinking = self.build_thinking_param().0;
+                        continue;
+                    }
+                    crate::http::log_api_error_body("claude", status, &text);
+                    return Err(claude_error(status, &text));
                 }
-                crate::http::log_api_error_body("claude", status, &text);
-                return Err(claude_error(status, &text));
-            }
-            let resp: ToolApiResponse = serde_json::from_str(&text)?;
+            };
             if let Some(ref usage) = resp.usage {
                 log_cache_usage(usage);
                 self.store_cache_usage(usage);
@@ -1881,18 +1869,20 @@ impl ClaudeProvider {
         let mut schema_retries_left = STRUCTURED_SCHEMA_RETRIES;
         loop {
             let beta = self.beta_header(false);
-            let (status, text) = self
+            let resp = match self
                 .post_sdk(&serde_json::to_value(&body)?, beta.as_deref())
-                .await?;
-            if !status.is_success() {
-                if self.handle_beta_rejection(status, &text, "structured") {
-                    body.thinking = self.build_thinking_param().0;
-                    continue;
+                .await?
+            {
+                Ok(resp) => resp,
+                Err((status, text)) => {
+                    if self.handle_beta_rejection(status, &text, "structured") {
+                        body.thinking = self.build_thinking_param().0;
+                        continue;
+                    }
+                    crate::http::log_api_error_body("claude", status, &text);
+                    return Err(claude_error(status, &text));
                 }
-                crate::http::log_api_error_body("claude", status, &text);
-                return Err(claude_error(status, &text));
-            }
-            let resp: ToolApiResponse = serde_json::from_str(&text)?;
+            };
             if let Some(ref usage) = resp.usage {
                 log_cache_usage(usage);
                 self.store_cache_usage(usage);
@@ -2214,21 +2204,21 @@ impl LlmProvider for ClaudeProvider {
                 speed: self.speed_wire(),
             };
             let beta = self.beta_header(has_tools);
-            let (status, text) = self
+            let resp = match self
                 .post_sdk(&serde_json::to_value(&body)?, beta.as_deref())
-                .await?;
-
-            if !status.is_success() {
-                if self.handle_beta_rejection(status, &text, "tool use")
-                    || self.latch_mid_conversation_system(status, &text, &history)
-                {
-                    continue;
+                .await?
+            {
+                Ok(resp) => resp,
+                Err((status, text)) => {
+                    if self.handle_beta_rejection(status, &text, "tool use")
+                        || self.latch_mid_conversation_system(status, &text, &history)
+                    {
+                        continue;
+                    }
+                    crate::http::log_api_error_body("claude", status, &text);
+                    return Err(claude_error(status, &text));
                 }
-                crate::http::log_api_error_body("claude", status, &text);
-                return Err(claude_error(status, &text));
-            }
-
-            let resp: ToolApiResponse = serde_json::from_str(&text)?;
+            };
             tracing::debug!(
                 stop_reason = ?resp.stop_reason,
                 content_blocks = resp.content.len(),
@@ -2304,15 +2294,20 @@ impl LlmProvider for ClaudeProvider {
         let beta = self.beta_header(!req.tools.is_empty());
         // No usage tracker, status channel or retries: a ping must leave no trace on the
         // provider and the service owns back-off.
-        let (status, text) = self
+        let posted = self
             .transport
-            .post_once(&serde_json::to_value(&body)?, beta.as_deref())
+            .post_once(transport::params(
+                &serde_json::to_value(&body)?,
+                beta.as_deref(),
+            )?)
             .await?;
-        if !status.is_success() {
-            crate::http::log_api_error_body("claude", status, &text);
-            return Err(claude_error(status, &text));
-        }
-        let resp: ToolApiResponse = serde_json::from_str(&text)?;
+        let resp = match self.decode_posted(posted)? {
+            Ok(resp) => resp,
+            Err((status, text)) => {
+                crate::http::log_api_error_body("claude", status, &text);
+                return Err(claude_error(status, &text));
+            }
+        };
         let usage = resp
             .usage
             .as_ref()

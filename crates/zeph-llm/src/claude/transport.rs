@@ -11,8 +11,11 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+use anthropic::Unvalidated;
 use anthropic::error::CallError;
 use anthropic::middleware::{Middleware, Next, Request, Response};
+use anthropic::types::beta::AnthropicBeta;
+use anthropic::types::beta::messages::{BetaMessage, MessageCreateParams};
 use reqwest::StatusCode;
 
 use crate::error::LlmError;
@@ -20,8 +23,6 @@ use crate::http::{LLM_BODY_LIMIT, NoRedirectClient};
 use crate::retry::{RetryDecision, RetryPolicy};
 use crate::status::{StatusScope, StatusSender};
 use crate::usage::UsageTracker;
-
-const MESSAGES_PATH: &str = "/v1/messages";
 
 /// The `anthropic-version` header value the SDK sends on every request.
 pub(super) const API_VERSION: &str = anthropic::Client::API_VERSION;
@@ -42,6 +43,12 @@ pub(super) struct ClaudeTransport {
 struct Clients {
     main: anthropic::Client,
     keepalive: anthropic::Client,
+}
+
+/// Outcome of a call that reached the API: the reply, or the status and body of an error response.
+pub(super) enum Posted {
+    Reply(Unvalidated<BetaMessage>),
+    Rejected(StatusCode, String),
 }
 
 /// What one transport call reports back to the provider.
@@ -106,19 +113,20 @@ impl ClaudeTransport {
     /// caller can classify it (beta rejection, context length, ...).
     pub(super) async fn post(
         &self,
-        body: &serde_json::Value,
-        beta: Option<&str>,
+        params: MessageCreateParams,
         attempt: &Attempt<'_>,
-    ) -> Result<(StatusCode, String), LlmError> {
+    ) -> Result<Posted, LlmError> {
         if let Some(usage) = attempt.usage {
             usage.clear_response();
         }
         let slot = SpinnerSlot::default();
-        let mut call = self
+        let call = self
             .clients()?
             .main
-            .post::<serde_json::Value>(MESSAGES_PATH)
-            .json_body(body)
+            .beta()
+            .messages()
+            .create(params)
+            .unvalidated()
             .middleware(AttemptMiddleware {
                 usage: attempt.usage.cloned(),
                 status: attempt.status.cloned(),
@@ -126,41 +134,47 @@ impl ClaudeTransport {
                 attempts: Arc::new(AtomicU32::new(0)),
                 max_retries: self.max_retries,
             });
-        if let Some(beta) = beta {
-            call = call.header("anthropic-beta", beta);
-        }
         let result = call.await;
         slot.clear();
         into_reply(result)
     }
 
     /// One non-retried request without usage or status reporting (cache keep-alive).
-    pub(super) async fn post_once(
-        &self,
-        body: &serde_json::Value,
-        beta: Option<&str>,
-    ) -> Result<(StatusCode, String), LlmError> {
-        let mut call = self
+    pub(super) async fn post_once(&self, params: MessageCreateParams) -> Result<Posted, LlmError> {
+        let call = self
             .clients()?
             .keepalive
-            .post::<serde_json::Value>(MESSAGES_PATH)
-            .json_body(body);
-        if let Some(beta) = beta {
-            call = call.header("anthropic-beta", beta);
-        }
+            .beta()
+            .messages()
+            .create(params)
+            .unvalidated();
         into_reply(call.await)
     }
 }
 
-fn into_reply(
-    result: Result<serde_json::Value, CallError>,
-) -> Result<(StatusCode, String), LlmError> {
+/// Convert a serialized request body to the SDK's typed params, with `beta` as its `betas`.
+///
+/// # Errors
+///
+/// [`LlmError::Json`] when the body does not fit the SDK's request types.
+pub(super) fn params(
+    body: &serde_json::Value,
+    beta: Option<&str>,
+) -> Result<MessageCreateParams, LlmError> {
+    let params: MessageCreateParams = serde_json::from_value(body.clone())?;
+    Ok(match beta {
+        Some(list) => params.betas(list.split(',').map(AnthropicBeta::from).collect::<Vec<_>>()),
+        None => params,
+    })
+}
+
+fn into_reply(result: Result<Unvalidated<BetaMessage>, CallError>) -> Result<Posted, LlmError> {
     match result {
-        Ok(value) => Ok((StatusCode::OK, value.to_string())),
+        Ok(message) => Ok(Posted::Reply(message)),
         Err(CallError::Api(e)) => match e.status() {
             StatusCode::TOO_MANY_REQUESTS => Err(LlmError::RateLimited),
             StatusCode::SERVICE_UNAVAILABLE => Err(LlmError::Unavailable),
-            status => Ok((status, e.raw_body().to_owned())),
+            status => Ok(Posted::Rejected(status, e.raw_body().to_owned())),
         },
         Err(CallError::Timeout(_)) => Err(LlmError::Timeout),
         Err(CallError::Connection(e)) => {

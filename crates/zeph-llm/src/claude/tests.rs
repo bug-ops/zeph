@@ -5,9 +5,8 @@ use super::cache::cache_min_tokens;
 use std::assert_matches;
 
 use super::types::{
-    ApiMessage, ApiResponse, ApiUsage, CACHE_MARKER_STABLE, CACHE_MARKER_TOOLS,
-    CACHE_MARKER_VOLATILE, CacheControl, CacheType, ContentBlock, ImageSource, StructuredContent,
-    ThinkingParam,
+    ApiMessage, ApiUsage, CACHE_MARKER_STABLE, CACHE_MARKER_TOOLS, CACHE_MARKER_VOLATILE,
+    CacheControl, CacheType, ImageSource, StructuredContent, ThinkingParam,
 };
 use super::*;
 use crate::CacheTtl;
@@ -272,20 +271,18 @@ fn api_message_serializes() {
     assert!(json.contains(r#""content":[{"type":"text","text":"hello world"}]"#));
 }
 
-#[test]
-fn content_block_deserializes() {
-    let json = r#"{"text":"response text"}"#;
-    let block: ContentBlock = serde_json::from_str(json).unwrap();
-    assert_eq!(block.text, "response text");
+fn reply(json: &str) -> super::reply::ClaudeReply {
+    let raw: anthropic::Unvalidated<anthropic::types::beta::messages::BetaMessage> =
+        json.parse().unwrap();
+    super::reply::ClaudeReply::decode(&raw, "claude").unwrap()
 }
 
 #[test]
-fn api_response_multiple_content_blocks() {
-    let json = r#"{"content":[{"text":"first"},{"text":"second"}]}"#;
-    let resp: ApiResponse = serde_json::from_str(json).unwrap();
+fn reply_keeps_text_blocks_in_order() {
+    let resp =
+        reply(r#"{"content":[{"type":"text","text":"first"},{"type":"text","text":"second"}]}"#);
     assert_eq!(resp.content.len(), 2);
-    assert_eq!(resp.content[0].text, "first");
-    assert_eq!(resp.content[1].text, "second");
+    assert_eq!(resp.first_text(), Some("first"));
 }
 
 #[tokio::test]
@@ -444,26 +441,16 @@ fn api_usage_deserialization() {
 }
 
 #[test]
-fn api_response_with_usage() {
-    let json = r#"{"content":[{"text":"Hello"}],"usage":{"input_tokens":10,"output_tokens":5,"cache_creation_input_tokens":0,"cache_read_input_tokens":0}}"#;
-    let resp: ApiResponse = serde_json::from_str(json).unwrap();
-    assert!(resp.usage.is_some());
+fn reply_with_usage() {
+    let resp = reply(
+        r#"{"content":[{"type":"text","text":"Hello"}],"usage":{"input_tokens":10,"output_tokens":5,"cache_creation_input_tokens":0,"cache_read_input_tokens":0}}"#,
+    );
     assert_eq!(resp.usage.unwrap().input_tokens, 10);
 }
 
 #[test]
-fn api_response_deserializes() {
-    let json = r#"{"content":[{"text":"Hello world"}]}"#;
-    let resp: ApiResponse = serde_json::from_str(json).unwrap();
-    assert_eq!(resp.content.len(), 1);
-    assert_eq!(resp.content[0].text, "Hello world");
-}
-
-#[test]
-fn api_response_empty_content() {
-    let json = r#"{"content":[]}"#;
-    let resp: ApiResponse = serde_json::from_str(json).unwrap();
-    assert!(resp.content.is_empty());
+fn reply_empty_content() {
+    assert!(reply(r#"{"content":[]}"#).content.is_empty());
 }
 
 #[tokio::test]
@@ -559,7 +546,7 @@ fn anthropic_tool_serialization() {
 
 #[test]
 fn parse_tool_response_text_only() {
-    let resp = ToolApiResponse {
+    let resp = super::reply::ClaudeReply {
         content: vec![AnthropicContentBlock::Text {
             text: "Hello".into(),
             cache_control: None,
@@ -578,17 +565,19 @@ fn parse_tool_response_text_only() {
 fn response_with_dropped_thinking(
     content: &serde_json::Value,
     stop_reason: &str,
-) -> ToolApiResponse {
-    serde_json::from_value(serde_json::json!({
-        "content": content,
-        "stop_reason": stop_reason,
-        "input_transformations": [{
-            "type": "thinking_dropped",
-            "path": "messages.3.content.0",
-            "reason": "prefix_binding_mismatch"
-        }]
-    }))
-    .unwrap()
+) -> super::reply::ClaudeReply {
+    reply(
+        &serde_json::json!({
+            "content": content,
+            "stop_reason": stop_reason,
+            "input_transformations": [{
+                "type": "thinking_dropped",
+                "path": "messages.3.content.0",
+                "reason": "prefix_binding_mismatch"
+            }]
+        })
+        .to_string(),
+    )
 }
 
 #[test]
@@ -641,7 +630,7 @@ fn parse_tool_response_truncated_tool_use_reports_the_dropped_thinking() {
 
 #[test]
 fn parse_tool_response_with_tool_use() {
-    let resp = ToolApiResponse {
+    let resp = super::reply::ClaudeReply {
         content: vec![
             AnthropicContentBlock::Text {
                 text: "I'll run that".into(),
@@ -675,7 +664,7 @@ fn parse_tool_response_with_tool_use() {
 
 #[test]
 fn parse_tool_response_tool_use_only() {
-    let resp = ToolApiResponse {
+    let resp = super::reply::ClaudeReply {
         content: vec![AnthropicContentBlock::ToolUse {
             id: "toolu_456".into(),
             name: "read".into(),
@@ -702,14 +691,14 @@ fn parse_tool_response_tool_use_only() {
 #[test]
 fn parse_tool_response_json_deserialization() {
     let json = r#"{"content":[{"type":"text","text":"Let me check"},{"type":"tool_use","id":"toolu_abc","name":"bash","input":{"command":"ls"}}]}"#;
-    let resp: ToolApiResponse = serde_json::from_str(json).unwrap();
+    let resp = reply(json);
     let result = parse_tool_response(resp);
     assert_matches!(result, ChatResponse::ToolUse { .. });
 }
 
 #[test]
 fn parse_tool_response_with_compaction() {
-    let resp = ToolApiResponse {
+    let resp = super::reply::ClaudeReply {
         content: vec![AnthropicContentBlock::Compaction {
             content: Some("Context was summarized for efficiency.".into()),
         }],
@@ -1204,9 +1193,8 @@ fn messages_response_deserialization() {
             "cache_read_input_tokens": 0
         }
     });
-    let resp: ApiResponse = serde_json::from_value(raw).unwrap();
-    let text: String = resp.content.iter().map(|b| b.text.as_str()).collect();
-    assert_eq!(text, "hello claude");
+    let resp = reply(&raw.to_string());
+    assert_eq!(resp.first_text(), Some("hello claude"));
 }
 
 #[tokio::test]
@@ -1776,7 +1764,7 @@ fn extended_context_enabled_haiku_returns_200k_context_window() {
 
 #[test]
 fn parse_tool_response_with_thinking_blocks() {
-    let resp = ToolApiResponse {
+    let resp = super::reply::ClaudeReply {
         content: vec![
             AnthropicContentBlock::Thinking {
                 thinking: "let me think".into(),
@@ -1816,7 +1804,7 @@ fn parse_tool_response_with_thinking_blocks() {
 
 #[test]
 fn parse_tool_response_with_redacted_thinking() {
-    let resp = ToolApiResponse {
+    let resp = super::reply::ClaudeReply {
         content: vec![
             AnthropicContentBlock::RedactedThinking {
                 data: "redacted".into(),
@@ -2906,7 +2894,7 @@ fn compaction_content_block_deserialized() {
 #[test]
 fn compaction_content_block_null_content_yields_no_summary() {
     let json = r#"{"content":[{"type":"compaction","content":null}],"stop_reason":"end_turn"}"#;
-    let resp: ToolApiResponse = serde_json::from_str(json).unwrap();
+    let resp = reply(json);
     let compaction = parse_tool_response(resp).take_compaction();
     assert!(compaction.is_none());
 }
@@ -2927,7 +2915,7 @@ fn tool_response_reports_dropped_thinking() {
     let json = r#"{"content":[],"input_transformations":[
         {"type":"thinking_dropped","path":"messages.4.content.0","reason":"prefix_binding_mismatch"}
     ]}"#;
-    let resp: ToolApiResponse = serde_json::from_str(json).unwrap();
+    let resp = reply(json);
     assert_eq!(
         resp.thinking_replay(),
         crate::ThinkingReplay::Dropped {
@@ -4041,7 +4029,7 @@ fn tool_response_keeps_blocks_in_response_order() {
     ],"input_transformations":[
         {"type":"thinking_dropped","path":"messages.2.content.0","reason":"prefix_binding_mismatch"}
     ]}"#;
-    let resp: ToolApiResponse = serde_json::from_str(json).unwrap();
+    let resp = reply(json);
     let parsed = parse_tool_response(resp);
     let ChatResponse::ToolUse {
         content, replay, ..
@@ -4194,7 +4182,7 @@ async fn compaction_on_a_text_only_response_is_returned() {
 
 #[test]
 fn adjacent_text_blocks_stay_separate_in_non_stream_parse() {
-    let resp = ToolApiResponse {
+    let resp = super::reply::ClaudeReply {
         content: vec![
             AnthropicContentBlock::Text {
                 text: "first".into(),
@@ -4744,9 +4732,138 @@ async fn not_found_error_detail_reaches_the_user_message() {
 }
 
 #[test]
-fn api_response_skips_blocks_without_text() {
-    let json = r#"{"content":[{"type":"thinking","thinking":"","signature":"s"},{"type":"text"},{"type":"text","text":"kept"}]}"#;
-    let resp: ApiResponse = serde_json::from_str(json).unwrap();
+fn reply_drops_invalid_blocks_and_keeps_the_rest() {
+    let json = r#"{"content":[{"type":"thinking","thinking":"t"},{"type":"text"},{"type":"text","text":"kept"}],"stop_reason":"end_turn"}"#;
+    let resp = reply(json);
     assert_eq!(resp.content.len(), 1);
-    assert_eq!(resp.content[0].text, "kept");
+    assert_eq!(resp.first_text(), Some("kept"));
+}
+
+#[test]
+fn degraded_thinking_block_is_dropped_and_text_kept() {
+    let resp = reply(
+        r#"{"content":[{"type":"thinking","thinking":"t"},{"type":"text","text":"answer"}],"stop_reason":"end_turn"}"#,
+    );
+    assert_eq!(resp.content.len(), 1);
+    assert_eq!(resp.first_text(), Some("answer"));
+}
+
+#[test]
+fn undecodable_tool_use_with_tool_use_stop_is_invalid_response() {
+    let raw: anthropic::Unvalidated<anthropic::types::beta::messages::BetaMessage> = r#"{"content":[{"type":"tool_use","id":"toolu_1","name":"bash"}],"stop_reason":"tool_use"}"#
+        .parse()
+        .unwrap();
+    assert_matches!(
+        super::reply::ClaudeReply::decode(&raw, "claude"),
+        Err(LlmError::InvalidResponse { .. })
+    );
+}
+
+#[test]
+fn undecodable_tool_use_without_tool_use_stop_is_dropped() {
+    let resp = reply(
+        r#"{"content":[{"type":"tool_use","id":"toolu_1","name":"bash"},{"type":"text","text":"cut off"}],"stop_reason":"max_tokens"}"#,
+    );
+    assert_eq!(resp.first_text(), Some("cut off"));
+}
+
+#[tokio::test]
+async fn next_request_after_degraded_thinking_has_no_thinking_block() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    let first = serde_json::json!({
+        "id": "msg_1", "type": "message", "role": "assistant", "model": TEST_CLAUDE_MODEL,
+        "content": [
+            {"type": "thinking", "thinking": "t"},
+            {"type": "tool_use", "id": "toolu_1", "name": "bash", "input": {"command": "ls"}}
+        ],
+        "stop_reason": "tool_use", "stop_sequence": null,
+        "usage": {"input_tokens": 1, "output_tokens": 1}
+    });
+    let second = serde_json::json!({
+        "id": "msg_2", "type": "message", "role": "assistant", "model": TEST_CLAUDE_MODEL,
+        "content": [{"type": "text", "text": "done"}],
+        "stop_reason": "end_turn", "stop_sequence": null,
+        "usage": {"input_tokens": 1, "output_tokens": 1}
+    });
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(first))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(second))
+        .mount(&server)
+        .await;
+    let provider =
+        ClaudeProvider::new("k".into(), TEST_CLAUDE_MODEL.into(), 1024).with_base_url(server.uri());
+    let tools = [bash_tool()];
+
+    let mut history = vec![Message::from_legacy(Role::User, "go")];
+    let ChatResponse::ToolUse { content, .. } =
+        provider.chat_with_tools(&history, &tools).await.unwrap()
+    else {
+        panic!("expected a tool call");
+    };
+    assert_eq!(content.tool_calls().count(), 1);
+    history.extend([
+        Message::from_parts(
+            Role::Assistant,
+            vec![MessagePart::ToolUse {
+                id: "toolu_1".into(),
+                name: "bash".into(),
+                input: serde_json::json!({"command": "ls"}),
+            }],
+        ),
+        Message::from_parts(
+            Role::User,
+            vec![MessagePart::ToolResult {
+                tool_use_id: "toolu_1".into(),
+                content: "ok".into(),
+                is_error: false,
+            }],
+        ),
+    ]);
+    provider.chat_with_tools(&history, &tools).await.unwrap();
+
+    let requests = server.received_requests().await.unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&requests[1].body).unwrap();
+    let wire = body["messages"].to_string();
+    assert!(!wire.contains("\"thinking\""), "{wire}");
+    assert!(
+        wire.contains("tool_use") && wire.contains("tool_result"),
+        "{wire}"
+    );
+}
+
+#[tokio::test]
+async fn sdk_request_carries_the_beta_header_list() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer};
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(crate::testing::claude_messages_response("ok"))
+        .mount(&server)
+        .await;
+    let provider = ClaudeProvider::new("key".into(), "claude-sonnet-4-5-20250929".into(), 256)
+        .with_extended_context(true)
+        .with_base_url(server.uri());
+    provider
+        .chat(&[Message::from_legacy(Role::User, "hi")])
+        .await
+        .unwrap();
+    let requests = server.received_requests().await.unwrap();
+    let beta = requests[0]
+        .headers
+        .get("anthropic-beta")
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(beta.contains("context-1m"), "{beta}");
 }

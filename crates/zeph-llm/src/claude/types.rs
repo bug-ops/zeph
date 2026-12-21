@@ -6,9 +6,6 @@
 use serde::{Deserialize, Serialize};
 use zeph_common::ToolCallId;
 
-use crate::error::StopDetails;
-use crate::thinking_replay::{InputTransformation, ThinkingReplay};
-
 // ── Public types ──────────────────────────────────────────────────────────────
 
 use zeph_config::{CompactionTrigger, ThinkingEffort};
@@ -536,65 +533,6 @@ impl Serialize for ApiMessage<'_> {
             }],
         )?;
         message.end()
-    }
-}
-
-#[derive(Deserialize)]
-pub(super) struct ApiResponse {
-    #[serde(deserialize_with = "text_blocks")]
-    pub content: Vec<ContentBlock>,
-    #[serde(default)]
-    pub stop_reason: Option<String>,
-    #[serde(default)]
-    pub stop_details: Option<StopDetails>,
-    #[serde(default)]
-    pub usage: Option<ApiUsage>,
-}
-
-/// Keep the blocks that carry text; thinking, tool and malformed blocks are skipped so one bad
-/// block never fails the whole reply.
-fn text_blocks<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Vec<ContentBlock>, D::Error> {
-    let raw = Vec::<serde_json::Value>::deserialize(deserializer)?;
-    Ok(raw
-        .into_iter()
-        .filter_map(
-            |value| match serde_json::from_value::<ContentBlock>(value) {
-                Ok(block) => Some(block),
-                Err(error) => {
-                    tracing::debug!(%error, "claude reply block without text skipped");
-                    None
-                }
-            },
-        )
-        .collect())
-}
-
-#[derive(Deserialize)]
-pub(super) struct ContentBlock {
-    pub text: String,
-}
-
-#[derive(Deserialize)]
-pub(super) struct ToolApiResponse {
-    pub content: Vec<AnthropicContentBlock>,
-    #[serde(default)]
-    pub stop_reason: Option<String>,
-    #[serde(default)]
-    pub stop_details: Option<StopDetails>,
-    #[serde(default)]
-    pub usage: Option<ApiUsage>,
-    /// Present under the `thinking-binding-controls-2026-08-01` beta: what the API changed in
-    /// the request before the model saw it.
-    #[serde(default)]
-    pub input_transformations: Vec<InputTransformation>,
-}
-
-impl ToolApiResponse {
-    /// Summarise `input_transformations` as the replay state of the request's thinking.
-    pub(super) fn thinking_replay(&self) -> ThinkingReplay {
-        ThinkingReplay::from_transformations(&self.input_transformations)
     }
 }
 
