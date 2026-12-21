@@ -509,14 +509,39 @@ pub(super) enum StructuredContent {
     Blocks(Vec<AnthropicContentBlock>),
 }
 
-#[derive(Serialize)]
+/// A plain-text message; serialized with its content as a one-block array, the shape every
+/// message takes on the wire.
 pub(super) struct ApiMessage<'a> {
     pub role: &'a str,
     pub content: std::borrow::Cow<'a, str>,
 }
 
+impl Serialize for ApiMessage<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+
+        #[derive(Serialize)]
+        struct TextBlock<'t> {
+            #[serde(rename = "type")]
+            kind: &'static str,
+            text: &'t str,
+        }
+        let mut message = serializer.serialize_struct("ApiMessage", 2)?;
+        message.serialize_field("role", self.role)?;
+        message.serialize_field(
+            "content",
+            &[TextBlock {
+                kind: "text",
+                text: &self.content,
+            }],
+        )?;
+        message.end()
+    }
+}
+
 #[derive(Deserialize)]
 pub(super) struct ApiResponse {
+    #[serde(deserialize_with = "text_blocks")]
     pub content: Vec<ContentBlock>,
     #[serde(default)]
     pub stop_reason: Option<String>,
@@ -524,6 +549,26 @@ pub(super) struct ApiResponse {
     pub stop_details: Option<StopDetails>,
     #[serde(default)]
     pub usage: Option<ApiUsage>,
+}
+
+/// Keep the blocks that carry text; thinking, tool and malformed blocks are skipped so one bad
+/// block never fails the whole reply.
+fn text_blocks<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<ContentBlock>, D::Error> {
+    let raw = Vec::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(raw
+        .into_iter()
+        .filter_map(
+            |value| match serde_json::from_value::<ContentBlock>(value) {
+                Ok(block) => Some(block),
+                Err(error) => {
+                    tracing::debug!(%error, "claude reply block without text skipped");
+                    None
+                }
+            },
+        )
+        .collect())
 }
 
 #[derive(Deserialize)]

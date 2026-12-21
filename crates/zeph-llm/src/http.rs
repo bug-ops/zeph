@@ -115,6 +115,52 @@ pub fn llm_client(request_timeout_secs: u64) -> LlmHttp {
     LlmHttp::new(client, request_timeout)
 }
 
+/// An HTTP client that never follows redirects, as the Anthropic SDK requires.
+///
+/// The SDK follows redirects itself so it can drop credentials on a cross-origin hop; a client
+/// that also followed them could forward the API key to another host. Only
+/// [`no_redirect_llm_client`] builds one.
+#[derive(Debug, Clone)]
+pub struct NoRedirectClient {
+    client: reqwest::Client,
+    request_timeout: Duration,
+}
+
+impl NoRedirectClient {
+    /// The wrapped client, for handing to the SDK.
+    pub(crate) fn client(&self) -> &reqwest::Client {
+        &self.client
+    }
+
+    /// Time budget of one provider call, retries included.
+    #[must_use]
+    pub fn request_timeout(&self) -> Duration {
+        self.request_timeout
+    }
+}
+
+/// Create a non-redirecting HTTP client for the Anthropic SDK; see [`llm_client`] for the timeout.
+///
+/// # Panics
+///
+/// Panics if the underlying TLS configuration cannot be initialized.
+#[must_use]
+pub fn no_redirect_llm_client(request_timeout_secs: u64) -> NoRedirectClient {
+    let request_timeout = Duration::from_secs(request_timeout_secs);
+    let client = reqwest::Client::builder()
+        .env_proxies_only()
+        .connect_timeout(Duration::from_secs(30))
+        .timeout(request_timeout)
+        .user_agent(concat!("zeph/", env!("CARGO_PKG_VERSION")))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .expect("LLM HTTP client construction must not fail");
+    NoRedirectClient {
+        client,
+        request_timeout,
+    }
+}
+
 /// Maps a non-2xx HTTP status and response body to the appropriate [`LlmError`].
 ///
 /// Returns [`LlmError::ContextLengthExceeded`] when `status` is `400 Bad Request`

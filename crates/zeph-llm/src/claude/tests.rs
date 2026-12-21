@@ -269,7 +269,7 @@ fn api_message_serializes() {
     };
     let json = serde_json::to_string(&msg).unwrap();
     assert!(json.contains("\"role\":\"user\""));
-    assert!(json.contains("\"content\":\"hello world\""));
+    assert!(json.contains(r#""content":[{"type":"text","text":"hello world"}]"#));
 }
 
 #[test]
@@ -3853,7 +3853,7 @@ fn leading_assistant_gets_user_anchor_plain() {
     ]);
     let json = serde_json::to_value(&history).unwrap();
     assert_eq!(json[0]["role"], "user");
-    assert_eq!(json[0]["content"], LEADING_USER_ANCHOR);
+    assert_eq!(json[0]["content"][0]["text"], LEADING_USER_ANCHOR);
     assert_eq!(json[1]["role"], "assistant");
 }
 
@@ -4741,4 +4741,12 @@ async fn not_found_error_detail_reaches_the_user_message() {
         "{text}"
     );
     assert!(text.contains("check the model id"), "{text}");
+}
+
+#[test]
+fn api_response_skips_blocks_without_text() {
+    let json = r#"{"content":[{"type":"thinking","thinking":"","signature":"s"},{"type":"text"},{"type":"text","text":"kept"}]}"#;
+    let resp: ApiResponse = serde_json::from_str(json).unwrap();
+    assert_eq!(resp.content.len(), 1);
+    assert_eq!(resp.content[0].text, "kept");
 }

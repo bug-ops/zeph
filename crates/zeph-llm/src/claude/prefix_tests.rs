@@ -248,7 +248,7 @@ fn turn_context_reaches_the_plain_chat_path() {
         false,
     );
     assert_eq!(
-        json["messages"][0]["content"],
+        json["messages"][0]["content"][0]["text"],
         "retrieved facts\nquestion\ndirective notes"
     );
 }
