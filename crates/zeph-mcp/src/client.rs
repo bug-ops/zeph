@@ -28,6 +28,7 @@ use tokio::sync::mpsc::Sender;
 use tokio::sync::oneshot;
 use url::Url;
 
+use zeph_common::http::EnvProxyOnly as _;
 use zeph_common::net::{ResolveError, resolve_and_validate};
 use zeph_tools::is_private_ip;
 
@@ -1335,7 +1336,9 @@ fn build_hardened_client(
     server_id: &str,
     pinned: Option<&PinnedTarget>,
 ) -> Result<reqwest::Client, McpError> {
-    let mut builder = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none());
+    let mut builder = reqwest::Client::builder()
+        .env_proxies_only()
+        .redirect(reqwest::redirect::Policy::none());
     if let Some(target) = pinned {
         builder = builder.resolve_to_addrs(&target.host, &target.addrs);
     }

@@ -5,7 +5,7 @@
 
 use std::time::Duration;
 
-use zeph_common::http::{BodyLimit, BodyReadError, read_capped};
+use zeph_common::http::{BodyLimit, BodyReadError, EnvProxyOnly as _, read_capped};
 
 use crate::error::{LlmError, body_is_context_length_error};
 
@@ -105,6 +105,7 @@ impl std::ops::Deref for LlmHttp {
 pub fn llm_client(request_timeout_secs: u64) -> LlmHttp {
     let request_timeout = Duration::from_secs(request_timeout_secs);
     let client = reqwest::Client::builder()
+        .env_proxies_only()
         .connect_timeout(Duration::from_secs(30))
         .timeout(request_timeout)
         .user_agent(concat!("zeph/", env!("CARGO_PKG_VERSION")))

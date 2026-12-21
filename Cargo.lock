@@ -10916,6 +10916,7 @@ dependencies = [
  "axum",
  "blake3",
  "cpu-time",
+ "http",
  "metrics",
  "metrics-util",
  "parking_lot 0.13.0",

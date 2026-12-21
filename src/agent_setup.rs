@@ -2628,7 +2628,7 @@ pub(crate) fn apply_whisper_stt<C: Channel>(
         .as_deref()
         .unwrap_or("https://api.openai.com/v1");
     let whisper = zeph_llm::whisper::WhisperProvider::new(
-        zeph_core::http::default_client(),
+        reqwest::Client::clone(&zeph_llm::http::llm_client(60)),
         api_key,
         base_url,
         model,

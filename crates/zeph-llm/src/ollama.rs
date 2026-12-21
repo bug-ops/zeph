@@ -61,6 +61,7 @@ use crate::provider::{
 };
 use crate::retry::send_with_retry;
 use crate::usage::UsageTracker;
+use zeph_common::http::EnvProxyOnly as _;
 
 /// Maximum number of retry attempts on HTTP 429/503, matching the `MAX_RETRIES` used by the
 /// Claude/OpenAI/Gemini backends' `send_with_retry` (#6491).
@@ -97,6 +98,7 @@ fn chat_request_body(
 fn ollama_http_client() -> crate::http::LlmHttp {
     const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_mins(10);
     let client = reqwest::Client::builder()
+        .env_proxies_only()
         .connect_timeout(std::time::Duration::from_secs(30))
         .timeout(REQUEST_TIMEOUT)
         .user_agent(concat!("zeph/", env!("CARGO_PKG_VERSION")))
