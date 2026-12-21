@@ -3143,6 +3143,8 @@ fn context_window_is_capped_at_200k_unless_extended() {
     for (model, default_window, extended_window) in [
         ("claude-opus-5-5", Some(200_000), Some(1_000_000)),
         ("claude-sonnet-4-6", Some(200_000), Some(1_000_000)),
+        ("claude-sonnet-5-6", Some(200_000), Some(1_000_000)),
+        ("claude-opus-5-6", Some(200_000), Some(1_000_000)),
         ("claude-fable-5-1", Some(200_000), Some(1_000_000)),
         ("claude-fable-5-2", Some(200_000), Some(1_000_000)),
         ("claude-mythos-5-2", Some(200_000), Some(1_000_000)),

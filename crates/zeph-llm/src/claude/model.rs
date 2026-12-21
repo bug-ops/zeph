@@ -504,6 +504,12 @@ mod tests {
         assert_eq!(legacy.default_window(), Some(WINDOW_200K));
         assert_eq!(legacy.extended_window(), Some(WINDOW_1M));
 
+        for m in [ClaudeModel::Sonnet56, ClaudeModel::Opus56] {
+            let cap = m.capabilities();
+            assert_eq!(cap.default_window(), Some(WINDOW_200K), "{m:?}");
+            assert_eq!(cap.extended_window(), Some(WINDOW_1M), "{m:?}");
+        }
+
         let haiku = ClaudeModel::Haiku45.capabilities();
         assert_eq!(haiku.extended_window(), Some(WINDOW_200K));
     }

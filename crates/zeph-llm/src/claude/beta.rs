@@ -149,10 +149,28 @@ pub(super) fn names_rejected_header(status: StatusCode, body: &str, feature: Bet
             || contains_root_path(body, feature.unknown_field_error()))
 }
 
-/// Map a non-success Claude response to an [`LlmError`], recognising a binding mismatch.
+/// Whether a 400 body rejects the pinned `anthropic-version` request header.
+pub(super) fn is_api_version_rejection(status: StatusCode, body: &str) -> bool {
+    status == StatusCode::BAD_REQUEST && body.to_ascii_lowercase().contains("anthropic-version")
+}
+
+/// Map a non-success Claude response to an [`LlmError`], recognising a binding mismatch and a
+/// rejected API version.
 pub(super) fn claude_error(status: StatusCode, body: &str) -> LlmError {
     if is_thinking_binding_mismatch(status, body) {
         LlmError::ThinkingBindingMismatch
+    } else if is_api_version_rejection(status, body) {
+        let detail = match LlmError::invalid_input_from_body("claude", body) {
+            LlmError::InvalidInput { message, .. } => message,
+            other => other.to_string(),
+        };
+        LlmError::InvalidInput {
+            provider: "claude".into(),
+            message: format!(
+                "the API rejected the pinned anthropic-version {}: {detail}",
+                super::transport::API_VERSION
+            ),
+        }
     } else {
         crate::http::map_error_response(status, body, "claude")
     }
@@ -164,6 +182,21 @@ mod tests {
     use std::assert_matches;
 
     const MISMATCH_BODY: &str = r#"{"type":"error","error":{"type":"invalid_request_error","message":"messages.1.content.0: Invalid `signature` in `thinking` block. The block is bound to a different conversation. Remove the block, or set `thinking.block_binding.prefix_mismatch_behavior` to \"drop_block\". That setting requires the `thinking-binding-controls-2026-08-01` value in the `anthropic-beta` header."}}"#;
+
+    #[test]
+    fn version_rejection_is_invalid_input_naming_the_version() {
+        let body = r#"{"type":"error","error":{"type":"invalid_request_error","message":"unsupported anthropic-version: 2026-10-21"}}"#;
+        let err = claude_error(StatusCode::BAD_REQUEST, body);
+        assert_matches!(
+            &err,
+            LlmError::InvalidInput { message, .. }
+                if message.contains(super::super::transport::API_VERSION)
+        );
+        assert_matches!(
+            claude_error(StatusCode::BAD_REQUEST, r#"{"error":{"message":"other"}}"#),
+            LlmError::ApiError { .. }
+        );
+    }
 
     #[test]
     fn latch_flips_once() {

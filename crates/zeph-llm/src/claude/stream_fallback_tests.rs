@@ -190,3 +190,33 @@ async fn wire_body_equals_ir_json_for_a_request_with_every_feature() {
     let rendered = wire.to_string();
     assert!(rendered.contains("\"ttl\":\"1h\""), "{rendered}");
 }
+
+#[tokio::test]
+async fn rejected_api_version_is_invalid_input_on_every_path() {
+    let server = server_with(ResponseTemplate::new(400).set_body_json(serde_json::json!({
+        "type": "error",
+        "error": {"type": "invalid_request_error", "message": "unsupported anthropic-version: 2026-10-21"}
+    })))
+    .await;
+    let p = provider(&server);
+    let tools = [ToolDefinition {
+        name: "read".into(),
+        description: "read a file".into(),
+        parameters: serde_json::json!({"type": "object"}),
+        output_schema: None,
+    }];
+    let is_version_error = |e: &LlmError| matches!(e, LlmError::InvalidInput { message, .. } if message.contains("2026-10-21"));
+    assert!(is_version_error(&p.chat(&user_turn()).await.unwrap_err()));
+    assert!(is_version_error(
+        &p.chat_with_tools(&user_turn(), &tools).await.unwrap_err()
+    ));
+    assert!(is_version_error(
+        &p.chat_stream(&user_turn()).await.err().unwrap()
+    ));
+    assert!(is_version_error(
+        &p.chat_with_tools_stream(&user_turn(), &tools)
+            .await
+            .err()
+            .unwrap()
+    ));
+}
