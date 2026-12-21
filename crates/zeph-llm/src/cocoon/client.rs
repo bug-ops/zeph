@@ -59,7 +59,7 @@ pub struct CocoonClient {
     ///
     /// Intentionally not in `Debug` output — never log or trace this value.
     access_hash: Option<String>,
-    client: reqwest::Client,
+    client: crate::http::LlmHttp,
     timeout: Duration,
 }
 
@@ -192,19 +192,26 @@ impl CocoonClient {
         let span = tracing::info_span!("llm.cocoon.request", path);
         async {
             let url = format!("{}{path}", self.base_url);
-            send_with_retry("cocoon", MAX_RETRIES, status_tx, None, || {
-                // Build synchronously so the `FnMut` borrow of `build_form` doesn't
-                // need to escape into the returned future.
-                let form_result = build_form();
-                async {
-                    let form = form_result?;
-                    let mut req = self.client.post(&url).multipart(form);
-                    if let Some(ref hash) = self.access_hash {
-                        req = req.header("X-Access-Hash", hash.as_str());
+            send_with_retry(
+                "cocoon",
+                MAX_RETRIES,
+                self.client.request_timeout(),
+                status_tx,
+                None,
+                || {
+                    // Build synchronously so the `FnMut` borrow of `build_form` doesn't
+                    // need to escape into the returned future.
+                    let form_result = build_form();
+                    async {
+                        let form = form_result?;
+                        let mut req = self.client.post(&url).multipart(form);
+                        if let Some(ref hash) = self.access_hash {
+                            req = req.header("X-Access-Hash", hash.as_str());
+                        }
+                        req.send().await
                     }
-                    req.send().await
-                }
-            })
+                },
+            )
             .await
             .inspect_err(|e| {
                 tracing::warn!(error = %e, "cocoon multipart HTTP error");
@@ -239,19 +246,26 @@ impl CocoonClient {
         async {
             let url = format!("{}{path}", self.base_url);
 
-            send_with_retry("cocoon", MAX_RETRIES, status_tx, usage, || {
-                let mut req = self
-                    .client
-                    .post(&url)
-                    .header("Content-Type", "application/json")
-                    .body(body.to_vec());
+            send_with_retry(
+                "cocoon",
+                MAX_RETRIES,
+                self.client.request_timeout(),
+                status_tx,
+                usage,
+                || {
+                    let mut req = self
+                        .client
+                        .post(&url)
+                        .header("Content-Type", "application/json")
+                        .body(body.to_vec());
 
-                if let Some(ref hash) = self.access_hash {
-                    req = req.header("X-Access-Hash", hash.as_str());
-                }
+                    if let Some(ref hash) = self.access_hash {
+                        req = req.header("X-Access-Hash", hash.as_str());
+                    }
 
-                req.send()
-            })
+                    req.send()
+                },
+            )
             .await
             .inspect_err(|e| {
                 // MINOR-1: log SSE/mid-stream drops as cocoon-specific so they are

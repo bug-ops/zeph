@@ -54,11 +54,47 @@ pub(crate) async fn transcription_failure(response: reqwest::Response) -> LlmErr
     }
 }
 
+/// An HTTP client together with the time budget of one provider call.
+///
+/// The budget is the client's request timeout. `send_with_retry` spends it across
+/// all attempts of one call, so retries can never multiply the configured timeout. Derefs to the
+/// inner [`reqwest::Client`] for building requests.
+#[derive(Debug, Clone)]
+pub struct LlmHttp {
+    client: reqwest::Client,
+    request_timeout: Duration,
+}
+
+impl LlmHttp {
+    /// Pair a client with the request timeout it was built with.
+    #[must_use]
+    pub fn new(client: reqwest::Client, request_timeout: Duration) -> Self {
+        Self {
+            client,
+            request_timeout,
+        }
+    }
+
+    /// Time budget of one provider call, retries included.
+    #[must_use]
+    pub fn request_timeout(&self) -> Duration {
+        self.request_timeout
+    }
+}
+
+impl std::ops::Deref for LlmHttp {
+    type Target = reqwest::Client;
+
+    fn deref(&self) -> &reqwest::Client {
+        &self.client
+    }
+}
+
 /// Create an HTTP client for LLM inference providers.
 ///
 /// Connect timeout is fixed at 30s. `request_timeout_secs` is a hard backstop
-/// for the full HTTP round-trip; it should be set larger than the agent-level
-/// `TimeoutConfig.llm_seconds` so the tokio-layer fires first in normal
+/// for the full HTTP round-trip and the budget of one call across retries; it should be set larger
+/// than the agent-level `TimeoutConfig.llm_seconds` so the tokio-layer fires first in normal
 /// operation and this only catches runaway requests.
 ///
 /// # Panics
@@ -66,14 +102,16 @@ pub(crate) async fn transcription_failure(response: reqwest::Response) -> LlmErr
 /// Panics if the underlying TLS configuration cannot be initialized, which
 /// should never happen in a correctly compiled binary.
 #[must_use]
-pub fn llm_client(request_timeout_secs: u64) -> reqwest::Client {
-    reqwest::Client::builder()
+pub fn llm_client(request_timeout_secs: u64) -> LlmHttp {
+    let request_timeout = Duration::from_secs(request_timeout_secs);
+    let client = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(30))
-        .timeout(Duration::from_secs(request_timeout_secs))
+        .timeout(request_timeout)
         .user_agent(concat!("zeph/", env!("CARGO_PKG_VERSION")))
         .redirect(reqwest::redirect::Policy::limited(10))
         .build()
-        .expect("LLM HTTP client construction must not fail")
+        .expect("LLM HTTP client construction must not fail");
+    LlmHttp::new(client, request_timeout)
 }
 
 /// Maps a non-2xx HTTP status and response body to the appropriate [`LlmError`].

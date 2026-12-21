@@ -122,7 +122,7 @@ use crate::sse::claude_sse_to_tool_stream;
     reason = "These independent flags belong to the same configuration or state object and are set or read together"
 )] // independent boolean flags; bitflags or enum would obscure semantics without reducing complexity
 pub struct ClaudeProvider {
-    client: reqwest::Client,
+    client: crate::http::LlmHttp,
     api_key: String,
     model: String,
     max_tokens: u32,
@@ -607,7 +607,7 @@ impl ClaudeProvider {
 
     /// Replace the underlying HTTP client. Mainly used in tests to inject a mock transport.
     #[must_use]
-    pub fn with_client(mut self, client: reqwest::Client) -> Self {
+    pub fn with_client(mut self, client: crate::http::LlmHttp) -> Self {
         self.client = client;
         self
     }
@@ -1545,6 +1545,7 @@ impl ClaudeProvider {
             let response = send_with_retry(
                 "Claude",
                 MAX_RETRIES,
+                self.client.request_timeout(),
                 self.status_tx.as_ref(),
                 Some(self.usage.as_ref()),
                 || self.build_request(messages, false).send(),
@@ -1656,6 +1657,7 @@ impl ClaudeProvider {
             let response = send_with_retry(
                 "Claude",
                 MAX_RETRIES,
+                self.client.request_timeout(),
                 self.status_tx.as_ref(),
                 Some(self.usage.as_ref()),
                 || {
@@ -1767,6 +1769,7 @@ impl ClaudeProvider {
             let response = send_with_retry(
                 "Claude",
                 MAX_RETRIES,
+                self.client.request_timeout(),
                 self.status_tx.as_ref(),
                 Some(self.usage.as_ref()),
                 || {
@@ -1852,6 +1855,7 @@ impl ClaudeProvider {
             let response = send_with_retry(
                 "Claude",
                 MAX_RETRIES,
+                self.client.request_timeout(),
                 self.status_tx.as_ref(),
                 Some(self.usage.as_ref()),
                 || {
@@ -1919,6 +1923,7 @@ impl ClaudeProvider {
             let response = send_with_retry(
                 "Claude",
                 MAX_RETRIES,
+                self.client.request_timeout(),
                 self.status_tx.as_ref(),
                 Some(self.usage.as_ref()),
                 || self.build_request(messages, true).send(),
@@ -2202,6 +2207,7 @@ impl LlmProvider for ClaudeProvider {
             let response = send_with_retry(
                 "Claude",
                 MAX_RETRIES,
+                self.client.request_timeout(),
                 self.status_tx.as_ref(),
                 Some(self.usage.as_ref()),
                 || {
@@ -2308,19 +2314,26 @@ impl LlmProvider for ClaudeProvider {
         let beta = self.beta_header(!req.tools.is_empty());
         // No usage tracker, status channel or retries: a ping must leave no trace on the
         // provider and the service owns back-off.
-        let response = send_with_retry("Claude", 0, None, None, || {
-            let mut http = self
-                .client
-                .post(&self.api_url)
-                .header("x-api-key", &self.api_key)
-                .header("anthropic-version", ANTHROPIC_VERSION);
-            if let Some(ref b) = beta {
-                http = http.header("anthropic-beta", b);
-            }
-            http.header("content-type", "application/json")
-                .json(&body)
-                .send()
-        })
+        let response = send_with_retry(
+            "Claude",
+            0,
+            self.client.request_timeout(),
+            None,
+            None,
+            || {
+                let mut http = self
+                    .client
+                    .post(&self.api_url)
+                    .header("x-api-key", &self.api_key)
+                    .header("anthropic-version", ANTHROPIC_VERSION);
+                if let Some(ref b) = beta {
+                    http = http.header("anthropic-beta", b);
+                }
+                http.header("content-type", "application/json")
+                    .json(&body)
+                    .send()
+            },
+        )
         .await?;
         let (status, text) = crate::http::read_response_body(response).await?;
         if !status.is_success() {

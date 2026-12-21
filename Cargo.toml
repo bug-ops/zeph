@@ -55,6 +55,7 @@ hf-hub = { version = "1.0.0", default-features = false }
 hmac = "0.13"
 http = "1.5.0"
 http-body-util = "0.1.5"
+httpdate = "1.0.3"
 ignore = "0.4.35"
 image = { version = "0.25.10", default-features = false }
 include_dir = "0.7.4"

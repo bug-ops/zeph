@@ -11196,6 +11196,7 @@ dependencies = [
  "futures-core",
  "hex",
  "hf-hub",
+ "httpdate",
  "insta",
  "k256",
  "ollama-rs",

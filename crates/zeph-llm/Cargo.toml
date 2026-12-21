@@ -36,6 +36,7 @@ futures.workspace = true
 futures-core.workspace = true
 hex = { workspace = true, optional = true }
 hf-hub = { workspace = true, optional = true, features = ["blocking", "rustls-tls"] }
+httpdate.workspace = true
 k256 = { workspace = true, optional = true, features = ["ecdsa", "std", "sha256"] }
 ollama-rs = { workspace = true, features = ["rustls", "stream"] }
 parking_lot.workspace = true

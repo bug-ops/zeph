@@ -50,7 +50,6 @@ use ollama_rs::generation::tools::{
     ToolCall, ToolCallFunction, ToolFunctionInfo, ToolInfo, ToolType,
 };
 use ollama_rs::models::ModelOptions;
-use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio_stream::StreamExt;
@@ -60,7 +59,7 @@ use crate::provider::{
     AgentVisible, ChatExtras, ChatResponse, ChatStream, GenerationOverrides, LlmProvider, Message,
     MessagePart, Role, ToolDefinition, ToolUseRequest,
 };
-use crate::retry::{exponential_backoff_delay, send_with_retry};
+use crate::retry::send_with_retry;
 use crate::usage::UsageTracker;
 
 /// Maximum number of retry attempts on HTTP 429/503, matching the `MAX_RETRIES` used by the
@@ -95,13 +94,15 @@ fn chat_request_body(
 /// `ollama-rs`'s `send_chat_messages`/`send_chat_messages_stream`, which discard the HTTP status
 /// code on non-2xx responses and so cannot support real 429/503 + `Retry-After` retry parity
 /// with the Claude/OpenAI/Gemini backends (#6491).
-fn ollama_http_client() -> reqwest::Client {
-    reqwest::Client::builder()
+fn ollama_http_client() -> crate::http::LlmHttp {
+    const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_mins(10);
+    let client = reqwest::Client::builder()
         .connect_timeout(std::time::Duration::from_secs(30))
-        .timeout(std::time::Duration::from_mins(10))
+        .timeout(REQUEST_TIMEOUT)
         .user_agent(concat!("zeph/", env!("CARGO_PKG_VERSION")))
         .build()
-        .expect("Ollama HTTP client construction must not fail")
+        .expect("Ollama HTTP client construction must not fail");
+    crate::http::LlmHttp::new(client, REQUEST_TIMEOUT)
 }
 
 /// Log `error_context` for a transport-level [`LlmError::Http`] and pass it through unchanged.
@@ -116,58 +117,6 @@ fn wrap_transport_error(err: LlmError, error_context: &str) -> LlmError {
         tracing::warn!(error_context, error = %e, "Ollama transport failure");
     }
     err
-}
-
-/// Whether a `reqwest::Error` from sending a request (as opposed to inspecting a response
-/// that was actually received) represents a transient transport-level failure worth
-/// retrying:
-///
-/// - Request timeouts (`is_timeout`) are retried.
-/// - Errors while sending/receiving after a connection was established (`is_request`
-///   without `is_connect`) are retried — this is the "connection reset mid-request"
-///   condition #6491 names explicitly.
-/// - Connect-phase failures (`is_connect`, e.g. connection refused because no Ollama server
-///   is running at all) are deliberately NOT retried: they are far more likely to be a
-///   permanent misconfiguration than a transient blip, and retrying them would add several
-///   seconds of backoff to the common "Ollama isn't running" failure case (existing
-///   `chat_with_unreachable_endpoint_errors`-style tests rely on this staying fast).
-fn is_transient_transport_error(e: &reqwest::Error) -> bool {
-    e.is_timeout() || (e.is_request() && !e.is_connect())
-}
-
-/// Retry a `.send()` call up to [`MAX_RETRIES`] times on a transient transport-level failure,
-/// before handing the eventual response (or a non-retryable/exhausted error) to
-/// [`send_with_retry`]'s own HTTP-status retry layer.
-///
-/// [`send_with_retry`] only inspects a `reqwest::Response` it has already received — a
-/// `.send()` call that fails before producing one (connection reset, timeout) propagates
-/// immediately with no retry of its own. This wraps the request-sending closure so both
-/// failure classes are covered: transport-level transience here, HTTP 429/503 status one
-/// layer up. Uses the same [`exponential_backoff_delay`] schedule as `send_with_retry` does
-/// for consistency across both layers.
-async fn send_with_transport_retry<F, Fut>(mut f: F) -> Result<reqwest::Response, reqwest::Error>
-where
-    F: FnMut() -> Fut,
-    Fut: Future<Output = Result<reqwest::Response, reqwest::Error>>,
-{
-    let mut attempt = 0;
-    loop {
-        match f().await {
-            Ok(response) => return Ok(response),
-            Err(e) if attempt < MAX_RETRIES && is_transient_transport_error(&e) => {
-                let delay = exponential_backoff_delay(attempt);
-                tracing::warn!(
-                    "Ollama transport-level failure, retrying in {}s ({}/{}): {e}",
-                    delay.as_secs(),
-                    attempt + 1,
-                    MAX_RETRIES
-                );
-                tokio::time::sleep(delay).await;
-                attempt += 1;
-            }
-            Err(e) => return Err(e),
-        }
-    }
 }
 
 /// Parse an Ollama `/api/chat` streaming response body (NDJSON — one `ChatMessageResponse`
@@ -263,7 +212,7 @@ pub struct OllamaProvider {
     /// Dedicated `reqwest` (workspace version) client for the `chat`/`chat_stream`/
     /// `chat_with_tools` request path — see [`ollama_http_client`] for why this is a
     /// separate client from `client`'s internal one (#6491).
-    http_client: reqwest::Client,
+    http_client: crate::http::LlmHttp,
     model: String,
     embedding_model: String,
     context_window_size: Option<usize>,
@@ -323,7 +272,7 @@ impl OllamaProvider {
             client: Ollama::builder()
                 .host(host)
                 .port(port)
-                .reqwest_client(ollama_http_client())
+                .reqwest_client(reqwest::Client::clone(&ollama_http_client()))
                 .build(),
             http_client: ollama_http_client(),
             model,
@@ -478,9 +427,9 @@ impl OllamaProvider {
 
     /// POST `body` to `{base_url}{path}` and decode a 2xx JSON response.
     ///
-    /// Auxiliary endpoints (`/api/show`, `/api/embed`) deliberately skip `send_with_retry`: it
-    /// resets the per-response usage tracker, which belongs to the chat path. Transient transport
-    /// failures are still retried; non-2xx bodies map through [`Self::decode_aux_response`].
+    /// Auxiliary endpoints (`/api/show`, `/api/embed`) pass no usage tracker to `send_with_retry`:
+    /// its per-response usage belongs to the chat path. Non-2xx bodies map through
+    /// [`Self::decode_aux_response`].
     async fn post_json<T: serde::de::DeserializeOwned>(
         &self,
         path: &'static str,
@@ -488,9 +437,16 @@ impl OllamaProvider {
         error_context: &str,
     ) -> Result<T, LlmError> {
         let url = format!("{}{path}", self.client.url_str());
-        let response = send_with_transport_retry(|| self.http_client.post(&url).json(body).send())
-            .await
-            .map_err(|e| wrap_transport_error(LlmError::Http(e), error_context))?;
+        let response = send_with_retry(
+            self.name(),
+            MAX_RETRIES,
+            self.http_client.request_timeout(),
+            None,
+            None,
+            || self.http_client.post(&url).json(body).send(),
+        )
+        .await
+        .map_err(|e| wrap_transport_error(e, error_context))?;
         self.decode_aux_response(response).await
     }
 
@@ -501,9 +457,16 @@ impl OllamaProvider {
         error_context: &str,
     ) -> Result<T, LlmError> {
         let url = format!("{}{path}", self.client.url_str());
-        let response = send_with_transport_retry(|| self.http_client.get(&url).send())
-            .await
-            .map_err(|e| wrap_transport_error(LlmError::Http(e), error_context))?;
+        let response = send_with_retry(
+            self.name(),
+            MAX_RETRIES,
+            self.http_client.request_timeout(),
+            None,
+            None,
+            || self.http_client.get(&url).send(),
+        )
+        .await
+        .map_err(|e| wrap_transport_error(e, error_context))?;
         self.decode_aux_response(response).await
     }
 
@@ -574,9 +537,14 @@ impl OllamaProvider {
         body: &serde_json::Value,
         error_context: &str,
     ) -> Result<(reqwest::StatusCode, String), LlmError> {
-        let response = send_with_retry(self.name(), MAX_RETRIES, None, Some(&self.usage), || {
-            send_with_transport_retry(|| self.http_client.post(url).json(body).send())
-        })
+        let response = send_with_retry(
+            self.name(),
+            MAX_RETRIES,
+            self.http_client.request_timeout(),
+            None,
+            Some(&self.usage),
+            || self.http_client.post(url).json(body).send(),
+        )
         .await
         .map_err(|e| wrap_transport_error(e, error_context))?;
         let status = response.status();
@@ -767,9 +735,14 @@ impl LlmProvider for OllamaProvider {
         let url = format!("{}api/chat", self.client.url_str());
         let body = chat_request_body(&request, true)?;
 
-        let response = send_with_retry(self.name(), MAX_RETRIES, None, Some(&self.usage), || {
-            send_with_transport_retry(|| self.http_client.post(&url).json(&body).send())
-        })
+        let response = send_with_retry(
+            self.name(),
+            MAX_RETRIES,
+            self.http_client.request_timeout(),
+            None,
+            Some(&self.usage),
+            || self.http_client.post(&url).json(&body).send(),
+        )
         .await
         .map_err(|e| wrap_transport_error(e, "Ollama streaming request"))?;
 

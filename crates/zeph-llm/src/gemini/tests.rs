@@ -1543,7 +1543,7 @@ async fn gemini_embed_api_error_429() {
 async fn gemini_embed_api_error_500() {
     let body = "Internal Server Error";
     let http_resp = format!(
-        "HTTP/1.1 500 Internal Server Error\r\nContent-Length: {}\r\n\r\n{}",
+        "HTTP/1.1 500 Internal Server Error\r\nx-should-retry: false\r\nContent-Length: {}\r\n\r\n{}",
         body.len(),
         body
     );
@@ -1781,7 +1781,7 @@ async fn list_models_remote_success() {
 async fn list_models_remote_http_error() {
     let body = "Internal Server Error";
     let http_resp = format!(
-        "HTTP/1.1 500 Internal Server Error\r\nContent-Length: {}\r\n\r\n{}",
+        "HTTP/1.1 500 Internal Server Error\r\nx-should-retry: false\r\nContent-Length: {}\r\n\r\n{}",
         body.len(),
         body
     );

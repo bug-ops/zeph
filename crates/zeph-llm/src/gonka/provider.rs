@@ -147,7 +147,7 @@ pub struct GonkaProvider {
     inner: OpenAiProvider,
     signer: Arc<RequestSigner>,
     pool: Arc<EndpointPool>,
-    client: reqwest::Client,
+    client: crate::http::LlmHttp,
     timeout: Duration,
     /// Embedding model name, separate from the chat model stored in `inner`.
     embedding_model: Option<String>,

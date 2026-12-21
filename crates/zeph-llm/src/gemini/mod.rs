@@ -30,7 +30,7 @@ const DEFAULT_BASE_URL: &str = "https://generativelanguage.googleapis.com";
 use zeph_config::GeminiThinkingLevel as ThinkingLevel;
 
 pub struct GeminiProvider {
-    client: reqwest::Client,
+    client: crate::http::LlmHttp,
     api_key: String,
     base_url: String,
     model: String,
@@ -222,7 +222,7 @@ impl GeminiProvider {
     }
 
     #[must_use]
-    pub fn with_client(mut self, client: reqwest::Client) -> Self {
+    pub fn with_client(mut self, client: crate::http::LlmHttp) -> Self {
         self.client = client;
         self
     }
@@ -327,6 +327,7 @@ impl GeminiProvider {
         let response = send_with_retry(
             "gemini",
             MAX_RETRIES,
+            self.client.request_timeout(),
             self.status_tx.as_ref(),
             Some(&self.usage),
             || {
@@ -398,6 +399,7 @@ impl GeminiProvider {
         let response = send_with_retry(
             "gemini",
             MAX_RETRIES,
+            self.client.request_timeout(),
             self.status_tx.as_ref(),
             Some(&self.usage),
             || {
@@ -446,6 +448,7 @@ impl GeminiProvider {
         let response = send_with_retry(
             "gemini",
             MAX_RETRIES,
+            self.client.request_timeout(),
             self.status_tx.as_ref(),
             Some(&self.usage),
             || {
@@ -486,6 +489,7 @@ impl GeminiProvider {
         let response = send_with_retry(
             "gemini",
             MAX_RETRIES,
+            self.client.request_timeout(),
             self.status_tx.as_ref(),
             Some(&self.usage),
             || {
@@ -1418,6 +1422,7 @@ impl LlmProvider for GeminiProvider {
         let response = send_with_retry(
             "gemini",
             MAX_RETRIES,
+            self.client.request_timeout(),
             self.status_tx.as_ref(),
             Some(&self.usage),
             || {
