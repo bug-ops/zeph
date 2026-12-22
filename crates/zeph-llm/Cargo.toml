@@ -81,6 +81,10 @@ required-features = ["testing"]
 name = "claude_sdk_wire"
 required-features = ["testing"]
 
+[[test]]
+name = "claude_sdk_holdout"
+required-features = ["testing"]
+
 [[bench]]
 name = "candle_inference"
 harness = false

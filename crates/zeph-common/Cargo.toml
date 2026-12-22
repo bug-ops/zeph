@@ -90,5 +90,9 @@ tracing-test.workspace = true
 name = "env_proxy_plan"
 required-features = ["http"]
 
+[[test]]
+name = "env_proxy_plan_holdout"
+required-features = ["http"]
+
 [lints]
 workspace = true
