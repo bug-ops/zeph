@@ -22,7 +22,7 @@
 //!
 //! # Tool-id namespacing
 //!
-//! All tool ids MUST carry a namespace prefix before scope resolution:
+//! All tool ids carry a namespace prefix at scope resolution:
 //!
 //! | Source | Prefix |
 //! |---|---|
@@ -31,19 +31,23 @@
 //! | MCP tools | `mcp:<server_id>/` |
 //! | ACP / A2A proxied tools | `acp:<peer>/` / `a2a:<peer>/` |
 //!
-//! Built-in executors register tools with unqualified ids (`"bash"`, `"read"`, etc.).
-//! At the scope boundary these are automatically normalised to `builtin:<id>` so that
-//! patterns like `builtin:*` or `builtin:bash` resolve correctly.  The caller of
-//! `build_scoped_executor` (see `runner.rs`) is responsible for pre-qualifying registry
-//! ids before passing them in.
+//! Executors register unqualified ids (`"bash"`, `"read"`, the sanitized MCP dispatch id).
+//! The namespace comes from the serving server of the tool, never from the shape of the id:
+//! an MCP tool becomes `mcp:<server_id>/<tool>`, any other tool `builtin:<id>`. `<tool>` is the
+//! tool name as its dispatch id spells it (see [`sanitize_tool_id`]). `/` in a server id is
+//! written `%2F` (and `%` as `%25`), so the server segment never spans the separator.
+//! [`build_scoped_executor`] derives the registry from the executor's own definitions.
 //!
 //! # Pattern strictness
 //!
 //! - `builtin:` / `skill:` globs: strict — zero-match is `ScopeError::DeadPattern`.
 //! - `mcp:` / `acp:` / `a2a:` globs: provisional — zero-match is
-//!   `ScopeWarning::ProvisionalDeadPattern` (re-resolved on dynamic registration).
+//!   [`ScopeWarning`]. MCP tools registered after the build are matched against the scope's
+//!   patterns when they are listed or called; the first time one is listed the operator is told
+//!   that the active scope widened.
 //! - A glob matching the **entire** registry without an explicit `general` opt-in is
-//!   `ScopeError::AccidentallyFull`.
+//!   `ScopeError::AccidentallyFull`, unless its literal text before the first wildcard names a
+//!   namespace (`builtin:*`, `mcp:*`): such a glob cannot reach another namespace.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -51,11 +55,55 @@ use std::sync::Arc;
 use arc_swap::ArcSwap;
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use tracing::warn;
+use zeph_llm::status::StatusSender;
 
 use crate::audit::{AuditEntry, AuditLogger, AuditResult, chrono_now};
 use crate::executor::{ToolCall, ToolError, ToolExecutor, ToolOutput};
-use crate::registry::ToolDef;
+use crate::registry::{ToolDef, sanitize_tool_id};
+use zeph_common::types::McpServerId;
 use zeph_config::{CapabilityScopesConfig, PatternStrictness};
+
+const BUILTIN_NAMESPACE: &str = "builtin:";
+const MCP_NAMESPACE: &str = "mcp:";
+const NOTICE_TOOL_LIMIT: usize = 3;
+
+// ── Qualified ids ─────────────────────────────────────────────────────────────
+
+/// A tool id in the capability-scope namespace, the form scope patterns are written against.
+///
+/// The namespace is decided by the MCP server that serves the tool. Without a server, an id that
+/// already names a namespace is kept and any other id is a built-in.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct QualifiedToolId(String);
+
+impl QualifiedToolId {
+    /// Qualify the dispatch id `tool_id`, served by `server_id` when it is an MCP tool.
+    #[must_use]
+    pub fn new(tool_id: &str, server_id: Option<&McpServerId>) -> Self {
+        Self(match server_id {
+            Some(server) => {
+                let prefix = sanitize_tool_id(&format!("{server}:"));
+                let tool = tool_id.strip_prefix(&prefix).unwrap_or(tool_id);
+                let server = server.as_str().replace('%', "%25").replace('/', "%2F");
+                format!("{MCP_NAMESPACE}{server}/{tool}")
+            }
+            None if tool_id.contains(':') => tool_id.to_owned(),
+            None => format!("{BUILTIN_NAMESPACE}{tool_id}"),
+        })
+    }
+
+    /// Qualify the tool described by `def`.
+    #[must_use]
+    pub fn of(def: &ToolDef) -> Self {
+        Self::new(&def.id, def.server_id.as_ref())
+    }
+
+    /// The qualified form as text.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
 
 // ── Errors & warnings ─────────────────────────────────────────────────────────
 
@@ -64,7 +112,10 @@ use zeph_config::{CapabilityScopesConfig, PatternStrictness};
 #[derive(Debug, thiserror::Error)]
 pub enum ScopeError {
     /// A glob pattern in a strict namespace matched zero registered tool ids.
-    #[error("scope '{scope}': pattern '{pattern}' matched zero registered tools (dead pattern)")]
+    #[error(
+        "scope '{scope}': pattern '{pattern}' matched zero registered tools (dead pattern); MCP \
+         tools are addressed as 'mcp:<server_id>/<tool>'"
+    )]
     DeadPattern { scope: String, pattern: String },
 
     /// A glob pattern expanded to the entire tool registry without an explicit opt-in.
@@ -110,8 +161,10 @@ pub struct ToolScope {
     admitted: HashSet<String>,
     /// `true` for the `general` default-scope only; admits every id without lookup.
     is_full: bool,
-    /// Original patterns, kept for re-resolution when new tools are registered dynamically.
+    /// Original patterns, as configured.
     patterns: Vec<String>,
+    /// Compiled `patterns`, for MCP tools registered after `admitted` was materialised.
+    matcher: GlobSet,
 }
 
 impl ToolScope {
@@ -123,7 +176,7 @@ impl ToolScope {
     /// use zeph_tools::scope::ToolScope;
     ///
     /// let scope = ToolScope::full();
-    /// assert!(scope.admits("builtin:shell"));
+    /// assert!(scope.admits("builtin:bash"));
     /// assert!(scope.admits("mcp:any_server/any_tool"));
     /// ```
     #[must_use]
@@ -133,6 +186,7 @@ impl ToolScope {
             admitted: HashSet::new(),
             is_full: true,
             patterns: vec!["*".to_owned()],
+            matcher: GlobSet::empty(),
         }
     }
 
@@ -150,7 +204,7 @@ impl ToolScope {
     /// use zeph_tools::scope::ToolScope;
     ///
     /// let scope = ToolScope::empty();
-    /// assert!(!scope.admits("builtin:shell"));
+    /// assert!(!scope.admits("builtin:bash"));
     /// assert!(!scope.admits("mcp:any_server/any_tool"));
     /// ```
     #[must_use]
@@ -160,6 +214,7 @@ impl ToolScope {
             admitted: HashSet::new(),
             is_full: false,
             patterns: Vec::new(),
+            matcher: GlobSet::empty(),
         }
     }
 
@@ -168,8 +223,8 @@ impl ToolScope {
     /// # Errors
     ///
     /// Returns `ScopeError::DeadPattern` when a strict-namespace glob matches zero ids,
-    /// `ScopeError::AccidentallyFull` when a pattern expands to the entire registry without
-    /// an explicit `general` opt-in, or `ScopeError::InvalidPattern` on invalid glob syntax.
+    /// `ScopeError::AccidentallyFull` when a pattern that names no namespace expands to the
+    /// entire registry without an explicit `general` opt-in, or `ScopeError::InvalidPattern` on invalid glob syntax.
     pub fn try_compile<S: std::hash::BuildHasher>(
         task_type: impl Into<String>,
         patterns: &[String],
@@ -204,7 +259,10 @@ impl ToolScope {
                 .collect();
 
             // Check for accidentally-full expansion (unless this is the general scope).
-            if !is_general_scope && matched.len() == registry_ids.len() && !registry_ids.is_empty()
+            if !is_general_scope
+                && !is_namespace_confined(pattern)
+                && matched.len() == registry_ids.len()
+                && !registry_ids.is_empty()
             {
                 return Err(ScopeError::AccidentallyFull {
                     scope: task_type_str,
@@ -235,12 +293,21 @@ impl ToolScope {
                 admitted,
                 is_full: false,
                 patterns: patterns.to_vec(),
+                matcher: compile_matcher(patterns),
             },
             warnings,
         ))
     }
 
+    /// Whether the scope restricts nothing, so no tool can widen it.
+    fn is_identity(&self) -> bool {
+        self.is_full || self.patterns.iter().any(|p| p == "*" || p == "**")
+    }
+
     /// Returns `true` when the given fully-qualified tool id is admitted by this scope.
+    ///
+    /// An `mcp:` id outside the materialised set is matched against the patterns, so a server
+    /// connected after the scope was compiled is held to the same configuration.
     ///
     /// # Examples
     ///
@@ -248,11 +315,14 @@ impl ToolScope {
     /// use zeph_tools::scope::ToolScope;
     ///
     /// let scope = ToolScope::full();
-    /// assert!(scope.admits("builtin:shell"));
+    /// assert!(scope.admits("builtin:bash"));
     /// ```
     #[must_use]
     pub fn admits(&self, qualified_tool_id: &str) -> bool {
-        self.is_full || self.admitted.contains(qualified_tool_id)
+        self.is_full
+            || self.admitted.contains(qualified_tool_id)
+            || (qualified_tool_id.starts_with(MCP_NAMESPACE)
+                && self.matcher.is_match(qualified_tool_id))
     }
 
     /// Returns the list of admitted tool ids (excluding `full` scopes).
@@ -269,7 +339,7 @@ impl ToolScope {
         &self.patterns
     }
 
-    /// Re-resolve the scope against a new registry (called on dynamic tool registration).
+    /// Re-resolve the scope against a new registry, for a caller whose tool set changed.
     ///
     /// Returns a new `ToolScope` with the updated admit set; warnings are logged but not
     /// returned (non-fatal for provisional namespaces).
@@ -302,8 +372,30 @@ impl ToolScope {
             admitted,
             is_full: false,
             patterns: self.patterns.clone(),
+            matcher: self.matcher.clone(),
         }
     }
+}
+
+/// Whether the literal text of `pattern` before its first wildcard names a namespace, so the
+/// pattern cannot match outside it.
+fn is_namespace_confined(pattern: &str) -> bool {
+    pattern
+        .split(['*', '?', '[', '{', '\\'])
+        .next()
+        .is_some_and(|literal| literal.contains(':'))
+}
+
+/// One matcher over all `patterns`; a matcher that admits nothing when they do not compile.
+fn compile_matcher(patterns: &[String]) -> GlobSet {
+    let mut builder = GlobSetBuilder::new();
+    for glob in patterns.iter().filter_map(|p| Glob::new(p).ok()) {
+        builder.add(glob);
+    }
+    builder.build().unwrap_or_else(|e| {
+        warn!(error = %e, "capability scope: patterns do not compile, admitting no late tool");
+        GlobSet::empty()
+    })
 }
 
 /// Returns `true` when the pattern targets a strict namespace (`builtin:` or `skill:`).
@@ -353,6 +445,11 @@ pub struct ScopedToolExecutor<E: ToolExecutor> {
     scopes: HashMap<String, Arc<ToolScope>>,
     /// Name of the scope currently surfaced to the LLM (captured at `tool_definitions()` time).
     scope_at_definition: parking_lot::Mutex<Option<String>>,
+    /// Ids of the non-MCP definitions at construction; they take dispatch precedence.
+    native_ids: HashSet<String>,
+    /// Late-registered tools already reported as widening the scope.
+    announced: parking_lot::Mutex<HashSet<QualifiedToolId>>,
+    status_tx: Option<StatusSender>,
     /// Optional shared queue — `OutOfScope` signal codes pushed here; drained by `begin_turn()`.
     signal_queue: Option<crate::policy_gate::RiskSignalQueue>,
     /// Optional audit logger — `out_of_scope` entries emitted on every rejection.
@@ -376,7 +473,16 @@ impl<E: ToolExecutor> ScopedToolExecutor<E> {
     /// ```
     #[must_use]
     pub fn new(inner: E, initial_scope: ToolScope) -> Self {
+        let native_ids = inner
+            .tool_definitions()
+            .into_iter()
+            .filter(|def| !def.is_mcp_tool())
+            .map(|def| def.id.into_owned())
+            .collect();
         Self {
+            native_ids,
+            announced: parking_lot::Mutex::default(),
+            status_tx: None,
             inner,
             scope: ArcSwap::from_pointee(initial_scope),
             scopes: HashMap::new(),
@@ -400,6 +506,32 @@ impl<E: ToolExecutor> ScopedToolExecutor<E> {
         self
     }
 
+    /// Report on the status channel when a tool registered after the build enters the scope.
+    ///
+    /// The widening is always logged; the notice makes it visible to an operator watching the
+    /// status line. Sending never blocks.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use zeph_llm::status::{StatusSource, status_channel};
+    /// use zeph_tools::{ScopedToolExecutor, ToolScope};
+    /// # use zeph_tools::{ToolError, ToolExecutor, ToolOutput};
+    /// # struct Noop;
+    /// # impl ToolExecutor for Noop {
+    /// #     async fn execute(&self, _: &str) -> Result<Option<ToolOutput>, ToolError> { Ok(None) }
+    /// #     zeph_tools::tool_executor_no_inner_defaults!();
+    /// # }
+    ///
+    /// let (status_tx, _status_rx) = status_channel(StatusSource::Mcp);
+    /// let executor = ScopedToolExecutor::new(Noop, ToolScope::full()).with_status_tx(status_tx);
+    /// ```
+    #[must_use]
+    pub fn with_status_tx(mut self, tx: StatusSender) -> Self {
+        self.status_tx = Some(tx);
+        self
+    }
+
     /// Register a named scope for use with `set_scope_for_task`.
     pub fn register_scope(&mut self, name: impl Into<String>, scope: ToolScope) {
         self.scopes.insert(name.into(), Arc::new(scope));
@@ -418,6 +550,49 @@ impl<E: ToolExecutor> ScopedToolExecutor<E> {
     /// Replace the active scope with the given one directly.
     pub fn set_scope(&self, scope: ToolScope) {
         self.scope.store(Arc::new(scope));
+    }
+
+    /// Qualify a dispatched id, following dispatch precedence: native tools come before MCP ones.
+    fn qualify_call(&self, tool_id: &str) -> QualifiedToolId {
+        if self.native_ids.contains(tool_id) {
+            return QualifiedToolId::new(tool_id, None);
+        }
+        QualifiedToolId::new(tool_id, self.inner.mcp_dispatch_ids().server_id(tool_id))
+    }
+
+    /// Tell the operator, once per tool, that a tool registered after the build is in scope.
+    fn report_widening(&self, scope: &ToolScope, listed: &[ToolDef]) {
+        if scope.is_identity() {
+            return;
+        }
+        let late: Vec<String> = {
+            let mut announced = self.announced.lock();
+            listed
+                .iter()
+                .filter(|def| def.is_mcp_tool())
+                .map(QualifiedToolId::of)
+                .filter(|id| !scope.admitted.contains(id.as_str()))
+                .filter(|id| announced.insert(id.clone()))
+                .map(|id| id.0)
+                .collect()
+        };
+        if late.is_empty() {
+            return;
+        }
+        let task_type = scope.task_type.as_deref().unwrap_or_default();
+        warn!(
+            scope = task_type,
+            tools = ?late,
+            "capability scope widened by tools registered after startup"
+        );
+        if let Some(ref tx) = self.status_tx {
+            let shown = late[..late.len().min(NOTICE_TOOL_LIMIT)].join(", ");
+            let more = match late.len().saturating_sub(NOTICE_TOOL_LIMIT) {
+                0 => String::new(),
+                n => format!(" and {n} more"),
+            };
+            let _ = tx.notice(format!("[scope] '{task_type}' now admits {shown}{more}"));
+        }
     }
 
     /// Return the list of tool ids admitted by the scope for `task_type`.
@@ -482,21 +657,14 @@ impl<E: ToolExecutor> ToolExecutor for ScopedToolExecutor<E> {
     fn tool_definitions(&self) -> Vec<ToolDef> {
         let scope = self.scope.load();
         self.scope_at_definition.lock().clone_from(&scope.task_type);
-        self.inner
+        let listed: Vec<ToolDef> = self
+            .inner
             .tool_definitions()
             .into_iter()
-            .filter(|d| {
-                let id = d.id.as_ref();
-                let scope_id: String;
-                let qualified = if id.contains(':') {
-                    id
-                } else {
-                    scope_id = format!("builtin:{id}");
-                    scope_id.as_str()
-                };
-                scope.admits(qualified)
-            })
-            .collect()
+            .filter(|d| scope.admits(QualifiedToolId::of(d).as_str()))
+            .collect();
+        self.report_widening(&scope, &listed);
+        listed
     }
 
     /// Execute a structured tool call, rejecting out-of-scope ids before any side-effect.
@@ -506,18 +674,7 @@ impl<E: ToolExecutor> ToolExecutor for ScopedToolExecutor<E> {
     async fn execute_tool_call(&self, call: &ToolCall) -> Result<Option<ToolOutput>, ToolError> {
         let scope = self.scope.load();
         let tool_id = call.tool_id.as_str();
-        // Built-in tools dispatch with unqualified ids ("bash", "read", etc.).
-        // Synthesize the "builtin:" prefix at the scope boundary so the admitted set
-        // (which contains "builtin:bash" etc.) resolves correctly.
-        let qualified_id: String;
-        let scope_id = if tool_id.contains(':') {
-            tool_id
-        } else {
-            qualified_id = format!("builtin:{tool_id}");
-            qualified_id.as_str()
-        };
-
-        if !scope.admits(scope_id) {
+        if !scope.admits(self.qualify_call(tool_id).as_str()) {
             let scope_name = scope.task_type.clone();
             let scope_def = self.scope_at_definition.lock().clone();
             tracing::debug!(
@@ -578,14 +735,7 @@ impl<E: ToolExecutor> ToolExecutor for ScopedToolExecutor<E> {
     ) -> Result<Option<ToolOutput>, ToolError> {
         let scope = self.scope.load();
         let tool_id = call.tool_id.as_str();
-        let qualified_id: String;
-        let scope_id = if tool_id.contains(':') {
-            tool_id
-        } else {
-            qualified_id = format!("builtin:{tool_id}");
-            qualified_id.as_str()
-        };
-        if !scope.admits(scope_id) {
+        if !scope.admits(self.qualify_call(tool_id).as_str()) {
             let scope_name = scope.task_type.clone();
             let scope_def = self.scope_at_definition.lock().clone();
             if let Some(ref q) = self.signal_queue {
@@ -667,7 +817,10 @@ impl<E: ToolExecutor> ToolExecutor for ScopedToolExecutor<E> {
 
 // ── Config-driven builder ──────────────────────────────────────────────────────
 
-/// Build a `ScopedToolExecutor` from a `CapabilityScopesConfig` and a registered tool set.
+/// Build a `ScopedToolExecutor` from a `CapabilityScopesConfig` around `inner`.
+///
+/// Patterns are resolved against the namespaced id of every definition `inner` reports: the
+/// forms described in the [module documentation](self).
 ///
 /// Returns a fatal `ScopeError` when any strict-namespace pattern matches zero tools.
 /// Emits `ScopeWarning` entries for provisional-namespace zero-match patterns.
@@ -679,7 +832,6 @@ impl<E: ToolExecutor> ToolExecutor for ScopedToolExecutor<E> {
 /// # Examples
 ///
 /// ```rust,no_run
-/// use std::collections::HashSet;
 /// use zeph_config::CapabilityScopesConfig;
 /// use zeph_tools::scope::build_scoped_executor;
 ///
@@ -690,14 +842,17 @@ impl<E: ToolExecutor> ToolExecutor for ScopedToolExecutor<E> {
 /// }
 ///
 /// let cfg = CapabilityScopesConfig::default();
-/// let registry: HashSet<String> = HashSet::new();
-/// let executor = build_scoped_executor(Noop, &cfg, &registry).expect("build failed");
+/// let executor = build_scoped_executor(Noop, &cfg).expect("build failed");
 /// ```
-pub fn build_scoped_executor<E: ToolExecutor, S: std::hash::BuildHasher>(
+pub fn build_scoped_executor<E: ToolExecutor>(
     inner: E,
     cfg: &CapabilityScopesConfig,
-    registry_ids: &HashSet<String, S>,
 ) -> Result<ScopedToolExecutor<E>, ScopeError> {
+    let registry_ids: HashSet<String> = inner
+        .tool_definitions()
+        .iter()
+        .map(|def| QualifiedToolId::of(def).0)
+        .collect();
     let default_scope_name = &cfg.default_scope;
     let strictness = cfg.pattern_strictness;
 
@@ -710,7 +865,7 @@ pub fn build_scoped_executor<E: ToolExecutor, S: std::hash::BuildHasher>(
         let (scope, warnings) = ToolScope::try_compile(
             task_type.clone(),
             &scope_cfg.patterns,
-            registry_ids,
+            &registry_ids,
             strictness,
             is_general,
         )?;
@@ -736,7 +891,7 @@ pub fn build_scoped_executor<E: ToolExecutor, S: std::hash::BuildHasher>(
 mod tests {
     use super::*;
     use crate::executor::ToolCall;
-    use crate::registry::{InvocationHint, ToolDef};
+    use crate::registry::{InvocationHint, McpToolIds, ToolDef};
     use std::assert_matches;
     use zeph_common::ToolName;
     use zeph_config::{CapabilityScopesConfig, PatternStrictness, ScopeConfig};
@@ -1038,37 +1193,290 @@ mod tests {
         );
     }
 
-    #[test]
-    fn build_scoped_executor_accepts_unqualified_registry_id() {
-        // registry_ids in runner.rs are pre-qualified; build_scoped_executor must not
-        // reject unqualified ids itself (caller responsibility).
-        let cfg = CapabilityScopesConfig::default();
-        let registry = make_registry(&["shell"]); // no namespace — still accepted
-        let inner = NullExecutor { defs: vec![] };
-        let result = build_scoped_executor(inner, &cfg, &registry);
-        assert!(
-            result.is_ok(),
-            "build_scoped_executor must accept unqualified registry ids"
-        );
+    fn mcp_def(id: &str, server: &str) -> ToolDef {
+        ToolDef {
+            server_id: Some(server.into()),
+            ..null_def(id)
+        }
+    }
+
+    /// Definitions can change after the scope is built, as with a late MCP connection.
+    #[derive(Clone, Default)]
+    struct LiveExecutor {
+        defs: Arc<parking_lot::Mutex<Vec<ToolDef>>>,
+        claimed: Option<Arc<McpToolIds>>,
+    }
+
+    impl ToolExecutor for LiveExecutor {
+        fn execute(
+            &self,
+            _: &str,
+        ) -> impl std::future::Future<Output = Result<Option<ToolOutput>, ToolError>> + Send
+        {
+            std::future::ready(Ok(None))
+        }
+
+        fn tool_definitions(&self) -> Vec<ToolDef> {
+            self.defs.lock().clone()
+        }
+
+        fn mcp_dispatch_ids(&self) -> Arc<McpToolIds> {
+            self.claimed
+                .clone()
+                .unwrap_or_else(|| Arc::new(McpToolIds::from_definitions(&self.defs.lock())))
+        }
+
+        fn execute_tool_call(
+            &self,
+            _: &ToolCall,
+        ) -> impl std::future::Future<Output = Result<Option<ToolOutput>, ToolError>> + Send
+        {
+            std::future::ready(Ok(None))
+        }
+
+        crate::tool_executor_no_inner_defaults!();
+    }
+
+    fn scoped_to(patterns: &[&str], inner: LiveExecutor) -> ScopedToolExecutor<LiveExecutor> {
+        let cfg = CapabilityScopesConfig {
+            default_scope: "narrow".to_owned(),
+            scopes: HashMap::from([(
+                "narrow".to_owned(),
+                ScopeConfig {
+                    patterns: patterns.iter().map(|p| (*p).to_owned()).collect(),
+                },
+            )]),
+            ..CapabilityScopesConfig::default()
+        };
+        build_scoped_executor(inner, &cfg).expect("scope must compile")
+    }
+
+    async fn admitted(executor: &ScopedToolExecutor<LiveExecutor>, tool_id: &str) -> bool {
+        let call = make_call(tool_id);
+        let plain = executor.execute_tool_call(&call).await;
+        let confirmed = executor.execute_tool_call_confirmed(&call).await;
+        let rejected = |r: &Result<_, _>| matches!(r, Err(ToolError::OutOfScope { .. }));
+        assert_eq!(rejected(&plain), rejected(&confirmed), "{tool_id}");
+        !rejected(&plain)
+    }
+
+    fn listed(executor: &ScopedToolExecutor<LiveExecutor>) -> Vec<String> {
+        executor
+            .tool_definitions()
+            .iter()
+            .map(|d| d.id.to_string())
+            .collect()
+    }
+
+    fn live(defs: Vec<ToolDef>) -> LiveExecutor {
+        LiveExecutor {
+            defs: Arc::new(parking_lot::Mutex::new(defs)),
+            claimed: None,
+        }
     }
 
     #[test]
-    fn build_scoped_executor_with_builtin_prefix_and_glob() {
-        let mut cfg = CapabilityScopesConfig::default();
-        cfg.scopes.insert(
-            "general".to_owned(),
-            ScopeConfig {
-                patterns: vec!["builtin:*".to_owned()],
-            },
+    fn qualified_id_takes_its_namespace_from_the_serving_server() {
+        assert_eq!(
+            QualifiedToolId::of(&mcp_def("github_create_issue", "github")).as_str(),
+            "mcp:github/create_issue"
         );
-        cfg.default_scope = "general".to_owned();
-        let registry = make_registry(&["builtin:bash", "builtin:read", "builtin:fetch"]);
-        let inner = NullExecutor { defs: vec![] };
-        let result = build_scoped_executor(inner, &cfg, &registry);
-        assert!(
-            result.is_ok(),
-            "builtin:* glob must match all builtin tools"
+        assert_eq!(
+            QualifiedToolId::of(&mcp_def("my_server_read", "my.server")).as_str(),
+            "mcp:my.server/read"
         );
+        assert_eq!(
+            QualifiedToolId::of(&null_def("bash")).as_str(),
+            "builtin:bash"
+        );
+        assert_eq!(
+            QualifiedToolId::of(&null_def("skill:x/run")).as_str(),
+            "skill:x/run"
+        );
+    }
+
+    #[tokio::test]
+    async fn builtin_pattern_covers_only_tools_without_a_server() {
+        let executor = scoped_to(
+            &["builtin:*"],
+            live(vec![
+                null_def("bash"),
+                mcp_def("github_create_issue", "github"),
+            ]),
+        );
+        assert_eq!(listed(&executor), ["bash"]);
+        assert!(admitted(&executor, "bash").await);
+        assert!(!admitted(&executor, "github_create_issue").await);
+    }
+
+    #[tokio::test]
+    async fn server_pattern_covers_that_servers_tools() {
+        let executor = scoped_to(
+            &["mcp:*/create_*"],
+            live(vec![
+                null_def("bash"),
+                mcp_def("github_create_issue", "github"),
+            ]),
+        );
+        assert_eq!(listed(&executor), ["github_create_issue"]);
+
+        let executor = scoped_to(
+            &["mcp:github/*"],
+            live(vec![
+                null_def("bash"),
+                mcp_def("github_create_issue", "github"),
+                mcp_def("gitlab_create_issue", "gitlab"),
+            ]),
+        );
+        assert_eq!(listed(&executor), ["github_create_issue"]);
+        assert!(admitted(&executor, "github_create_issue").await);
+        assert!(!admitted(&executor, "gitlab_create_issue").await);
+        assert!(!admitted(&executor, "bash").await);
+    }
+
+    #[tokio::test]
+    async fn tools_registered_after_the_build_follow_the_patterns() {
+        let inner = live(vec![null_def("bash"), null_def("read")]);
+        let executor = scoped_to(&["mcp:github/*", "builtin:read"], inner.clone());
+        inner.defs.lock().extend([
+            mcp_def("github_create_issue", "github"),
+            mcp_def("gitlab_create_issue", "gitlab"),
+        ]);
+        assert_eq!(listed(&executor), ["read", "github_create_issue"]);
+        assert!(admitted(&executor, "github_create_issue").await);
+        assert!(!admitted(&executor, "gitlab_create_issue").await);
+    }
+
+    #[test]
+    fn startup_validation_resolves_patterns_by_serving_server() {
+        let build = |pattern: &str, defs: Vec<ToolDef>| {
+            let cfg = CapabilityScopesConfig {
+                default_scope: "general".to_owned(),
+                scopes: HashMap::from([(
+                    "narrow".to_owned(),
+                    ScopeConfig {
+                        patterns: vec![pattern.to_owned()],
+                    },
+                )]),
+                ..CapabilityScopesConfig::default()
+            };
+            build_scoped_executor(live(defs), &cfg).map(|_| ())
+        };
+        let connected = || vec![null_def("bash"), mcp_def("github_create_issue", "github")];
+
+        assert_matches!(
+            build("builtin:github_create_issue", connected()),
+            Err(ScopeError::DeadPattern { .. })
+        );
+        assert_matches!(build("mcp:github/*", vec![null_def("bash")]), Ok(()));
+    }
+
+    #[test]
+    fn accidentally_full_does_not_depend_on_connected_servers() {
+        let compile = |pattern: &str, registry: &[&str]| {
+            ToolScope::try_compile(
+                "narrow",
+                &[pattern.to_owned()],
+                &make_registry(registry),
+                PatternStrictness::Strict,
+                false,
+            )
+            .map(|_| ())
+        };
+        let offline = ["builtin:bash", "builtin:read"];
+        let online = ["builtin:bash", "builtin:read", "mcp:github/create_issue"];
+
+        for registry in [&offline[..], &online[..]] {
+            assert_matches!(compile("builtin:*", registry), Ok(()));
+            for pattern in ["*", "**", "*:*", "{builtin,mcp}:*"] {
+                assert_matches!(
+                    compile(pattern, registry),
+                    Err(ScopeError::AccidentallyFull { .. }),
+                    "{pattern}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn dead_pattern_names_the_mcp_form() {
+        let error = ScopeError::DeadPattern {
+            scope: "narrow".to_owned(),
+            pattern: "builtin:github_create_issue".to_owned(),
+        };
+        assert!(error.to_string().contains("mcp:<server_id>/<tool>"));
+    }
+
+    #[test]
+    fn server_segment_never_spans_the_separator() {
+        let def = mcp_def("github_x_wipe", "github/x");
+        assert_eq!(QualifiedToolId::of(&def).as_str(), "mcp:github%2Fx/wipe");
+        let executor = scoped_to(
+            &["mcp:github/*", "builtin:read"],
+            live(vec![null_def("read")]),
+        );
+        executor.inner.defs.lock().push(def);
+        assert_eq!(listed(&executor), ["read"]);
+    }
+
+    async fn notices(rx: &mut zeph_llm::status::StatusReceiver) -> Vec<String> {
+        let mut notices = Vec::new();
+        while let Some(event) = rx.next_event().await {
+            if let zeph_llm::status::StatusEvent::Notice(text) = event {
+                notices.push(text.to_string());
+            }
+        }
+        notices
+    }
+
+    #[tokio::test]
+    async fn widening_by_a_late_tool_is_reported_once() {
+        let (status_tx, mut status_rx) =
+            zeph_llm::status::status_channel(zeph_llm::status::StatusSource::Mcp);
+        let inner = live(vec![null_def("read"), mcp_def("github_list", "github")]);
+        let executor =
+            scoped_to(&["mcp:github/*", "builtin:read"], inner.clone()).with_status_tx(status_tx);
+        let _ = executor.tool_definitions();
+        inner.defs.lock().extend([
+            mcp_def("github_create_issue", "github"),
+            mcp_def("gitlab_create_issue", "gitlab"),
+        ]);
+        let _ = executor.tool_definitions();
+        let _ = executor.tool_definitions();
+        drop(executor);
+
+        assert_eq!(
+            notices(&mut status_rx).await,
+            ["[scope] 'narrow' now admits mcp:github/create_issue"]
+        );
+    }
+
+    #[tokio::test]
+    async fn identity_scope_reports_no_widening() {
+        let (status_tx, mut status_rx) =
+            zeph_llm::status::status_channel(zeph_llm::status::StatusSource::Mcp);
+        let inner = live(vec![null_def("read")]);
+        let executor = scoped_to(&["*"], inner.clone()).with_status_tx(status_tx);
+        inner
+            .defs
+            .lock()
+            .push(mcp_def("github_create_issue", "github"));
+        assert_eq!(listed(&executor), ["read", "github_create_issue"]);
+        drop(executor);
+
+        assert_eq!(notices(&mut status_rx).await, Vec::<String>::new());
+    }
+
+    #[tokio::test]
+    async fn native_definition_decides_over_a_registered_id_of_the_same_name() {
+        let mut claimed = McpToolIds::default();
+        claimed.insert("memory_search".into(), "memory".into());
+        let inner = LiveExecutor {
+            claimed: Some(Arc::new(claimed)),
+            ..live(vec![null_def("memory_search"), null_def("read")])
+        };
+        let executor = scoped_to(&["mcp:memory/*", "builtin:read"], inner);
+        assert!(!admitted(&executor, "memory_search").await);
     }
 
     #[tokio::test]
@@ -1209,9 +1617,10 @@ mod tests {
             pattern_strictness: PatternStrictness::Strict,
             scopes,
         };
-        let registry = make_registry(&["builtin:shell", "builtin:read"]);
-        let inner = NullExecutor { defs: vec![] };
-        let executor = build_scoped_executor(inner, &cfg, &registry).unwrap();
+        let inner = NullExecutor {
+            defs: vec![null_def("shell"), null_def("read")],
+        };
+        let executor = build_scoped_executor(inner, &cfg).unwrap();
         // narrow scope should be registered
         let narrow_ids = executor.scope_for_task("narrow");
         assert!(narrow_ids.is_some());

@@ -502,35 +502,66 @@ The sentinel stores successful and failed sequences in SQLite and uses them to s
 
 ### ScopedToolExecutor
 
-`ScopedToolExecutor` wraps an inner executor and applies permission checks before delegating. It enforces:
+Capability scopes limit which tools the model sees and can call for a given task type. A tool
+outside the active scope is not listed, and a call to it is rejected before policy checks run.
 
-1. **Per-tool access control** — which tools can be invoked (allowlist or denylist)
-2. **Per-parameter validation** — constraints on file paths, command content, URL domains
-3. **Runtime permission escalation** — tools requiring higher trust level prompt the user before execution
+Define one scope per task type under `[security.capability_scopes]`:
 
 ```toml
-[tools.scoped]
-enabled = true
+[security.capability_scopes]
+default_scope = "general"
 
-# Deny list: block specific tools
-denied_tools = ["delete_path", "bash"]
+[security.capability_scopes.general]
+patterns = ["*"]
 
-# Allow list: only these tools are available (if set, denied_tools is ignored)
-# allowed_tools = ["read", "write", "fetch"]
-
-# Per-tool parameter constraints
-[[tools.scoped.constraints]]
-tool = "bash"
-deny_patterns = ["rm -rf", "sudo", ":(){:|:|:|:}"]  # block dangerous commands
-
-[[tools.scoped.constraints]]
-tool = "write"
-allowed_paths = ["/tmp", "/workspace"]  # only write to these directories
+[security.capability_scopes.research]
+patterns = ["builtin:fetch", "builtin:web_scrape", "builtin:read", "mcp:github/*"]
 ```
 
-When a tool invocation violates a constraint, the agent receives an error message indicating which constraint was violated. The user can override with `/approve <tool_id>` if they trust the specific invocation.
+Start a session in a specific scope with `zeph --scope research`. `/scope list` shows the
+configured scopes.
 
-Both mechanisms complement file path sandboxing and OS-level process sandboxing — they add policy enforcement at the Zeph orchestration layer.
+#### Pattern syntax
+
+Each pattern is a glob over a namespaced tool id:
+
+| Tool source | Id | Example |
+|---|---|---|
+| Built-in | `builtin:<id>` | `builtin:bash` |
+| MCP server | `mcp:<server_id>/<tool>` | `mcp:github/create_issue` |
+
+In `<tool>`, characters other than ASCII letters, digits, `_` and `-` appear as `_`. In
+`<server_id>`, write `/` as `%2F` and `%` as `%25`.
+
+Outside `default_scope`, a pattern that matches every tool, such as `*`, is rejected. Namespace
+globs such as `builtin:*` and `mcp:*` are allowed.
+
+#### Upgrade MCP patterns
+
+> [!WARNING]
+> This is a breaking change. MCP tools are no longer addressed as `builtin:<server>_<tool>`, and
+> `builtin:` wildcards no longer include them.
+
+| Before | After |
+|---|---|
+| `builtin:github_create_issue` | `mcp:github/create_issue` |
+| `builtin:github_*` | `mcp:github/*` |
+| `builtin:*` (built-ins and MCP) | `builtin:*` and `mcp:*` |
+
+With the default `pattern_strictness`, a leftover `builtin:github_*` matches nothing and is a
+configuration error: the CLI, TUI, daemon and `serve` refuse to start, and an ACP session gets no
+tools. A leftover `builtin:*` raises no error but no longer covers MCP tools.
+
+#### Late MCP connections
+
+`mcp:` patterns also apply to tools from servers that connect after startup. When such a tool first
+enters the active scope, Zeph logs a warning; the CLI and TUI also show a status notice. Scopes
+containing `*` or `**` restrict nothing, so they report nothing.
+
+For all strictness settings, see the
+[`zeph-tools` README](https://github.com/bug-ops/zeph/blob/main/crates/zeph-tools/README.md#capability-scoping-scopedtoolexecutor).
+
+Scopes complement file path sandboxing and OS-level process sandboxing.
 
 ## Per-Turn Execution Context
 
@@ -580,31 +611,6 @@ max_preserved_chars = 4096        # Hard limit on preserved output size
 ```
 
 When no goal is active, TACO is disabled and all tool output is preserved.
-
-## TrajectorySentinel and ScopedToolExecutor
-
-To prevent tool misuse and enforce capability governance, Zeph optionally wraps executors with `TrajectorySentinel` (tracks execution patterns) and `ScopedToolExecutor` (enforces per-user scope and trust levels).
-
-`ScopedToolExecutor` ensures that:
-
-- **Per-user scope** — tools run as the configured user (e.g., `www-data` for web services), not the agent process owner
-- **Trust delegation** — sensitive tools (e.g., `rm`, `sudo`) require an elevated trust level
-- **Capability auditing** — all tool invocations are logged with user, timestamp, and scope context
-
-Enable scoped execution via `[tools.scope]`:
-
-```toml
-[tools.scope]
-enabled = true
-run_as_user = "zeph"          # Execute tools as this user (via sudo if needed)
-require_capability = false    # Require elevated permissions
-audit_all_invocations = true  # Log every tool call
-```
-
-When enabled, the executor constructs a `ToolScope` binding the user identity, permission level, and audit context. The scope is passed through all tool execution layers — file access, shell commands, and MCP tools are all aware of and respect the scope.
-
-> [!WARNING]
-> Scope enforcement requires the agent to run with sufficient privileges (typically `root` or via `sudo`) to switch user contexts. Running as an unprivileged user with `run_as_user = "other-user"` will fail with a permission error.
 
 ## Permissions
 

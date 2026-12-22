@@ -18,6 +18,7 @@ use crate::gonka::signer::RequestSigner;
 use crate::provider::{
     ChatResponse, LlmProvider, Message, MessageMetadata, Role, StreamChunk, ToolDefinition,
 };
+use crate::testing::redirecting_servers;
 
 const PRIV_KEY: &str = "0000000000000000000000000000000000000000000000000000000000000001";
 
@@ -807,4 +808,33 @@ async fn gonka_null_content_reply_is_billed_and_is_an_empty_response() {
         .await;
     assert_matches!(typed, Err(crate::LlmError::EmptyResponse { .. }));
     assert_eq!(provider.last_response_usage().unwrap().input, 7);
+}
+
+/// Every request path reports a `3xx` and sends nothing to the `Location` host.
+#[tokio::test]
+async fn gonka_provider_does_not_follow_a_redirect() {
+    let (origin, target) = redirecting_servers(307).await;
+    let provider = make_provider(&origin.uri());
+    let messages = user_message("hi");
+
+    let errors = [
+        provider.chat(&messages).await.unwrap_err(),
+        provider.chat_stream(&messages).await.err().unwrap(),
+        provider.chat_with_tools(&messages, &[]).await.unwrap_err(),
+        provider
+            .chat_typed::<serde_json::Value>(&messages)
+            .await
+            .unwrap_err(),
+        provider.embed("text").await.unwrap_err(),
+        provider.embed_batch(&["a", "b"]).await.unwrap_err(),
+    ];
+
+    for error in errors {
+        assert_matches!(
+            error,
+            crate::LlmError::ApiError { status: 307, .. },
+            "a 3xx is an API error"
+        );
+    }
+    assert!(target.received_requests().await.unwrap().is_empty());
 }

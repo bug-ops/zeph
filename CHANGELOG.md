@@ -24,6 +24,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- `tools`: capability scopes address MCP tools as `mcp:<server_id>/<tool>`; `builtin:` patterns, wildcards included, no longer cover them, and late tools that widen a scope are reported. **BREAKING:** rewrite `builtin:<server>_<tool>` patterns; `build_scoped_executor` no longer takes a tool id set. (#7321)
+- `agent`: MCP tool calls in the main tool loop count against `mcp_calls_per_minute`. (#7321)
+- `llm`, `gonka`: Cocoon, Gonka and `gonka doctor` requests no longer follow redirects. (#7321)
 - `cost`: compaction, shutdown-summary and billed-but-failed calls are recorded; Sonnet 5.5 cache reads and Opus 4.7 are priced correctly. **BREAKING:** `validate_compaction` takes `on_usage`; new `UsageSource` variants and `on_usage` fields. (#7288, #7283, #7279) (#7317)
 - `tui`: `/exit` restores the terminal before the process ends. (#7281) (#7317)
 - `llm`: Gemini no longer follows redirects, so the API key cannot reach another host; OpenAI structured-output requests are retried. (#7286, #7284) (#7317)

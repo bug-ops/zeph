@@ -135,8 +135,8 @@ pub fn llm_client(request_timeout_secs: u64) -> LlmHttp {
 ///
 /// reqwest drops only the standard credential headers on a cross-host redirect, so a following
 /// client would forward `x-api-key` (Claude) or `x-goog-api-key` (Gemini) to another host. The
-/// Anthropic SDK follows redirects itself and drops the key; Gemini reports a `3xx` as an API
-/// error. Only [`no_redirect_llm_client`] builds one.
+/// Anthropic SDK follows redirects itself and drops the key; Gemini, Cocoon and Gonka report a
+/// `3xx` as an API error. Only [`no_redirect_llm_client`] builds one.
 #[derive(Debug, Clone)]
 pub struct NoRedirectClient {
     client: reqwest::Client,

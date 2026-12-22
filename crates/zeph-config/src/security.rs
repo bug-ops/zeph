@@ -437,13 +437,14 @@ pub enum PatternStrictness {
 ///
 /// ```toml
 /// [security.capability_scopes.research]
-/// patterns = ["builtin:fetch", "builtin:web_scrape", "builtin:search_*"]
+/// patterns = ["builtin:fetch", "builtin:web_scrape", "builtin:grep"]
 /// ```
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct ScopeConfig {
-    /// Glob patterns over fully-qualified tool ids (`<namespace>:<tool>`).
+    /// Glob patterns over fully-qualified tool ids: `builtin:<id>`, `mcp:<server_id>/<tool>`.
     ///
-    /// Evaluated against the materialised tool registry at agent build time.
+    /// Evaluated against the materialised tool registry at agent build time; MCP tools
+    /// registered later are matched against the same patterns.
     #[serde(default)]
     pub patterns: Vec<String>,
 }
@@ -461,10 +462,10 @@ pub struct ScopeConfig {
 /// patterns = ["*"]
 ///
 /// [security.capability_scopes.research]
-/// patterns = ["builtin:fetch", "builtin:web_scrape", "builtin:search_*", "builtin:read"]
+/// patterns = ["builtin:fetch", "builtin:web_scrape", "builtin:grep", "builtin:read"]
 ///
 /// [security.capability_scopes.code_edit]
-/// patterns = ["builtin:read", "builtin:edit", "builtin:write", "builtin:shell", "builtin:glob"]
+/// patterns = ["builtin:read", "builtin:edit", "builtin:write", "builtin:bash", "builtin:find_path"]
 /// ```
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 pub struct CapabilityScopesConfig {

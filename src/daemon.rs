@@ -956,22 +956,8 @@ pub(crate) async fn run_daemon(
         if scopes_cfg.scopes.is_empty() {
             tool_executor
         } else {
-            use std::collections::HashSet;
-            use zeph_tools::executor::ToolExecutor as _;
             use zeph_tools::scope::build_scoped_executor;
-            let registry_ids: HashSet<String> = tool_executor
-                .tool_definitions()
-                .into_iter()
-                .map(|def| {
-                    let id = def.id.to_string();
-                    if id.contains(':') {
-                        id
-                    } else {
-                        format!("builtin:{id}")
-                    }
-                })
-                .collect();
-            match build_scoped_executor(tool_executor, &scopes_cfg, &registry_ids) {
+            match build_scoped_executor(tool_executor, &scopes_cfg) {
                 Ok(scoped) => {
                     // #5958: OutOfScope denials feed the trajectory signal queue too, matching
                     // src/runner.rs — otherwise capability-scope violations would be invisible
@@ -2549,7 +2535,6 @@ mod tests {
     /// a tool outside the configured scope is rejected while an in-scope tool still dispatches.
     #[tokio::test]
     async fn capability_scopes_denies_tool_outside_scope_in_daemon_composite_chain() {
-        use std::collections::HashSet;
         use zeph_tools::executor::ToolExecutor;
         use zeph_tools::scope::build_scoped_executor;
 
@@ -2570,19 +2555,6 @@ mod tests {
             zeph_tools::PermissionPolicy::default().with_autonomy(zeph_tools::AutonomyLevel::Full);
         let base_executor = zeph_tools::TrustGateExecutor::new(base_executor, policy);
 
-        let registry_ids: HashSet<String> = base_executor
-            .tool_definitions()
-            .into_iter()
-            .map(|def| {
-                let id = def.id.to_string();
-                if id.contains(':') {
-                    id
-                } else {
-                    format!("builtin:{id}")
-                }
-            })
-            .collect();
-
         let scopes_cfg = zeph_config::CapabilityScopesConfig {
             default_scope: "narrow".to_owned(),
             scopes: std::collections::HashMap::from([(
@@ -2593,7 +2565,7 @@ mod tests {
             )]),
             ..Default::default()
         };
-        let scoped = build_scoped_executor(base_executor, &scopes_cfg, &registry_ids)
+        let scoped = build_scoped_executor(base_executor, &scopes_cfg)
             .expect("build_scoped_executor must compile a valid single-pattern scope");
 
         // "diagnostics" is outside the scope; blocked before it ever reaches the real
@@ -2721,7 +2693,6 @@ mod tests {
     /// asserts the queue receives the `OutOfScope` signal code (`3`).
     #[tokio::test]
     async fn trajectory_signal_queue_receives_scope_denial_in_daemon_composite_chain() {
-        use std::collections::HashSet;
         use zeph_tools::executor::ToolExecutor;
         use zeph_tools::scope::build_scoped_executor;
 
@@ -2742,19 +2713,6 @@ mod tests {
             zeph_tools::PermissionPolicy::default().with_autonomy(zeph_tools::AutonomyLevel::Full);
         let base_executor = zeph_tools::TrustGateExecutor::new(base_executor, policy);
 
-        let registry_ids: HashSet<String> = base_executor
-            .tool_definitions()
-            .into_iter()
-            .map(|def| {
-                let id = def.id.to_string();
-                if id.contains(':') {
-                    id
-                } else {
-                    format!("builtin:{id}")
-                }
-            })
-            .collect();
-
         let scopes_cfg = zeph_config::CapabilityScopesConfig {
             default_scope: "narrow".to_owned(),
             scopes: std::collections::HashMap::from([(
@@ -2765,7 +2723,7 @@ mod tests {
             )]),
             ..Default::default()
         };
-        let scoped = build_scoped_executor(base_executor, &scopes_cfg, &registry_ids)
+        let scoped = build_scoped_executor(base_executor, &scopes_cfg)
             .expect("build_scoped_executor must compile a valid single-pattern scope");
 
         let trajectory_signal_queue: zeph_tools::RiskSignalQueue =

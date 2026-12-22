@@ -747,6 +747,7 @@ impl<C: Channel> Agent<C> {
                     utility_actions,
                     repeat_blocked,
                     cache_hits,
+                    mcp_tool_ids,
                     &semaphore,
                     &mut pending_system_hints,
                 )
@@ -1141,6 +1142,7 @@ impl<C: Channel> Agent<C> {
         utility_actions: &[zeph_tools::UtilityAction],
         repeat_blocked: &[bool],
         cache_hits: &[Option<zeph_tools::ToolOutput>],
+        mcp_tool_ids: &zeph_tools::McpToolIds,
         semaphore: &std::sync::Arc<tokio::sync::Semaphore>,
         pending_system_hints: &mut Vec<String>,
     ) -> Result<Vec<(usize, ToolExecFut)>, crate::agent::error::AgentError> {
@@ -1152,7 +1154,7 @@ impl<C: Channel> Agent<C> {
             .runtime
             .config
             .rate_limiter
-            .check_batch(&tier_tool_names);
+            .check_batch(&tier_tool_names, mcp_tool_ids);
 
         // Phase 1: fire PreToolUse hooks for every call in the tier concurrently, bounded by the
         // same tier semaphore used for tool execution below — mirrors apply_tier_results Phase 2

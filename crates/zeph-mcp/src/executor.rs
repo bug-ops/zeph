@@ -481,6 +481,57 @@ mod tests {
         make_executor_with_writer().0
     }
 
+    // --- capability scoping ---
+
+    /// Scopes address MCP tools by their serving server, including tools published after the
+    /// scope was built.
+    #[test]
+    fn capability_scope_addresses_published_tools_by_server() {
+        let (executor, writer) = make_executor_with_writer();
+        let publish = |tools: &[McpTool]| {
+            writer.publish_full(tools, &crate::tool_list::NativeToolIds::default());
+        };
+        let cfg = |pattern: &str| zeph_config::CapabilityScopesConfig {
+            default_scope: "narrow".to_owned(),
+            scopes: std::collections::HashMap::from([(
+                "narrow".to_owned(),
+                zeph_config::ScopeConfig {
+                    patterns: vec![pattern.to_owned()],
+                },
+            )]),
+            ..Default::default()
+        };
+        let by_server =
+            zeph_tools::build_scoped_executor(executor.clone(), &cfg("mcp:github/*")).unwrap();
+        publish(&[
+            colliding_tool("github", "create_issue"),
+            colliding_tool("gitlab", "create_issue"),
+        ]);
+        let by_builtin_default = zeph_tools::scope::ScopedToolExecutor::new(
+            executor,
+            zeph_tools::ToolScope::try_compile(
+                "narrow",
+                &["builtin:*".to_owned()],
+                &std::collections::HashSet::from(["builtin:bash".to_owned()]),
+                zeph_config::PatternStrictness::Strict,
+                true,
+            )
+            .unwrap()
+            .0,
+        );
+
+        let ids: Vec<_> = by_server
+            .tool_definitions()
+            .iter()
+            .map(|d| d.id.to_string())
+            .collect();
+        assert_eq!(
+            ids,
+            [colliding_tool("github", "create_issue").sanitized_id()]
+        );
+        assert!(by_builtin_default.tool_definitions().is_empty());
+    }
+
     // --- MediaSanitizer / media_passthrough gating (spec-072) ---
 
     // 1x1 valid PNG fixture (magic bytes + minimal IHDR/IDAT/IEND chunks).

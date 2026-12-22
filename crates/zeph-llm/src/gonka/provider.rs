@@ -148,7 +148,7 @@ pub struct GonkaProvider {
     inner: OpenAiProvider,
     signer: Arc<RequestSigner>,
     pool: Arc<EndpointPool>,
-    client: crate::http::LlmHttp,
+    client: crate::http::NoRedirectClient,
     timeout: Duration,
     /// Embedding model name, separate from the chat model stored in `inner`.
     embedding_model: Option<String>,
@@ -205,7 +205,7 @@ impl GonkaProvider {
             vision: None,
         });
         // HTTP client timeout is generous to avoid double-timeout with tokio::time::timeout.
-        let client = crate::http::llm_client(cfg.timeout.as_secs().saturating_add(30));
+        let client = crate::http::no_redirect_llm_client(cfg.timeout.as_secs().saturating_add(30));
         Self {
             inner,
             signer: cfg.signer,
@@ -271,6 +271,7 @@ impl GonkaProvider {
 
             let fut = self
                 .client
+                .client()
                 .post(&url)
                 .header("Content-Type", "application/json")
                 .header("X-Gonka-Timestamp", timestamp_ns.to_string())

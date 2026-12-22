@@ -418,22 +418,9 @@ pub(crate) async fn assemble_serve_deps(
                 None,
                 true,
             );
-        let registry_ids: std::collections::HashSet<String> = composed_for_validation
-            .tool_definitions_erased()
-            .into_iter()
-            .map(|def| {
-                let id = def.id.to_string();
-                if id.contains(':') {
-                    id
-                } else {
-                    format!("builtin:{id}")
-                }
-            })
-            .collect();
         if let Err(e) = build_scoped_executor(
             zeph_tools::DynExecutor(composed_for_validation),
             &capability_scopes_config,
-            &registry_ids,
         ) {
             anyhow::bail!("capability_scopes: {e}");
         }

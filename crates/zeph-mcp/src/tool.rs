@@ -297,17 +297,9 @@ impl McpTool {
     /// servers should detect and warn on such collisions before dispatching.
     #[must_use]
     pub fn sanitized_id(&self) -> String {
-        self.qualified_name()
-            .chars()
-            .take(MAX_SANITIZED_ID_LEN)
-            .map(|c| {
-                if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
-                    c
-                } else {
-                    '_'
-                }
-            })
-            .collect()
+        let mut id = zeph_tools::sanitize_tool_id(&self.qualified_name());
+        id.truncate(MAX_SANITIZED_ID_LEN);
+        id
     }
 
     /// Returns `true` when [`sanitized_id`](McpTool::sanitized_id) had to cut the id to 128

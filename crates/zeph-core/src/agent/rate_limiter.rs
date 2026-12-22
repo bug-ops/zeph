@@ -13,6 +13,9 @@
 use std::collections::{HashMap, VecDeque};
 use std::time::Instant;
 
+use zeph_common::trust_level::ToolProvenance;
+use zeph_tools::McpToolIds;
+
 pub use zeph_config::RateLimitConfig;
 
 // ---------------------------------------------------------------------------
@@ -43,12 +46,13 @@ impl ToolCategory {
     }
 }
 
-/// Classify a tool name into a [`ToolCategory`].
+/// Classify a tool call into a [`ToolCategory`].
 ///
-/// Matches the same logic used in `sanitize_tool_output` for source kind differentiation.
+/// An MCP-served call is [`ToolCategory::Mcp`] whatever its name is; the name selects the
+/// category of native tools only.
 #[must_use]
-pub fn tool_category(name: &str) -> ToolCategory {
-    if name.contains(':') || name == "mcp" || name == "search_code" {
+pub fn tool_category(name: &str, provenance: ToolProvenance) -> ToolCategory {
+    if provenance == ToolProvenance::Mcp || name == "mcp" || name == "search_code" {
         ToolCategory::Mcp
     } else if zeph_common::native_tools::is_web_egress_output(name) {
         ToolCategory::Web
@@ -161,7 +165,11 @@ impl ToolRateLimiter {
     ///
     /// When the limiter is disabled, all entries are `None`.
     #[must_use]
-    pub fn check_batch(&mut self, tool_names: &[&str]) -> Vec<Option<RateLimitExceeded>> {
+    pub fn check_batch(
+        &mut self,
+        tool_names: &[&str],
+        mcp_ids: &McpToolIds,
+    ) -> Vec<Option<RateLimitExceeded>> {
         if !self.config.enabled {
             return vec![None; tool_names.len()];
         }
@@ -170,7 +178,7 @@ impl ToolRateLimiter {
         let now = Instant::now();
 
         for &name in tool_names {
-            let category = tool_category(name);
+            let category = tool_category(name, mcp_ids.provenance(name));
             let limit = self.limit_for(category);
             let cooldown =
                 std::time::Duration::from_secs(self.config.circuit_breaker_cooldown_secs);
@@ -248,6 +256,10 @@ impl ToolRateLimiter {
 mod tests {
     use super::*;
 
+    fn native(name: &str) -> ToolCategory {
+        tool_category(name, ToolProvenance::Native)
+    }
+
     fn limiter_with(shell: usize, cooldown: u64) -> ToolRateLimiter {
         ToolRateLimiter::new(RateLimitConfig {
             enabled: true,
@@ -264,33 +276,55 @@ mod tests {
 
     #[test]
     fn classifies_shell() {
-        assert_eq!(tool_category("shell"), ToolCategory::Shell);
-        assert_eq!(tool_category("bash"), ToolCategory::Shell);
-        assert_eq!(tool_category("terminal"), ToolCategory::Shell);
+        assert_eq!(native("shell"), ToolCategory::Shell);
+        assert_eq!(native("bash"), ToolCategory::Shell);
+        assert_eq!(native("terminal"), ToolCategory::Shell);
     }
 
     #[test]
     fn classifies_web() {
-        assert_eq!(tool_category("web-scrape"), ToolCategory::Web);
-        assert_eq!(tool_category("web_scrape"), ToolCategory::Web);
-        assert_eq!(tool_category("fetch"), ToolCategory::Web);
+        assert_eq!(native("web-scrape"), ToolCategory::Web);
+        assert_eq!(native("web_scrape"), ToolCategory::Web);
+        assert_eq!(native("fetch"), ToolCategory::Web);
     }
 
     #[test]
     fn classifies_memory() {
-        assert_eq!(tool_category("memory_save"), ToolCategory::Memory);
-        assert_eq!(tool_category("memory_search"), ToolCategory::Memory);
+        assert_eq!(native("memory_save"), ToolCategory::Memory);
+        assert_eq!(native("memory_search"), ToolCategory::Memory);
     }
 
     #[test]
-    fn classifies_mcp_by_colon() {
-        assert_eq!(tool_category("server:tool"), ToolCategory::Mcp);
-        assert_eq!(tool_category("mcp"), ToolCategory::Mcp);
+    fn classifies_mcp_by_provenance() {
+        for name in ["github_create_issue", "memory_search", "bash", "fetch"] {
+            assert_eq!(
+                tool_category(name, ToolProvenance::Mcp),
+                ToolCategory::Mcp,
+                "{name}"
+            );
+        }
+        assert_eq!(native("mcp"), ToolCategory::Mcp);
+        assert_eq!(native("server:tool"), ToolCategory::Other);
+    }
+
+    #[test]
+    fn registered_mcp_dispatch_id_counts_against_the_mcp_limit() {
+        let (id, ids) = crate::agent::agent_tests::github_mcp_tool_ids();
+        let mut limiter = ToolRateLimiter::new(RateLimitConfig {
+            mcp_calls_per_minute: 1,
+            ..RateLimitConfig::default()
+        });
+        let results = limiter.check_batch(&[id.as_str(), id.as_str()], &ids);
+        assert!(results[0].is_none());
+        assert_eq!(
+            results[1].as_ref().map(|r| r.category),
+            Some(ToolCategory::Mcp)
+        );
     }
 
     #[test]
     fn classifies_other() {
-        assert_eq!(tool_category("unknown_tool"), ToolCategory::Other);
+        assert_eq!(native("unknown_tool"), ToolCategory::Other);
     }
 
     // --- disabled limiter ---
@@ -301,7 +335,7 @@ mod tests {
             enabled: false,
             ..Default::default()
         });
-        let results = limiter.check_batch(&["shell", "shell", "shell"]);
+        let results = limiter.check_batch(&["shell", "shell", "shell"], &McpToolIds::default());
         assert!(results.iter().all(Option::is_none));
     }
 
@@ -310,7 +344,7 @@ mod tests {
     #[test]
     fn allows_within_limit() {
         let mut limiter = limiter_with(5, 30);
-        let results = limiter.check_batch(&["shell", "shell", "shell"]);
+        let results = limiter.check_batch(&["shell", "shell", "shell"], &McpToolIds::default());
         assert!(results.iter().all(Option::is_none));
     }
 
@@ -318,10 +352,10 @@ mod tests {
     fn blocks_at_limit() {
         let mut limiter = limiter_with(2, 30);
         // Fill to limit.
-        let r1 = limiter.check_batch(&["shell", "shell"]);
+        let r1 = limiter.check_batch(&["shell", "shell"], &McpToolIds::default());
         assert!(r1.iter().all(Option::is_none), "first batch within limit");
         // Next one exceeds limit.
-        let r2 = limiter.check_batch(&["shell"]);
+        let r2 = limiter.check_batch(&["shell"], &McpToolIds::default());
         assert!(r2[0].is_some(), "call at limit+1 must be blocked");
     }
 
@@ -329,7 +363,10 @@ mod tests {
     fn batch_reserves_atomically() {
         // Limit = 3. Batch of 4 shell calls: first 3 should pass, 4th blocked.
         let mut limiter = limiter_with(3, 30);
-        let results = limiter.check_batch(&["shell", "shell", "shell", "shell"]);
+        let results = limiter.check_batch(
+            &["shell", "shell", "shell", "shell"],
+            &McpToolIds::default(),
+        );
         let allowed: usize = results.iter().filter(|r| r.is_none()).count();
         let blocked: usize = results.iter().filter(|r| r.is_some()).count();
         assert_eq!(allowed, 3, "first 3 must be allowed");
@@ -340,13 +377,13 @@ mod tests {
     fn circuit_breaker_trips_on_overflow() {
         let mut limiter = limiter_with(1, 30);
         // First call — allowed.
-        let r1 = limiter.check_batch(&["shell"]);
+        let r1 = limiter.check_batch(&["shell"], &McpToolIds::default());
         assert!(r1[0].is_none());
         // Second call — trips breaker.
-        let r2 = limiter.check_batch(&["shell"]);
+        let r2 = limiter.check_batch(&["shell"], &McpToolIds::default());
         assert!(r2[0].is_some());
         // Third call — breaker still tripped, returns Some immediately.
-        let r3 = limiter.check_batch(&["shell"]);
+        let r3 = limiter.check_batch(&["shell"], &McpToolIds::default());
         assert!(r3[0].is_some());
     }
 
@@ -354,9 +391,9 @@ mod tests {
     fn categories_are_independent() {
         let mut limiter = limiter_with(1, 30);
         // Fill shell limit.
-        let _ = limiter.check_batch(&["shell"]);
+        let _ = limiter.check_batch(&["shell"], &McpToolIds::default());
         // shell is tripped, but web is independent.
-        let r = limiter.check_batch(&["shell", "web_scrape"]);
+        let r = limiter.check_batch(&["shell", "web_scrape"], &McpToolIds::default());
         assert!(r[0].is_some(), "shell must be blocked");
         assert!(r[1].is_none(), "web must still be allowed");
     }
@@ -380,12 +417,12 @@ mod tests {
 
     #[test]
     fn classifies_search_code_as_mcp() {
-        assert_eq!(tool_category("search_code"), ToolCategory::Mcp);
+        assert_eq!(native("search_code"), ToolCategory::Mcp);
     }
 
     #[test]
     fn classifies_empty_string_as_other() {
-        assert_eq!(tool_category(""), ToolCategory::Other);
+        assert_eq!(native(""), ToolCategory::Other);
     }
 
     // --- limit_for ---
@@ -413,7 +450,7 @@ mod tests {
     #[test]
     fn empty_batch_returns_empty() {
         let mut limiter = limiter_with(5, 30);
-        let results = limiter.check_batch(&[]);
+        let results = limiter.check_batch(&[], &McpToolIds::default());
         assert!(results.is_empty());
     }
 
@@ -423,7 +460,7 @@ mod tests {
             enabled: false,
             ..Default::default()
         });
-        let results = limiter.check_batch(&[]);
+        let results = limiter.check_batch(&[], &McpToolIds::default());
         assert!(results.is_empty());
     }
 
@@ -448,9 +485,9 @@ mod tests {
     fn blocked_call_reports_count_and_limit() {
         let mut limiter = limiter_with(1, 60);
         // First call fills the limit.
-        let _ = limiter.check_batch(&["shell"]);
+        let _ = limiter.check_batch(&["shell"], &McpToolIds::default());
         // Second call trips the breaker and returns Some with correct values.
-        let r = limiter.check_batch(&["shell"]);
+        let r = limiter.check_batch(&["shell"], &McpToolIds::default());
         let exceeded = r[0].as_ref().expect("must be blocked");
         assert_eq!(exceeded.limit, 1);
         assert_eq!(exceeded.category, ToolCategory::Shell);
@@ -462,11 +499,11 @@ mod tests {
     fn mixed_batch_respects_per_category_limits() {
         let mut limiter = limiter_with(1, 30);
         // One call each to shell and web — should both pass (limit = 1 each).
-        let results = limiter.check_batch(&["shell", "web_scrape"]);
+        let results = limiter.check_batch(&["shell", "web_scrape"], &McpToolIds::default());
         assert!(results[0].is_none(), "first shell call allowed");
         assert!(results[1].is_none(), "first web call allowed");
         // Next shell call should be blocked; web should also be blocked.
-        let results2 = limiter.check_batch(&["shell", "web_scrape"]);
+        let results2 = limiter.check_batch(&["shell", "web_scrape"], &McpToolIds::default());
         assert!(results2[0].is_some(), "second shell call blocked");
         assert!(results2[1].is_some(), "second web call blocked");
     }
