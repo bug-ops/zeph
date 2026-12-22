@@ -30,6 +30,7 @@ fn make_agent_with_manager() -> Agent<MockChannel> {
         system_prompt: "You are helpful.".into(),
         hooks: SubagentHooks::default(),
         memory: None,
+        effort: None,
         source: None,
         file_path: None,
     });
@@ -71,6 +72,7 @@ async fn agent_command_spawn_unknown_name_returns_error() {
         .handle_agent_command(AgentCommand::Background {
             name: "unknown-bot".into(),
             prompt: "do something".into(),
+            overrides: zeph_subagent::SpawnOverrides::default(),
         })
         .await
         .unwrap();
@@ -84,6 +86,7 @@ async fn agent_command_spawn_known_name_returns_started() {
         .handle_agent_command(AgentCommand::Background {
             name: "helper".into(),
             prompt: "do some work".into(),
+            overrides: zeph_subagent::SpawnOverrides::default(),
         })
         .await
         .unwrap();
@@ -154,6 +157,7 @@ async fn agent_command_cancel_valid_id_succeeds() {
         .handle_agent_command(AgentCommand::Background {
             name: "helper".into(),
             prompt: "cancel this".into(),
+            overrides: zeph_subagent::SpawnOverrides::default(),
         })
         .await
         .unwrap();
@@ -180,6 +184,7 @@ async fn agent_command_approve_no_pending_request() {
         .handle_agent_command(AgentCommand::Background {
             name: "helper".into(),
             prompt: "do work".into(),
+            overrides: zeph_subagent::SpawnOverrides::default(),
         })
         .await
         .unwrap();

@@ -12,7 +12,7 @@
 
 use std::fmt::Write as _;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures::StreamExt as _;
 use tracing::Instrument as _;
@@ -21,6 +21,7 @@ use zeph_common::memory::AnchoredSummary;
 use zeph_llm::LlmProvider as _;
 use zeph_llm::any::AnyProvider;
 use zeph_llm::provider::{Message, MessageMetadata, MessagePart, Role};
+use zeph_llm::{UsageSink, report_call_usage};
 
 /// Token counting for individual messages, used by the summarization chunker.
 ///
@@ -54,6 +55,12 @@ pub struct SummarizationDeps {
         reason = "summarize_structured keeps the existing concrete type visible at the boundary where it is consumed"
     )]
     pub on_anchored_summary: Option<Arc<dyn Fn(&AnchoredSummary, bool) + Send + Sync>>,
+    /// Receiver of the usage of every summarization request the model answered, so that the
+    /// caller can bill it. Pass `None` when the calls are not accounted for.
+    ///
+    /// `provider` should then have a usage slot of its own
+    /// ([`AnyProvider::with_own_usage_slot`]).
+    pub on_usage: Option<UsageSink>,
 }
 
 /// Attempt structured summarization via `chat_typed::<AnchoredSummary>()`.
@@ -77,12 +84,14 @@ pub async fn summarize_structured(
             parts: vec![],
             metadata: MessageMetadata::default(),
         }];
-        let summary: AnchoredSummary = tokio::time::timeout(
+        let started = Instant::now();
+        let response = tokio::time::timeout(
             deps.llm_timeout,
             deps.provider.chat_typed::<AnchoredSummary>(&msgs),
         )
-        .await
-        .map_err(|_| zeph_llm::LlmError::Timeout)??;
+        .await;
+        report_call_usage(deps.on_usage.as_ref(), &deps.provider, started);
+        let summary: AnchoredSummary = response.map_err(|_| zeph_llm::LlmError::Timeout)??;
 
         if !summary.files_modified.is_empty() && summary.decisions_made.is_empty() {
             tracing::warn!("structured summary: decisions_made is empty");
@@ -137,9 +146,10 @@ pub async fn single_pass_summary(
             parts: vec![],
             metadata: MessageMetadata::default(),
         }];
-        tokio::time::timeout(deps.llm_timeout, deps.provider.chat(&msgs))
-            .await
-            .map_err(|_| zeph_llm::LlmError::Timeout)?
+        let started = Instant::now();
+        let response = tokio::time::timeout(deps.llm_timeout, deps.provider.chat(&msgs)).await;
+        report_call_usage(deps.on_usage.as_ref(), &deps.provider, started);
+        response.map_err(|_| zeph_llm::LlmError::Timeout)?
     }
     .instrument(tracing::info_span!(
         "context.summarization.single_pass",
@@ -216,9 +226,12 @@ async fn run_chunk_summaries(
         let results: Vec<_> = futures::stream::iter(chunks.into_iter().map(|chunk| {
             let guidelines_ref = Arc::clone(&guidelines_arc);
             let prompt = build_chunk_prompt(&chunk, &guidelines_ref);
-            let p = provider.clone();
+            // Concurrent chunks must not read each other's usage.
+            let p = provider.clone().with_own_usage_slot();
+            let on_usage = deps.on_usage.clone();
             async move {
-                tokio::time::timeout(
+                let started = Instant::now();
+                let response = tokio::time::timeout(
                     timeout,
                     p.chat(&[Message {
                         role: Role::User,
@@ -227,8 +240,9 @@ async fn run_chunk_summaries(
                         metadata: MessageMetadata::default(),
                     }]),
                 )
-                .await
-                .map_err(|_| zeph_llm::LlmError::Timeout)?
+                .await;
+                report_call_usage(on_usage.as_ref(), &p, started);
+                response.map_err(|_| zeph_llm::LlmError::Timeout)?
             }
         }))
         .buffer_unordered(4)
@@ -287,13 +301,15 @@ async fn try_structured_consolidation(deps: &SummarizationDeps, numbered: &str) 
             parts: vec![],
             metadata: MessageMetadata::default(),
         }];
-        match tokio::time::timeout(
+        let started = Instant::now();
+        let response = tokio::time::timeout(
             timeout,
             deps.provider
                 .chat_typed::<AnchoredSummary>(&anchored_msgs),
         )
-        .await
-        {
+        .await;
+        report_call_usage(deps.on_usage.as_ref(), &deps.provider, started);
+        match response {
             Ok(Ok(anchored)) if anchored.is_complete() => {
                 if let Some(ref cb) = deps.on_anchored_summary {
                     cb(&anchored, false);
@@ -346,9 +362,11 @@ async fn prose_consolidation(
             parts: vec![],
             metadata: MessageMetadata::default(),
         }];
-        tokio::time::timeout(timeout, deps.provider.chat(&consolidation_msgs))
-            .await
-            .map_err(|_| zeph_llm::LlmError::Timeout)?
+        let started = Instant::now();
+        let response =
+            tokio::time::timeout(timeout, deps.provider.chat(&consolidation_msgs)).await;
+        report_call_usage(deps.on_usage.as_ref(), &deps.provider, started);
+        response.map_err(|_| zeph_llm::LlmError::Timeout)?
     }
     .instrument(tracing::info_span!("context.summarization.consolidate_prose"))
     .await

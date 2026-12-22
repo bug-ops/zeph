@@ -266,12 +266,16 @@ fn default_pricing() -> HashMap<String, ModelPricing> {
     // Claude 4.6 family
     m.insert("claude-sonnet-4-6".into(), claude_pricing(0.3, 1.5));
     m.insert("claude-opus-4-6".into(), claude_pricing(0.5, 2.5));
-    // Claude 5 / Opus 4.8 family
+    // Claude 4.7 / 4.8 Opus
+    m.insert("claude-opus-4-7".into(), claude_pricing(0.5, 2.5));
     m.insert("claude-opus-4-8".into(), claude_pricing(0.5, 2.5));
     // Claude 5 family
     m.insert("claude-haiku-5-5".into(), claude_pricing(0.01, 0.05));
     m.insert("claude-sonnet-5".into(), claude_pricing(0.2, 1.0));
-    m.insert("claude-sonnet-5-5".into(), claude_pricing(0.2, 1.0));
+    m.insert(
+        "claude-sonnet-5-5".into(),
+        claude_pricing_with_cache_read(0.2, 1.0, 0.05),
+    );
     m.insert(
         "claude-sonnet-5-6".into(),
         claude_pricing_with_cache_read(0.2, 1.0, 0.05),
@@ -1066,7 +1070,7 @@ mod tests {
                 )
                 .as_f64()
         };
-        assert!((read("claude-sonnet-5-5") - 0.02).abs() < 1e-9);
+        assert!((read("claude-sonnet-5-5") - 0.01).abs() < 1e-9);
         assert!((read("claude-opus-5-5") - 0.02).abs() < 1e-9);
         assert!((read("claude-fable-5-1") - 0.025).abs() < 1e-9);
         assert!((read("claude-fable-5-2") - 0.02).abs() < 1e-9);
@@ -1340,6 +1344,39 @@ mod tests {
         assert!(b.check_budget().is_err());
         force_ledger_past_day(&ledger);
         assert!(b.check_budget().is_ok());
+    }
+
+    /// Drift check of the Anthropic model list against the local tables (#7278). It needs the
+    /// network and a key, so only `claude-model-drift.yml` runs it, by name.
+    #[tokio::test]
+    #[ignore = "calls the Anthropic API; run by claude-model-drift.yml"]
+    async fn anthropic_model_list_is_classified_and_priced() {
+        // Listed models left out of the tables on purpose, each with its reason.
+        const EXCEPTIONS: &[(&str, &str)] = &[(
+            "claude-mythos-preview",
+            "invitation-only research preview, deliberately unclassified",
+        )];
+        let key = std::env::var("ANTHROPIC_API_KEY").expect("ANTHROPIC_API_KEY must be set");
+        let provider =
+            zeph_llm::claude::ClaudeProvider::new(key, "claude-sonnet-5-6".to_owned(), 1);
+        let models = provider.list_models_remote().await.expect("model list");
+        assert!(!models.is_empty(), "the model list is empty");
+        let tracker = CostTracker::new(DailyBudget::Unlimited);
+
+        let drifted: Vec<&str> = models
+            .iter()
+            .map(|model| model.id.as_str())
+            .filter(|id| !EXCEPTIONS.iter().any(|(excepted, _)| excepted == id))
+            .filter(|id| {
+                !zeph_llm::claude::is_known_model(id)
+                    || tracker.pricing_for(id, ServiceSpeed::Standard).is_none()
+            })
+            .collect();
+
+        assert!(
+            drifted.is_empty(),
+            "models without a ClaudeModel entry or a price row: {drifted:?}"
+        );
     }
 
     #[test]

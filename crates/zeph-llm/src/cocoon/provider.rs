@@ -56,7 +56,8 @@ struct ChatChoice {
 
 #[derive(Deserialize)]
 struct ChatMessage {
-    content: String,
+    // `None` for a refusal (`content: null`): the reply is billed but is not an answer.
+    content: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -324,7 +325,7 @@ impl LlmProvider for CocoonProvider {
             resp.choices
                 .into_iter()
                 .next()
-                .map(|c| c.message.content)
+                .and_then(|c| c.message.content)
                 .ok_or(LlmError::EmptyResponse {
                     provider: "cocoon".into(),
                 })
@@ -512,9 +513,12 @@ impl LlmProvider for CocoonProvider {
                 return Err(crate::http::api_failure("cocoon", status, &text));
             }
 
-            let result = self.inner.decode_tool_chat_response(&text, "cocoon")?;
+            // The inner tracker is cleared first so a failed decode cannot re-bill an older
+            // reply, and copied before the error returns: the reply is billed either way.
+            self.inner.usage.clear_response();
+            let result = self.inner.decode_tool_chat_response(&text, "cocoon");
             self.usage.record(self.inner.last_response_usage());
-            Ok(result)
+            result
         }
         .instrument(span)
         .await
@@ -559,7 +563,7 @@ impl LlmProvider for CocoonProvider {
                 .choices
                 .into_iter()
                 .next()
-                .map(|c| c.message.content)
+                .and_then(|c| c.message.content)
                 .ok_or(LlmError::EmptyResponse {
                     provider: "cocoon".into(),
                 })?;

@@ -1376,7 +1376,8 @@ impl<C: crate::channel::Channel> Agent<C> {
                                         let verify_latency_ms =
                                             u64::try_from(verify_start.elapsed().as_millis())
                                                 .unwrap_or(u64::MAX);
-                                        if let Some(ref tracker) = self.runtime.metrics.cost_tracker
+                                        if let Some(tracker) =
+                                            self.runtime.metrics.cost_tracker.clone()
                                         {
                                             for usage in ev.last_usage() {
                                                 let member_provider = self
@@ -1386,11 +1387,7 @@ impl<C: crate::channel::Channel> Agent<C> {
                                                     .iter()
                                                     .find(|(name, _)| name == &usage.member);
                                                 let member_usage = member_provider
-                                                    .and_then(|(_, p)| p.last_response_usage())
-                                                    .map(|u| zeph_llm::provider::ResponseUsage {
-                                                        auxiliary: None,
-                                                        ..u
-                                                    });
+                                                    .and_then(|(_, p)| p.last_response_usage());
                                                 let target = member_provider.map_or(
                                                     super::utils::CostTarget {
                                                         provider_name: &usage.member,
@@ -1422,12 +1419,17 @@ impl<C: crate::channel::Channel> Agent<C> {
                                                     .unwrap_or_default();
                                                 let speed = member_usage
                                                     .map_or_else(Default::default, |u| u.speed);
+                                                // Auxiliary usage (a member's schema
+                                                // resend) is charged by `record_cost_for`
+                                                // above, so the row counts it too.
                                                 let call_usage = zeph_llm::provider::TokenUsage {
                                                     input: usage.input_tokens,
                                                     output: usage.output_tokens,
                                                     cache_read,
                                                     cache_write,
-                                                };
+                                                } + member_usage
+                                                    .and_then(|u| u.auxiliary)
+                                                    .unwrap_or_default();
                                                 let cost_cents =
                                                     tracker.price_of(model, call_usage, speed);
                                                 let (ttft_ms, reasoning_tokens) = member_provider
@@ -1456,19 +1458,7 @@ impl<C: crate::channel::Channel> Agent<C> {
                                                     ttft_ms,
                                                     tokens_per_sec: None,
                                                 };
-                                                if let Some(memory) =
-                                                    self.services.memory.persistence.memory.clone()
-                                                    && let Err(e) = memory
-                                                        .sqlite()
-                                                        .record_usage_row(&record)
-                                                        .await
-                                                {
-                                                    tracing::warn!(
-                                                        error = %e,
-                                                        "failed to record ensemble member \
-                                                         usage_records row"
-                                                    );
-                                                }
+                                                self.write_usage_row(&record).await;
                                             }
                                         }
                                         let member_stats = ev.tracker().snapshot();
@@ -3249,6 +3239,7 @@ mod tests {
             system_prompt: "You are a worker.".into(),
             hooks: SubagentHooks::default(),
             memory: None,
+            effort: None,
             source: None,
             file_path: None,
         });
@@ -3258,6 +3249,7 @@ mod tests {
             .handle_agent_command(AgentCommand::Background {
                 name: "worker".into(),
                 prompt: "do a task".into(),
+                overrides: zeph_subagent::SpawnOverrides::default(),
             })
             .await
             .expect("Background spawn must return Some");
@@ -3783,6 +3775,7 @@ mod tests {
             system_prompt: "You are a worker.".into(),
             hooks: SubagentHooks::default(),
             memory: None,
+            effort: None,
             source: None,
             file_path: None,
         };
@@ -3908,6 +3901,7 @@ mod tests {
             system_prompt: "You are a worker.".into(),
             hooks: SubagentHooks::default(),
             memory: None,
+            effort: None,
             source: None,
             file_path: None,
         };
@@ -4006,6 +4000,7 @@ mod tests {
             system_prompt: "You are a worker.".into(),
             hooks: SubagentHooks::default(),
             memory: None,
+            effort: None,
             source: None,
             file_path: None,
         };

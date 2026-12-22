@@ -1,7 +1,106 @@
 // SPDX-FileCopyrightText: 2026 Andrei G <bug-ops>
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-use crate::provider::ResponseUsage;
+use std::sync::Arc;
+use std::time::Instant;
+
+use crate::any::AnyProvider;
+use crate::provider::{LlmProvider as _, ResponseUsage};
+
+/// Usage of one LLM call, snapshotted from the provider that served it.
+///
+/// A provider keeps only the usage of its last response, so the snapshot has to be taken on the
+/// serving instance before its next request. The value then travels to whoever keeps the books,
+/// independently of the provider.
+///
+/// # Examples
+///
+/// ```
+/// use zeph_llm::CallUsage;
+/// use zeph_llm::any::AnyProvider;
+/// use zeph_llm::ollama::OllamaProvider;
+///
+/// let provider = AnyProvider::Ollama(OllamaProvider::new(
+///     "http://localhost:11434",
+///     "llama3.2".into(),
+///     "nomic-embed-text".into(),
+/// ));
+/// // Nothing has been called yet, so there is nothing to account for.
+/// assert_eq!(CallUsage::from_provider(&provider, 0), None);
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CallUsage {
+    /// Name of the serving provider.
+    pub provider_name: String,
+    /// Cost class of the serving provider, from [`AnyProvider::provider_kind_str`].
+    pub provider_kind: &'static str,
+    /// Model the call is priced at.
+    pub model: String,
+    /// Token counters of the response.
+    pub usage: ResponseUsage,
+    /// Wall-clock duration of the call in milliseconds.
+    pub latency_ms: u64,
+    /// Time to first byte, when the provider measured it.
+    pub ttft_ms: Option<u64>,
+}
+
+impl CallUsage {
+    /// Snapshot the usage of the last response of `provider`.
+    ///
+    /// Call it on the serving instance before that instance sends its next request. Returns
+    /// `None` when the response reported no usage.
+    #[must_use]
+    pub fn from_provider(provider: &AnyProvider, latency_ms: u64) -> Option<Self> {
+        let usage = provider.last_response_usage()?;
+        Some(Self {
+            provider_name: provider.name().to_owned(),
+            provider_kind: provider.provider_kind_str(),
+            model: provider.effective_model_identifier().to_owned(),
+            usage,
+            latency_ms,
+            ttft_ms: provider.last_ttft_ms(),
+        })
+    }
+}
+
+/// Receiver of the usage of calls made on behalf of a caller that does the accounting.
+///
+/// # Examples
+///
+/// ```
+/// use std::sync::Arc;
+/// use zeph_llm::UsageSink;
+///
+/// let sink: UsageSink = Arc::new(|call| println!("{}: {:?}", call.model, call.usage));
+/// # let _ = sink;
+/// ```
+pub type UsageSink = Arc<dyn Fn(CallUsage) + Send + Sync>;
+
+/// Hand the usage of the call `provider` just served, started at `started`, to `sink`.
+///
+/// Does nothing without a sink or without reported usage. Use it right after the call returns,
+/// whether it succeeded or failed: a failed call that reached the model is billed too.
+///
+/// # Examples
+///
+/// ```no_run
+/// # async fn demo(provider: zeph_llm::any::AnyProvider, sink: zeph_llm::UsageSink) {
+/// use zeph_llm::provider::LlmProvider as _;
+///
+/// let provider = provider.with_own_usage_slot();
+/// let started = std::time::Instant::now();
+/// let result = provider.chat(&[]).await;
+/// zeph_llm::report_call_usage(Some(&sink), &provider, started);
+/// # let _ = result;
+/// # }
+/// ```
+pub fn report_call_usage(sink: Option<&UsageSink>, provider: &AnyProvider, started: Instant) {
+    let Some(sink) = sink else { return };
+    let latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    if let Some(call) = CallUsage::from_provider(provider, latency_ms) {
+        sink(call);
+    }
+}
 
 /// Holds the usage snapshot and time-to-first-byte of a provider's last response.
 ///

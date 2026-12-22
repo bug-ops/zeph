@@ -175,6 +175,7 @@ mod tests {
             token_counter: std::sync::Arc::new(WordCountTokenCounter),
             structured_summaries: true,
             on_anchored_summary: None,
+            on_usage: None,
         }
     }
 

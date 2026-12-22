@@ -111,6 +111,50 @@ remote server (default No); `--migrate-config` adds `media_passthrough = false` 
 commented `[mcp.media]` block to configs written before this feature existed. Use
 `--no-mcp-media` to force passthrough off for a session regardless of config.
 
+## OAuth Servers
+
+Remote servers that require a login use the OAuth 2.1 authorization flow. Zeph opens the flow, receives the redirect on `http://127.0.0.1:<callback_port>/callback`, and keeps the token.
+
+```toml
+[[mcp.servers]]
+id = "remote-api"
+url = "https://mcp.example.com/mcp"
+
+[mcp.servers.oauth]
+enabled = true
+token_storage = "vault"    # or "memory" (log in again after a restart)
+scopes = []                # empty = server default
+callback_port = 18766      # 0 = pick a free port
+```
+
+By default Zeph registers itself with the authorization server (dynamic client registration). Some servers do not offer that. For those, add a `[mcp.servers.oauth.client]` table.
+
+**A client you registered yourself.** Register `http://127.0.0.1:18766/callback` as the redirect URI, store the secret in the vault, and name its key in the config:
+
+```bash
+zeph vault set ZEPH_MCP_CLIENT_SECRET_REMOTE_API <secret>
+```
+
+```toml
+[mcp.servers.oauth.client]
+type = "pre_registered"
+client_id = "<issued by the authorization server>"
+client_secret_key = "ZEPH_MCP_CLIENT_SECRET_REMOTE_API"  # omit for a public client
+issuer = "https://auth.example.com"                      # required with client_secret_key
+```
+
+`issuer` pins the only authorization server that receives the secret. Copy it exactly from the server's metadata: the comparison is byte for byte, so a trailing slash matters. It must be an `https` URL (`http` is accepted for loopback hosts). A public client may set `issuer` too, and Zeph then verifies it.
+
+**A client ID metadata document.** If the authorization server accepts them, host the document and point to it. The URL is your client ID:
+
+```toml
+[mcp.servers.oauth.client]
+type = "metadata_document"
+url = "https://example.com/zeph/client.json"
+```
+
+`zeph init` also asks for these settings. See [MCP Security](../reference/security/mcp.md) for how Zeph treats remote servers.
+
 ## Dynamic Management
 
 Add and remove MCP servers at runtime via chat commands:

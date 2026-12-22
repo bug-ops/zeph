@@ -388,6 +388,46 @@ impl AnyProvider {
         }
     }
 
+    /// Return this provider with a last-usage slot of its own.
+    ///
+    /// Router and triage clones share one slot, so calls running concurrently on clones read each
+    /// other's usage. Usage recorded through the result is not visible through the original and
+    /// the reverse; all other state stays shared. Backends that keep their usage by value are
+    /// already isolated by [`Clone`] and are returned unchanged.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use zeph_llm::any::AnyProvider;
+    /// use zeph_llm::ollama::OllamaProvider;
+    ///
+    /// let provider = AnyProvider::Ollama(OllamaProvider::new(
+    ///     "http://localhost:11434",
+    ///     "llama3.2".into(),
+    ///     "nomic-embed-text".into(),
+    /// ));
+    /// // A background call records its usage on the isolated clone only.
+    /// let background = provider.clone().with_own_usage_slot();
+    /// # let _ = background;
+    /// ```
+    #[must_use]
+    pub fn with_own_usage_slot(self) -> Self {
+        match self {
+            Self::Router(router) => Self::Router(Box::map(router, |mut router| {
+                router.state.reset_usage_slot();
+                router
+            })),
+            Self::Triage(triage) => {
+                Self::Triage(Box::map(triage, TriageRouter::with_own_usage_slot))
+            }
+            Self::Masked(masked) => Self::Masked(Box::map(masked, |mut masked| {
+                masked.inner = Box::map(masked.inner, Self::with_own_usage_slot);
+                masked
+            })),
+            other => other,
+        }
+    }
+
     /// Returns a static string identifying the provider kind for cost/logging purposes.
     ///
     /// Returns `"ollama"` or `"candle"` for local inference providers (no API cost),

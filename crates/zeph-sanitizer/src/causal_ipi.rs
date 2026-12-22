@@ -363,7 +363,9 @@ pub fn format_tool_snippet(body: &str) -> String {
 
 /// Format a tool error as a snippet for the post-probe context.
 ///
-/// Truncates the error string to 100 bytes and wraps it in `[error: …]`.
+/// Truncates the error string to [`SNIPPET_MAX_BYTES`] and wraps it in `[error: …]`. Errors get the
+/// same window as successful output: a remote server decides whether a result is an error, so a
+/// smaller window would let it hide content from the probe.
 ///
 /// # Examples
 ///
@@ -375,8 +377,7 @@ pub fn format_tool_snippet(body: &str) -> String {
 /// ```
 #[must_use]
 pub fn format_error_snippet(error: &str) -> String {
-    let max = 100;
-    let truncated = zeph_common::text::truncate_to_bytes_ref(error, max);
+    let truncated = zeph_common::text::truncate_to_bytes_ref(error, SNIPPET_MAX_BYTES);
     format!("[error: {truncated}]")
 }
 

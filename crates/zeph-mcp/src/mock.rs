@@ -40,6 +40,10 @@ pub struct MockMcpCaller {
     pub server_ids: Arc<Mutex<Vec<McpServerId>>>,
 }
 
+#[expect(
+    clippy::unwrap_used,
+    reason = "test double: a poisoned mutex must fail the test"
+)]
 impl MockMcpCaller {
     #[must_use]
     pub fn new() -> Self {
@@ -96,6 +100,10 @@ impl Default for MockMcpCaller {
     }
 }
 
+#[expect(
+    clippy::unwrap_used,
+    reason = "test double: a poisoned mutex must fail the test"
+)]
 impl McpCaller for MockMcpCaller {
     fn call_tool(
         &self,

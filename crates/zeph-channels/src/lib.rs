@@ -39,6 +39,7 @@
 //! messages from any sender.
 
 #![cfg_attr(not(test), warn(clippy::string_slice))]
+#![cfg_attr(not(test), warn(clippy::unwrap_used, clippy::expect_used))]
 
 mod any;
 mod ask_user;

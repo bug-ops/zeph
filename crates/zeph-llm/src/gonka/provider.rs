@@ -56,7 +56,8 @@ struct ChatChoice {
 
 #[derive(Deserialize)]
 struct ChatMessage {
-    content: String,
+    // `None` for a refusal (`content: null`): the reply is billed but is not an answer.
+    content: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -426,7 +427,7 @@ impl LlmProvider for GonkaProvider {
         resp.choices
             .into_iter()
             .next()
-            .map(|c| c.message.content)
+            .and_then(|c| c.message.content)
             .ok_or(LlmError::EmptyResponse {
                 provider: "gonka".into(),
             })
@@ -568,12 +569,13 @@ impl LlmProvider for GonkaProvider {
             return Err(crate::http::api_failure("gonka", status, &text));
         }
 
-        let result = self.inner.decode_tool_chat_response(&text, "gonka")?;
+        let result = self.inner.decode_tool_chat_response(&text, "gonka");
 
-        // Sync usage from inner tracker to our own tracker.
+        // Sync usage from inner tracker to our own tracker, before a decode error returns: the
+        // reply is billed either way.
         self.usage.record(self.inner.last_response_usage());
 
-        Ok(result)
+        result
     }
 
     async fn chat_typed<T>(&self, messages: &[Message]) -> Result<T, LlmError>
@@ -612,7 +614,7 @@ impl LlmProvider for GonkaProvider {
             .choices
             .into_iter()
             .next()
-            .map(|c| c.message.content)
+            .and_then(|c| c.message.content)
             .ok_or(LlmError::EmptyResponse {
                 provider: "gonka".into(),
             })?;

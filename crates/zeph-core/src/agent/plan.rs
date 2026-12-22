@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 use tokio_util::sync::CancellationToken;
+use zeph_llm::CallUsage;
 use zeph_llm::provider::LlmProvider;
 
 use super::Agent;
@@ -986,7 +987,8 @@ impl<C: crate::channel::Channel> Agent<C> {
             .orchestrator_provider
             .as_ref()
             .unwrap_or(&self.provider)
-            .clone();
+            .clone()
+            .with_own_usage_slot();
         let aggregator_sanitizer: std::sync::Arc<dyn zeph_common::OutputSanitizer> =
             std::sync::Arc::new(self.services.security.sanitizer.clone());
         let aggregator = LlmAggregator::new(
@@ -995,11 +997,18 @@ impl<C: crate::channel::Channel> Agent<C> {
         )
         .with_sanitizer(aggregator_sanitizer);
         let aggregator_call_start = std::time::Instant::now();
-        match aggregator
+        let aggregation = aggregator
             .aggregate(&completed_graph)
             .instrument(tracing::info_span!("core.plan.finalize_completed"))
-            .await
-        {
+            .await;
+        // Whatever the outcome: a failed aggregation that reached the model is billed too.
+        self.record_provider_call(
+            aggregator.provider(),
+            zeph_memory::UsageSource::Aggregator,
+            aggregator_call_start,
+        )
+        .await;
+        match aggregation {
             Ok((synthesis, aggregator_usage)) => {
                 let (aggr_prompt, aggr_completion) = aggregator_usage.unwrap_or((0, 0));
                 self.update_metrics(|m| {
@@ -1008,27 +1017,7 @@ impl<C: crate::channel::Channel> Agent<C> {
                     m.completion_tokens += aggr_completion;
                     m.total_tokens = m.prompt_tokens + m.completion_tokens;
                 });
-                self.record_background_cost(aggr_prompt, aggr_completion, aggregator.provider());
                 self.record_successful_task();
-                // Issue #6549: background call, no persisted conversational message —
-                // message_id stays None. Written immediately (no pending-snapshot roundtrip
-                // needed since there's no later persist to pair it with).
-                let aggr_latency =
-                    u64::try_from(aggregator_call_start.elapsed().as_millis()).unwrap_or(u64::MAX);
-                if let Some(record) = self.build_usage_record(
-                    aggregator.provider(),
-                    zeph_memory::UsageSource::Aggregator,
-                    None,
-                    self.services.memory.persistence.conversation_id,
-                    aggr_prompt,
-                    aggr_completion,
-                    aggr_latency,
-                    None,
-                ) && let Some(memory) = self.services.memory.persistence.memory.clone()
-                    && let Err(e) = memory.sqlite().record_usage_row(&record).await
-                {
-                    tracing::warn!(error = %e, "failed to record aggregator usage_records row");
-                }
                 self.channel.send(&synthesis).await?;
             }
             Err(e) => {
@@ -1163,18 +1152,20 @@ impl<C: crate::channel::Channel> Agent<C> {
         Some(hint)
     }
 
+    /// Fold a finished planning into metrics and bill its calls; `calls` is empty when the plan
+    /// came from the cache without a model call.
     async fn record_plan_metrics(
         &mut self,
         graph: &zeph_orchestration::TaskGraph,
-        usage: Option<(u64, u64)>,
-        planner_provider: &zeph_llm::any::AnyProvider,
-        latency_ms: u64,
+        calls: &[CallUsage],
     ) {
         let task_count = graph.tasks.len() as u64;
         let snapshot = crate::metrics::TaskGraphSnapshot::from(graph);
-        let (planner_prompt, planner_completion) = usage.unwrap_or((0, 0));
+        let planner_prompt: u64 = calls.iter().map(|c| c.usage.input).sum();
+        let planner_completion: u64 = calls.iter().map(|c| c.usage.output).sum();
         self.update_metrics(|m| {
-            m.api_calls += 1;
+            // A plan counts as one call even when it came from the cache.
+            m.api_calls += calls.len().max(1) as u64;
             m.prompt_tokens += planner_prompt;
             m.completion_tokens += planner_completion;
             m.total_tokens = m.prompt_tokens + m.completion_tokens;
@@ -1182,31 +1173,79 @@ impl<C: crate::channel::Channel> Agent<C> {
             m.orchestration.tasks_total += task_count;
             m.orchestration_graph = Some(snapshot);
         });
-        // A plan-cache hit made no LLM call: billing would fold the provider's stale last-response
-        // cache counters into a call that never happened.
-        if usage.is_some() {
-            self.record_background_cost(planner_prompt, planner_completion, planner_provider);
+        for call in calls {
+            self.record_call(call, zeph_memory::UsageSource::Planner)
+                .await;
         }
         self.record_successful_task();
+    }
 
-        // Issue #6549: `usage` is `None` on a plan-cache hit — no LLM call was made, so no
-        // ledger row is owed. Background call, no persisted conversational message —
-        // message_id stays None.
-        if usage.is_some()
-            && let Some(record) = self.build_usage_record(
-                planner_provider,
-                zeph_memory::UsageSource::Planner,
-                None,
-                self.services.memory.persistence.conversation_id,
-                planner_prompt,
-                planner_completion,
-                latency_ms,
-                None,
+    /// Plan `goal` through the plan cache or the planner, and bill the model call whether or not
+    /// planning succeeded.
+    async fn plan_and_bill(
+        &mut self,
+        goal: &str,
+        goal_embedding: Option<&[f32]>,
+        available_agents: &[zeph_subagent::SubAgentDef],
+        topology_hint: Option<zeph_orchestration::TopologyHint>,
+    ) -> Result<zeph_orchestration::TaskGraph, error::AgentError> {
+        use zeph_orchestration::{LlmPlanner, Planner as _, plan_with_cache};
+
+        let cfg = &self.services.orchestration.orchestration_config;
+        let planner = LlmPlanner::new(
+            self.services
+                .orchestration
+                .planner_provider
+                .as_ref()
+                .unwrap_or(&self.provider)
+                .clone()
+                .with_own_usage_slot(),
+            cfg,
+        );
+        let use_cache = topology_hint
+            .as_ref()
+            .is_none_or(|h| h.prompt_sentence().is_none());
+        // Its own usage slot: a billed adaptation that turns out unusable is still seen after the
+        // fallback to the planner.
+        let adapter = self.provider.clone().with_own_usage_slot();
+        let started = std::time::Instant::now();
+        let outcome = if use_cache {
+            plan_with_cache(
+                &planner,
+                self.services.orchestration.plan_cache.as_ref(),
+                &adapter,
+                goal_embedding,
+                &self.services.skill.embedding_model,
+                goal,
+                available_agents,
+                cfg.max_tasks,
+                std::time::Duration::from_secs(cfg.planner_timeout_secs),
+                cfg.verify_predicate_enabled,
             )
-            && let Some(memory) = self.services.memory.persistence.memory.clone()
-            && let Err(e) = memory.sqlite().record_usage_row(&record).await
-        {
-            tracing::warn!(error = %e, "failed to record planner usage_records row");
+            .await
+        } else {
+            planner
+                .plan_with_hint(goal, available_agents, topology_hint)
+                .await
+        };
+        let latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        // A plan-cache adaptation, the planner, both or neither may have been called.
+        let calls: Vec<CallUsage> = [&adapter, planner.provider()]
+            .into_iter()
+            .filter_map(|provider| CallUsage::from_provider(provider, latency_ms))
+            .collect();
+        match outcome {
+            Ok((graph, _)) => {
+                self.record_plan_metrics(&graph, &calls).await;
+                Ok(graph)
+            }
+            Err(e) => {
+                for call in &calls {
+                    self.record_call(call, zeph_memory::UsageSource::Planner)
+                        .await;
+                }
+                Err(error::OrchestrationFailure::PlannerError(e.to_string()).into())
+            }
         }
     }
 
@@ -1214,8 +1253,6 @@ impl<C: crate::channel::Channel> Agent<C> {
         &mut self,
         goal: &str,
     ) -> Result<String, error::AgentError> {
-        use zeph_orchestration::{LlmPlanner, plan_with_cache};
-
         if self.services.orchestration.pending_graph.is_some() {
             return Ok("A plan is already pending confirmation. \
                  Use /plan confirm to execute it or /plan cancel to discard."
@@ -1249,52 +1286,15 @@ impl<C: crate::channel::Channel> Agent<C> {
 
         let topology_hint = self.compute_topology_hint(goal).await;
 
-        let cfg = &self.services.orchestration.orchestration_config;
-        let planner_provider = self
-            .services
-            .orchestration
-            .planner_provider
-            .as_ref()
-            .unwrap_or(&self.provider)
-            .clone();
-        let planner = LlmPlanner::new(planner_provider, cfg);
-        let embed_model = self.services.skill.embedding_model.clone();
-        let max_tasks = cfg.max_tasks;
-        let verify_predicate_enabled = cfg.verify_predicate_enabled;
-        let planner_call_start = std::time::Instant::now();
-        let (graph, planner_usage) = {
-            use zeph_orchestration::Planner as _;
-            let use_cache = topology_hint
-                .as_ref()
-                .is_none_or(|h| h.prompt_sentence().is_none());
-            let planner_timeout = std::time::Duration::from_secs(cfg.planner_timeout_secs);
-            let result = if use_cache {
-                plan_with_cache(
-                    &planner,
-                    self.services.orchestration.plan_cache.as_ref(),
-                    &self.provider,
-                    goal_embedding.as_deref(),
-                    &embed_model,
-                    goal,
-                    &available_agents,
-                    max_tasks,
-                    planner_timeout,
-                    verify_predicate_enabled,
-                )
-                .await
-            } else {
-                planner
-                    .plan_with_hint(goal, &available_agents, topology_hint)
-                    .await
-            };
-            result.map_err(|e| error::OrchestrationFailure::PlannerError(e.to_string()))?
-        };
-
+        let graph = self
+            .plan_and_bill(
+                goal,
+                goal_embedding.as_deref(),
+                &available_agents,
+                topology_hint,
+            )
+            .await?;
         self.services.orchestration.pending_goal_embedding = goal_embedding;
-        let planner_latency =
-            u64::try_from(planner_call_start.elapsed().as_millis()).unwrap_or(u64::MAX);
-        self.record_plan_metrics(&graph, planner_usage, planner.provider(), planner_latency)
-            .await;
 
         let summary = format_plan_summary(&graph);
         if confirm_before_execute {
@@ -1742,6 +1742,7 @@ mod tests {
                 system_prompt: "You are a worker.".into(),
                 hooks: SubagentHooks::default(),
                 memory: None,
+                effort: None,
                 source: None,
                 file_path: None,
             });
@@ -1752,6 +1753,7 @@ mod tests {
             .handle_agent_command(AgentCommand::Background {
                 name: "worker".into(),
                 prompt: "do a task".into(),
+                overrides: zeph_subagent::SpawnOverrides::default(),
             })
             .await
             .expect("Background spawn must return Some");
@@ -2230,18 +2232,8 @@ mod tests {
 
         // Turn-loop site.
         agent.record_cost_and_cache(1000, 500);
-        let turn_provider = agent.provider.clone();
         let turn_record = agent
-            .build_usage_record(
-                &turn_provider,
-                zeph_memory::UsageSource::Conversation,
-                None,
-                Some(cid),
-                1000,
-                500,
-                50,
-                None,
-            )
+            .build_usage_record(1000, 500, 50, None)
             .expect("cost_tracker is Some, build_usage_record must return a row");
         memory_arc
             .sqlite()
@@ -2250,11 +2242,20 @@ mod tests {
             .unwrap();
 
         // Planner site.
-        let planner_provider = agent.provider.clone();
         let graph = zeph_orchestration::TaskGraph::new("goal");
-        agent
-            .record_plan_metrics(&graph, Some((300, 150)), &planner_provider, 80)
-            .await;
+        let call = zeph_llm::CallUsage {
+            provider_name: "planner".to_owned(),
+            provider_kind: "cloud",
+            model: "gpt-4o".to_owned(),
+            usage: zeph_llm::provider::ResponseUsage {
+                input: 300,
+                output: 150,
+                ..zeph_llm::provider::ResponseUsage::default()
+            },
+            latency_ms: 80,
+            ttft_ms: None,
+        };
+        agent.record_plan_metrics(&graph, &[call]).await;
 
         let expected = agent
             .runtime
@@ -2275,8 +2276,104 @@ mod tests {
         );
     }
 
-    /// A plan-cache hit makes no LLM call, so `record_plan_metrics(.., None, ..)` must not bill
-    /// the serving provider's stale last-response counters.
+    /// Plan with a cached template whose adaptation the main provider answers with unusable text,
+    /// then the planner answers `planner_reply`; return the spend and the price of both calls.
+    async fn spend_after_unusable_adaptation(planner_reply: &str) -> (f64, f64, bool) {
+        use crate::agent::agent_tests::*;
+        use zeph_llm::mock::MockProvider;
+        use zeph_llm::provider::{ResponseUsage, TokenUsage};
+
+        const ADAPTATION_INPUT: u64 = 1000;
+        const PLANNER_INPUT: u64 = 7000;
+        let mock = |reply: &str, input| {
+            let mut provider = MockProvider::with_responses(vec![reply.to_owned(); 2])
+                .with_model_identifier("gpt-4o")
+                .with_published_usage(ResponseUsage {
+                    input,
+                    ..ResponseUsage::default()
+                });
+            provider.default_response = reply.to_owned();
+            zeph_llm::any::AnyProvider::Mock(provider)
+        };
+
+        let memory = usage_reconciliation_test_memory().await;
+        let mut agent = crate::agent::Agent::new(
+            mock("not a plan", ADAPTATION_INPUT),
+            MockChannel::new(vec![]),
+            create_test_registry(),
+            None,
+            5,
+            MockToolExecutor::no_tools(),
+        )
+        .with_cost_tracker(crate::cost::CostTracker::new(
+            crate::cost::DailyBudget::Limited(zeph_common::money::Cents::new(1000.0)),
+        ));
+        agent.services.orchestration.planner_provider = Some(mock(planner_reply, PLANNER_INPUT));
+
+        let embedding_model = agent.services.skill.embedding_model.clone();
+        let cache = zeph_orchestration::PlanCache::new(
+            memory.sqlite().pool().clone(),
+            zeph_config::PlanCacheConfig {
+                enabled: true,
+                similarity_threshold: 0.5,
+                ..zeph_config::PlanCacheConfig::default()
+            },
+            &embedding_model,
+        )
+        .await
+        .unwrap();
+        let mut template = zeph_orchestration::TaskGraph::new("deploy service");
+        template
+            .tasks
+            .push(zeph_orchestration::TaskNode::new(0, "Build", "build it"));
+        cache
+            .cache_plan(&template, &[1.0, 0.0], &embedding_model)
+            .await
+            .unwrap();
+        agent.services.orchestration.plan_cache = Some(cache);
+
+        let planned = agent
+            .plan_and_bill("deploy service", Some(&[1.0, 0.0]), &[], None)
+            .await;
+
+        let tracker = agent.runtime.metrics.cost_tracker.as_ref().unwrap();
+        let both = tracker.price_of(
+            "gpt-4o",
+            TokenUsage {
+                input: ADAPTATION_INPUT + PLANNER_INPUT,
+                ..TokenUsage::default()
+            },
+            zeph_config::ServiceSpeed::Standard,
+        );
+        (
+            tracker.current_spend().as_f64(),
+            both.as_f64(),
+            planned.is_ok(),
+        )
+    }
+
+    #[tokio::test]
+    async fn unusable_plan_cache_adaptation_is_billed_with_the_planner_call() {
+        let (spend, both, planned) = Box::pin(spend_after_unusable_adaptation(
+            r#"{"tasks": [{"task_id": "a", "title": "A", "description": "d", "depends_on": []}]}"#,
+        ))
+        .await;
+
+        assert!(planned);
+        assert!((spend - both).abs() < 1e-9, "{spend} vs {both}");
+    }
+
+    #[tokio::test]
+    async fn unusable_plan_cache_adaptation_is_billed_when_the_planner_fails_too() {
+        let (spend, both, planned) =
+            Box::pin(spend_after_unusable_adaptation("still not a plan")).await;
+
+        assert!(!planned);
+        assert!((spend - both).abs() < 1e-9, "{spend} vs {both}");
+    }
+
+    /// A plan-cache hit makes no LLM call, so `record_plan_metrics(.., &[])` must not bill
+    /// anything.
     #[tokio::test]
     async fn plan_cache_hit_bills_nothing() {
         use crate::agent::agent_tests::*;
@@ -2294,11 +2391,8 @@ mod tests {
         ));
         "gpt-4o".clone_into(&mut agent.runtime.config.model_name);
 
-        let planner_provider = agent.provider.clone();
         let graph = zeph_orchestration::TaskGraph::new("goal");
-        agent
-            .record_plan_metrics(&graph, None, &planner_provider, 0)
-            .await;
+        agent.record_plan_metrics(&graph, &[]).await;
 
         let spend = agent
             .runtime
@@ -2335,17 +2429,7 @@ mod tests {
         // No .with_cost_tracker() — cost_tracker stays None, mirroring [cost] enabled = false.
         assert!(agent.runtime.metrics.cost_tracker.is_none());
 
-        let provider_ref = agent.provider.clone();
-        let record = agent.build_usage_record(
-            &provider_ref,
-            zeph_memory::UsageSource::Conversation,
-            None,
-            Some(cid),
-            1000,
-            500,
-            50,
-            None,
-        );
+        let record = agent.build_usage_record(1000, 500, 50, None);
         assert!(
             record.is_none(),
             "build_usage_record must return None when cost tracking is disabled"

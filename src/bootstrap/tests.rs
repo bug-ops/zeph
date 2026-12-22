@@ -1180,3 +1180,29 @@ fn build_ensemble_members_one_unresolvable_name_shrinks_vec_and_warns() {
         "shrinkage below the configured count must log a bootstrap-level warning (critic S1)"
     );
 }
+
+#[test]
+fn disabled_security_controls_build_nothing() {
+    let builder = super::AppBuilder::for_test(Config::load(Path::new("/nonexistent")).unwrap());
+    assert_matches!(builder.build_guardrail_provider(), Ok(None));
+    assert_matches!(builder.build_quarantine_provider(), Ok(None));
+}
+
+/// `--guardrail` enables the control after the config was validated, so the builder itself must
+/// reject an unknown provider instead of dropping the control (#7270).
+#[test]
+fn enabled_security_control_with_unknown_provider_fails_the_build() {
+    let mut config = Config::load(Path::new("/nonexistent")).unwrap();
+    config.llm.providers = vec![ProviderEntry {
+        provider_type: ProviderKind::Ollama,
+        name: Some("fast".into()),
+        ..ProviderEntry::default()
+    }];
+    config.security.guardrail.enabled = true;
+    config.security.guardrail.provider = "missing".into();
+    config.security.content_isolation.quarantine.enabled = true;
+    config.security.content_isolation.quarantine.model = "missing".into();
+    let builder = super::AppBuilder::for_test(config);
+    assert!(builder.build_guardrail_provider().is_err());
+    assert!(builder.build_quarantine_provider().is_err());
+}

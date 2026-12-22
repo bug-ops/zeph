@@ -5,8 +5,9 @@
 //!
 //! Installs aws-lc-rs as the default provider so every rustls consumer in the process
 //! negotiates the hybrid post-quantum `X25519MLKEM768` key exchange when the peer supports it.
-//! This also covers dependencies that still link `ring` (reqwest 0.12 via teloxide, tonic via
-//! qdrant-client): they consult the process default before falling back to their own provider.
+//! This also covers tonic via qdrant-client, which still links `ring` but consults the process
+//! default first, and reqwest 0.12 via teloxide, which has no provider of its own and panics
+//! when none is installed.
 
 /// Installs the aws-lc-rs provider (hybrid `X25519MLKEM768` preferred) as the process default.
 ///

@@ -2806,6 +2806,70 @@ async fn router_last_response_usage_none_when_every_call_fails() {
 }
 
 #[tokio::test]
+async fn router_fully_failed_call_does_not_keep_the_previous_success() {
+    let router = RouterProvider::new(vec![AnyProvider::Mock(
+        crate::mock::MockProvider::failing().with_published_usage(usage_of(7, 7)),
+    )]);
+    let served = AnyProvider::Mock(
+        crate::mock::MockProvider::with_responses(vec!["ok".into()])
+            .with_published_usage(usage_of(5, 6)),
+    );
+    let msgs = vec![Message::from_legacy(Role::User, "q")];
+    served.chat(&msgs).await.unwrap();
+    router.state.record_served(&served);
+
+    router.chat(&msgs).await.unwrap_err();
+
+    assert_eq!(router.last_response_usage(), None);
+}
+
+#[tokio::test]
+async fn router_with_own_usage_slot_is_isolated_from_the_original() {
+    let provider = AnyProvider::Router(Box::new(RouterProvider::new(vec![AnyProvider::Mock(
+        crate::mock::MockProvider::with_responses(vec!["ok".into()])
+            .with_published_usage(usage_of(5, 6)),
+    )])));
+    let isolated = provider.clone().with_own_usage_slot();
+
+    isolated
+        .chat(&[Message::from_legacy(Role::User, "q")])
+        .await
+        .unwrap();
+
+    assert_eq!(isolated.last_response_usage(), Some(usage_of(5, 6)));
+    assert_eq!(provider.last_response_usage(), None);
+}
+
+/// A call dropped by an outer timeout must not leave the previous call's usage to be billed again.
+#[tokio::test]
+async fn router_cancelled_call_does_not_report_the_previous_usage() {
+    let router = RouterProvider::new(vec![AnyProvider::Mock(
+        crate::mock::MockProvider::with_responses(vec!["ok".into()])
+            .with_delay(200)
+            .with_published_usage(usage_of(5, 6)),
+    )]);
+    let msgs = vec![Message::from_legacy(Role::User, "q")];
+    let short = std::time::Duration::from_millis(10);
+
+    router.chat(&msgs).await.unwrap();
+    assert_eq!(router.last_response_usage(), Some(usage_of(5, 6)));
+    assert!(
+        tokio::time::timeout(short, router.chat(&msgs))
+            .await
+            .is_err()
+    );
+    assert_eq!(router.last_response_usage(), None);
+
+    router.chat(&msgs).await.unwrap();
+    assert!(
+        tokio::time::timeout(short, router.chat_with_tools(&msgs, &[]))
+            .await
+            .is_err()
+    );
+    assert_eq!(router.last_response_usage(), None);
+}
+
+#[tokio::test]
 async fn router_last_response_usage_after_chat_stream() {
     let r = RouterProvider::new(vec![AnyProvider::Mock(
         crate::mock::MockProvider::with_responses(vec!["ok".into()])

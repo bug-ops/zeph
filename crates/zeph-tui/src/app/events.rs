@@ -109,6 +109,16 @@ impl App {
                 // content_hash, so new chunk content causes a natural cache miss.
                 self.auto_scroll();
             }
+            AgentEvent::ThinkingChunk(text) => {
+                self.last_progress_at = Instant::now();
+                self.sessions
+                    .current_mut()
+                    .messages
+                    .push(ChatMessage::new(MessageRole::Thinking, text));
+                self.trim_messages();
+                self.auto_scroll();
+            }
+            AgentEvent::Shutdown => self.should_quit = true,
             AgentEvent::FullMessage(text) => {
                 self.sessions.current_mut().status.clear(StatusLane::Turn);
                 if !text.starts_with("[tool output") {

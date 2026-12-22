@@ -183,12 +183,12 @@ impl SpeculativeStreamDrainer {
                 compaction,
             }
         } else {
-            let mut response = ChatResponse::text(content.text().unwrap_or_default());
-            response.set_replay(replay);
-            if let Some(summary) = compaction {
-                response.attach_compaction(summary);
+            ChatResponse::Text {
+                text: content.text().unwrap_or_default(),
+                thinking: content.thinking_texts(),
+                replay,
+                compaction,
             }
-            response
         };
         Ok(DrainedTurn { response, ttft_ms })
     }
@@ -839,5 +839,34 @@ mod tests {
         let result = drainer.drive().await;
         assert!(result.is_err());
         assert!(result.unwrap_err().to_string().contains("boom"));
+    }
+
+    #[tokio::test]
+    async fn drive_text_reply_carries_thinking() {
+        let engine = Arc::new(super::super::SpeculationEngine::new(
+            Arc::new(crate::testing::MockToolExecutor::no_tools()),
+            zeph_config::tools::SpeculativeConfig::default(),
+        ));
+        let events = vec![
+            ToolSseEvent::ThinkingBlockDone(zeph_llm::provider::ThinkingBlock::Thinking {
+                thinking: "let me add".into(),
+                signature: "sig".into(),
+            }),
+            ToolSseEvent::TextBlockStart,
+            ToolSseEvent::ContentChunk("4".into()),
+        ];
+        let drainer = SpeculativeStreamDrainer::new(
+            Box::pin(tokio_stream::iter(events)),
+            engine,
+            0.8,
+            DispatchGate::open(),
+        );
+
+        let DrainedTurn { response, .. } = drainer.drive().await.unwrap();
+
+        assert_matches!(
+            response,
+            ChatResponse::Text { text, thinking, .. } if text == "4" && thinking == ["let me add"]
+        );
     }
 }

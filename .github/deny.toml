@@ -20,16 +20,14 @@ features = ["full"]
 db-path = "~/.cargo/advisory-db"
 db-urls = ["https://github.com/rustsec/advisory-db"]
 # number_prefix unmaintained (via indicatif -> hf-hub, candle transitive dep)
-# proc-macro-error2 unmaintained (RUSTSEC-2026-0173, via aquamarine -> teloxide and i18n-embed-fl -> age)
-# Both are transitive; remove once teloxide/age update their proc-macro dependencies
+# proc-macro-error2 unmaintained (RUSTSEC-2026-0173, via aquamarine -> teloxide)
+# Transitive; remove once teloxide updates aquamarine or drops it
 # ttf-parser unmaintained (RUSTSEC-2026-0192, via pdf-extract -> lopdf -> ttf-parser, pdf feature)
 # No patched version exists; advisory suggests migrating to `skrifa`. Transitive via
 # pdf-extract/lopdf, which do not offer a ttf-parser-free path yet; track migrating off
 # ttf-parser (or pdf-extract/lopdf entirely) once an upstream alternative lands
-# basic-toml unmaintained (RUSTSEC-2026-0374) via age -> i18n-embed-fl -> i18n-config; remove once age drops it
-# crypto-bigint 0.5.5 timing issues (RUSTSEC-2026-0387; fixed only in >=0.7.6) via age -> p256 0.13 -> elliptic-curve 0.13,
-# which pins crypto-bigint ^0.5; remove once age moves to elliptic-curve 0.14 (exit: age on crypto-bigint >= 0.7.6,
-# rage PRs 648/649); tracked in #6927
+# basic-toml unmaintained (RUSTSEC-2026-0374) via age -> i18n-embed-fl -> i18n-config; remove once
+# i18n-embed-fl drops it
 # pin-utils unmaintained (RUSTSEC-2026-0441) via nix 0.26 -> expectrl (dev-dependency of zeph-tui, tests only);
 # expectrl 0.9.0 is the latest release; remove once expectrl moves to a nix without pin-utils
 # astral-tokio-tar unmaintained (RUSTSEC-2026-0440) via testcontainers 0.27 (dev-dependency of zeph-mcp, tests only);
@@ -37,19 +35,15 @@ db-urls = ["https://github.com/rustsec/advisory-db"]
 # chrono unmaintained (RUSTSEC-2026-0543): used directly across scheduling, session, memory, and TUI crates;
 # migrate the shared date/time API to jiff or time separately from this lint rollout
 # humantime unmaintained (RUSTSEC-2026-0542): transitive through hf-hub -> hf-xet; remove once hf-hub no longer depends on it
-# curve25519-dalek 4.1.3 AVX-512 bug (RUSTSEC-2026-0620, patched >=5.1.0) via age -> x25519-dalek 2 (pins ^4). Not exposed:
-# age uses x-only X25519, which the advisory lists as unaffected, and 4.x builds AVX-512 on nightly only; tracked in #7231
 ignore = [
     "RUSTSEC-2024-0436",
     "RUSTSEC-2026-0173",
     "RUSTSEC-2026-0192",
     "RUSTSEC-2026-0374",
-    "RUSTSEC-2026-0387",
     "RUSTSEC-2026-0440",
     "RUSTSEC-2026-0441",
     "RUSTSEC-2026-0542",
     "RUSTSEC-2026-0543",
-    "RUSTSEC-2026-0620",
 ]
 
 [licenses]
@@ -96,10 +90,10 @@ skip = [
 # `ring` has no post-quantum support (#7247). `wrappers` only blocks new direct dependents of
 # `ring`; a crate that enables `rustls/ring` or reqwest 0.12 `rustls-tls` transitively still
 # passes, so review `cargo tree -i ring -e features` when touching TLS dependencies.
-# Residual linkage: teloxide -> reqwest 0.12 `__rustls-ring` and qdrant-client -> tonic
-# `tls-ring`; at runtime both use the process-default aws-lc-rs provider (src/tls_provider.rs).
+# Residual linkage: qdrant-client -> tonic `tls-ring` (#7253); at runtime it uses the
+# process-default aws-lc-rs provider (src/tls_provider.rs). The `wrappers` stay until then.
 deny = [
-    { crate = "ring", wrappers = ["rustls", "rustls-webpki"], reason = "no post-quantum support (#7247); still enabled via teloxide -> reqwest 0.12 and qdrant-client -> tonic tls-ring, tracked as pqc follow-ups" },
+    { crate = "ring", wrappers = ["rustls", "rustls-webpki"], reason = "no post-quantum support (#7247); still enabled via qdrant-client -> tonic tls-ring (#7253)" },
 ]
 
 [sources]

@@ -6,10 +6,15 @@
 //! [`await_oauth_callback`] binds a TCP listener before the browser-based authorization
 //! flow starts (so the callback port is known when registering the redirect URI), then
 //! waits for the browser to redirect back with `?code=...&state=...` query params.
+//!
+//! [`OAuthIdentity`] is the client identity Zeph presents to the authorization server:
+//! dynamic registration, a pre-registered client, or a client ID metadata document.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use rmcp::transport::auth::{
+    AuthorizationManager, AuthorizationMetadata, AuthorizationRequest, OAuthClientConfig,
     OAuthHttpClient, OAuthHttpClientError, OAuthHttpClientFuture, OAuthHttpRedirectPolicy,
     OAuthHttpRequest,
 };
@@ -17,9 +22,291 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use url::Url;
 
 use zeph_common::http::{BodyLimit, BodyReadError, EnvProxyOnly as _, read_capped};
-use zeph_common::net::resolve_and_validate;
+use zeph_common::net::{is_loopback_host, resolve_and_validate};
+use zeph_common::secret::Secret;
+use zeph_common::text::truncate_to_chars;
+use zeph_config::{
+    ClientMetadataUrl, McpOAuthClient, OAuthClientId, OAuthIssuer, PreRegisteredAuth,
+};
 
 use crate::error::McpError;
+
+/// Authentication state of a pre-registered OAuth client.
+#[derive(Debug, Clone)]
+pub enum OAuthClientAuth {
+    /// Public client without a secret.
+    Public {
+        /// Authorization server the client is registered with, verified when set.
+        issuer: Option<OAuthIssuer>,
+    },
+    /// Confidential client.
+    Confidential {
+        /// The client secret.
+        secret: Arc<Secret>,
+        /// The only authorization server the secret is sent to.
+        issuer: OAuthIssuer,
+    },
+    /// The configured vault key does not exist, so the server must not be connected.
+    MissingVaultKey(String),
+}
+
+/// Client identity of one OAuth MCP server, with the secret already resolved from the vault.
+///
+/// # Examples
+///
+/// ```
+/// use zeph_mcp::{OAuthClientAuth, OAuthIdentity};
+/// use zeph_config::{McpOAuthClient, OAuthClientId, OAuthIssuer, PreRegisteredAuth};
+///
+/// let client = McpOAuthClient::PreRegistered {
+///     client_id: OAuthClientId::parse("zeph")?,
+///     auth: PreRegisteredAuth::Confidential {
+///         client_secret_key: "ZEPH_MCP_CLIENT_SECRET_EXAMPLE".into(),
+///         issuer: OAuthIssuer::parse("https://auth.example.com")?,
+///     },
+/// };
+/// let identity = OAuthIdentity::resolve(&client, |_| None);
+/// assert!(matches!(
+///     identity,
+///     OAuthIdentity::PreRegistered { auth: OAuthClientAuth::MissingVaultKey(_), .. }
+/// ));
+/// # Ok::<_, zeph_config::OAuthIdentityError>(())
+/// ```
+#[derive(Debug, Clone, Default)]
+pub enum OAuthIdentity {
+    /// Dynamic Client Registration.
+    #[default]
+    Dynamic,
+    /// A client registered out of band.
+    PreRegistered {
+        /// Identifier issued by the authorization server.
+        client_id: OAuthClientId,
+        /// How the client authenticates and which server it belongs to.
+        auth: OAuthClientAuth,
+    },
+    /// Client ID Metadata Document.
+    MetadataDocument {
+        /// URL used as the client identifier.
+        url: ClientMetadataUrl,
+    },
+}
+
+impl OAuthIdentity {
+    /// Build the runtime identity from config, reading the client secret through `lookup`.
+    pub fn resolve(client: &McpOAuthClient, lookup: impl FnOnce(&str) -> Option<Secret>) -> Self {
+        match client {
+            McpOAuthClient::Dynamic => Self::Dynamic,
+            McpOAuthClient::PreRegistered { client_id, auth } => Self::PreRegistered {
+                client_id: client_id.clone(),
+                auth: match auth {
+                    PreRegisteredAuth::Public { issuer } => OAuthClientAuth::Public {
+                        issuer: issuer.clone(),
+                    },
+                    PreRegisteredAuth::Confidential {
+                        client_secret_key,
+                        issuer,
+                    } => lookup(client_secret_key).map_or_else(
+                        || OAuthClientAuth::MissingVaultKey(client_secret_key.clone()),
+                        |secret| OAuthClientAuth::Confidential {
+                            secret: Arc::new(secret),
+                            issuer: issuer.clone(),
+                        },
+                    ),
+                },
+            },
+            McpOAuthClient::MetadataDocument { url } => Self::MetadataDocument { url: url.clone() },
+        }
+    }
+
+    /// The client id tokens must have been issued to; `None` when registration decides it.
+    pub(crate) fn client_id(&self) -> Option<&str> {
+        match self {
+            Self::Dynamic => None,
+            Self::PreRegistered { client_id, .. } => Some(client_id.as_str()),
+            Self::MetadataDocument { url } => Some(url.as_str()),
+        }
+    }
+
+    /// The only authorization server this identity may be used with; `None` leaves the
+    /// choice to the MCP server.
+    fn pinned_issuer(&self) -> Option<&OAuthIssuer> {
+        match self {
+            Self::PreRegistered { auth, .. } => match auth {
+                OAuthClientAuth::Public { issuer } => issuer.as_ref(),
+                OAuthClientAuth::Confidential { issuer, .. } => Some(issuer),
+                OAuthClientAuth::MissingVaultKey(_) => None,
+            },
+            Self::Dynamic | Self::MetadataDocument { .. } => None,
+        }
+    }
+
+    /// Fail before the server is contacted when the configured secret is unavailable.
+    pub(crate) fn require_secret(&self, server_id: &str) -> Result<(), McpError> {
+        match self {
+            Self::PreRegistered {
+                auth: OAuthClientAuth::MissingVaultKey(key),
+                ..
+            } => Err(McpError::OAuthClientSecretMissing {
+                server_id: server_id.to_owned(),
+                key: key.clone(),
+            }),
+            _ => Ok(()),
+        }
+    }
+
+    /// Check that the authorization server supports the way this identity is established.
+    pub(crate) fn check_server_support(
+        &self,
+        server_id: &str,
+        metadata: &AuthorizationMetadata,
+    ) -> Result<(), McpError> {
+        match self {
+            Self::Dynamic if metadata.registration_endpoint.is_none() => {
+                Err(McpError::OAuthRegistrationUnavailable {
+                    server_id: server_id.to_owned(),
+                })
+            }
+            Self::MetadataDocument { .. }
+                if !metadata
+                    .additional_fields
+                    .get("client_id_metadata_document_supported")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false) =>
+            {
+                Err(McpError::OAuthCimdUnsupported {
+                    server_id: server_id.to_owned(),
+                })
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Add this identity to an authorization request.
+    pub(crate) fn apply(&self, request: AuthorizationRequest) -> AuthorizationRequest {
+        match self {
+            Self::Dynamic => request,
+            Self::PreRegistered { client_id, auth } => {
+                let request = request.with_preregistered_client(client_id.as_str());
+                match auth {
+                    OAuthClientAuth::Confidential { secret, .. } => {
+                        request.with_client_secret(secret.expose())
+                    }
+                    OAuthClientAuth::Public { .. } | OAuthClientAuth::MissingVaultKey(_) => request,
+                }
+            }
+            Self::MetadataDocument { url } => request.with_client_metadata_url(url.as_str()),
+        }
+    }
+
+    /// Client configuration a cached session needs on top of the stored client id.
+    ///
+    /// Stored credentials carry no secret, so only a confidential client needs one.
+    pub(crate) fn confidential_client(&self, redirect_uri: &str) -> Option<OAuthClientConfig> {
+        let (client_id, secret) = self.client_id().zip(self.confidential_secret())?;
+        Some(OAuthClientConfig::new(client_id, redirect_uri).with_client_secret(secret.expose()))
+    }
+
+    fn confidential_secret(&self) -> Option<&Secret> {
+        match self {
+            Self::PreRegistered {
+                auth: OAuthClientAuth::Confidential { secret, .. },
+                ..
+            } => Some(secret),
+            _ => None,
+        }
+    }
+}
+
+/// Resolve the authorization server metadata a session with `identity` must use.
+///
+/// Discovery starts at the MCP server, which thereby chooses the authorization server. With a
+/// pinned issuer that choice is only checked, and the endpoints are read again from the issuer
+/// itself: metadata supplied by the MCP server can name any issuer next to its own endpoints.
+///
+/// # Errors
+///
+/// Returns `McpError::OAuthIssuerMismatch` when either document names another issuer,
+/// `McpError::OAuthInsecureTokenEndpoint` when a client secret would travel unencrypted, and
+/// `McpError::OAuthError` when discovery fails.
+pub(crate) async fn resolve_session_metadata(
+    server_id: &str,
+    trusted: bool,
+    identity: &OAuthIdentity,
+    manager: &AuthorizationManager,
+) -> Result<AuthorizationMetadata, McpError> {
+    let discovered = discover_metadata(server_id, manager).await?;
+    let Some(pinned) = identity.pinned_issuer() else {
+        return Ok(discovered);
+    };
+    require_issuer(server_id, pinned, &discovered)?;
+
+    let issuer = AuthorizationManager::new_with_oauth_http_client(
+        pinned.as_str(),
+        pinning_oauth_http_client(server_id, trusted),
+    )
+    .await
+    .map_err(|e| McpError::OAuthError {
+        server_id: server_id.to_owned(),
+        message: e.to_string(),
+    })?;
+    let metadata = discover_metadata(server_id, &issuer).await?;
+    require_issuer(server_id, pinned, &metadata)?;
+
+    if identity.confidential_secret().is_some()
+        && !may_receive_secret(&metadata.token_endpoint, trusted)
+    {
+        return Err(McpError::OAuthInsecureTokenEndpoint {
+            server_id: server_id.to_owned(),
+            endpoint: printable(&metadata.token_endpoint),
+        });
+    }
+    Ok(metadata)
+}
+
+async fn discover_metadata(
+    server_id: &str,
+    manager: &AuthorizationManager,
+) -> Result<AuthorizationMetadata, McpError> {
+    manager
+        .resolve_metadata()
+        .await
+        .map(|resolution| resolution.metadata)
+        .map_err(|e| McpError::OAuthError {
+            server_id: server_id.to_owned(),
+            message: format!("metadata discovery failed: {e}"),
+        })
+}
+
+fn require_issuer(
+    server_id: &str,
+    pinned: &OAuthIssuer,
+    metadata: &AuthorizationMetadata,
+) -> Result<(), McpError> {
+    match metadata.issuer.as_deref() {
+        Some(found) if found == pinned.as_str() => Ok(()),
+        found => Err(McpError::OAuthIssuerMismatch {
+            server_id: server_id.to_owned(),
+            expected: pinned.as_str().to_owned(),
+            found: found.map(printable),
+        }),
+    }
+}
+
+/// Whether a client secret may be sent to `endpoint`: over TLS, or over loopback for a
+/// trusted server.
+fn may_receive_secret(endpoint: &str, trusted: bool) -> bool {
+    Url::parse(endpoint).is_ok_and(|url| match url.scheme() {
+        "https" => true,
+        "http" => trusted && url.host_str().is_some_and(is_loopback_host),
+        _ => false,
+    })
+}
+
+/// Bound a server-supplied value before it reaches an error message.
+fn printable(value: &str) -> String {
+    let visible: String = value.chars().filter(|c| !c.is_control()).collect();
+    truncate_to_chars(&visible, 200)
+}
 
 /// Timeout applied to an OAuth HTTP request when rmcp does not specify one.
 const DEFAULT_OAUTH_HTTP_TIMEOUT: Duration = Duration::from_secs(30);
@@ -327,10 +614,22 @@ pub(crate) fn pinning_oauth_http_client(
     std::sync::Arc::new(PinningOAuthHttpClient::new(server_id, trusted))
 }
 
+/// Parameters of the authorization server's redirect to the loopback listener.
+///
+/// Not `Debug`: the code is a credential.
+pub struct OAuthCallback {
+    /// Authorization code.
+    pub code: String,
+    /// CSRF token of the authorization request.
+    pub state: String,
+    /// Issuer the response claims to come from (RFC 9207 `iss`), when the server sends it.
+    pub issuer: Option<String>,
+}
+
 /// Await an OAuth callback on the given pre-bound listener.
 ///
-/// Reads one HTTP GET request, extracts `?code=...&state=...` query parameters,
-/// writes a minimal success response, and returns `(code, state)`.
+/// Reads one HTTP GET request, extracts the `code`, `state` and `iss` query parameters,
+/// writes a minimal success response, and returns them.
 ///
 /// The listener must already be bound (so the port is known before client registration).
 ///
@@ -350,7 +649,7 @@ pub async fn await_oauth_callback(
     listener: tokio::net::TcpListener,
     timeout: Duration,
     server_id: &str,
-) -> Result<(String, String), McpError> {
+) -> Result<OAuthCallback, McpError> {
     let accept_fut = async {
         let (mut stream, _) = listener.accept().await.map_err(|e| McpError::OAuthError {
             server_id: server_id.to_owned(),
@@ -386,12 +685,12 @@ pub async fn await_oauth_callback(
 
         let query = path.split_once('?').map_or_default(|(_, q)| q);
 
-        let (code, state) = parse_callback_params(query, server_id)?;
+        let callback = parse_callback_params(query, server_id)?;
 
         let response = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\nAuthorization successful. You can close this tab.";
         let _ = stream.write_all(response.as_bytes()).await;
 
-        Ok::<(String, String), McpError>((code, state))
+        Ok::<OAuthCallback, McpError>(callback)
     };
 
     tokio::time::timeout(timeout, accept_fut)
@@ -402,9 +701,10 @@ pub async fn await_oauth_callback(
         })?
 }
 
-fn parse_callback_params(query: &str, server_id: &str) -> Result<(String, String), McpError> {
+fn parse_callback_params(query: &str, server_id: &str) -> Result<OAuthCallback, McpError> {
     let mut code = None;
     let mut state = None;
+    let mut issuer = None;
 
     for pair in query.split('&') {
         if let Some((k, v)) = pair.split_once('=') {
@@ -412,6 +712,7 @@ fn parse_callback_params(query: &str, server_id: &str) -> Result<(String, String
             match k {
                 "code" => code = Some(v),
                 "state" => state = Some(v),
+                "iss" => issuer = Some(v),
                 _ => {}
             }
         }
@@ -426,7 +727,11 @@ fn parse_callback_params(query: &str, server_id: &str) -> Result<(String, String
         message: "OAuth callback missing 'state' parameter".into(),
     })?;
 
-    Ok((code, state))
+    Ok(OAuthCallback {
+        code,
+        state,
+        issuer,
+    })
 }
 
 /// Minimal percent-decode for OAuth callback params (replace `%XX` and `+`).
@@ -535,6 +840,7 @@ pub async fn validate_oauth_metadata_urls(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rmcp::transport::auth::OAuthState;
     use std::assert_matches;
 
     #[test]
@@ -546,21 +852,32 @@ mod tests {
 
     #[test]
     fn parse_callback_params_ok() {
-        let (code, state) = parse_callback_params("code=abc123&state=xyz", "srv").unwrap();
-        assert_eq!(code, "abc123");
-        assert_eq!(state, "xyz");
+        let callback = parse_callback_params("code=abc123&state=xyz", "srv").unwrap();
+        assert_eq!(callback.code, "abc123");
+        assert_eq!(callback.state, "xyz");
+        assert_eq!(callback.issuer, None);
+    }
+
+    #[test]
+    fn parse_callback_params_decodes_the_issuer() {
+        let query = "code=a&state=b&iss=https%3A%2F%2Fauth.example.com%2Ftenant";
+        let callback = parse_callback_params(query, "srv").unwrap();
+        assert_eq!(
+            callback.issuer.as_deref(),
+            Some("https://auth.example.com/tenant")
+        );
     }
 
     #[test]
     fn parse_callback_params_missing_code() {
-        let err = parse_callback_params("state=xyz", "srv").unwrap_err();
-        assert_matches!(err, McpError::OAuthError { .. });
+        let result = parse_callback_params("state=xyz", "srv");
+        assert_matches!(result.err(), Some(McpError::OAuthError { .. }));
     }
 
     #[test]
     fn parse_callback_params_missing_state() {
-        let err = parse_callback_params("code=abc", "srv").unwrap_err();
-        assert_matches!(err, McpError::OAuthError { .. });
+        let result = parse_callback_params("code=abc", "srv");
+        assert_matches!(result.err(), Some(McpError::OAuthError { .. }));
     }
 
     #[test]
@@ -993,5 +1310,292 @@ mod tests {
 
         let err = client.execute_single(&request, None).await.unwrap_err();
         assert!(err.to_string().contains("SSRF protection"));
+    }
+
+    const URL_IDENTITY: &str = "https://client.example.com/client.json";
+
+    fn confidential() -> McpOAuthClient {
+        McpOAuthClient::PreRegistered {
+            client_id: OAuthClientId::parse("zeph").unwrap(),
+            auth: PreRegisteredAuth::Confidential {
+                client_secret_key: "MY_SECRET_KEY".into(),
+                issuer: OAuthIssuer::parse("https://auth.example.com").unwrap(),
+            },
+        }
+    }
+
+    fn metadata_document() -> McpOAuthClient {
+        McpOAuthClient::MetadataDocument {
+            url: ClientMetadataUrl::parse(URL_IDENTITY).unwrap(),
+        }
+    }
+
+    fn server_metadata(extra: serde_json::Value) -> AuthorizationMetadata {
+        let mut json = serde_json::json!({
+            "authorization_endpoint": "https://auth.example.com/authorize",
+            "token_endpoint": "https://auth.example.com/token",
+        });
+        let serde_json::Value::Object(extra) = extra else {
+            panic!("metadata fields must be an object");
+        };
+        json.as_object_mut().unwrap().extend(extra);
+        serde_json::from_value(json).unwrap()
+    }
+
+    #[test]
+    fn resolve_reports_a_missing_secret_by_key_name() {
+        let identity = OAuthIdentity::resolve(&confidential(), |_| None);
+        let err = identity.require_secret("srv").unwrap_err();
+        assert_matches!(&err, McpError::OAuthClientSecretMissing { key, .. } if key == "MY_SECRET_KEY");
+        assert!(err.to_string().contains("MY_SECRET_KEY"));
+    }
+
+    #[test]
+    fn transport_debug_and_serialize_redact_the_client_secret() {
+        let transport = crate::McpTransport::OAuth {
+            url: "https://mcp.example.com".into(),
+            scopes: Vec::new(),
+            callback_port: 0,
+            client_name: "Zeph".into(),
+            identity: OAuthIdentity::resolve(&confidential(), |_| Some(Secret::new("hunter2"))),
+        };
+        let debug = format!("{transport:?}");
+        assert!(debug.contains("[REDACTED]"), "{debug}");
+        assert!(!debug.contains("hunter2"), "{debug}");
+        let json = serde_json::to_string(&transport).unwrap();
+        assert!(!json.contains("hunter2"), "{json}");
+    }
+
+    #[test]
+    fn transport_identity_cannot_be_deserialized() {
+        let transport: crate::McpTransport = serde_json::from_value(serde_json::json!({
+            "OAuth": {
+                "url": "https://mcp.example.com",
+                "scopes": [],
+                "callback_port": 0,
+                "client_name": "Zeph",
+                "identity": {"MetadataDocument": {"url": URL_IDENTITY}},
+            }
+        }))
+        .unwrap();
+        assert_matches!(
+            transport,
+            crate::McpTransport::OAuth {
+                identity: OAuthIdentity::Dynamic,
+                ..
+            }
+        );
+    }
+
+    #[test]
+    fn missing_registration_endpoint_names_the_fields_to_set() {
+        let err = OAuthIdentity::Dynamic
+            .check_server_support("srv", &server_metadata(serde_json::json!({})))
+            .unwrap_err();
+        assert_matches!(err, McpError::OAuthRegistrationUnavailable { .. });
+        let message = err.to_string();
+        for field in [
+            "[mcp.servers.oauth.client]",
+            "`client_id`",
+            "`client_secret_key`",
+            "`url`",
+        ] {
+            assert!(message.contains(field), "{field} missing from: {message}");
+        }
+    }
+
+    #[test]
+    fn server_support_depends_on_the_identity() {
+        let bare = server_metadata(serde_json::json!({}));
+        let registering = server_metadata(serde_json::json!({
+            "registration_endpoint": "https://auth.example.com/register",
+        }));
+        let cimd = server_metadata(serde_json::json!({
+            "client_id_metadata_document_supported": true,
+        }));
+        let preregistered = OAuthIdentity::resolve(&confidential(), |_| Some(Secret::new("s")));
+        let document = OAuthIdentity::resolve(&metadata_document(), |_| None);
+
+        assert!(preregistered.check_server_support("srv", &bare).is_ok());
+        assert!(
+            OAuthIdentity::Dynamic
+                .check_server_support("srv", &registering)
+                .is_ok()
+        );
+        assert!(document.check_server_support("srv", &cimd).is_ok());
+        assert_matches!(
+            document.check_server_support("srv", &registering),
+            Err(McpError::OAuthCimdUnsupported { .. })
+        );
+    }
+
+    /// Serves metadata of an authorization server without dynamic client registration.
+    async fn authorization_server_without_dcr(cimd: bool) -> wiremock::MockServer {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/.well-known/oauth-authorization-server",
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "issuer": server.uri(),
+                    "authorization_endpoint": format!("{}/authorize", server.uri()),
+                    "token_endpoint": format!("{}/token", server.uri()),
+                    "code_challenge_methods_supported": ["S256"],
+                    "client_id_metadata_document_supported": cimd,
+                })),
+            )
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/token"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "access_token": "access",
+                    "token_type": "Bearer",
+                    "expires_in": 3600,
+                    "refresh_token": "refresh",
+                })),
+            )
+            .mount(&server)
+            .await;
+        server
+    }
+
+    /// Runs the authorization code flow against `server`, returning the client id sent in the
+    /// authorization URL and the token request.
+    async fn authorize(
+        server: &wiremock::MockServer,
+        identity: &OAuthIdentity,
+    ) -> (String, wiremock::Request) {
+        let mut state = OAuthState::new_with_oauth_http_client(
+            server.uri(),
+            pinning_oauth_http_client("srv", true),
+        )
+        .await
+        .unwrap();
+        let request =
+            AuthorizationRequest::new("http://127.0.0.1:1/callback").with_client_name("Zeph");
+        state
+            .start_authorization(identity.apply(request))
+            .await
+            .unwrap();
+        let auth_url = Url::parse(&state.get_authorization_url().await.unwrap()).unwrap();
+        let query = |name: &str| {
+            auth_url
+                .query_pairs()
+                .find(|(k, _)| k == name)
+                .map(|(_, v)| v.into_owned())
+                .unwrap()
+        };
+        state
+            .handle_callback("code", &query("state"))
+            .await
+            .unwrap();
+        let token_request = server
+            .received_requests()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|r| r.url.path() == "/token")
+            .unwrap();
+        (query("client_id"), token_request)
+    }
+
+    #[test]
+    fn a_secret_needs_tls_or_a_trusted_loopback_endpoint() {
+        for (endpoint, trusted, allowed) in [
+            ("https://auth.example.com/token", false, true),
+            ("http://auth.example.com/token", true, false),
+            ("http://127.0.0.1:8080/token", true, true),
+            ("http://[::1]:8080/token", true, true),
+            ("http://127.0.0.1:8080/token", false, false),
+            ("http://127.0.0.1.example.com/token", true, false),
+            ("ftp://auth.example.com/token", true, false),
+            ("not a url", true, false),
+        ] {
+            assert_eq!(
+                may_receive_secret(endpoint, trusted),
+                allowed,
+                "{endpoint} trusted={trusted}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_server_supplied_issuer_is_bounded_in_the_error() {
+        let pinned = OAuthIssuer::parse("https://auth.example.com").unwrap();
+        let metadata = server_metadata(serde_json::json!({
+            "issuer": format!("https://a\n{}", "b".repeat(1000)),
+        }));
+
+        let message = require_issuer("srv", &pinned, &metadata)
+            .unwrap_err()
+            .to_string();
+
+        assert!(!message.contains('\n'), "{message}");
+        assert!(message.len() < 500, "{message}");
+    }
+
+    #[tokio::test]
+    async fn public_client_with_a_pinned_issuer_is_verified_too() {
+        let server = authorization_server_without_dcr(false).await;
+        let identity = |issuer: &str| OAuthIdentity::PreRegistered {
+            client_id: OAuthClientId::parse("zeph").unwrap(),
+            auth: OAuthClientAuth::Public {
+                issuer: Some(OAuthIssuer::parse(issuer).unwrap()),
+            },
+        };
+        let manager = AuthorizationManager::new_with_oauth_http_client(
+            server.uri(),
+            pinning_oauth_http_client("srv", true),
+        )
+        .await
+        .unwrap();
+
+        let pinned =
+            resolve_session_metadata("srv", true, &identity(&server.uri()), &manager).await;
+        let foreign =
+            resolve_session_metadata("srv", true, &identity("https://auth.example.com"), &manager)
+                .await;
+
+        assert!(pinned.is_ok(), "{pinned:?}");
+        assert_matches!(foreign, Err(McpError::OAuthIssuerMismatch { .. }));
+    }
+
+    #[tokio::test]
+    async fn confidential_client_completes_the_flow_without_registration() {
+        let server = authorization_server_without_dcr(false).await;
+        let identity = OAuthIdentity::resolve(&confidential(), |_| Some(Secret::new("hunter2")));
+
+        let (client_id, token_request) = authorize(&server, &identity).await;
+
+        assert_eq!(client_id, "zeph");
+        let basic = token_request.headers.get("authorization").unwrap();
+        assert!(basic.to_str().unwrap().starts_with("Basic "));
+    }
+
+    #[tokio::test]
+    async fn public_client_completes_the_flow_without_a_secret() {
+        let server = authorization_server_without_dcr(false).await;
+        let identity = OAuthIdentity::PreRegistered {
+            client_id: OAuthClientId::parse("zeph").unwrap(),
+            auth: OAuthClientAuth::Public { issuer: None },
+        };
+
+        let (client_id, token_request) = authorize(&server, &identity).await;
+
+        assert_eq!(client_id, "zeph");
+        assert!(token_request.headers.get("authorization").is_none());
+    }
+
+    #[tokio::test]
+    async fn metadata_document_url_is_the_client_id() {
+        let server = authorization_server_without_dcr(true).await;
+        let identity = OAuthIdentity::resolve(&metadata_document(), |_| None);
+
+        let (client_id, _) = authorize(&server, &identity).await;
+
+        assert_eq!(client_id, URL_IDENTITY);
     }
 }

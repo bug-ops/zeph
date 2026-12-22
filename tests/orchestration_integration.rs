@@ -32,6 +32,7 @@ mod orchestration_integration {
             system_prompt: String::new(),
             hooks: SubagentHooks::default(),
             memory: None,
+            effort: None,
             source: None,
             file_path: None,
         }

@@ -242,6 +242,18 @@ impl QuarantinedSummarizer {
 }
 ```
 
+### 6.3 Guard Provider Resolution (#7270)
+
+- `[security.guardrail] provider` and the quarantine `model` key are `ProviderName`s, empty by default. Empty means the primary `[[llm.providers]]` entry (`default = true`, else the first non-embedding entry), and only that entry is built, with no fall-through to other entries; startup fails if it cannot be built. An entry is always a leaf provider (`GuardrailFilter` rejects a router)
+- Startup fails, naming the config field, when an enabled control names an unknown provider or its provider cannot be built. This also covers `--guardrail`, applied after the config loads. `build_{guardrail,quarantine}_provider` return `Ok(None)` only when the control is disabled
+- `[security.guardrail] timeout_ms` is optional. Unset, it is scaled by the kind of the resolved provider: 3 s for cloud providers, 45 s for local ones (Ollama). An explicit value always wins and `fail_strategy` stays `Closed`. Both shipped default configs leave it unset, and so does the wizard unless the user enters a number
+- `--migrate-config` (idempotent, both keys). V is the explicit value, or the old default (`claude` for quarantine, `ollama` for guardrail) when the control is enabled and the key is absent: V names an entry, unchanged when explicit (written when the key was absent); V is the type of an entry, write that entry's name; V matches nothing and equals the old default, remove the key; otherwise leave it and let startup report the field
+- After the provider rule, if `guardrail.provider` is absent and `timeout_ms` is exactly 500 (the old shipped value), the migration removes `timeout_ms`, whether or not the control is enabled (this also covers `--guardrail` on a config that has the control off). With a provider set, 500 stays. Without migration an explicit 500 keeps applying
+- NLI and causal IPI are exempt: an unknown provider name logs a WARN and falls back to the primary provider, so the control stays active (follow-up F11)
+- The wizard asks no guardrail or NLI provider question (it writes one provider entry, so there is no second choice) and prints how to name another entry; a `provider = ""` is left alone by the migration
+- Causal IPI probing keeps the 200-byte window for every error tool result (`format_error_snippet`): a server-controlled MCP `isError` flag cannot shrink the probed text (#7264)
+- NEVER let an enabled guardrail or quarantine be silently disabled
+
 **LLM timeout**: `extract_facts` now wraps the LLM call in a configurable timeout
 (`quarantine_summarizer_timeout_secs`, default 30s). Timeout returns `SummarizedFacts::empty()`
 rather than propagating an error — the agent continues without the extracted facts (commit #4526).

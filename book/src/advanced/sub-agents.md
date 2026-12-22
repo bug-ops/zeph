@@ -21,25 +21,25 @@ You are a code reviewer. Analyze the provided code for bugs, performance issues,
 
 ```
 > /agent spawn code-reviewer Review the authentication module
-Sub-agent 'code-reviewer' started (id: a1b2c3d4)
+Sub-agent 'code-reviewer' running... (id: a1b2c3d4)
 ```
 
 Or use the shorthand `@mention` syntax:
 
 ```
 > @code-reviewer Review the authentication module
-Sub-agent 'code-reviewer' started (id: a1b2c3d4)
+Sub-agent 'code-reviewer' running... (id: a1b2c3d4)
 ```
 
-That's it. The sub-agent works in the background and reports results when done.
+That's it. Zeph waits for the sub-agent and shows its result. To keep chatting while it works, use `/agent bg` instead and check on it with `/agent status`.
 
 ## Managing Sub-Agents
 
 | Command | Description |
 |---------|-------------|
 | `/agent list` | Show available sub-agent definitions |
-| `/agent spawn <name> <prompt>` | Start a sub-agent with a task |
-| `/agent bg <name> <prompt>` | Alias for `spawn` |
+| `/agent spawn <name> [--model <provider>] [--effort <level>] <prompt>` | Start a sub-agent with a task and wait for its result |
+| `/agent bg <name> [--model <provider>] [--effort <level>] <prompt>` | Start a sub-agent in the background; returns its ID without waiting for the result |
 | `/agent status` | Show active sub-agents with state and progress |
 | `/agent cancel <id>` | Cancel a running sub-agent (accepts ID prefix) |
 | `/agent resume <id> <prompt>` | Resume a completed sub-agent with its conversation history |
@@ -48,6 +48,20 @@ That's it. The sub-agent works in the background and reports results when done.
 | `/agent msg <id> <body>` | Send a message to a running sub-agent (accepts ID prefix) |
 | `/agent inbox` | List messages received from sub-agents this session |
 | `@name <prompt>` | Shorthand for `/agent spawn` |
+
+### Choosing Model and Effort per Run
+
+A definition sets the usual provider (`model`) and reasoning effort (`effort`). Override either for one run without editing the file:
+
+```
+> /agent spawn code-reviewer --model quality --effort high Review the authentication module
+```
+
+- `--model` takes the name of a `[[llm.providers]]` entry. An unknown name fails the spawn.
+- `--effort` takes `low`, `medium`, or `high`.
+- Put both options before the prompt. Anything after the first word of the prompt is sent as text.
+
+For each setting, the command option wins over the definition, and the definition wins over the parent agent. A provider without effort control ignores the effort and logs a warning. `/agent resume` reuses the provider and effort recorded for the session.
 
 ### Checking Status
 
@@ -192,6 +206,7 @@ You are a helpful assistant. Complete the given task concisely.
 name: code-reviewer
 description: Reviews code changes for correctness and style
 model: quality
+effort: high
 memory: project
 tools:
   allow:
@@ -243,6 +258,7 @@ Report findings as a structured list with severity (critical/warning/info).
 | `name` | string | required | Unique identifier |
 | `description` | string | required | Human-readable description |
 | `model` | string | `inherit` | Name of a provider declared in `[[llm.providers]]`, or `inherit` for the parent's provider; an unknown name fails the spawn |
+| `effort` | enum | parent's | Reasoning effort for this agent's model calls: `low`, `medium`, or `high` |
 | `memory` | string | — | Persistent memory scope: `user`, `project`, or `local` (see [Persistent Memory](#persistent-memory)) |
 | `tools.allow` | string[] | — | Only these tools are available (mutually exclusive with `deny`) |
 | `tools.deny` | string[] | — | All tools except these (mutually exclusive with `allow`) |
@@ -1097,7 +1113,7 @@ Example workflow:
 
 ```
 > /agent bg code-reviewer Review the auth module
-Sub-agent 'code-reviewer' started (id: a1b2c3d4)
+Sub-agent 'code-reviewer' started in background (id: a1b2c3d4)
 
 > /agent status
 Active sub-agents:

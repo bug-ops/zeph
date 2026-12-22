@@ -72,11 +72,12 @@ pub mod testing {
 
 pub use ask_user::{AskUserQuestion, AskUserReply, SubagentAskUser};
 pub use budget::SessionSpawnBudget;
-pub use command::{AgentCommand, AgentsCommand};
+pub use command::{AgentCommand, AgentsCommand, SpawnOverrides};
 pub use cwd_guard::CwdLock;
 pub use def::{
     AskUserGrant, DefinitionWarning, HookEvent, MemoryScope, ModelSpec, PermissionMode,
-    SkillFilter, SubAgentDef, SubAgentPermissions, ToolListKind, ToolPolicy, is_valid_agent_name,
+    SkillFilter, SubAgentDef, SubAgentPermissions, ThinkingEffort, ToolListKind, ToolPolicy,
+    is_valid_agent_name,
 };
 pub use durable::{
     DurableResolverSeat, SubagentResult, await_durable_subagent, make_durable_promise,
@@ -97,8 +98,8 @@ pub use hooks::{
     matching_hooks, pre_tool_block_message,
 };
 pub use manager::{
-    CredentialScrub, InheritedInstructions, PreExecutionVerifiers, SpawnContext, SpawnOrigin,
-    SubAgentHandle, SubAgentManager, SubAgentStatus, intersect_allowlists,
+    CredentialScrub, InheritedInstructions, PreExecutionVerifiers, ResumeTarget, SpawnContext,
+    SpawnOrigin, SubAgentHandle, SubAgentManager, SubAgentStatus, intersect_allowlists,
 };
 pub use memory::{ensure_memory_dir, load_memory_content};
 pub use resolve::resolve_agent_paths;

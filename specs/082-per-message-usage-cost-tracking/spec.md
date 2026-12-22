@@ -83,6 +83,20 @@ SO THAT I can pinpoint the expensive or slow turn instead of only seeing a daily
 
 - ACP (#7189): a session with `[cost] enabled` writes `usage_records` rows like other channels; its `usage_update` cost is display-only (see [[013-acp/spec]]).
 
+## One Recording Path, Compaction and Error-Path Billing (#7288, #7283)
+
+- One path, `Agent::record_call(&CallUsage, UsageSource)`, charges `CostTracker` and builds the ledger row from the same `CallUsage`, `auxiliary` included, so charge and row cost are equal. It is a no-op when cost tracking is off
+- `EnsembleMember` rows are the exception: they stay on the inline path in `scheduler_loop.rs`, one row per member (member token counts can exist without provider usage), with `auxiliary` counted in both the charge and the row
+- `CallUsage` is snapshotted from the provider instance that served the call, before its next request (`CallUsage::from_provider`, `None` when no usage was reported). Crates without a `CostTracker` report it through `UsageSink`; the agent buffers it and drains after compaction, at turn end, and at shutdown before metrics are finalized
+- Covered: calls through `SummarizationDeps`, deferred tool-pair summaries, task-goal and subgoal extraction, the compaction probe, the shutdown summary (each attempt billed) and the session digest stored at shutdown. New `UsageSource::{Compaction, ShutdownSummary}`, no DB migration
+- A background or chunk call on a cloned provider uses `AnyProvider::with_own_usage_slot()`, so concurrent calls never read each other's usage
+- Error paths bill the last usage before a fallback call can overwrite it (refusal, fallback and drain-timeout stream arms, non-streaming refusal and error arms, planner and aggregator failures). A failed structured resend keeps the earlier attempt's usage. Cancel arms bill nothing
+- A router call forgets the last served provider when `chat`, `chat_stream` or `chat_with_tools` starts, so a failed or cancelled (timed out) call reports the last failing provider's usage or `None`, never a previous success
+- A billed plan-cache adaptation that falls back to the planner is recorded too, also when planning then fails; both rows carry the whole planning latency
+- Cocoon and Gonka copy usage before returning a response decode error
+- The shutdown session digest is recorded as `shutdown_summary`
+- Known limits (unbilled): a provider failure followed by a successful fallback inside the router; a structured schema resend cancelled by an outer timeout; the inline sub-task tool loop (`run_inline_tool_loop`); the plan verifier; the `/new` and `/recap` session digests; condensation on session resume; other background calls outside the list above (memory, skills, learning, quality)
+
 ## Keepalive Ping Usage (#6911, spec 091)
 
 - A keepalive ping is not a provider request and writes no per-message `usage_records` row. `CostTracker::record_keepalive_usage` adds its cost to the daily spend, and the service keeps `cache_keepalive_pings` and `cache_keepalive_cost_cents` in `MetricsSnapshot` (shown in `/keepalive status`, TUI `/cost` and the status bar).

@@ -1,0 +1,1 @@
+6{"events":[{"event_type":"user_message","payload":"hello"}]}

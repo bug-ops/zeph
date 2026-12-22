@@ -662,7 +662,7 @@ fn parse_chat_response() {
     let json = r#"{"choices":[{"message":{"content":"Hello!"}}]}"#;
     let resp: OpenAiChatResponse = serde_json::from_str(json).unwrap();
     assert_eq!(resp.choices.len(), 1);
-    assert_eq!(resp.choices[0].message.content, "Hello!");
+    assert_eq!(resp.choices[0].message.content.as_deref(), Some("Hello!"));
 }
 
 #[test]
@@ -3470,3 +3470,47 @@ async fn unrelated_bad_request_is_not_latched() {
         .unwrap_err();
     assert!(!p.logprobs_rejected.load(Ordering::Relaxed));
 }
+
+/// A refusal carries `content: null`: it is billed, but it is not an answer. A successful empty
+/// reply would let compaction drop history and stop the router from falling back.
+#[tokio::test]
+async fn null_content_reply_is_billed_and_is_an_empty_response() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(NULL_CONTENT_REPLY))
+        .mount(&server)
+        .await;
+    let provider = logprobs_test_provider(server.uri());
+    let messages = logprobs_test_messages();
+    let billed = |provider: &OpenAiProvider| {
+        let usage = provider.last_response_usage().unwrap();
+        assert_eq!((usage.input, usage.output), (7, 2));
+    };
+
+    let chat = provider.chat(&messages).await;
+    assert_matches!(chat, Err(LlmError::EmptyResponse { .. }));
+    billed(&provider);
+
+    let extras = provider.chat_with_extras(&messages).await;
+    assert_matches!(extras, Err(LlmError::EmptyResponse { .. }));
+    billed(&provider);
+
+    let typed = provider.chat_typed::<serde_json::Value>(&messages).await;
+    assert_matches!(typed, Err(LlmError::EmptyResponse { .. }));
+    billed(&provider);
+
+    let router = crate::router::RouterProvider::new(vec![
+        crate::any::AnyProvider::OpenAi(provider),
+        crate::any::AnyProvider::Mock(crate::mock::MockProvider::with_responses(vec![
+            "good answer".into(),
+        ])),
+    ]);
+    assert_eq!(router.chat(&messages).await.unwrap(), "good answer");
+}
+
+const NULL_CONTENT_REPLY: &str = r#"{"choices":[{"message":{"role":"assistant","content":null,"refusal":"no"}}],
+    "usage":{"prompt_tokens":7,"completion_tokens":2}}"#;

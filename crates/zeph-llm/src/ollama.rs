@@ -1825,6 +1825,71 @@ mod tests {
         }
     }
 
+    /// A failed or cancelled request is billed from the usage slot, so it must not still hold
+    /// the previous call's tokens.
+    #[tokio::test]
+    async fn failed_request_does_not_leave_the_previous_usage() {
+        use crate::testing::ollama_server_error_response;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        // Usage is read only when the reply carries every final-response counter.
+        let success = ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "model": "llama3", "created_at": "2024-01-01T00:00:00Z",
+            "message": {"role": "assistant", "content": "pong"}, "done": true,
+            "total_duration": 1, "load_duration": 1, "prompt_eval_count": 10,
+            "prompt_eval_duration": 1, "eval_count": 5, "eval_duration": 1
+        }));
+        let server = MockServer::start().await;
+        let provider = OllamaProvider::new(&server.uri(), "test-model".into(), "embed".into());
+        let messages = chat_test_messages();
+        let tools = [ToolDefinition {
+            name: "noop".into(),
+            description: "no-op tool".into(),
+            parameters: serde_json::json!({"type": "object"}),
+            output_schema: None,
+        }];
+        // Each round: one billed success, then the server only fails or stalls.
+        let succeed_once = async |failure: wiremock::ResponseTemplate| {
+            server.reset().await;
+            Mock::given(method("POST"))
+                .and(path("/api/chat"))
+                .respond_with(success.clone())
+                .up_to_n_times(1)
+                .mount(&server)
+                .await;
+            Mock::given(method("POST"))
+                .and(path("/api/chat"))
+                .respond_with(failure)
+                .mount(&server)
+                .await;
+            provider.chat(&messages).await.unwrap();
+            assert_eq!(provider.last_response_usage().map(|u| u.input), Some(10));
+        };
+        let failure = ollama_server_error_response;
+
+        succeed_once(failure()).await;
+        assert!(provider.chat(&messages).await.is_err());
+        assert_eq!(provider.last_response_usage(), None);
+
+        succeed_once(failure()).await;
+        assert!(provider.chat_with_tools(&messages, &tools).await.is_err());
+        assert_eq!(provider.last_response_usage(), None);
+
+        succeed_once(failure()).await;
+        assert!(provider.chat_stream(&messages).await.is_err());
+        assert_eq!(provider.last_response_usage(), None);
+
+        succeed_once(failure().set_delay(std::time::Duration::from_secs(1))).await;
+        let cancelled = tokio::time::timeout(
+            std::time::Duration::from_millis(50),
+            provider.chat(&messages),
+        )
+        .await;
+        assert!(cancelled.is_err());
+        assert_eq!(provider.last_response_usage(), None);
+    }
+
     #[test]
     fn chat_request_body_sets_stream_flag() {
         let request =

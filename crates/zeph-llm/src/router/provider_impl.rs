@@ -114,6 +114,8 @@ impl LlmProvider for RouterProvider {
         // Their success paths diverge (quality gate + CoE vs. plain stream-open), so a
         // shared loop helper would reduce clarity without removing significant duplication.
         let fut = Box::pin(async move {
+            // A call dropped before any provider answers must not leave the previous usage.
+            router.state.clear_served();
             let entered = tokio::time::Instant::now();
             // Increment turn counter once per top-level chat() call. All concurrent sub-calls
             // (tool schema fetches, embed probes) that re-enter chat() will see the same
@@ -246,6 +248,7 @@ impl LlmProvider for RouterProvider {
                         return Ok(r);
                     }
                     Err(e) if e.forbids_provider_fallback() => {
+                        router.state.record_served(p);
                         tracing::warn!(
                             provider = p.name(),
                             error = %e,
@@ -254,6 +257,7 @@ impl LlmProvider for RouterProvider {
                         return Err(e);
                     }
                     Err(e) => {
+                        router.state.record_served(p);
                         record_fallback_error(
                             &router,
                             p.name(),
@@ -275,6 +279,9 @@ impl LlmProvider for RouterProvider {
                 return Ok(response);
             }
 
+            if last_err.is_none() {
+                router.state.clear_served();
+            }
             Err(last_err.unwrap_or(LlmError::NoProviders))
         });
         Box::pin(tracing::Instrument::instrument(
@@ -294,6 +301,7 @@ impl LlmProvider for RouterProvider {
         let router = self.clone();
         let model = self.model_identifier().to_owned();
         let fut = Box::pin(async move {
+            router.state.clear_served();
             // NOTE: see DRY design decision above `chat()` — error path shared via
             // `record_fallback_error`; success paths diverge intentionally.
             if router.strategy == RouterStrategy::Cascade {
@@ -312,8 +320,12 @@ impl LlmProvider for RouterProvider {
                 let p = router
                     .bandit_select_provider(query)
                     .await
-                    .ok_or(LlmError::NoProviders)?;
-                let stream = p.chat_stream(&messages).await?;
+                    .ok_or(LlmError::NoProviders)
+                    .inspect_err(|_| router.state.clear_served())?;
+                let stream = p
+                    .chat_stream(&messages)
+                    .await
+                    .inspect_err(|_| router.state.record_served(&p))?;
                 router.state.record_served_stream(&p);
                 return Ok(stream);
             }
@@ -341,6 +353,7 @@ impl LlmProvider for RouterProvider {
                         return Ok(r);
                     }
                     Err(e) if e.forbids_provider_fallback() => {
+                        router.state.record_served(p);
                         tracing::warn!(
                             provider = p.name(),
                             error = %e,
@@ -349,6 +362,7 @@ impl LlmProvider for RouterProvider {
                         return Err(e);
                     }
                     Err(e) => {
+                        router.state.record_served(p);
                         record_fallback_error(
                             &router,
                             p.name(),
@@ -360,6 +374,9 @@ impl LlmProvider for RouterProvider {
                         last_err = Some(e);
                     }
                 }
+            }
+            if last_err.is_none() {
+                router.state.clear_served();
             }
             Err(last_err.unwrap_or(LlmError::NoProviders))
         });
@@ -714,6 +731,7 @@ impl LlmProvider for RouterProvider {
         let router = self.clone();
         let model = self.model_identifier().to_owned();
         let fut = Box::pin(async move {
+            router.state.clear_served();
             let entered = tokio::time::Instant::now();
             let mut status = StatusReporter::new(status_tx);
             // spec-072 C3: an Image part must never reach a provider whose own
@@ -742,8 +760,10 @@ impl LlmProvider for RouterProvider {
                 let p = router
                     .bandit_select_provider(query)
                     .await
-                    .ok_or(LlmError::NoProviders)?;
+                    .ok_or(LlmError::NoProviders)
+                    .inspect_err(|_| router.state.clear_served())?;
                 if !p.supports_tool_use() {
+                    router.state.clear_served();
                     return Err(LlmError::NoProviders);
                 }
                 if has_image && !p.supports_vision() {
@@ -754,8 +774,8 @@ impl LlmProvider for RouterProvider {
                     );
                 }
                 let result = p.chat_with_tools(dispatch_messages_for(&p), &tools).await;
+                router.state.record_served(&p);
                 if result.is_ok() {
-                    router.state.record_served(&p);
                     router.state.set_active_provider(p.name());
                 }
                 return result;
@@ -827,6 +847,7 @@ impl LlmProvider for RouterProvider {
                         return Ok(r);
                     }
                     Err(e) => {
+                        router.state.record_served(p);
                         if e.is_refusal() {
                             tracing::warn!(
                                 provider = p.name(),
@@ -870,6 +891,9 @@ impl LlmProvider for RouterProvider {
                         last_err = Some(e);
                     }
                 }
+            }
+            if last_err.is_none() {
+                router.state.clear_served();
             }
             Err(last_err.unwrap_or(LlmError::NoProviders))
         });

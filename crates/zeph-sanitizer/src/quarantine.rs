@@ -352,7 +352,7 @@ mod tests {
         let cfg = QuarantineConfig::default();
         assert!(!cfg.enabled);
         assert_eq!(cfg.sources, vec!["web_scrape", "a2a_message"]);
-        assert_eq!(cfg.model, "claude");
+        assert!(cfg.model.is_empty());
         assert_eq!(cfg.timeout_ms, 30_000);
         assert_eq!(cfg.fail_strategy, GuardrailFailStrategy::Closed);
     }
@@ -362,7 +362,7 @@ mod tests {
         let cfg = QuarantineConfig {
             enabled: true,
             sources: vec!["web_scrape".to_owned(), "mcp_response".to_owned()],
-            model: "ollama".to_owned(),
+            model: "ollama".into(),
             timeout_ms: 15_000,
             fail_strategy: zeph_config::GuardrailFailStrategy::Open,
         };

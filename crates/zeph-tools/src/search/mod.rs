@@ -381,15 +381,17 @@ impl WebSearchExecutor {
             .as_ref()
             .map_or_default(|u| u.host_str().unwrap_or("").to_owned());
 
-        if let Err(e) = parsed {
-            if self.egress_config.enabled && self.egress_config.log_blocked {
-                let event =
-                    self.make_blocked_event(&host_str, correlation_id, attribution, "scheme");
-                self.log_egress_event(&event).await;
+        let parsed = match parsed {
+            Ok(url) => url,
+            Err(e) => {
+                if self.egress_config.enabled && self.egress_config.log_blocked {
+                    let event =
+                        self.make_blocked_event(&host_str, correlation_id, attribution, "scheme");
+                    self.log_egress_event(&event).await;
+                }
+                return Err(e);
             }
-            return Err(e);
-        }
-        let parsed = parsed.expect("checked Ok above");
+        };
 
         // FR-005: allowlist intentionally not consulted for this fixed endpoint.
         if let Err(e) =

@@ -8,6 +8,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- `vault`: new vaults use the post-quantum ML-KEM-768 + X25519 recipient; `zeph vault migrate-pq` and a `vault.key_wrap` doctor check for existing ones. **BREAKING:** older releases cannot read them, and every non-comment key file line must be an age identity. (#7266) (#PR)
+- `sub-agents`: `effort` in definitions and `/agent spawn|bg --model/--effort` overrides. **BREAKING:** new fields on `SubAgentDef`, `TranscriptMeta` and `AgentCommand::{Spawn,Background}`; `def_name_for_resume` became `resume_target`. (#6917) (#PR)
+- `mcp`: OAuth with a pre-registered client or a client ID metadata document (`[mcp.servers.oauth.client]`); a client secret requires `issuer`. **BREAKING:** new config and transport fields and `McpError` variants. (#6914) (#PR)
+- `tui`, `acp`, `--json`: Claude thinking summaries are shown (`thinking_chunk` event). **BREAKING:** `ChatResponse::Text` gained `thinking`. (#7287) (#PR)
+- `ci`: weekly check for Claude model ids missing from the model or price table. (#7278) (#PR)
+- `security`: `unwrap_used`/`expect_used` gates on request-path crates and fuzz targets for network decoders. (#7037) (#PR)
 - `llm`: Claude Opus 5.6 and Sonnet 5.6 models with pricing; `claude-sonnet-5-6` is the default and the retired-model replacement, requests send `thinking.display = "summarized"` and resend once on `schema_enforcement_failed`. (#7276) (#7285)
 - `llm`: `LlmError::InvalidResponse` for a reply whose tool call cannot be decoded. (#7277) (#7285)
 - `acp`: accept client system prompts in append mode (text blocks, up to 16 KiB) and advertise the `systemPrompt` session capability. (#7251)
@@ -18,6 +24,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- `cost`: compaction, shutdown-summary and billed-but-failed calls are recorded; Sonnet 5.5 cache reads and Opus 4.7 are priced correctly. **BREAKING:** `validate_compaction` takes `on_usage`; new `UsageSource` variants and `on_usage` fields. (#7288, #7283, #7279) (#PR)
+- `tui`: `/exit` restores the terminal before the process ends. (#7281) (#PR)
+- `llm`: Gemini no longer follows redirects, so the API key cannot reach another host; OpenAI structured-output requests are retried. (#7286, #7284) (#PR)
+- `deps`: `age` 0.13 removes the RUSTSEC-2026-0387 and -0620 ignores; teloxide no longer links `ring` (qdrant still does, #7253). **BREAKING:** `zeph-channels` users must install a rustls `CryptoProvider` before creating a `TelegramChannel`. (#7231, #6927, #7252) (#PR)
+- `tools`: a `Failed` tool output reaches the model as an error in the main loop. **BREAKING:** wire `is_error` changes. (#7264) (#PR)
+- `config`: providers are resolved by name only, case-insensitively. **BREAKING:** a provider type string no longer matches; an enabled guardrail or quarantine with an unknown provider fails startup; unset means the primary provider; run `--migrate-config` to rewrite the guardrail, quarantine and NLI provider keys (an explicit `timeout_ms = 500` stays until migrated). (#7270) (#PR)
+- `durable`: a flaky timer test is deterministic. (#7282) (#PR)
+- `llm`: `/plan` with a Claude planner no longer fails with 400 on `oneOf` in the schema; a reply with `content: null` is billed and returns `EmptyResponse`. (#PR)
 - `llm`: a Claude stream no longer ends successfully after lost text or tool input, an undecodable refusal or a cut before `message_stop`. (#7277) (#7285)
 - `llm`: Claude `chat()` returns all text blocks, usage is decoded field by field and kept for resent or rejected replies, and a 400 rejecting the API version is `LlmError::InvalidInput`. (#7277) (#7285)
 - `deps`: `ring` is off the `testcontainers`, `sqlx` and `ollama-rs` paths and the process installs the aws-lc-rs crypto provider first, so TLS prefers `X25519MLKEM768`; `ring` remains through `teloxide` and `qdrant-client`. (#7262)

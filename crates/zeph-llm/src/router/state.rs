@@ -135,15 +135,26 @@ impl RouterState {
         *self.escalation.lock() = None;
     }
 
-    /// Snapshot the usage of `provider` right after it served a complete response.
+    /// Snapshot the usage of `provider` right after it was called, successfully or not.
     ///
     /// Reads the instance that made the call: most backends keep their usage tracker by value
-    /// and a clone starts empty, so the value is copied out here rather than read later.
+    /// and a clone starts empty, so the value is copied out here rather than read later. A
+    /// failed call is recorded too, because the model may have billed it.
     pub(crate) fn record_served(&self, provider: &AnyProvider) {
         *self.last_served.lock() = Some(ServedUsage {
             snapshot: provider.last_response_usage(),
             stream_source: None,
         });
+    }
+
+    /// Forget the served usage: the current call reached no provider.
+    pub(crate) fn clear_served(&self) {
+        *self.last_served.lock() = None;
+    }
+
+    /// Give this clone a served-usage slot of its own.
+    pub(crate) fn reset_usage_slot(&mut self) {
+        self.last_served = Arc::new(Mutex::new(None));
     }
 
     /// Fold the usage of a `CoE` shadow call into the served response as `auxiliary`.
@@ -198,10 +209,10 @@ impl RouterState {
         });
     }
 
-    /// Usage reported for the most recent successful response.
+    /// Usage reported for the most recent response.
     ///
     /// The slot is per router, not per call: concurrent calls overwrite each other (last writer
-    /// wins), and a fully failed call leaves the previous success in place.
+    /// wins). After a fully failed call it holds the usage of the last provider tried, or `None`.
     pub(crate) fn served_usage(&self) -> Option<crate::provider::ResponseUsage> {
         let served = self.last_served.lock().clone()?;
         served

@@ -97,6 +97,85 @@ async fn compact_context_command_reports_folded_message_count() {
     );
 }
 
+/// An `OpenAI` provider whose endpoint answers every request with a refusal (`content: null`).
+fn refusing_openai_provider() -> AnyProvider {
+    use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+
+    const BODY: &str = r#"{"choices":[{"message":{"content":null,"refusal":"no"}}]}"#;
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut reader = BufReader::new(stream.unwrap());
+            let mut length = 0;
+            let mut line = String::new();
+            while reader.read_line(&mut line).unwrap() > 2 {
+                if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = value.trim().parse().unwrap();
+                }
+                line.clear();
+            }
+            reader.read_exact(&mut vec![0; length]).unwrap();
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\
+                 connection: close\r\n\r\n{BODY}",
+                BODY.len()
+            );
+            reader.get_mut().write_all(reply.as_bytes()).unwrap();
+        }
+    });
+    AnyProvider::OpenAi(zeph_llm::openai::OpenAiProvider::new(
+        zeph_llm::openai::OpenAiConfig {
+            api_key: "test-key".to_owned(),
+            base_url,
+            model: "gpt-4o".to_owned(),
+            max_tokens: 256,
+            embedding_model: None,
+            reasoning_effort: None,
+            context_window: None,
+            completion_tokens_param: None,
+            vision: None,
+        },
+    ))
+}
+
+/// A refusal is not a summary: compaction must fail and keep the history, not replace it with an
+/// empty one.
+#[tokio::test]
+async fn compaction_keeps_history_when_the_summary_is_a_refusal() {
+    let mut agent = crate::agent::Agent::new(
+        refusing_openai_provider(),
+        MockChannel::new(vec![]),
+        create_test_registry(),
+        None,
+        5,
+        MockToolExecutor::no_tools(),
+    )
+    .with_context_budget(200_000, 0.20, 0.80, 4, 0);
+    for i in 0..10 {
+        agent.msg.messages.push(Message {
+            role: if i % 2 == 0 {
+                Role::User
+            } else {
+                Role::Assistant
+            },
+            content: format!("message {i}"),
+            parts: vec![],
+            metadata: MessageMetadata::default(),
+        });
+    }
+    let history = |messages: &[Message]| -> Vec<String> {
+        messages.iter().map(|m| m.content.clone()).collect()
+    };
+    let before = history(&agent.msg.messages);
+
+    let result = agent.compact_context_command().await;
+
+    assert!(result.is_err(), "{result:?}");
+    assert_eq!(history(&agent.msg.messages), before);
+}
+
 /// E2E test: spawn sub-agent in background, verify it runs and produces output.
 ///
 /// Scope: spawn → text response → collect (`MockProvider` only supports text responses).
@@ -129,6 +208,7 @@ async fn subagent_spawn_text_collect_e2e() {
         system_prompt: "You are a worker.".into(),
         hooks: SubagentHooks::default(),
         memory: None,
+        effort: None,
         source: None,
         file_path: None,
     });
@@ -139,6 +219,7 @@ async fn subagent_spawn_text_collect_e2e() {
         .handle_agent_command(AgentCommand::Background {
             name: "worker".into(),
             prompt: "do a task".into(),
+            overrides: zeph_subagent::SpawnOverrides::default(),
         })
         .await
         .expect("Background spawn must return Some");
@@ -265,6 +346,7 @@ async fn foreground_spawn_secret_bridge_approves() {
         system_prompt: "You need a secret.".into(),
         hooks: SubagentHooks::default(),
         memory: None,
+        effort: None,
         source: None,
         file_path: None,
     });
@@ -275,6 +357,7 @@ async fn foreground_spawn_secret_bridge_approves() {
         .handle_agent_command(AgentCommand::Spawn {
             name: "vault-bot".into(),
             prompt: "fetch the api key".into(),
+            overrides: zeph_subagent::SpawnOverrides::default(),
         })
         .await
         .expect("Spawn must return Some");
@@ -439,6 +522,7 @@ async fn plan_confirm_completed_graph_aggregates() {
         system_prompt: "You are helpful.".into(),
         hooks: SubagentHooks::default(),
         memory: None,
+        effort: None,
         source: None,
         file_path: None,
     });
@@ -692,6 +776,7 @@ async fn test_secret_drain_after_instant_completion() {
         system_prompt: "You are helpful.".into(),
         hooks: SubagentHooks::default(),
         memory: None,
+        effort: None,
         source: None,
         file_path: None,
     });

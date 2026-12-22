@@ -79,6 +79,29 @@ fn concurrent_oauth_notices_both_stay_visible_in_chat() {
 }
 
 #[test]
+fn thinking_chunk_is_a_separate_non_assistant_message() {
+    let (mut app, _user_rx, _agent_tx) = make_app();
+    app.handle_agent_event(AgentEvent::ThinkingChunk("let me add".into()));
+    app.handle_agent_event(AgentEvent::FullMessage("4".into()));
+
+    let roles: Vec<(MessageRole, &str)> = app
+        .sessions
+        .current()
+        .messages
+        .iter()
+        .map(|m| (m.role, m.content.as_str()))
+        .collect();
+    assert_eq!(
+        roles,
+        [
+            (MessageRole::Thinking, "let me add"),
+            (MessageRole::Assistant, "4")
+        ]
+    );
+    assert_eq!(app.last_assistant_content_pub().as_deref(), Some("4"));
+}
+
+#[test]
 fn clear_status_event_leaves_agent_idle() {
     let (mut app, _user_rx, _agent_tx) = make_app();
     app.handle_agent_event(AgentEvent::Status("Loading memory...".into()));

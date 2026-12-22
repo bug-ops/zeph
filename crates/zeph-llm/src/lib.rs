@@ -139,4 +139,5 @@ pub use tool_pairing::{
     OrphanAction, RepairReport, has_meaningful_content, pair_safe_cut, repair_tool_pairs,
     repair_window, unmatched_tool_result_ids, unmatched_tool_use_ids,
 };
+pub use usage::{CallUsage, UsageSink, report_call_usage};
 pub use zeph_config::{CacheTtl, GeminiThinkingLevel, ThinkingConfig, ThinkingEffort};

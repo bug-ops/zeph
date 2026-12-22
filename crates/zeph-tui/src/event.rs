@@ -148,6 +148,10 @@ pub enum AppEvent {
 pub enum AgentEvent {
     /// A streaming text chunk from the LLM — appended to the current message.
     Chunk(String),
+    /// Display-only thinking summary of one LLM response, rendered as a dimmed message.
+    ///
+    /// The text is already filtered and redacted by the agent loop.
+    ThinkingChunk(String),
     /// A complete (non-streaming) assistant message.
     FullMessage(String),
     /// Signals that streaming is complete; the chat widget stops the cursor.
@@ -305,6 +309,10 @@ pub enum AgentEvent {
     },
     /// A one-shot message that must not collapse (an OAuth URL): rendered as a System chat line.
     Notice(String),
+    /// The agent has exited: leave the render loop so the terminal is restored.
+    ///
+    /// Sent explicitly because other sender clones keep the event channel open.
+    Shutdown,
 }
 
 /// Status lanes an external (non-TUI) producer may write through [`AgentEvent::LaneStatus`].

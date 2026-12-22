@@ -72,6 +72,10 @@ McpManager
 
 Config migration step 50 adds these fields. Both live under `[[mcp.servers]]`.
 
+### OAuth Client Identity (#6914)
+
+An OAuth server's client identity is Dynamic (DCR, default), pre-registered, or a client metadata document URL. See [[104-mcp-oauth-preregistered-client-cimd/spec]].
+
 ### Tool Management
 - Tools merged from all MCP servers into single catalog each turn
 - Semantic discovery: Qdrant-backed search by description

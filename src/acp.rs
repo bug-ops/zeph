@@ -1323,8 +1323,8 @@ async fn build_acp_deps(
         ensemble_members: app.build_ensemble_members(),
         orchestrator_provider: app.build_orchestrator_provider(),
         predicate_provider: app.build_predicate_provider(),
-        quarantine_provider: app.build_quarantine_provider(),
-        guardrail_provider: app.build_guardrail_provider(),
+        quarantine_provider: app.build_quarantine_provider()?,
+        guardrail_provider: app.build_guardrail_provider()?,
         audit_logger: acp_audit_logger,
         hooks_config: config.hooks.clone(),
         safe_mode: config.cli.safe_mode,
@@ -5363,10 +5363,10 @@ mod tests {
         config.memory.sqlite_path = ":memory:".to_owned();
         config.security.vigil.strict_mode = true;
         config.security.vigil.sanitize_max_chars = 12345;
-        // Default quarantine model ("claude") is not in `[[llm.providers]]` above — point it at
-        // the configured ollama provider so resolution succeeds and both sides get `Some(..)`.
+        // Quarantine names the unnamed ollama entry and guardrail leaves its provider unset, so
+        // both resolution paths produce `Some(..)` on both sides.
         config.security.content_isolation.quarantine.enabled = true;
-        config.security.content_isolation.quarantine.model = "ollama".to_owned();
+        config.security.content_isolation.quarantine.model = "ollama".into();
         config.security.guardrail.enabled = true;
         config.security.causal_ipi.enabled = true;
         config.security.causal_ipi.threshold = zeph_config::UnitUpperClosed::literal(0.42);

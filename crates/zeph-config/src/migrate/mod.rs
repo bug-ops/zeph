@@ -18,6 +18,7 @@ mod llm;
 mod mcp;
 mod memory;
 mod plugins;
+mod security;
 mod serve;
 mod session;
 mod subagent;
@@ -62,7 +63,7 @@ pub use llm::{
 };
 pub use mcp::{
     migrate_mcp_elicitation_config, migrate_mcp_max_connect_attempts, migrate_mcp_media_config,
-    migrate_mcp_retry_and_tool_timeout, migrate_mcp_trust_levels,
+    migrate_mcp_oauth_client_config, migrate_mcp_retry_and_tool_timeout, migrate_mcp_trust_levels,
 };
 pub use memory::{
     migrate_fidelity_timeout_defaults, migrate_focus_auto_consolidate_min_window,
@@ -76,6 +77,7 @@ pub use memory::{
     migrate_memory_type_aware_compose_config, migrate_qdrant_api_key, migrate_qdrant_timeout_secs,
 };
 pub use plugins::migrate_plugins_reputation_config;
+pub use security::migrate_security_provider_refs;
 pub use serve::migrate_serve_config;
 pub use session::{
     migrate_acp_auth_clients_config, migrate_acp_ide_mcp_config, migrate_acp_subagents_config,
@@ -800,9 +802,9 @@ use steps::{
     MigrateHooksPermissionDeniedConfig, MigrateHooksTurnComplete, MigrateIntegrityConfig,
     MigrateInteractionConfig, MigrateKnowledgeConfig, MigrateLlmStreamLimits,
     MigrateMagicDocsConfig, MigrateMcpElicitationConfig, MigrateMcpMaxConnectAttempts,
-    MigrateMcpMediaConfig, MigrateMcpRetryAndToolTimeout, MigrateMcpTrustLevels,
-    MigrateMemoryConsentGateConfig, MigrateMemoryContextLayout, MigrateMemoryGraph,
-    MigrateMemoryGraphRecallIncludeImported, MigrateMemoryHebbian,
+    MigrateMcpMediaConfig, MigrateMcpOauthClientConfig, MigrateMcpRetryAndToolTimeout,
+    MigrateMcpTrustLevels, MigrateMemoryConsentGateConfig, MigrateMemoryContextLayout,
+    MigrateMemoryGraph, MigrateMemoryGraphRecallIncludeImported, MigrateMemoryHebbian,
     MigrateMemoryHebbianConsolidation, MigrateMemoryHebbianSpread, MigrateMemoryPersonaConfig,
     MigrateMemoryReasoning, MigrateMemoryReasoningJudge, MigrateMemoryRetrieval,
     MigrateMemoryRetrievalQueryBias, MigrateMemoryStoreConfig, MigrateMemoryStoreMaxNamespaceRows,
@@ -815,20 +817,20 @@ use steps::{
     MigrateProviderMaxConcurrent, MigrateQdrantApiKey, MigrateQdrantTimeoutSecs,
     MigrateQualityConfig, MigrateRateLimitAdvisory, MigrateRetiredClaudeSonnetModel,
     MigrateSandboxConfig, MigrateSandboxEgressFilter, MigrateSchedulerDaemon, MigrateSearchConfig,
-    MigrateSecretMaskingConfig, MigrateServeConfig, MigrateSessionPersistProviderOverrides,
-    MigrateSessionPersistenceConfig, MigrateSessionProviderPersistence, MigrateSessionRecapConfig,
-    MigrateSessionResumeConfig, MigrateShadowSentinelConfig, MigrateShellCheckpointsConfig,
-    MigrateShellRiskChainWindowTurns, MigrateShellTransactional, MigrateSkillStateConfig,
-    MigrateSkillTrustRequireCheck, MigrateSkillsRegistry, MigrateSttToProvider,
-    MigrateSupervisorConfig, MigrateTelegramAllowedUserIds,
-    MigrateTelegramExpandableBlockquoteConfig, MigrateTelemetryConfig,
-    MigrateToolsCompressionConfig, MigrateTraceMetadata, MigrateTuiDelights, MigrateTuiMouse,
-    MigrateTuiPanelSizing, MigrateTuiThemeConfig, MigrateTuiThemeDefaults,
-    MigrateUtilityHighGainTools, MigrateVigilConfig, MigrateWorktreeConfig,
-    MigrateWorktreeGitTimeout, MigrateWorktreeQuotaFields,
+    MigrateSecretMaskingConfig, MigrateSecurityProviderRefs, MigrateServeConfig,
+    MigrateSessionPersistProviderOverrides, MigrateSessionPersistenceConfig,
+    MigrateSessionProviderPersistence, MigrateSessionRecapConfig, MigrateSessionResumeConfig,
+    MigrateShadowSentinelConfig, MigrateShellCheckpointsConfig, MigrateShellRiskChainWindowTurns,
+    MigrateShellTransactional, MigrateSkillStateConfig, MigrateSkillTrustRequireCheck,
+    MigrateSkillsRegistry, MigrateSttToProvider, MigrateSupervisorConfig,
+    MigrateTelegramAllowedUserIds, MigrateTelegramExpandableBlockquoteConfig,
+    MigrateTelemetryConfig, MigrateToolsCompressionConfig, MigrateTraceMetadata,
+    MigrateTuiDelights, MigrateTuiMouse, MigrateTuiPanelSizing, MigrateTuiThemeConfig,
+    MigrateTuiThemeDefaults, MigrateUtilityHighGainTools, MigrateVigilConfig,
+    MigrateWorktreeConfig, MigrateWorktreeGitTimeout, MigrateWorktreeQuotaFields,
 };
 
-/// Ordered registry of all sequential migration steps (steps 1–99).
+/// Ordered registry of all sequential migration steps.
 ///
 /// Each entry wraps the corresponding free function and is evaluated lazily at first access.
 /// The ordering is chronological; the dispatch loop in `src/commands/migrate.rs` iterates
@@ -1085,6 +1087,10 @@ pub static MIGRATIONS: std::sync::LazyLock<Vec<Box<dyn Migration + Send + Sync>>
             Box::new(MigrateRetiredClaudeSonnetModel),
             // Step 120 — add an advisory [agents] instructions line (#7157)
             Box::new(MigrateAgentsInstructions),
+            // Step 121 — rewrite the guardrail, quarantine and NLI provider keys to entry names
+            // (#7270)
+            Box::new(MigrateSecurityProviderRefs),
+            Box::new(MigrateMcpOauthClientConfig),
         ]
     });
 

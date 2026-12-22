@@ -4,7 +4,7 @@
 use std::path::PathBuf;
 
 use zeph_core::config::Config;
-use zeph_core::vault::{AgeVaultError, AgeVaultProvider};
+use zeph_core::vault::{AgeVaultError, AgeVaultProvider, PqMigration};
 
 use crate::cli::VaultCommand;
 
@@ -91,6 +91,17 @@ pub(crate) fn handle_vault_command(
             provider
                 .save()
                 .map_err(|e| anyhow::anyhow!("failed to save vault: {e}"))?;
+        }
+        VaultCommand::MigratePq => {
+            let outcome = AgeVaultProvider::migrate_to_pq(&key_path_owned, &vault_path_owned)
+                .map_err(|e| anyhow::anyhow!("vault migration failed: {e}"))?;
+            match outcome {
+                PqMigration::Migrated => println!(
+                    "Vault re-encrypted with a post-quantum key. Rotate your secrets: copies of \
+                     the old ciphertext stay exposed."
+                ),
+                PqMigration::AlreadyPostQuantum => println!("Vault is already post-quantum."),
+            }
         }
     }
 
@@ -286,6 +297,25 @@ mod tests {
             original_key,
             "--force must regenerate the keypair"
         );
+    }
+
+    #[test]
+    fn handle_vault_command_migrate_pq_on_a_new_vault_changes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let key_path = dir.path().join("vault-key.txt");
+        let vault_path = dir.path().join("secrets.age");
+        zeph_core::vault::AgeVaultProvider::init_vault(dir.path()).unwrap();
+        let before = std::fs::read(&vault_path).unwrap();
+
+        handle_vault_command(
+            VaultCommand::MigratePq,
+            &Config::default(),
+            Some(&key_path),
+            Some(&vault_path),
+        )
+        .unwrap();
+
+        assert_eq!(std::fs::read(&vault_path).unwrap(), before);
     }
 
     // R-04: Get/Rm missing-key error paths

@@ -65,6 +65,7 @@
 //! ```
 
 #![cfg_attr(not(test), warn(clippy::string_slice))]
+#![cfg_attr(not(test), warn(clippy::unwrap_used, clippy::expect_used))]
 #![forbid(unsafe_code)]
 
 pub mod body_limit;
@@ -73,6 +74,9 @@ pub mod card_signing;
 pub mod client;
 pub mod discovery;
 pub mod error;
+#[cfg(feature = "fuzzing")]
+#[cfg_attr(docsrs, doc(cfg(feature = "fuzzing")))]
+pub mod fuzzing;
 pub mod ibct;
 pub mod jsonrpc;
 #[cfg(feature = "server")]

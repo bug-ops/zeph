@@ -206,6 +206,19 @@ impl TriageRouter {
         }
     }
 
+    /// Reset the last-used tier, so a call dropped by a timeout cannot report the previous one.
+    fn forget_last_provider(&self) {
+        self.last_provider_idx
+            .store(NO_LAST_PROVIDER, Ordering::Relaxed);
+    }
+
+    /// Give this clone a last-used tier slot of its own, so that concurrent calls on other
+    /// clones do not change which tier its usage is read from.
+    pub(crate) fn with_own_usage_slot(mut self) -> Self {
+        self.last_provider_idx = Arc::new(AtomicUsize::new(NO_LAST_PROVIDER));
+        self
+    }
+
     /// Register the provider explicitly flagged `embed = true` in `[[llm.providers]]`.
     ///
     /// `embed()`/`embed_batch()` use this provider directly instead of scanning
@@ -753,6 +766,7 @@ impl LlmProvider for TriageRouter {
         let router = self.clone();
         let messages = messages.to_vec();
         Box::pin(async move {
+            router.forget_last_provider();
             let context_tokens: usize = messages.iter().map(|m| estimate_tokens(&m.content)).sum();
             let idx = router.classify(&messages).await;
             let idx = router.maybe_escalate_for_context(idx, context_tokens);
@@ -778,6 +792,7 @@ impl LlmProvider for TriageRouter {
         let router = self.clone();
         let messages = messages.to_vec();
         Box::pin(async move {
+            router.forget_last_provider();
             let context_tokens: usize = messages.iter().map(|m| estimate_tokens(&m.content)).sum();
             let idx = router.classify(&messages).await;
             let idx = router.maybe_escalate_for_context(idx, context_tokens);
@@ -814,6 +829,7 @@ impl LlmProvider for TriageRouter {
         let messages = messages.to_vec();
         let tools = tools.to_vec();
         Box::pin(async move {
+            router.forget_last_provider();
             let context_tokens: usize = messages.iter().map(|m| estimate_tokens(&m.content)).sum();
             let idx = router.classify(&messages).await;
             let idx = router.maybe_escalate_for_context(idx, context_tokens);
@@ -916,6 +932,42 @@ mod tests {
         let mut p = MockProvider::default();
         p.name_override = Some(name.to_owned());
         AnyProvider::Mock(p)
+    }
+
+    /// A call dropped by an outer timeout must not leave the previous tier's usage readable.
+    #[tokio::test]
+    async fn triage_cancelled_call_does_not_report_the_previous_usage() {
+        let usage = crate::provider::ResponseUsage {
+            input: 5,
+            output: 6,
+            ..crate::provider::ResponseUsage::default()
+        };
+        // A router tier shares its usage slot with the per-call clone, so it is readable here.
+        let tier = AnyProvider::Router(Box::new(crate::router::RouterProvider::new(vec![
+            AnyProvider::Mock(
+                MockProvider::with_responses(vec!["ok".into()]).with_published_usage(usage),
+            ),
+        ])));
+        // The second classification hangs, so the call is dropped before it reaches a tier.
+        let classifier = MockProvider::with_responses(vec![r#"{"tier": "simple"}"#.into()])
+            .with_per_call_delays(vec![0, 200]);
+        let router = TriageRouter::new(
+            AnyProvider::Mock(classifier),
+            vec![(ComplexityTier::Simple, tier)],
+            5,
+            100,
+        );
+        let msgs = vec![make_user_msg("q")];
+
+        router.chat(&msgs).await.unwrap();
+        assert_eq!(router.last_response_usage(), Some(usage));
+        let short = std::time::Duration::from_millis(10);
+        assert!(
+            tokio::time::timeout(short, router.chat(&msgs))
+                .await
+                .is_err()
+        );
+        assert_eq!(router.last_response_usage(), None);
     }
 
     fn triage_mock(response: &str) -> AnyProvider {

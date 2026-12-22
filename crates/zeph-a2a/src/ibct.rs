@@ -346,6 +346,7 @@ fn sign(
 ) -> String {
     type HmacSha256 = Hmac<Sha256>;
     let msg = format!("{key_id}|{task_id}|{endpoint}|{issued_at}|{expires_at}");
+    #[expect(clippy::expect_used, reason = "HMAC accepts a key of any length")]
     let mut mac = HmacSha256::new_from_slice(key_bytes).expect("HMAC accepts any key length");
     mac.update(msg.as_bytes());
     hex::encode(mac.finalize().into_bytes())
@@ -372,6 +373,7 @@ fn verify_signature(
     type HmacSha256 = Hmac<Sha256>;
     let decoded = hex::decode(signature_hex).map_err(|_| ())?;
     let msg = format!("{key_id}|{task_id}|{endpoint}|{issued_at}|{expires_at}");
+    #[expect(clippy::expect_used, reason = "HMAC accepts a key of any length")]
     let mut mac = HmacSha256::new_from_slice(key_bytes).expect("HMAC accepts any key length");
     mac.update(msg.as_bytes());
     mac.verify_slice(&decoded).map_err(|_| ())

@@ -10,7 +10,7 @@
 //! Policy changes require an agent restart (hot-reload is a follow-up task).
 
 use std::collections::VecDeque;
-use std::sync::Mutex;
+use std::sync::{Mutex, PoisonError};
 use std::time::Instant;
 
 use dashmap::DashMap;
@@ -180,12 +180,9 @@ impl PolicyEnforcer {
         server_id: &str,
         max_calls_per_minute: u32,
     ) -> Result<(), PolicyViolation> {
-        let window_entry = self
-            .call_windows
-            .get(server_id)
-            .expect("call_windows entry created alongside rate_limit policy");
+        let window_entry = self.call_windows.entry(server_id.to_owned()).or_default();
 
-        let mut window = window_entry.lock().expect("rate limit mutex not poisoned");
+        let mut window = window_entry.lock().unwrap_or_else(PoisonError::into_inner);
         let now = Instant::now();
         let cutoff = now
             .checked_sub(std::time::Duration::from_mins(1))

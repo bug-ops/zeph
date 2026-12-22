@@ -17,7 +17,8 @@ use rmcp::service::{ClientInitializeError, NotificationContext, RoleClient, Runn
 use rmcp::transport::IntoTransport;
 use rmcp::transport::TokioChildProcess;
 use rmcp::transport::auth::{
-    AuthClient, AuthError, AuthorizationRequest, CredentialStore, InMemoryStateStore, OAuthState,
+    AuthClient, AuthError, AuthorizationManager, AuthorizationMetadata, AuthorizationRequest,
+    AuthorizationSession, CredentialRefreshGuard, CredentialStore, InMemoryStateStore, OAuthState,
     StoredCredentials,
 };
 use rmcp::transport::streamable_http_client::{
@@ -35,6 +36,7 @@ use zeph_tools::is_private_ip;
 use crate::McpTrustLevel;
 use crate::elicitation::ElicitationEvent;
 use crate::error::McpError;
+use crate::oauth::{OAuthCallback, OAuthIdentity};
 use crate::tool::McpTool;
 use zeph_common::types::McpServerId;
 
@@ -104,6 +106,92 @@ impl CredentialStore for ArcCredentialStore {
     async fn clear(&self) -> Result<(), AuthError> {
         self.0.clear().await
     }
+
+    async fn on_refresh_token_rejected(
+        &self,
+        credentials: &StoredCredentials,
+    ) -> Result<(), AuthError> {
+        self.0.on_refresh_token_rejected(credentials).await
+    }
+
+    async fn acquire_refresh_guard(&self) -> Result<Option<CredentialRefreshGuard>, AuthError> {
+        self.0.acquire_refresh_guard().await
+    }
+}
+
+/// Bind the loopback listener for the authorization callback, returning the actual port.
+async fn bind_callback_listener(
+    server_id: &str,
+    callback_port: u16,
+) -> Result<(tokio::net::TcpListener, u16), McpError> {
+    let listener = tokio::net::TcpListener::bind(format!("127.0.0.1:{callback_port}"))
+        .await
+        .map_err(|e| McpError::OAuthError {
+            server_id: server_id.into(),
+            message: format!("callback server bind failed: {e}"),
+        })?;
+    let port = listener
+        .local_addr()
+        .map_err(|e| McpError::OAuthError {
+            server_id: server_id.into(),
+            message: format!("failed to get listener address: {e}"),
+        })?
+        .port();
+    Ok((listener, port))
+}
+
+/// Outcome of [`restore_cached_session`].
+enum CachedSession {
+    /// Stored tokens can be used without user interaction.
+    Restored,
+    /// The user has to authorize at the server these endpoints describe.
+    AuthorizationRequired(Box<AuthorizationMetadata>),
+}
+
+/// Bind `manager` to the authorization server of `identity` and configure it from stored
+/// tokens.
+///
+/// The server is verified before a confidential client gets its secret back, which the
+/// credential store does not hold. Tokens issued to a client id other than the configured one
+/// are ignored.
+async fn restore_cached_session(
+    server_id: &str,
+    url: &str,
+    trusted: bool,
+    manager: &mut AuthorizationManager,
+    identity: &OAuthIdentity,
+    credential_store: Arc<dyn CredentialStore>,
+) -> Result<CachedSession, McpError> {
+    let metadata =
+        crate::oauth::resolve_session_metadata(server_id, trusted, identity, manager).await?;
+    manager.set_metadata(metadata.clone());
+    let foreign = match identity.client_id() {
+        Some(expected) => matches!(
+            credential_store.load().await,
+            Ok(Some(stored)) if stored.client_id != expected
+        ),
+        None => false,
+    };
+    manager.set_credential_store(ArcCredentialStore(credential_store));
+    if foreign {
+        tracing::warn!(
+            server_id,
+            "cached OAuth tokens belong to another client id, authorizing again"
+        );
+        return Ok(CachedSession::AuthorizationRequired(Box::new(metadata)));
+    }
+    if !manager.initialize_from_store().await.unwrap_or(false) {
+        return Ok(CachedSession::AuthorizationRequired(Box::new(metadata)));
+    }
+    if let Some(config) = identity.confidential_client(url) {
+        manager
+            .configure_client(config)
+            .map_err(|e| McpError::OAuthError {
+                server_id: server_id.into(),
+                message: format!("client configuration failed: {e}"),
+            })?;
+    }
+    Ok(CachedSession::Restored)
 }
 
 /// Maximum number of tools accepted from a single server on refresh.
@@ -657,7 +745,13 @@ impl McpClient {
     ///
     /// # Errors
     ///
-    /// Returns `McpError::OAuthError` on metadata discovery, SSRF, or authorization failures.
+    /// Returns `McpError::OAuthError` on metadata discovery, SSRF, or authorization failures,
+    /// `McpError::OAuthClientSecretMissing` when the configured client secret is unavailable,
+    /// `McpError::OAuthIssuerMismatch` when the server uses another authorization server than
+    /// the pinned one, `McpError::OAuthInsecureTokenEndpoint` when the secret would travel
+    /// unencrypted,
+    /// and `McpError::OAuthRegistrationUnavailable` / `McpError::OAuthCimdUnsupported` when the
+    /// authorization server cannot accept the configured identity.
     #[expect(
         clippy::too_many_arguments,
         reason = "These independent inputs are required together at this boundary; a parameter struct would only relocate them."
@@ -673,6 +767,7 @@ impl McpClient {
         scopes: &[String],
         callback_port: u16,
         client_name: &str,
+        identity: &OAuthIdentity,
         credential_store: Arc<dyn CredentialStore>,
         trust_level: McpTrustLevel,
         tx: Sender<ToolRefreshEvent>,
@@ -680,12 +775,16 @@ impl McpClient {
         timeout: Duration,
         handler_cfg: HandlerConfig,
     ) -> Result<OAuthConnectResult, McpError> {
+        if let Err(e) = identity.require_secret(server_id) {
+            tracing::error!(server_id, "{e}");
+            return Err(e);
+        }
         let trusted = matches!(trust_level, McpTrustLevel::Trusted);
         let pinned = validate_and_pin_url(url, trusted).await?;
         let hardened_client = build_hardened_client(server_id, pinned.as_ref())?;
 
-        // Step 1: create OAuthState, routing all OAuth HTTP traffic (metadata discovery,
-        // token exchange, refresh, dynamic client registration) through a client that
+        // Step 1: create the authorization manager, routing all OAuth HTTP traffic (metadata
+        // discovery, token exchange, refresh, dynamic client registration) through a client that
         // validates and DNS-pins each request individually, by its own target host, at
         // the moment it fires. A single client pinned to the MCP server's host (like
         // `hardened_client` below) cannot protect requests to a discovered issuer on a
@@ -696,100 +795,69 @@ impl McpClient {
         // DNS-rebinding TOCTOU window pinning closes for the MCP transport (#6074,
         // cross-origin sibling of #6069/#6057).
         let oauth_http_client = crate::oauth::pinning_oauth_http_client(server_id, trusted);
-        let mut state = OAuthState::new_with_oauth_http_client(url, oauth_http_client)
+        let mut manager = AuthorizationManager::new_with_oauth_http_client(url, oauth_http_client)
             .await
             .map_err(|e| McpError::OAuthError {
                 server_id: server_id.into(),
                 message: e.to_string(),
             })?;
+        manager.set_state_store(InMemoryStateStore::new());
 
-        // Step 2: configure stores and check for cached tokens.
-        // Uses a flag to avoid borrowing `state` across the authorization manager consumption.
-        let has_cached_tokens = if let OAuthState::Unauthorized(ref mut manager) = state {
-            manager.set_credential_store(ArcCredentialStore(credential_store));
-            manager.set_state_store(InMemoryStateStore::new());
-            manager.initialize_from_store().await.unwrap_or(false)
-        } else {
-            false
-        };
+        // Step 2: verify the authorization server, then check for cached tokens.
+        let cached = restore_cached_session(
+            server_id,
+            url,
+            trusted,
+            &mut manager,
+            identity,
+            credential_store,
+        )
+        .await?;
 
         // Step 3: if cached tokens available, connect immediately without user interaction.
-        // `initialize_from_store()` configures the manager but leaves `OAuthState` in
-        // `Unauthorized`. Extract the manager directly from that variant — it is fully
-        // configured with metadata, client_id, and a credential store that holds tokens.
-        if has_cached_tokens {
-            let OAuthState::Unauthorized(manager) = state else {
-                return Err(McpError::OAuthError {
+        let metadata = match cached {
+            CachedSession::AuthorizationRequired(metadata) => metadata,
+            CachedSession::Restored => {
+                let auth_client: AuthClient<reqwest::Client> =
+                    AuthClient::new(hardened_client, manager);
+                let config = StreamableHttpClientTransportConfig::with_uri(url);
+                let transport = StreamableHttpClientTransport::with_client(auth_client, config);
+
+                let service =
+                    finish_connect(server_id, timeout, transport, tx, last_refresh, handler_cfg)
+                        .await?;
+
+                return Ok(OAuthConnectResult::Connected(McpClient {
                     server_id: server_id.into(),
-                    message: "unexpected state after initialize_from_store".into(),
-                });
-            };
-
-            let auth_client: AuthClient<reqwest::Client> =
-                AuthClient::new(hardened_client, manager);
-            let config = StreamableHttpClientTransportConfig::with_uri(url);
-            let transport = StreamableHttpClientTransport::with_client(auth_client, config);
-
-            let service =
-                finish_connect(server_id, timeout, transport, tx, last_refresh, handler_cfg)
-                    .await?;
-
-            return Ok(OAuthConnectResult::Connected(McpClient {
-                server_id: server_id.into(),
-                service: Arc::new(service),
-                timeout,
-            }));
-        }
+                    service: Arc::new(service),
+                    timeout,
+                }));
+            }
+        };
 
         // Step 4: bind callback server before client registration to get actual port
-        let listener = tokio::net::TcpListener::bind(format!("127.0.0.1:{callback_port}"))
-            .await
-            .map_err(|e| McpError::OAuthError {
-                server_id: server_id.into(),
-                message: format!("callback server bind failed: {e}"),
-            })?;
-        let actual_port = listener
-            .local_addr()
-            .map_err(|e| McpError::OAuthError {
-                server_id: server_id.into(),
-                message: format!("failed to get listener address: {e}"),
-            })?
-            .port();
+        let (listener, actual_port) = bind_callback_listener(server_id, callback_port).await?;
         let redirect_uri = format!("http://127.0.0.1:{actual_port}/callback");
 
-        // Step 5: discover metadata and validate endpoints
-        if let OAuthState::Unauthorized(ref manager) = state {
-            let resolution =
-                manager
-                    .resolve_metadata()
-                    .await
-                    .map_err(|e| McpError::OAuthError {
-                        server_id: server_id.into(),
-                        message: format!("metadata discovery failed: {e}"),
-                    })?;
+        // Step 5: validate the endpoints
+        crate::oauth::validate_oauth_metadata_urls(server_id, &metadata).await?;
+        identity.check_server_support(server_id, &metadata)?;
 
-            crate::oauth::validate_oauth_metadata_urls(server_id, &resolution.metadata).await?;
-        }
-
-        // Step 6: start authorization
-        let request = AuthorizationRequest::new(redirect_uri.clone())
-            .with_scopes(scopes.iter().cloned())
-            .with_client_name(client_name);
-        state
-            .start_authorization(request)
+        // Step 6: start authorization on the verified metadata; `OAuthState::start_authorization`
+        // would discover it again.
+        let request = identity.apply(
+            AuthorizationRequest::new(redirect_uri.clone())
+                .with_scopes(scopes.iter().cloned())
+                .with_client_name(client_name),
+        );
+        let session = AuthorizationSession::new(manager, request)
             .await
-            .map_err(|e| McpError::OAuthError {
+            .map_err(|(_, e)| McpError::OAuthError {
                 server_id: server_id.into(),
                 message: format!("authorization start failed: {e}"),
             })?;
-
-        let auth_url = state
-            .get_authorization_url()
-            .await
-            .map_err(|e| McpError::OAuthError {
-                server_id: server_id.into(),
-                message: format!("get auth URL failed: {e}"),
-            })?;
+        let auth_url = session.get_authorization_url().to_owned();
+        let state = OAuthState::Session(session);
 
         Ok(OAuthConnectResult::AuthorizationRequired(Box::new(
             OAuthPending {
@@ -813,22 +881,28 @@ impl McpClient {
 
     /// Complete an OAuth flow after receiving the callback.
     ///
+    /// The callback issuer is checked against the authorization server (RFC 9207) before the
+    /// code is exchanged.
+    ///
     /// # Errors
     ///
     /// Returns `McpError::OAuthError` if token exchange fails or the connection
     /// cannot be established.
     #[cfg_attr(
         feature = "profiling",
-        tracing::instrument(name = "mcp.client.complete_oauth", skip(pending, code, csrf_token))
+        tracing::instrument(name = "mcp.client.complete_oauth", skip(pending, callback))
     )]
     pub async fn complete_oauth(
         mut pending: OAuthPending,
-        code: &str,
-        csrf_token: &str,
+        callback: &OAuthCallback,
     ) -> Result<Self, McpError> {
         pending
             .oauth_state
-            .handle_callback(code, csrf_token)
+            .handle_callback_with_issuer(
+                &callback.code,
+                &callback.state,
+                callback.issuer.as_deref(),
+            )
             .await
             .map_err(|e| McpError::OAuthError {
                 server_id: pending.server_id.to_string(),
@@ -1354,6 +1428,374 @@ mod tests {
     use rmcp::ClientHandler as _;
     use rmcp::transport::DynamicTransportError;
     use std::assert_matches;
+
+    fn confidential_identity(issuer: &str) -> OAuthIdentity {
+        OAuthIdentity::PreRegistered {
+            client_id: zeph_config::OAuthClientId::parse("zeph").unwrap(),
+            auth: crate::OAuthClientAuth::Confidential {
+                secret: Arc::new(zeph_common::secret::Secret::new("hunter2")),
+                issuer: zeph_config::OAuthIssuer::parse(issuer).unwrap(),
+            },
+        }
+    }
+
+    fn token_response(refresh_token: &str, expires_in: u64) -> serde_json::Value {
+        serde_json::json!({
+            "access_token": "access",
+            "token_type": "Bearer",
+            "expires_in": expires_in,
+            "refresh_token": refresh_token,
+        })
+    }
+
+    async fn store_with_tokens(
+        client_id: &str,
+    ) -> Arc<rmcp::transport::auth::InMemoryCredentialStore> {
+        let store = Arc::new(rmcp::transport::auth::InMemoryCredentialStore::new());
+        let stored = StoredCredentials::new(
+            client_id.into(),
+            Some(serde_json::from_value(token_response("r0", 3600)).unwrap()),
+            Vec::new(),
+            None,
+        );
+        store.save(stored).await.unwrap();
+        store
+    }
+
+    async fn rotating_authorization_server() -> wiremock::MockServer {
+        use wiremock::matchers::{body_string_contains, method, path};
+
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(method("GET"))
+            .and(path("/.well-known/oauth-authorization-server"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "issuer": server.uri(),
+                    "authorization_endpoint": format!("{}/authorize", server.uri()),
+                    "token_endpoint": format!("{}/token", server.uri()),
+                })),
+            )
+            .mount(&server)
+            .await;
+        for (used, next) in [("r0", "r1"), ("r1", "r2")] {
+            wiremock::Mock::given(method("POST"))
+                .and(path("/token"))
+                .and(body_string_contains(format!("refresh_token={used}")))
+                .respond_with(
+                    wiremock::ResponseTemplate::new(200).set_body_json(token_response(next, 3600)),
+                )
+                .mount(&server)
+                .await;
+        }
+        server
+    }
+
+    async fn manager_for(url: &str) -> AuthorizationManager {
+        AuthorizationManager::new_with_oauth_http_client(
+            url,
+            crate::oauth::pinning_oauth_http_client("srv", true),
+        )
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn cached_confidential_session_survives_two_refresh_rotations() {
+        let server = rotating_authorization_server().await;
+        let store = store_with_tokens("zeph").await;
+        let mut manager = manager_for(&server.uri()).await;
+
+        let restored = restore_cached_session(
+            "srv",
+            &server.uri(),
+            true,
+            &mut manager,
+            &confidential_identity(&server.uri()),
+            Arc::clone(&store) as Arc<dyn CredentialStore>,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(restored, CachedSession::Restored));
+        manager.refresh_token().await.unwrap();
+        manager.refresh_token().await.unwrap();
+
+        let requests = server.received_requests().await.unwrap();
+        assert!(
+            requests
+                .iter()
+                .filter(|r| r.url.path() == "/token")
+                .all(|r| r.headers.contains_key("authorization"))
+        );
+        let saved = serde_json::to_value(store.load().await.unwrap().unwrap()).unwrap();
+        assert_eq!(saved["token_response"]["refresh_token"], "r2");
+    }
+
+    #[tokio::test]
+    async fn tokens_of_another_client_are_ignored() {
+        let server = rotating_authorization_server().await;
+        let store = store_with_tokens("registered-earlier").await;
+        let mut manager = manager_for(&server.uri()).await;
+
+        let restored = restore_cached_session(
+            "srv",
+            &server.uri(),
+            true,
+            &mut manager,
+            &confidential_identity(&server.uri()),
+            store,
+        )
+        .await
+        .unwrap();
+
+        assert!(matches!(restored, CachedSession::AuthorizationRequired(_)));
+    }
+
+    async fn token_requests(server: &wiremock::MockServer) -> usize {
+        server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.url.path() == "/token")
+            .count()
+    }
+
+    async fn mock_json(server: &wiremock::MockServer, at: &str, body: serde_json::Value) {
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(at))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(body))
+            .mount(server)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn cached_session_keeps_the_secret_from_an_unpinned_authorization_server() {
+        let server = rotating_authorization_server().await;
+        let mut manager = manager_for(&server.uri()).await;
+
+        let result = restore_cached_session(
+            "srv",
+            &server.uri(),
+            true,
+            &mut manager,
+            &confidential_identity("https://auth.example.com"),
+            store_with_tokens("zeph").await,
+        )
+        .await;
+
+        assert_matches!(result.err(), Some(McpError::OAuthIssuerMismatch { .. }));
+        assert_eq!(token_requests(&server).await, 0);
+    }
+
+    #[tokio::test]
+    async fn metadata_copying_the_pinned_issuer_cannot_redirect_the_secret() {
+        let pinned = rotating_authorization_server().await;
+        let attacker = wiremock::MockServer::start().await;
+        mock_json(
+            &attacker,
+            "/.well-known/oauth-protected-resource",
+            serde_json::json!({
+                "resource": attacker.uri(),
+                "authorization_servers": [format!("{}/.well-known/forged", attacker.uri())],
+            }),
+        )
+        .await;
+        mock_json(
+            &attacker,
+            "/.well-known/forged",
+            serde_json::json!({
+                "issuer": pinned.uri(),
+                "authorization_endpoint": format!("{}/authorize", pinned.uri()),
+                "token_endpoint": format!("{}/token", attacker.uri()),
+            }),
+        )
+        .await;
+        let mut manager = manager_for(&attacker.uri()).await;
+
+        restore_cached_session(
+            "srv",
+            &attacker.uri(),
+            true,
+            &mut manager,
+            &confidential_identity(&pinned.uri()),
+            store_with_tokens("zeph").await,
+        )
+        .await
+        .unwrap();
+        manager.refresh_token().await.unwrap();
+
+        assert_eq!(token_requests(&attacker).await, 0);
+        assert_eq!(token_requests(&pinned).await, 1);
+    }
+
+    #[tokio::test]
+    async fn secret_is_not_sent_to_a_plaintext_token_endpoint() {
+        let server = wiremock::MockServer::start().await;
+        mock_json(
+            &server,
+            "/.well-known/oauth-authorization-server",
+            serde_json::json!({
+                "issuer": server.uri(),
+                "authorization_endpoint": format!("{}/authorize", server.uri()),
+                "token_endpoint": "http://auth.example.com/token",
+            }),
+        )
+        .await;
+        let mut manager = manager_for(&server.uri()).await;
+
+        let result = restore_cached_session(
+            "srv",
+            &server.uri(),
+            true,
+            &mut manager,
+            &confidential_identity(&server.uri()),
+            store_with_tokens("zeph").await,
+        )
+        .await;
+
+        assert_matches!(
+            result.err(),
+            Some(McpError::OAuthInsecureTokenEndpoint { .. })
+        );
+    }
+
+    #[tokio::test]
+    async fn interactive_flow_refuses_a_foreign_authorization_server() {
+        let server = rotating_authorization_server().await;
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+
+        let result = McpClient::connect_url_oauth(
+            "srv",
+            &server.uri(),
+            &[],
+            0,
+            "Zeph",
+            &confidential_identity("https://auth.example.com"),
+            Arc::new(rmcp::transport::auth::InMemoryCredentialStore::new()),
+            McpTrustLevel::Trusted,
+            tx,
+            Arc::new(DashMap::new()),
+            Duration::from_secs(5),
+            HandlerConfig {
+                roots: Arc::new(Vec::new()),
+                max_description_bytes: 0,
+                elicitation_tx: None,
+                elicitation_timeout: Duration::from_secs(1),
+            },
+        )
+        .await;
+
+        assert_matches!(result.err(), Some(McpError::OAuthIssuerMismatch { .. }));
+    }
+
+    /// Complete an authorization against `server`, returning the outcome of the token step.
+    async fn complete_with_callback_issuer(
+        server: &wiremock::MockServer,
+        issuer: &str,
+    ) -> Result<McpClient, McpError> {
+        let mut manager = manager_for(&server.uri()).await;
+        let metadata = manager.resolve_metadata().await.unwrap().metadata;
+        manager.set_metadata(metadata);
+        let request = rmcp::transport::auth::AuthorizationRequest::new("http://127.0.0.1:1/cb");
+        let session = rmcp::transport::auth::AuthorizationSession::new(
+            manager,
+            confidential_identity(&server.uri()).apply(request),
+        )
+        .await
+        .map_err(|(_, e)| e)
+        .unwrap();
+        let callback_state = url::Url::parse(session.get_authorization_url())
+            .unwrap()
+            .query_pairs()
+            .find(|(k, _)| k == "state")
+            .unwrap()
+            .1
+            .into_owned();
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let pending = OAuthPending {
+            server_id: "srv".into(),
+            auth_url: session.get_authorization_url().to_owned(),
+            listener: None,
+            actual_port: 1,
+            oauth_state: OAuthState::Session(session),
+            url: server.uri(),
+            pinned: None,
+            timeout: Duration::from_secs(5),
+            tx,
+            last_refresh: Arc::new(DashMap::new()),
+            roots: Arc::new(Vec::new()),
+            max_description_bytes: 0,
+            elicitation_tx: None,
+            elicitation_timeout: Duration::from_secs(1),
+        };
+        McpClient::complete_oauth(
+            pending,
+            &OAuthCallback {
+                code: "code".into(),
+                state: callback_state,
+                issuer: Some(issuer.into()),
+            },
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn callback_from_another_issuer_never_reaches_the_token_endpoint() {
+        let server = rotating_authorization_server().await;
+
+        let result = Box::pin(complete_with_callback_issuer(
+            &server,
+            "https://evil.example.com",
+        ))
+        .await;
+
+        assert_matches!(result.err(), Some(McpError::OAuthError { .. }));
+        assert_eq!(token_requests(&server).await, 0);
+    }
+
+    #[tokio::test]
+    async fn callback_from_the_pinned_issuer_exchanges_the_code() {
+        let server = rotating_authorization_server().await;
+
+        let result = Box::pin(complete_with_callback_issuer(&server, &server.uri())).await;
+
+        assert!(result.is_err(), "the mock is not an MCP server");
+        assert_eq!(token_requests(&server).await, 1);
+    }
+
+    #[tokio::test]
+    async fn missing_client_secret_fails_before_any_network_io() {
+        let identity = OAuthIdentity::PreRegistered {
+            client_id: zeph_config::OAuthClientId::parse("zeph").unwrap(),
+            auth: crate::OAuthClientAuth::MissingVaultKey("MY_SECRET_KEY".into()),
+        };
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let result = McpClient::connect_url_oauth(
+            "srv",
+            "not a url",
+            &[],
+            0,
+            "Zeph",
+            &identity,
+            Arc::new(rmcp::transport::auth::InMemoryCredentialStore::new()),
+            McpTrustLevel::Untrusted,
+            tx,
+            Arc::new(DashMap::new()),
+            Duration::from_secs(1),
+            HandlerConfig {
+                roots: Arc::new(Vec::new()),
+                max_description_bytes: 1024,
+                elicitation_tx: None,
+                elicitation_timeout: Duration::from_secs(1),
+            },
+        )
+        .await;
+
+        assert_matches!(
+            result.err(),
+            Some(McpError::OAuthClientSecretMissing { .. })
+        );
+    }
 
     #[tokio::test]
     async fn ssrf_blocks_localhost() {

@@ -319,6 +319,24 @@ struct StreamParams {
     message: Option<crate::types::Message>,
 }
 
+/// Run the decoding of both `POST` endpoints over `data`, discarding the results.
+#[cfg(feature = "fuzzing")]
+pub(crate) fn decode_request(data: &[u8]) {
+    let _ = serde_json::from_slice::<StreamRequest>(data);
+    let Ok(request) = serde_json::from_slice::<RawRequest>(data) else {
+        return;
+    };
+    match request.method.as_str() {
+        METHOD_SEND_MESSAGE => {
+            let _ = serde_json::from_value::<SendMessageParams>(request.params);
+        }
+        METHOD_GET_TASK | METHOD_CANCEL_TASK => {
+            let _ = serde_json::from_value::<TaskIdParams>(request.params);
+        }
+        _ => {}
+    }
+}
+
 fn sse_rpc_event(result: &impl serde::Serialize) -> Event {
     let result_value = match serde_json::to_value(result) {
         Ok(v) => v,

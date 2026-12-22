@@ -502,6 +502,36 @@ impl AssistantContent {
             _ => None,
         })
     }
+
+    /// Readable thinking text in response order, for display only.
+    ///
+    /// Redacted blocks, signatures and empty summaries are left out.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use zeph_llm::provider::{AssistantBlock, AssistantContent, ThinkingBlock};
+    ///
+    /// let content = AssistantContent::new(vec![
+    ///     AssistantBlock::Thinking(ThinkingBlock::Thinking {
+    ///         thinking: "plan".into(),
+    ///         signature: "sig".into(),
+    ///     }),
+    ///     AssistantBlock::Thinking(ThinkingBlock::Redacted { data: "opaque".into() }),
+    /// ]);
+    /// assert_eq!(content.thinking_texts(), ["plan"]);
+    /// ```
+    #[must_use]
+    pub fn thinking_texts(&self) -> Vec<String> {
+        self.thinking_blocks()
+            .filter_map(|block| match block {
+                ThinkingBlock::Thinking { thinking, .. } if !thinking.is_empty() => {
+                    Some(thinking.clone())
+                }
+                _ => None,
+            })
+            .collect()
+    }
 }
 
 /// Accumulates streamed events into [`AssistantContent`], preserving arrival order.
@@ -593,6 +623,10 @@ pub enum ChatResponse {
     Text {
         /// Response text.
         text: String,
+        /// Readable thinking summaries of this reply, in order.
+        ///
+        /// Display only: a text reply's thinking is never replayed to the provider or persisted.
+        thinking: Vec<String>,
         /// Whether the provider kept the thinking blocks sent in the request.
         replay: ThinkingReplay,
         /// Server-side compaction summary produced while serving this very request, if any.
@@ -629,6 +663,7 @@ impl ChatResponse {
     pub fn text(text: impl Into<String>) -> Self {
         Self::Text {
             text: text.into(),
+            thinking: Vec::new(),
             replay: ThinkingReplay::Intact,
             compaction: None,
         }
@@ -651,11 +686,13 @@ impl ChatResponse {
         match self {
             Self::Text {
                 text,
+                thinking,
                 replay,
                 compaction,
             } => format!(
-                "Text(text_bytes={}, replay={replay:?}, compaction={})",
+                "Text(text_bytes={}, thinking_blocks={}, replay={replay:?}, compaction={})",
                 text.len(),
+                thinking.len(),
                 compaction.is_some()
             ),
             Self::ToolUse {

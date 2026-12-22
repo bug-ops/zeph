@@ -550,10 +550,8 @@ impl EarlyTuiGuard {
 #[cfg(feature = "tui")]
 impl Drop for EarlyTuiGuard {
     fn drop(&mut self) {
-        // Dropping EarlyTuiHandle drops the oneshot Receiver, which is fine. The actual TUI
-        // thread shutdown is driven by the agent-exit branch in run_tui_agent: it calls
-        // forwarders.abort_all() (which kills all agent_tx clones) and then drop(agent_tx),
-        // closing agent_event_rx inside the TUI thread and causing tui_loop to exit.
+        // TODO(#7310): reached only when setup fails before `defuse`; dropping the handle neither
+        // stops the TUI thread nor restores the terminal. The normal exit path is `stop_tui`.
         let _ = self.0.take();
     }
 }
@@ -3045,8 +3043,8 @@ pub(crate) async fn run(mut cli: Cli) -> anyhow::Result<()> {
     } else {
         agent
     };
-    let agent = agent_setup::apply_quarantine_provider(agent, app.build_quarantine_provider());
-    let agent = agent_setup::apply_guardrail(agent, app.build_guardrail_provider());
+    let agent = agent_setup::apply_quarantine_provider(agent, app.build_quarantine_provider()?);
+    let agent = agent_setup::apply_guardrail(agent, app.build_guardrail_provider()?);
     let agent = agent.with_notifications(config.notifications.clone());
     #[cfg(feature = "classifiers")]
     let agent = agent_setup::apply_three_class_classifier(agent, config);

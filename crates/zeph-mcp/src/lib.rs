@@ -107,6 +107,7 @@
 //! ```
 
 #![cfg_attr(not(test), warn(clippy::string_slice))]
+#![cfg_attr(not(test), warn(clippy::unwrap_used, clippy::expect_used))]
 
 pub mod attestation;
 pub mod caller;
@@ -148,6 +149,7 @@ pub use executor::McpToolExecutor;
 pub use manager::{McpManager, McpTransport, ServerConnectOutcome, ServerEntry};
 #[cfg(feature = "mock")]
 pub use mock::{McpCall, MockMcpCaller};
+pub use oauth::{OAuthCallback, OAuthClientAuth, OAuthIdentity};
 pub use policy::{DataFlowViolation, PolicyEnforcer, PolicyViolation, check_data_flow};
 pub use prober::{DefaultMcpProber, ProbeResult};
 pub use prompt::format_mcp_tools_prompt;

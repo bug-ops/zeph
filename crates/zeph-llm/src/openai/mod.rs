@@ -639,19 +639,7 @@ impl OpenAiProvider {
                 presence_penalty,
                 logprobs,
             };
-            send_with_retry(
-                "OpenAI",
-                MAX_RETRIES,
-                self.client.request_timeout(),
-                self.status_tx.as_ref(),
-                Some(&self.usage),
-                || {
-                    self.openai_post(format!("{}/chat/completions", self.base_url))
-                        .json(&body)
-                        .send()
-                },
-            )
-            .await?
+            self.post_chat_completions(&body).await?
         } else {
             let api_messages = convert_messages(messages);
             let body = ChatRequest {
@@ -666,19 +654,7 @@ impl OpenAiProvider {
                 presence_penalty,
                 logprobs,
             };
-            send_with_retry(
-                "OpenAI",
-                MAX_RETRIES,
-                self.client.request_timeout(),
-                self.status_tx.as_ref(),
-                Some(&self.usage),
-                || {
-                    self.openai_post(format!("{}/chat/completions", self.base_url))
-                        .json(&body)
-                        .send()
-                },
-            )
-            .await?
+            self.post_chat_completions(&body).await?
         };
 
         let text = crate::http::check_response(response, "openai").await?;
@@ -689,11 +665,12 @@ impl OpenAiProvider {
             self.store_cache_usage(usage);
         }
 
-        let choice = resp.choices.first().ok_or(LlmError::EmptyResponse {
+        let empty = || LlmError::EmptyResponse {
             provider: "openai".into(),
-        })?;
+        };
+        let choice = resp.choices.into_iter().next().ok_or_else(empty)?;
         let entropy = choice.logprobs.as_ref().and_then(ChatLogprobs::mean_nll);
-        Ok((choice.message.content.clone(), entropy))
+        Ok((choice.message.content.ok_or_else(empty)?, entropy))
     }
 
     /// Sends a non-streaming chat request, optionally asking for token logprobs.
@@ -744,19 +721,7 @@ impl OpenAiProvider {
             logprobs: false,
         };
 
-        let response = send_with_retry(
-            "OpenAI",
-            MAX_RETRIES,
-            self.client.request_timeout(),
-            self.status_tx.as_ref(),
-            Some(&self.usage),
-            || {
-                self.openai_post(format!("{}/chat/completions", self.base_url))
-                    .json(&body)
-                    .send()
-            },
-        )
-        .await?;
+        let response = self.post_chat_completions(&body).await?;
 
         let status = response.status();
 
@@ -775,6 +740,26 @@ impl OpenAiProvider {
             .post(url)
             .bearer_auth(&self.api_key)
             .header("Content-Type", "application/json")
+    }
+
+    /// POSTs `body` to the chat-completions endpoint under the shared retry policy.
+    async fn post_chat_completions<B: serde::Serialize + Sync>(
+        &self,
+        body: &B,
+    ) -> Result<reqwest::Response, LlmError> {
+        send_with_retry(
+            "OpenAI",
+            MAX_RETRIES,
+            self.client.request_timeout(),
+            self.status_tx.as_ref(),
+            Some(&self.usage),
+            || {
+                self.openai_post(format!("{}/chat/completions", self.base_url))
+                    .json(body)
+                    .send()
+            },
+        )
+        .await
     }
 }
 
@@ -1081,11 +1066,7 @@ impl LlmProvider for OpenAiProvider {
             },
         };
 
-        let response = self
-            .openai_post(format!("{}/chat/completions", self.base_url))
-            .json(&body)
-            .send()
-            .await?;
+        let response = self.post_chat_completions(&body).await?;
 
         let text = crate::http::check_response(response, "openai").await?;
 
@@ -1098,7 +1079,7 @@ impl LlmProvider for OpenAiProvider {
         let content = resp
             .choices
             .first()
-            .map(|c| c.message.content.as_str())
+            .and_then(|c| c.message.content.as_deref())
             .ok_or(LlmError::EmptyResponse {
                 provider: "openai".into(),
             })?;
@@ -1160,19 +1141,7 @@ impl OpenAiProvider {
         &self,
         body: &ToolChatRequest<'_>,
     ) -> Result<(reqwest::StatusCode, String), LlmError> {
-        let response = send_with_retry(
-            "OpenAI",
-            MAX_RETRIES,
-            self.client.request_timeout(),
-            self.status_tx.as_ref(),
-            Some(&self.usage),
-            || {
-                self.openai_post(format!("{}/chat/completions", self.base_url))
-                    .json(body)
-                    .send()
-            },
-        )
-        .await?;
+        let response = self.post_chat_completions(body).await?;
         crate::http::read_response_body(response).await
     }
 
@@ -1599,7 +1568,8 @@ impl ChatLogprobs {
 
 #[derive(Deserialize)]
 struct ChatMessage {
-    content: String,
+    // `None` for a refusal (`content: null`): the reply is billed but is not an answer.
+    content: Option<String>,
 }
 
 #[derive(Serialize)]

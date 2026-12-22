@@ -12,6 +12,9 @@ publish.workspace = true
 description = "Multi-channel I/O adapters (CLI, Telegram, Discord, Slack) for Zeph"
 readme = "README.md"
 
+[package.metadata.cargo-machete]
+ignored = ["reqwest012"]
+
 [features]
 profiling = []
 discord = ["dep:tokio-tungstenite", "dep:futures"]
@@ -31,11 +34,13 @@ hmac = { workspace = true, optional = true }
 parking_lot.workspace = true
 pulldown-cmark.workspace = true
 reqwest = { workspace = true, features = ["rustls", "json"] }
+# Not used in code: replaces teloxide's `rustls` feature, which links `ring` (#7252).
+reqwest012 = { workspace = true, features = ["rustls-tls-webpki-roots-no-provider"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 sha2 = { workspace = true, optional = true }
 subtle = { workspace = true, optional = true }
-teloxide = { workspace = true, features = ["rustls", "ctrlc_handler", "macros"] }
+teloxide = { workspace = true, features = ["ctrlc_handler", "macros"] }
 thiserror.workspace = true
 tokio = { workspace = true, features = ["sync", "rt"] }
 tokio-tungstenite = { workspace = true, optional = true, features = ["connect", "rustls-tls-native-roots"] }
@@ -52,6 +57,7 @@ harness = false
 
 [dev-dependencies]
 criterion.workspace = true
+rustls = { workspace = true, features = ["aws_lc_rs", "std"] }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }
 tokio-util.workspace = true

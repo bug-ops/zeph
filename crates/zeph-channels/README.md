@@ -36,6 +36,15 @@ Implements I/O channel adapters that connect the agent to different frontends. S
 
 ## Telegram configuration
 
+> [!IMPORTANT]
+> When you use `zeph-channels` as a library, install a process-default rustls `CryptoProvider` before you create a `TelegramChannel`, or the constructor panics. The `zeph` binary does this at startup.
+>
+> ```rust,ignore
+> rustls::crypto::aws_lc_rs::default_provider()
+>     .install_default()
+>     .expect("no provider installed yet");
+> ```
+
 Key fields in the `[telegram]` config section:
 
 | Field | Type | Default | Description |

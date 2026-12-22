@@ -6,6 +6,7 @@
 use std::sync::{Arc, RwLock};
 
 use rmcp::transport::auth::{AuthError, CredentialStore, StoredCredentials};
+use zeroize::Zeroizing;
 
 use zeph_core::vault::AgeVaultProvider;
 
@@ -75,12 +76,27 @@ impl CredentialStore for VaultCredentialStore {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             // OAuth credential refresh is an intentional update of the store's own managed
             // entry, not a user-facing secret set — always overwrite.
+            let previous = guard
+                .get(&key)
+                .map(|value| Zeroizing::new(value.to_owned()));
             guard
-                .set_secret_mut(key, json, true)
+                .set_secret_mut(key.clone(), json, true)
                 .map_err(|e| AuthError::InternalError(format!("vault save: {e}")))?;
-            guard
-                .save()
-                .map_err(|e| AuthError::InternalError(format!("vault save: {e}")))
+            guard.save().map_err(|e| {
+                // The disk still holds the previous refresh token; keep memory in step.
+                match previous {
+                    Some(mut previous) => {
+                        let value = std::mem::take(&mut *previous);
+                        if let Err(restore) = guard.set_secret_mut(key, value, true) {
+                            tracing::warn!(error = %restore, "failed to restore OAuth credentials");
+                        }
+                    }
+                    None => {
+                        guard.remove_secret_mut(&key);
+                    }
+                }
+                AuthError::InternalError(format!("vault save: {e}"))
+            })
         })
         .await
         .map_err(|e| AuthError::InternalError(format!("spawn_blocking: {e}")))?
@@ -105,7 +121,37 @@ impl CredentialStore for VaultCredentialStore {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{Arc, RwLock};
+
+    use rmcp::transport::auth::{CredentialStore as _, StoredCredentials};
     use zeph_config::oauth_vault_key;
+    use zeph_core::vault::AgeVaultProvider;
+
+    use super::VaultCredentialStore;
+
+    fn issued_to(client_id: &str) -> StoredCredentials {
+        StoredCredentials::new(client_id.into(), None, Vec::new(), None)
+    }
+
+    #[tokio::test]
+    async fn failed_write_keeps_the_previous_credentials() {
+        let dir = tempfile::tempdir().unwrap();
+        AgeVaultProvider::init_vault(dir.path()).unwrap();
+        let vault_path = dir.path().join("secrets.age");
+        let vault = AgeVaultProvider::load(&dir.path().join("vault-key.txt"), &vault_path).unwrap();
+        let store = VaultCredentialStore::new("srv", Arc::new(RwLock::new(vault)));
+        store.save(issued_to("first")).await.unwrap();
+        store.save(issued_to("second")).await.unwrap();
+
+        // A non-empty directory in place of the vault file makes the atomic rename fail.
+        std::fs::remove_file(&vault_path).unwrap();
+        std::fs::create_dir(&vault_path).unwrap();
+        std::fs::write(vault_path.join("occupied"), "").unwrap();
+
+        assert!(store.save(issued_to("third")).await.is_err());
+        let kept = store.load().await.unwrap().unwrap();
+        assert_eq!(kept.client_id, "second");
+    }
 
     #[test]
     fn vault_key_normalization_hyphen() {

@@ -34,7 +34,7 @@ use std::io::{Seek as _, Write as _};
 use std::os::fd::OwnedFd;
 use std::os::unix::io::AsRawFd as _;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, PoisonError};
 
 use tempfile::NamedTempFile;
 
@@ -134,7 +134,10 @@ impl Sandbox for LinuxSandbox {
         // Store the OwnedFd in self.pending_fd so it stays open until after spawn().
         // bwrap inherits the fd across fork() and closes it when done.
         let (owned_fd, fd_num) = write_bytes_to_tmpfd(&self.bpf_bytes)?;
-        *self.pending_fd.lock().expect("pending_fd lock poisoned") = Some(owned_fd);
+        *self
+            .pending_fd
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(owned_fd);
 
         // Generate synthetic /etc/hosts when denied_domains is non-empty.
         // The tempfile is kept alive in pending_hosts until the child execs.
@@ -142,7 +145,7 @@ impl Sandbox for LinuxSandbox {
             *self
                 .pending_hosts
                 .lock()
-                .expect("pending_hosts lock poisoned") = None;
+                .unwrap_or_else(PoisonError::into_inner) = None;
             None
         } else {
             let content = generate_hosts_override(&policy.denied_domains);
@@ -154,7 +157,7 @@ impl Sandbox for LinuxSandbox {
             *self
                 .pending_hosts
                 .lock()
-                .expect("pending_hosts lock poisoned") = Some(tmp);
+                .unwrap_or_else(PoisonError::into_inner) = Some(tmp);
             Some(path)
         };
 

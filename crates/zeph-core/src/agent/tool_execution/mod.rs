@@ -132,9 +132,10 @@ enum ToolResultKind {
 }
 
 impl ToolResultKind {
-    /// Wire `is_error` of the tier loop: `Err`-only, a non-zero exit is not a wire error.
+    /// Wire `is_error` of the tier loop (spec 006 R9): an `Err` or a `Failed` status, the same
+    /// rule as the sub-agent loop. A non-zero exit is not a wire error.
     fn is_wire_error(self) -> bool {
-        matches!(self, Self::Err)
+        matches!(self, Self::Err | Self::Ok(zeph_tools::ToolStatus::Failed))
     }
 
     /// Whether the call counts as a failure for skills and learning.

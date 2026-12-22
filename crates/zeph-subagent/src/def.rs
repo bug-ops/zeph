@@ -20,7 +20,8 @@ use super::error::SubAgentError;
 use super::hooks::SubagentHooks;
 
 pub use zeph_config::{
-    MemoryScope, ModelSpec, PermissionMode, SkillFilter, SubagentInstructions, ToolPolicy,
+    MemoryScope, ModelSpec, PermissionMode, SkillFilter, SubagentInstructions, ThinkingEffort,
+    ToolPolicy,
 };
 
 /// Validated agent name pattern: ASCII alphanumeric, hyphen, underscore.
@@ -77,6 +78,7 @@ const MAX_ENTRIES_PER_DIR: usize = 100;
 /// name: code-reviewer
 /// description: Reviews pull requests for correctness and style
 /// model: inherit   # or a provider name from [[llm.providers]]
+/// effort: low      # low | medium | high; omit to inherit
 /// tools:
 ///   allow:
 ///     - bash
@@ -104,6 +106,9 @@ pub struct SubAgentDef {
     pub description: String,
     /// Provider for this agent: a `[[llm.providers]]` name, or `inherit`/`None` for the parent's.
     pub model: Option<ModelSpec>,
+    /// Reasoning effort for this agent's model calls; `None` keeps the parent's (spec 107).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<ThinkingEffort>,
     /// Base tool access policy derived from `tools.allow` or `tools.deny` in frontmatter.
     pub tools: ToolPolicy,
     /// Additional denylist applied after the base `tools` policy.
@@ -278,6 +283,7 @@ impl SubAgentDef {
             name: name.to_string(),
             description: format!("{name} agent"),
             model: None,
+            effort: None,
             tools: ToolPolicy::InheritAll,
             disallowed_tools: Vec::new(),
             permissions: SubAgentPermissions::default(),
@@ -378,6 +384,8 @@ struct RawSubAgentDef {
     name: String,
     description: String,
     model: Option<ModelSpec>,
+    #[serde(default)]
+    effort: Option<ThinkingEffort>,
     #[serde(default)]
     tools: RawToolPolicy,
     #[serde(default)]
@@ -671,6 +679,7 @@ impl SubAgentDef {
             name: raw.name,
             description: raw.description,
             model: raw.model,
+            effort: raw.effort,
             tools,
             disallowed_tools,
             permissions: SubAgentPermissions {
@@ -926,6 +935,8 @@ struct WritableRawDef<'a> {
     description: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     model: Option<&'a ModelSpec>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    effort: Option<ThinkingEffort>,
     #[serde(skip_serializing_if = "WritableToolPolicy::is_inherit_all")]
     tools: WritableToolPolicy<'a>,
     #[serde(skip_serializing_if = "WritablePermissions::is_default")]
@@ -1057,6 +1068,7 @@ impl SubAgentDef {
             name: &self.name,
             description: &self.description,
             model: self.model.as_ref(),
+            effort: self.effort,
             tools,
             permissions,
             skills: &self.skills,
@@ -1135,6 +1147,7 @@ impl SubAgentDef {
             name: name.into(),
             description: description.into(),
             model: None,
+            effort: None,
             tools: ToolPolicy::InheritAll,
             disallowed_tools: Vec::new(),
             permissions: SubAgentPermissions::default(),

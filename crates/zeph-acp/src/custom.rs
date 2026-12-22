@@ -144,6 +144,37 @@ pub(crate) fn dispatch<'a>(
     }
 }
 
+/// Run the parameter decoding of `method` over `params`, discarding the result.
+#[cfg(feature = "fuzzing")]
+pub(crate) fn decode_params(method: &str, params: &str) {
+    match method {
+        "_session/list" => {
+            let _ = serde_json::from_str::<SessionListParams>(params);
+        }
+        "_session/get" => {
+            let _ = serde_json::from_str::<SessionGetParams>(params);
+        }
+        "_session/delete" => {
+            let _ = serde_json::from_str::<SessionDeleteParams>(params);
+        }
+        "_session/export" => {
+            let _ = serde_json::from_str::<SessionExportParams>(params);
+        }
+        "_session/import" => {
+            let _ = serde_json::from_str::<SessionImportParams>(params);
+        }
+        "_agent/tools" => {
+            let _ = serde_json::from_str::<AgentToolsParams>(params);
+        }
+        "_agent/working_dir/update" => {
+            if let Ok(update) = serde_json::from_str::<WorkingDirUpdateParams>(params) {
+                let _ = validate_session_id(&update.session_id);
+            }
+        }
+        _ => {}
+    }
+}
+
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
 fn parse_params<T: serde::de::DeserializeOwned>(raw: &Arc<RawValue>) -> acp::Result<T> {

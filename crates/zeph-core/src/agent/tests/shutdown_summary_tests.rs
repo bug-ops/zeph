@@ -716,3 +716,84 @@ fn providers_compaction_falls_back_to_primary_when_name_empty() {
         "compaction must fall back to primary when compaction_provider_name is empty"
     );
 }
+
+/// Regression test for #7288: the structured summary attempt, its plain-text fallback and the
+/// session digest each reach the daily spend and the usage ledger.
+#[tokio::test]
+async fn shutdown_summary_and_session_digest_calls_are_billed() {
+    use std::sync::Arc;
+    use zeph_llm::provider::{ResponseUsage, TokenUsage};
+
+    const INPUT: u64 = 1000;
+
+    // Plain text for every request: the structured attempt cannot parse it and falls back.
+    let mut mock = MockProvider::default()
+        .with_model_identifier("gpt-4o")
+        .with_published_usage(ResponseUsage {
+            input: INPUT,
+            ..ResponseUsage::default()
+        });
+    mock.default_response = "not json".into();
+
+    let memory = SemanticMemory::new(
+        ":memory:",
+        "http://127.0.0.1:1",
+        None,
+        AnyProvider::Mock(MockProvider::default()),
+        "test-model",
+    )
+    .await
+    .unwrap();
+    let cid = memory.sqlite().create_conversation().await.unwrap();
+    let memory = Arc::new(memory);
+
+    let mut agent = Agent::new(
+        AnyProvider::Mock(mock),
+        MockChannel::new(vec![]),
+        create_test_registry(),
+        None,
+        5,
+        MockToolExecutor::no_tools(),
+    )
+    .with_memory(Arc::clone(&memory), cid, 100, 5, 1000)
+    .with_shutdown_summary_config(true, 1, 20, 10)
+    .with_cost_tracker(crate::cost::CostTracker::new(
+        crate::cost::DailyBudget::Limited(zeph_common::money::Cents::new(1000.0)),
+    ));
+    agent.services.memory.compaction.digest_config.enabled = true;
+    agent.msg.messages.push(Message {
+        role: Role::User,
+        content: "remember the deployment plan".into(),
+        parts: vec![],
+        metadata: MessageMetadata::default(),
+    });
+
+    agent.shutdown().await;
+
+    let rows: Vec<(String, i64)> = zeph_db::query_as(zeph_db::sql!(
+        "SELECT source, input_tokens FROM usage_records"
+    ))
+    .fetch_all(memory.sqlite().pool())
+    .await
+    .unwrap();
+    assert_eq!(
+        rows,
+        vec![("shutdown_summary".to_owned(), 1000); 3],
+        "structured attempt, plain fallback and session digest"
+    );
+    let tracker = agent.runtime.metrics.cost_tracker.as_ref().unwrap();
+    let expected = tracker.price_of(
+        "gpt-4o",
+        TokenUsage {
+            input: 3 * INPUT,
+            ..TokenUsage::default()
+        },
+        zeph_config::ServiceSpeed::Standard,
+    );
+    let spend = tracker.current_spend().as_f64();
+    assert!(expected.as_f64() > 0.0);
+    assert!(
+        (spend - expected.as_f64()).abs() < 1e-9,
+        "{spend} vs {expected}"
+    );
+}

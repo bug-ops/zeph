@@ -15,6 +15,11 @@ use zeph_sanitizer::pii::PiiFilter;
 use zeph_sanitizer::secret_mask::SecretMaskRegistry;
 use zeph_sanitizer::secret_shape::scrub_secret_shapes;
 
+use zeph_config::ThinkingEffort;
+use zeph_llm::any::ReasoningEffort;
+use zeph_llm::provider::LlmProvider as _;
+use zeph_subagent::SpawnOverrides;
+
 use super::builder::build_pre_execution_verifiers;
 use super::{Agent, error};
 use crate::channel::Channel;
@@ -26,6 +31,31 @@ pub(super) struct SubagentSkills {
     pub(super) bodies: Option<Vec<String>>,
     /// Skills the sub-agent may read through the implicit `load_skill` grant (empty = no grant).
     pub(super) scope: zeph_subagent::SkillScope,
+}
+
+/// Apply a sub-agent's reasoning effort to its own provider clone.
+///
+/// A provider without effort control keeps running as configured: the spawn is not refused.
+fn apply_subagent_effort(
+    provider: &mut zeph_llm::any::AnyProvider,
+    def_name: &str,
+    effort: ThinkingEffort,
+) {
+    let level = match effort {
+        ThinkingEffort::Low => ReasoningEffort::Low,
+        ThinkingEffort::High => ReasoningEffort::High,
+        // `ThinkingEffort` is non-exhaustive; `Medium` is its documented default.
+        _ => ReasoningEffort::Medium,
+    };
+    if let Err(e) = provider.apply_reasoning_effort(level) {
+        tracing::warn!(
+            def = def_name,
+            provider = provider.name(),
+            effort = level.as_str(),
+            error = %e,
+            "sub-agent reasoning effort ignored"
+        );
+    }
 }
 
 /// Offer `ask_user` to a foreground sub-agent.
@@ -547,14 +577,29 @@ impl<C: Channel> Agent<C> {
 
         match cmd {
             AgentCommand::List => self.handle_agent_list(),
-            AgentCommand::Background { name, prompt } => {
-                self.handle_agent_background(&name, &prompt).await
+            AgentCommand::Background {
+                name,
+                prompt,
+                overrides,
+            } => {
+                self.handle_agent_background(&name, &prompt, &overrides)
+                    .await
             }
-            AgentCommand::Spawn { name, prompt }
-            | AgentCommand::Mention {
+            AgentCommand::Spawn {
+                name,
+                prompt,
+                overrides,
+            } => {
+                self.handle_agent_spawn_foreground(&name, &prompt, &overrides)
+                    .await
+            }
+            AgentCommand::Mention {
                 agent: name,
                 prompt,
-            } => self.handle_agent_spawn_foreground(&name, &prompt).await,
+            } => {
+                self.handle_agent_spawn_foreground(&name, &prompt, &SpawnOverrides::default())
+                    .await
+            }
             AgentCommand::Status => self.handle_agent_status(),
             AgentCommand::Cancel { id } => self.handle_agent_cancel(&id),
             AgentCommand::Approve { id } => self.handle_agent_approve(&id),
@@ -676,8 +721,13 @@ impl<C: Channel> Agent<C> {
             _ => "Unknown agents command.".to_owned(),
         }
     }
-    async fn handle_agent_background(&mut self, name: &str, prompt: &str) -> Option<String> {
-        let provider = match self.provider_for_spawn(name) {
+    async fn handle_agent_background(
+        &mut self,
+        name: &str,
+        prompt: &str,
+        overrides: &SpawnOverrides,
+    ) -> Option<String> {
+        let provider = match self.provider_for_overridden_spawn(name, overrides) {
             Ok(provider) => provider,
             Err(e) => return Some(format!("Failed to spawn sub-agent: {e}")),
         };
@@ -799,8 +849,13 @@ impl<C: Channel> Agent<C> {
         text
     }
 
-    async fn handle_agent_spawn_foreground(&mut self, name: &str, prompt: &str) -> Option<String> {
-        let provider = match self.provider_for_spawn(name) {
+    async fn handle_agent_spawn_foreground(
+        &mut self,
+        name: &str,
+        prompt: &str,
+        overrides: &SpawnOverrides,
+    ) -> Option<String> {
+        let provider = match self.provider_for_overridden_spawn(name, overrides) {
             Ok(provider) => provider,
             Err(e) => return Some(format!("Failed to spawn sub-agent: {e}")),
         };
@@ -900,15 +955,16 @@ impl<C: Channel> Agent<C> {
         let cfg = self.services.orchestration.subagent_config.clone();
         // Resolve definition name from transcript meta before spawning so we can
         // look up skills by definition name rather than the UUID prefix (S1 fix).
-        let def_name = {
+        let target = {
             let mgr = self.services.orchestration.subagent_manager.as_ref()?;
-            match mgr.def_name_for_resume(id, &cfg).await {
-                Ok(name) => name,
+            match mgr.resume_target(id, &cfg).await {
+                Ok(target) => target,
                 Err(e) => return Some(format!("Failed to resume sub-agent: {e}")),
             }
         };
+        let def_name = target.def_name.clone();
         let skills = self.filtered_skills_for(&def_name).await;
-        let provider = match self.provider_for_spawn(&def_name) {
+        let provider = match self.provider_for_resume(&target) {
             Ok(provider) => provider,
             Err(e) => return Some(format!("Failed to resume sub-agent: {e}")),
         };
@@ -1221,15 +1277,7 @@ impl<C: Channel> Agent<C> {
             return Ok(self.provider.clone());
         };
         match self.resolve_pool_entry_provider(name) {
-            PoolProviderResolution::Resolved(mut provider) => {
-                if let Some(tx) = &self.services.session.status_tx {
-                    provider.set_status_tx(
-                        tx.clone()
-                            .with_source(zeph_llm::status::StatusSource::Provider),
-                    );
-                }
-                Ok(*provider)
-            }
+            PoolProviderResolution::Resolved(provider) => Ok(self.with_status_source(*provider)),
             PoolProviderResolution::RegistryNotWired => {
                 tracing::warn!(
                     def = %def.name,
@@ -1247,22 +1295,114 @@ impl<C: Channel> Agent<C> {
         }
     }
 
+    fn with_status_source(
+        &self,
+        mut provider: zeph_llm::any::AnyProvider,
+    ) -> zeph_llm::any::AnyProvider {
+        if let Some(tx) = &self.services.session.status_tx {
+            provider.set_status_tx(
+                tx.clone()
+                    .with_source(zeph_llm::status::StatusSource::Provider),
+            );
+        }
+        provider
+    }
+
+    fn subagent_definition(&self, def_name: &str) -> Option<&zeph_subagent::SubAgentDef> {
+        self.services
+            .orchestration
+            .subagent_manager
+            .as_ref()
+            .and_then(|mgr| mgr.definitions().iter().find(|d| d.name == def_name))
+    }
+
     /// Provider for a spawn by definition name; an unknown definition falls through to the
     /// parent provider so the manager reports the missing definition itself.
+    #[cfg(feature = "scheduler")]
     pub(super) fn provider_for_spawn(
         &self,
         def_name: &str,
     ) -> Result<zeph_llm::any::AnyProvider, zeph_subagent::SubAgentError> {
-        let def = self
-            .services
-            .orchestration
-            .subagent_manager
-            .as_ref()
-            .and_then(|mgr| mgr.definitions().iter().find(|d| d.name == def_name));
-        match def {
-            Some(def) => self.resolve_subagent_provider(def),
-            None => Ok(self.provider.clone()),
+        self.provider_for_overridden_spawn(def_name, &SpawnOverrides::default())
+    }
+
+    /// Provider for a spawn by definition name, with per-spawn overrides (spec 107).
+    ///
+    /// Precedence for both provider and effort: override, then definition, then parent.
+    ///
+    /// An override provider must name a `[[llm.providers]]` entry: unlike a definition's
+    /// `model`, it never falls back to the parent.
+    pub(super) fn provider_for_overridden_spawn(
+        &self,
+        def_name: &str,
+        overrides: &SpawnOverrides,
+    ) -> Result<zeph_llm::any::AnyProvider, zeph_subagent::SubAgentError> {
+        use super::learning::PoolProviderResolution;
+
+        let def = self.subagent_definition(def_name);
+        let mut provider = match &overrides.provider {
+            Some(name) => match self.resolve_pool_entry_provider(name.as_str()) {
+                PoolProviderResolution::Resolved(provider) => self.with_status_source(*provider),
+                PoolProviderResolution::RegistryNotWired | PoolProviderResolution::Unresolvable => {
+                    return Err(zeph_subagent::SubAgentError::UnknownProvider {
+                        def_name: def_name.to_owned(),
+                        provider: name.as_str().to_owned(),
+                    });
+                }
+            },
+            None => match def {
+                Some(def) => self.resolve_subagent_provider(def)?,
+                None => self.provider.clone(),
+            },
+        };
+        if let Some(effort) = overrides.effort.or_else(|| def.and_then(|d| d.effort)) {
+            apply_subagent_effort(&mut provider, def_name, effort);
         }
+        Ok(provider)
+    }
+
+    /// Provider for a resumed session: the recorded provider and effort, or the definition's
+    /// resolution when the transcript records none.
+    pub(super) fn provider_for_resume(
+        &self,
+        target: &zeph_subagent::ResumeTarget,
+    ) -> Result<zeph_llm::any::AnyProvider, zeph_subagent::SubAgentError> {
+        use super::learning::PoolProviderResolution;
+
+        let recorded = target.provider.as_ref().and_then(|name| {
+            if name.as_str().eq_ignore_ascii_case(self.provider.name()) {
+                return Some(self.provider.clone());
+            }
+            if let PoolProviderResolution::Resolved(provider) =
+                self.resolve_pool_entry_provider(name.as_str())
+            {
+                return Some(self.with_status_source(*provider));
+            }
+            // ASSUMPTION: a recorded name that no longer builds (entry removed, or a routed
+            // parent) must not make the session unresumable, so the definition decides again.
+            tracing::warn!(
+                def = %target.def_name,
+                provider = %name,
+                "recorded sub-agent provider unavailable, resolving from the definition"
+            );
+            None
+        });
+        let Some(mut provider) = recorded else {
+            return self.provider_for_overridden_spawn(
+                &target.def_name,
+                &SpawnOverrides {
+                    provider: None,
+                    effort: target.effort,
+                },
+            );
+        };
+        let effort = target
+            .effort
+            .or_else(|| self.subagent_definition(&target.def_name)?.effort);
+        if let Some(effort) = effort {
+            apply_subagent_effort(&mut provider, &target.def_name, effort);
+        }
+        Ok(provider)
     }
 
     /// The parent's rendered instruction block for a spawned sub-agent (#7157).
@@ -2059,6 +2199,7 @@ mod tests {
             name: name.to_owned(),
             description: "A helper bot".into(),
             model: None,
+            effort: None,
             tools: ToolPolicy::InheritAll,
             disallowed_tools: vec![],
             permissions: SubAgentPermissions::default(),
@@ -2138,7 +2279,7 @@ mod tests {
         let mut agent2 = Box::pin(agent_with_durable_and_manager(&db_url, 100)).await;
 
         let resp = agent2
-            .handle_agent_background("helper", "do work")
+            .handle_agent_background("helper", "do work", &SpawnOverrides::default())
             .await
             .unwrap();
         assert!(
@@ -2209,7 +2350,7 @@ mod tests {
         let mut agent2 = Box::pin(agent_with_durable_and_manager(&db_url, 200)).await;
 
         let resp = agent2
-            .handle_agent_spawn_foreground("helper", "do work")
+            .handle_agent_spawn_foreground("helper", "do work", &SpawnOverrides::default())
             .await
             .unwrap();
         assert_eq!(resp, "foreground child output");
@@ -2246,7 +2387,7 @@ mod tests {
         let mut agent3 = Box::pin(agent_with_durable_and_manager(&db_url, 200)).await;
 
         let resp = agent3
-            .handle_agent_spawn_foreground("helper", "do work")
+            .handle_agent_spawn_foreground("helper", "do work", &SpawnOverrides::default())
             .await
             .unwrap();
         assert_eq!(resp, "foreground child output");
@@ -2297,7 +2438,7 @@ mod tests {
         let mut agent2 = Box::pin(agent_with_durable_and_manager(&db_url, 300)).await;
 
         let resp = agent2
-            .handle_agent_background("helper", "do work")
+            .handle_agent_background("helper", "do work", &SpawnOverrides::default())
             .await
             .unwrap();
         assert!(
@@ -2893,7 +3034,9 @@ mod tests {
         agent.services.skill.active_skill_names =
             vec![crate::agent::state::skill_name("evil-skill")];
 
-        let resp = agent.handle_agent_background("helper", "do work").await;
+        let resp = agent
+            .handle_agent_background("helper", "do work", &SpawnOverrides::default())
+            .await;
         assert!(
             resp.is_some_and(|r| r.contains("started in background")),
             "test setup: the real production spawn path must succeed"
@@ -2994,7 +3137,9 @@ mod tests {
         mgr.definitions_mut().push(subagent_def("helper"));
         agent.services.orchestration.subagent_manager = Some(mgr);
 
-        let resp = agent.handle_agent_background("helper", "do work").await;
+        let resp = agent
+            .handle_agent_background("helper", "do work", &SpawnOverrides::default())
+            .await;
         assert!(
             resp.is_some_and(|r| r.contains("started in background")),
             "test setup: the real production spawn path must succeed"
@@ -3035,7 +3180,9 @@ mod tests {
         mgr.definitions_mut().push(subagent_def("helper"));
         agent.services.orchestration.subagent_manager = Some(mgr);
 
-        let resp = agent.handle_agent_background("helper", "do work").await;
+        let resp = agent
+            .handle_agent_background("helper", "do work", &SpawnOverrides::default())
+            .await;
         assert!(
             resp.is_some_and(|r| r.contains("started in background")),
             "test setup: the background spawn must succeed"
@@ -3088,7 +3235,9 @@ mod tests {
         mgr.definitions_mut().push(subagent_def("helper"));
         agent.services.orchestration.subagent_manager = Some(mgr);
 
-        let resp = agent.handle_agent_background("helper", "do work").await;
+        let resp = agent
+            .handle_agent_background("helper", "do work", &SpawnOverrides::default())
+            .await;
         assert!(
             resp.is_some_and(|r| r.contains("started in background")),
             "test setup: the background spawn must succeed"
@@ -3212,7 +3361,7 @@ mod tests {
         .await;
 
         let resp = agent
-            .handle_agent_background("helper", "do work")
+            .handle_agent_background("helper", "do work", &SpawnOverrides::default())
             .await
             .unwrap();
         assert!(resp.contains("replayed from durable journal"), "{resp}");
@@ -3232,7 +3381,7 @@ mod tests {
         .await;
 
         let resp = agent
-            .handle_agent_spawn_foreground("helper", "do work")
+            .handle_agent_spawn_foreground("helper", "do work", &SpawnOverrides::default())
             .await
             .unwrap();
         assert!(!resp.contains(AWS_KEY), "{resp}");
@@ -3254,7 +3403,7 @@ mod tests {
         agent.services.orchestration.subagent_manager = Some(mgr);
 
         let resp = agent
-            .handle_agent_spawn_foreground("helper", "do work")
+            .handle_agent_spawn_foreground("helper", "do work", &SpawnOverrides::default())
             .await
             .unwrap();
         assert!(resp.contains("completed"), "{resp}");
@@ -3460,6 +3609,7 @@ mod tests {
             name: "curated".to_owned(),
             description: "A curated helper".into(),
             model: None,
+            effort: None,
             tools: ToolPolicy::InheritAll,
             disallowed_tools: vec![],
             permissions: SubAgentPermissions::default(),

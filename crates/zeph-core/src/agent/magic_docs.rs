@@ -185,10 +185,6 @@ impl<C: Channel> super::Agent<C> {
     ///
     /// Spawns a `tokio::task` that runs concurrently with the next user turn.
     /// No-op when `MagicDocs` is disabled, no docs are registered, or update is not due.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "maybe_update_magic_docs keeps ordered steps together because they share state and control flow"
-    )] // inline masked provider resolution (#5437) crosses the 100-line limit
     pub(super) fn maybe_update_magic_docs(&mut self) {
         let cfg = self.services.memory.subsystems.magic_docs_config.clone();
         if !cfg.enabled
@@ -229,11 +225,10 @@ impl<C: Channel> super::Agent<C> {
         let provider = if cfg.update_provider.is_empty() {
             self.provider.clone()
         } else if let (Some(entry), Some(snapshot)) = (
-            self.runtime
-                .providers
-                .provider_pool
-                .iter()
-                .find(|e| e.name.as_deref() == Some(cfg.update_provider.as_str())),
+            zeph_config::find_provider(
+                &self.runtime.providers.provider_pool,
+                cfg.update_provider.as_str(),
+            ),
             self.runtime.providers.provider_config_snapshot.as_ref(),
         ) {
             crate::provider_factory::build_provider_for_switch(

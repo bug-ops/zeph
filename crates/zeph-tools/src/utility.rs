@@ -14,6 +14,7 @@ use regex::Regex;
 
 use crate::config::UtilityScoringConfig;
 use crate::executor::ToolCall;
+use crate::literal_regex;
 
 /// Returns `true` when a user message explicitly requests tool invocation.
 ///
@@ -26,7 +27,7 @@ use crate::executor::ToolCall;
 #[must_use]
 pub fn has_explicit_tool_request(user_message: &str) -> bool {
     static RE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(
+        literal_regex(
             r"(?xi)
             using\s+a\s+tool
             | call\s+(the\s+)?[a-z_]+\s+tool
@@ -40,12 +41,10 @@ pub fn has_explicit_tool_request(user_message: &str) -> bool {
             | what\s+(does|would|is\s+the\s+output\s+of)
             ",
         )
-        .expect("static regex is valid")
     });
     // Inline code blocks with shell syntax are matched separately to avoid
     // making the extended-mode regex unwieldy with backticks.
-    static RE_CODE: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"`[^`]*[|><$;&][^`]*`").expect("static regex is valid"));
+    static RE_CODE: LazyLock<Regex> = LazyLock::new(|| literal_regex(r"`[^`]*[|><$;&][^`]*`"));
     RE.is_match(user_message) || RE_CODE.is_match(user_message)
 }
 

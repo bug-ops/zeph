@@ -11,7 +11,7 @@ use age::secrecy::ExposeSecret;
 use zeph_core::config::SecretResolver;
 use zeph_vault::AgeVaultProvider;
 
-fn encrypt_json(identity: &age::x25519::Identity, json: &serde_json::Value) -> Vec<u8> {
+fn encrypt_json(identity: &age::pq::Identity, json: &serde_json::Value) -> Vec<u8> {
     let recipient = identity.to_public();
     let encryptor =
         age::Encryptor::with_recipients(std::iter::once(&recipient as &dyn age::Recipient))
@@ -26,7 +26,7 @@ fn encrypt_json(identity: &age::x25519::Identity, json: &serde_json::Value) -> V
 }
 
 fn write_temp_files(
-    identity: &age::x25519::Identity,
+    identity: &age::pq::Identity,
     ciphertext: &[u8],
 ) -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBuf) {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -39,7 +39,7 @@ fn write_temp_files(
 
 #[tokio::test]
 async fn age_encrypt_decrypt_resolve_secrets_roundtrip() {
-    let identity = age::x25519::Identity::generate();
+    let identity = age::pq::Identity::generate();
     let json = serde_json::json!({
         "ZEPH_CLAUDE_API_KEY": "sk-ant-test-123",
         "ZEPH_TELEGRAM_TOKEN": "tg-token-456"
@@ -65,7 +65,7 @@ async fn age_encrypt_decrypt_resolve_secrets_roundtrip() {
 
 #[tokio::test]
 async fn age_vault_injects_token_into_existing_telegram_config() {
-    let identity = age::x25519::Identity::generate();
+    let identity = age::pq::Identity::generate();
     let json = serde_json::json!({ "ZEPH_TELEGRAM_TOKEN": "tg-injected-789" });
     let encrypted = encrypt_json(&identity, &json);
     let (_dir, key_path, vault_path) = write_temp_files(&identity, &encrypted);

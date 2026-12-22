@@ -7,9 +7,12 @@
 //! structured session summary via the LLM (with plain-text fallback), persisting it,
 //! and emitting tombstone `ToolResult` parts for any unpaired `ToolUse` left in history.
 
+use std::time::Instant;
+
 use super::Agent;
 use crate::channel::Channel;
 use zeph_llm::provider::{LlmProvider, Message, MessageMetadata, Role};
+use zeph_memory::UsageSource;
 
 impl<C: Channel> Agent<C> {
     /// Call the LLM to generate a structured session summary with a configurable timeout.
@@ -21,24 +24,28 @@ impl<C: Channel> Agent<C> {
     /// (structured call times out and plain-text fallback also times out) this adds up to
     /// `2 * shutdown_summary_timeout_secs` of shutdown latency.
     async fn call_llm_for_session_summary(
-        &self,
+        &mut self,
         chat_messages: &[Message],
     ) -> Option<zeph_memory::StructuredSummary> {
-        let provider = self.resolve_background_provider(
-            &self.services.memory.compaction.shutdown_summary_provider,
-        );
+        let provider = self
+            .resolve_background_provider(&self.services.memory.compaction.shutdown_summary_provider)
+            .with_own_usage_slot();
         let timeout_dur = std::time::Duration::from_secs(
             self.services
                 .memory
                 .compaction
                 .shutdown_summary_timeout_secs,
         );
-        match tokio::time::timeout(
+        let started = Instant::now();
+        let response = tokio::time::timeout(
             timeout_dur,
             provider.chat_typed::<zeph_memory::StructuredSummary>(chat_messages),
         )
-        .await
-        {
+        .await;
+        // Each attempt is billed on its own, before the fallback overwrites the usage.
+        self.record_provider_call(&provider, UsageSource::ShutdownSummary, started)
+            .await;
+        match response {
             Ok(Ok(s)) => Some(s),
             Ok(Err(e)) => {
                 tracing::warn!(
@@ -61,12 +68,16 @@ impl<C: Channel> Agent<C> {
         }
     }
     async fn plain_text_summary_fallback(
-        &self,
+        &mut self,
         provider: &zeph_llm::any::AnyProvider,
         chat_messages: &[Message],
         timeout_dur: std::time::Duration,
     ) -> Option<zeph_memory::StructuredSummary> {
-        match tokio::time::timeout(timeout_dur, provider.chat(chat_messages)).await {
+        let started = Instant::now();
+        let response = tokio::time::timeout(timeout_dur, provider.chat(chat_messages)).await;
+        self.record_provider_call(provider, UsageSource::ShutdownSummary, started)
+            .await;
+        match response {
             Ok(Ok(plain)) => Some(zeph_memory::StructuredSummary {
                 summary: plain,
                 key_facts: vec![],
@@ -316,6 +327,9 @@ impl<C: Channel> Agent<C> {
             tracing::warn!(error = %e, "session anchor finalize failed");
         }
 
+        // Calls queued by compaction and background tasks are charged before metrics are read.
+        self.drain_call_usage().await;
+
         // Finalize compaction trajectory: push the last open segment into the Vec.
         // This segment would otherwise only be pushed when the next hard compaction fires,
         // which never happens at session end.
@@ -436,6 +450,7 @@ impl<C: Channel> Agent<C> {
 
         self.maybe_store_shutdown_summary().await;
         self.maybe_store_session_digest().await;
+        self.drain_call_usage().await;
 
         tracing::info!("agent shutdown complete");
     }

@@ -199,6 +199,10 @@ impl TelegramApiClient {
     /// returns an error). This does not occur in practice when the crate is compiled with a
     /// supported TLS backend.
     #[must_use]
+    #[expect(
+        clippy::expect_used,
+        reason = "fails only without a TLS backend, see # Panics"
+    )]
     pub fn new(token: impl Into<String>) -> Self {
         let token = token.into();
         Self {
@@ -286,6 +290,10 @@ impl TelegramApiClient {
     ///
     /// [`new`]: TelegramApiClient::new
     #[must_use]
+    #[expect(
+        clippy::expect_used,
+        reason = "fails only without a TLS backend, see # Panics"
+    )]
     pub fn with_base_url(base_url: impl Into<String>) -> Self {
         Self {
             client: reqwest::Client::builder()

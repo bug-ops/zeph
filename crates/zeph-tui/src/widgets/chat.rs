@@ -204,6 +204,7 @@ fn collect_message_lines_from(
                     MessageRole::Assistant => theme.assistant_accent,
                     MessageRole::Tool => theme.tool_accent,
                     MessageRole::System => theme.system_message,
+                    MessageRole::Thinking => theme.thinking_message,
                 };
 
                 let role_changed = prev_role != Some(msg.role);
@@ -216,6 +217,7 @@ fn collect_message_lines_from(
                         MessageRole::Assistant => "Agent",
                         MessageRole::Tool => "Tool",
                         MessageRole::System => "System",
+                        MessageRole::Thinking => "Thinking",
                     };
                     let sep_text = format!("── {} {} ──", msg.timestamp, role_label);
                     lines.push(Line::from(Span::styled(sep_text, theme.turn_separator)));
@@ -531,6 +533,7 @@ fn render_chat_message(
         MessageRole::User => theme.user_message,
         MessageRole::Assistant => theme.assistant_message,
         MessageRole::System => theme.system_message,
+        MessageRole::Thinking => theme.thinking_message,
         MessageRole::Tool => unreachable!(),
     };
     let prefix = "";

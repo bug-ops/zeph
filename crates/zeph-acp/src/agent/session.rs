@@ -108,16 +108,14 @@ impl ZephAcpAgentState {
     /// # Invariant
     ///
     /// Must be called **exactly once** per session entry. `notify_rx` is
-    /// consumed here; a second call would panic on the `expect`.
+    /// consumed here; a second call returns an internal error.
     fn spawn_notify_drainer(
         entry: &SessionEntry,
         cx: &acp::v1::ConnectionTo<acp::Client>,
     ) -> acp::Result<()> {
-        let mut notify_rx = entry
-            .notify_rx
-            .lock()
-            .take()
-            .expect("notify_rx consumed once");
+        let mut notify_rx = entry.notify_rx.lock().take().ok_or_else(|| {
+            acp::Error::internal_error().data("session notification drainer already started")
+        })?;
         let cx_drain = cx.clone();
         cx.spawn(async move {
             while let Some((notif, ack)) = notify_rx.recv().await {

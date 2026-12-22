@@ -563,21 +563,23 @@ impl WebScrapeExecutor {
             .as_ref()
             .map_or_default(|u| u.host_str().unwrap_or("").to_owned());
 
-        if let Err(ref _e) = parsed {
-            if self.egress_config.enabled && self.egress_config.log_blocked {
-                let event = Self::make_blocked_event(
-                    FETCH_ID,
-                    &params.url,
-                    &host_str,
-                    correlation_id,
-                    attribution,
-                    "scheme",
-                );
-                self.log_egress_event(&event).await;
+        let parsed = match parsed {
+            Ok(url) => url,
+            Err(e) => {
+                if self.egress_config.enabled && self.egress_config.log_blocked {
+                    let event = Self::make_blocked_event(
+                        FETCH_ID,
+                        &params.url,
+                        &host_str,
+                        correlation_id,
+                        attribution,
+                        "scheme",
+                    );
+                    self.log_egress_event(&event).await;
+                }
+                return Err(e);
             }
-            return Err(parsed.unwrap_err());
-        }
-        let parsed = parsed.unwrap();
+        };
 
         if let Err(e) = check_domain_policy(
             parsed.host_str().unwrap_or(""),
@@ -640,21 +642,23 @@ impl WebScrapeExecutor {
             .as_ref()
             .map_or_default(|u| u.host_str().unwrap_or("").to_owned());
 
-        if let Err(ref _e) = parsed {
-            if self.egress_config.enabled && self.egress_config.log_blocked {
-                let event = Self::make_blocked_event(
-                    WEB_SCRAPE_ID,
-                    &instruction.url,
-                    &host_str,
-                    correlation_id,
-                    attribution,
-                    "scheme",
-                );
-                self.log_egress_event(&event).await;
+        let parsed = match parsed {
+            Ok(url) => url,
+            Err(e) => {
+                if self.egress_config.enabled && self.egress_config.log_blocked {
+                    let event = Self::make_blocked_event(
+                        WEB_SCRAPE_ID,
+                        &instruction.url,
+                        &host_str,
+                        correlation_id,
+                        attribution,
+                        "scheme",
+                    );
+                    self.log_egress_event(&event).await;
+                }
+                return Err(e);
             }
-            return Err(parsed.unwrap_err());
-        }
-        let parsed = parsed.unwrap();
+        };
 
         if let Err(e) = check_domain_policy(
             parsed.host_str().unwrap_or(""),
@@ -837,67 +841,71 @@ impl WebScrapeExecutor {
                     .map_err(|e| ToolError::Execution(std::io::Error::other(e.to_string())))?;
 
                 let validated = validate_url(next_url.as_str());
-                if let Err(ref _e) = validated {
-                    if self.egress_config.enabled && self.egress_config.log_blocked {
-                        let duration_ms =
-                            u64::try_from(hop_start.elapsed().as_millis()).unwrap_or(u64::MAX);
-                        let next_host = next_url.host_str().unwrap_or("").to_owned();
-                        let event = EgressEvent {
-                            timestamp: chrono_now(),
-                            kind: "egress",
-                            correlation_id: correlation_id.to_owned(),
-                            tool: tool.into(),
-                            url: redact_url_for_log(next_url.as_str()),
-                            host: next_host,
-                            method: "GET".to_owned(),
-                            status: None,
-                            duration_ms,
-                            response_bytes: 0,
-                            blocked: true,
-                            block_reason: Some("ssrf"),
-                            attribution: attribution.clone(),
-                            #[expect(
-                                clippy::cast_possible_truncation,
-                                reason = "The redirect loop caps hop at MAX_REDIRECTS (3), which fits in u8."
-                            )]
-                            hop: (hop + 1) as u8,
-                        };
-                        self.log_egress_event(&event).await;
+                let validated = match validated {
+                    Ok(url) => url,
+                    Err(e) => {
+                        if self.egress_config.enabled && self.egress_config.log_blocked {
+                            let duration_ms =
+                                u64::try_from(hop_start.elapsed().as_millis()).unwrap_or(u64::MAX);
+                            let next_host = next_url.host_str().unwrap_or("").to_owned();
+                            let event = EgressEvent {
+                                timestamp: chrono_now(),
+                                kind: "egress",
+                                correlation_id: correlation_id.to_owned(),
+                                tool: tool.into(),
+                                url: redact_url_for_log(next_url.as_str()),
+                                host: next_host,
+                                method: "GET".to_owned(),
+                                status: None,
+                                duration_ms,
+                                response_bytes: 0,
+                                blocked: true,
+                                block_reason: Some("ssrf"),
+                                attribution: attribution.clone(),
+                                #[expect(
+                                    clippy::cast_possible_truncation,
+                                    reason = "The redirect loop caps hop at MAX_REDIRECTS (3), which fits in u8."
+                                )]
+                                hop: (hop + 1) as u8,
+                            };
+                            self.log_egress_event(&event).await;
+                        }
+                        return Err(e);
                     }
-                    return Err(validated.unwrap_err());
-                }
-                let validated = validated.unwrap();
+                };
                 let resolve_result = resolve_and_validate(&validated).await;
-                if let Err(ref _e) = resolve_result {
-                    if self.egress_config.enabled && self.egress_config.log_blocked {
-                        let duration_ms =
-                            u64::try_from(hop_start.elapsed().as_millis()).unwrap_or(u64::MAX);
-                        let next_host = next_url.host_str().unwrap_or("").to_owned();
-                        let event = EgressEvent {
-                            timestamp: chrono_now(),
-                            kind: "egress",
-                            correlation_id: correlation_id.to_owned(),
-                            tool: tool.into(),
-                            url: redact_url_for_log(next_url.as_str()),
-                            host: next_host,
-                            method: "GET".to_owned(),
-                            status: None,
-                            duration_ms,
-                            response_bytes: 0,
-                            blocked: true,
-                            block_reason: Some("ssrf"),
-                            attribution: attribution.clone(),
-                            #[expect(
-                                clippy::cast_possible_truncation,
-                                reason = "The redirect loop caps hop at MAX_REDIRECTS (3), which fits in u8."
-                            )]
-                            hop: (hop + 1) as u8,
-                        };
-                        self.log_egress_event(&event).await;
+                let (next_host, next_addrs) = match resolve_result {
+                    Ok(resolved) => resolved,
+                    Err(e) => {
+                        if self.egress_config.enabled && self.egress_config.log_blocked {
+                            let duration_ms =
+                                u64::try_from(hop_start.elapsed().as_millis()).unwrap_or(u64::MAX);
+                            let next_host = next_url.host_str().unwrap_or("").to_owned();
+                            let event = EgressEvent {
+                                timestamp: chrono_now(),
+                                kind: "egress",
+                                correlation_id: correlation_id.to_owned(),
+                                tool: tool.into(),
+                                url: redact_url_for_log(next_url.as_str()),
+                                host: next_host,
+                                method: "GET".to_owned(),
+                                status: None,
+                                duration_ms,
+                                response_bytes: 0,
+                                blocked: true,
+                                block_reason: Some("ssrf"),
+                                attribution: attribution.clone(),
+                                #[expect(
+                                    clippy::cast_possible_truncation,
+                                    reason = "The redirect loop caps hop at MAX_REDIRECTS (3), which fits in u8."
+                                )]
+                                hop: (hop + 1) as u8,
+                            };
+                            self.log_egress_event(&event).await;
+                        }
+                        return Err(e);
                     }
-                    return Err(resolve_result.unwrap_err());
-                }
-                let (next_host, next_addrs) = resolve_result.unwrap();
+                };
 
                 current_url = next_url.to_string();
                 current_host = next_host;

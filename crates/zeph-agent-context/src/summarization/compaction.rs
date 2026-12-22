@@ -884,6 +884,7 @@ mod tests {
                         token_counter: token_counter_adapter,
                         structured_summaries: false,
                         on_anchored_summary: None,
+                        on_usage: None,
                     },
                     task_supervisor: Arc::clone(&self.task_supervisor),
                     memory: None,

@@ -23,7 +23,7 @@ struct ToolFailureContext<'a> {
 }
 
 /// Display outcome for channels: an `Err` renders as [`zeph_tools::ToolStatus::Failed`], an `Ok`
-/// keeps its typed status. Independent of the `Err`-only wire `is_error` flag.
+/// keeps its typed status. Independent of the wire `is_error` flag.
 fn display_status(outcome: ToolResultKind) -> zeph_tools::ToolStatus {
     match outcome {
         ToolResultKind::Err => zeph_tools::ToolStatus::Failed,
@@ -231,10 +231,10 @@ impl<C: Channel> Agent<C> {
 
     /// Writes the raw, pre-summarization tool output to the debug dump directory, so a blob
     /// that later gets truncated or summarized away is still recoverable (#6364). No-op when
-    /// debug dumps are disabled or the result was an error (errors go through
+    /// debug dumps are disabled or the executor returned `Err` (those go through
     /// `dump_tool_error` in `classify_tool_result` instead).
-    fn dump_raw_tool_output(&self, tool_name: &str, is_error: bool, output: &str) {
-        if is_error {
+    fn dump_raw_tool_output(&self, tool_name: &str, outcome: ToolResultKind, output: &str) {
+        if outcome == ToolResultKind::Err {
             return;
         }
         let Some(ref d) = self.runtime.debug.debug_dumper else {
@@ -484,7 +484,7 @@ impl<C: Channel> Agent<C> {
         });
         let _ = self.record_anomaly_outcome(anomaly_outcome).await;
 
-        self.dump_raw_tool_output(tc.name.as_str(), is_error, &output);
+        self.dump_raw_tool_output(tc.name.as_str(), outcome, &output);
 
         let processed = if tc.name == OverflowToolExecutor::TOOL_NAME {
             output.clone()
@@ -735,7 +735,9 @@ mod display_status_tests {
     }
 
     #[test]
-    fn wire_is_error_stays_err_only_for_non_zero_exit() {
+    fn wire_is_error_covers_err_and_failed_but_not_a_non_zero_exit() {
+        assert!(ToolResultKind::Err.is_wire_error());
+        assert!(ToolResultKind::Ok(ToolStatus::Failed).is_wire_error());
         let outcome = ToolResultKind::Ok(ToolStatus::from_exit_code(3));
         assert!(!outcome.is_wire_error());
         assert!(display_status(outcome).is_failure());

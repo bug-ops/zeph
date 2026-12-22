@@ -3,7 +3,7 @@
 
 use std::path::PathBuf;
 
-use zeph_config::SubAgentConfig;
+use zeph_config::{ProviderName, SubAgentConfig, ThinkingEffort};
 
 use super::SubAgentManager;
 use super::SubAgentStatus;
@@ -16,6 +16,17 @@ use crate::state::SubAgentState;
 use zeph_common::trust_level::{TranscriptTrustSchema, TurnContextTrust};
 
 use crate::transcript::{TranscriptMeta, TranscriptWriter, sweep_old_transcripts};
+
+/// What a resumable transcript ran with, returned by [`SubAgentManager::resume_target`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResumeTarget {
+    /// Definition the original session used.
+    pub def_name: String,
+    /// Provider that served the original session; `None` for old sidecars.
+    pub provider: Option<ProviderName>,
+    /// Effort the original session ran with.
+    pub effort: Option<ThinkingEffort>,
+}
 
 impl SubAgentManager {
     /// Collect the result from a completed sub-agent, removing it from the active set.
@@ -98,6 +109,7 @@ impl SubAgentManager {
                 trust_schema: handle.trust_schema,
                 inherited_trust: handle.inherited_trust,
                 provider: handle.provider.clone(),
+                effort: handle.def.effort,
             };
             if let Err(e) = TranscriptWriter::write_meta_async(dir, task_id, &meta).await {
                 tracing::warn!(error = %e, task_id, "failed to write final transcript meta");
@@ -118,27 +130,32 @@ impl SubAgentManager {
         }
     }
 
-    /// Look up the definition name for a resumable transcript without spawning.
+    /// Look up what a resumable transcript ran with, without spawning.
     ///
-    /// Used by callers that need to resolve skills before calling `resume()`.
+    /// Used by callers that need to resolve skills and the provider before calling
+    /// `resume()`: the recorded provider and effort are reused for the resumed run.
     /// Offloads the blocking FS reads to a `spawn_blocking` thread.
     ///
     /// # Errors
     ///
     /// Returns the same errors as [`crate::transcript::TranscriptReader::find_by_prefix`] and
     /// [`crate::transcript::TranscriptReader::load_meta`].
-    pub async fn def_name_for_resume(
+    pub async fn resume_target(
         &self,
         id_prefix: &str,
         config: &SubAgentConfig,
-    ) -> Result<String, SubAgentError> {
+    ) -> Result<ResumeTarget, SubAgentError> {
         let dir = self.effective_transcript_dir(config);
         let id_prefix = id_prefix.to_owned();
         tokio::task::spawn_blocking(move || {
             let original_id =
                 crate::transcript::TranscriptReader::find_by_prefix(&dir, &id_prefix)?;
             let meta = crate::transcript::TranscriptReader::load_meta(&dir, &original_id)?;
-            Ok(meta.def_name)
+            Ok(ResumeTarget {
+                def_name: meta.def_name,
+                provider: meta.provider.map(ProviderName::from),
+                effort: meta.effort,
+            })
         })
         .await
         .map_err(|e| SubAgentError::Spawn(format!("spawn_blocking panicked: {e}")))?
@@ -237,6 +254,7 @@ impl SubAgentManager {
         trust_schema: TranscriptTrustSchema,
         inherited_trust: Option<TurnContextTrust>,
         provider: &str,
+        effort: Option<ThinkingEffort>,
     ) -> Option<TranscriptWriter> {
         if !config.transcript_enabled {
             return None;
@@ -256,6 +274,7 @@ impl SubAgentManager {
             trust_schema,
             inherited_trust,
             provider: Some(provider.to_owned()),
+            effort,
         };
         let task_id = task_id.to_owned();
         run_blocking(move || {

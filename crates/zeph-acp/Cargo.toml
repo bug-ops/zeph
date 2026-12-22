@@ -14,6 +14,8 @@ readme = "README.md"
 
 [features]
 default = ["sqlite"]
+# Exposes private parameter decoders to the `fuzz/` targets (#7037); not a stable API.
+fuzzing = []
 # `zeph-memory`/`zeph-db` require a backend to compile; default to `sqlite` so this crate
 # builds in isolation, and expose `postgres` for PostgreSQL deployments (#4956).
 sqlite = ["zeph-memory/sqlite", "zeph-session/sqlite", "zeph-core/sqlite", "zeph-mcp/sqlite", "zeph-tools/sqlite"]

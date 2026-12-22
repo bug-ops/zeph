@@ -1492,8 +1492,14 @@ mod tests {
         let (result, marked) = tokio::join!(
             tokio::time::timeout(Duration::from_secs(2), h.ctx.sleep_until(due)),
             async {
-                // Give sleep_until time to arm the timer and register on the notify first.
-                tokio::time::sleep(Duration::from_millis(25)).await;
+                // `sleep_until` re-reads the state after registering, so an armed timer suffices.
+                tokio::time::timeout(Duration::from_secs(2), async {
+                    while h.backend.timer_state(timer_id).await.unwrap().is_none() {
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                })
+                .await
+                .expect("sleep_until arms the timer before the test timeout");
                 h.backend.mark_timer_fired(timer_id).await
             }
         );

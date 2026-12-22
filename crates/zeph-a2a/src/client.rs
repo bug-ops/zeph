@@ -47,6 +47,33 @@ pub enum TaskEvent {
     ArtifactUpdate(TaskArtifactUpdateEvent),
 }
 
+/// Decode an SSE byte stream into task events, rejecting events larger than [`SSE_EVENT`].
+pub(crate) fn task_events<S, B>(bytes: S) -> impl Stream<Item = Result<TaskEvent, A2aError>>
+where
+    S: Stream<Item = Result<B, A2aError>>,
+    B: AsRef<[u8]>,
+{
+    cap_event_size(bytes, SSE_EVENT)
+        .eventsource()
+        .filter_map(|event| match event {
+            Ok(event) => {
+                if event.data.is_empty() || event.data == "[DONE]" {
+                    return None;
+                }
+                match serde_json::from_str::<JsonRpcResponse<TaskEvent>>(&event.data) {
+                    Ok(rpc_resp) => match rpc_resp.into_result() {
+                        Ok(task_event) => Some(Ok(task_event)),
+                        Err(rpc_err) => Some(Err(A2aError::from(rpc_err))),
+                    },
+                    Err(e) => Some(Err(A2aError::Stream(format!(
+                        "failed to parse SSE event: {e}"
+                    )))),
+                }
+            }
+            Err(e) => Some(Err(A2aError::Stream(e.to_string()))),
+        })
+}
+
 /// Security posture applied to outbound [`A2aClient`] requests.
 ///
 /// Named fields eliminate the transposition hazard of a two-bool builder method
@@ -378,26 +405,10 @@ impl A2aClient {
             return Err(A2aError::Stream(format!("HTTP {status}: {truncated}")));
         }
 
-        let event_stream = cap_event_size(resp.bytes_stream(), SSE_EVENT).eventsource();
-        let mapped = event_stream.filter_map(|event| match event {
-            Ok(event) => {
-                if event.data.is_empty() || event.data == "[DONE]" {
-                    return None;
-                }
-                match serde_json::from_str::<JsonRpcResponse<TaskEvent>>(&event.data) {
-                    Ok(rpc_resp) => match rpc_resp.into_result() {
-                        Ok(task_event) => Some(Ok(task_event)),
-                        Err(rpc_err) => Some(Err(A2aError::from(rpc_err))),
-                    },
-                    Err(e) => Some(Err(A2aError::Stream(format!(
-                        "failed to parse SSE event: {e}"
-                    )))),
-                }
-            }
-            Err(e) => Some(Err(A2aError::Stream(e.to_string()))),
-        });
-
-        Ok(Box::pin(mapped))
+        let bytes = resp
+            .bytes_stream()
+            .map(|chunk| chunk.map_err(A2aError::from));
+        Ok(Box::pin(task_events(bytes)))
     }
 
     /// # Errors

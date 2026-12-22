@@ -9,9 +9,12 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-use zeph_config::{ModelSpec, ProviderEntry, ProviderKind, SubAgentConfig, SubagentInstructions};
+use zeph_config::{
+    ModelSpec, ProviderEntry, ProviderKind, ProviderName, SubAgentConfig, SubagentInstructions,
+    ThinkingEffort,
+};
 use zeph_llm::provider::LlmProvider as _;
-use zeph_subagent::{SubAgentDef, SubAgentError};
+use zeph_subagent::{ResumeTarget, SpawnOverrides, SubAgentDef, SubAgentError, SubAgentManager};
 
 use crate::agent::Agent;
 use crate::agent::agent_tests::{
@@ -102,6 +105,107 @@ fn resolve_subagent_provider_named_without_wired_pool_falls_back_to_parent() {
         .resolve_subagent_provider(&def_with(Some(ModelSpec::Named("quality".into()))))
         .expect("falls back");
     assert_eq!(p.name(), agent.provider.name());
+}
+
+/// An agent whose `low` and `plain` pool entries do and do not support reasoning effort,
+/// with one `probe` definition selecting `model` and `effort`.
+fn agent_with_definition(
+    model: Option<&str>,
+    effort: Option<ThinkingEffort>,
+) -> Agent<MockChannel> {
+    let openai = ProviderEntry {
+        provider_type: ProviderKind::OpenAi,
+        model: Some("gpt-5.4".to_owned()),
+        ..entry("tunable")
+    };
+    let mut keys = snapshot();
+    keys.openai_api_key = Some("sk-test".to_owned());
+    let mut agent = agent().with_provider_pool(vec![openai, entry("plain")], keys);
+    let mut mgr = SubAgentManager::new(1);
+    let mut def = def_with(model.map(|name| ModelSpec::Named(name.into())));
+    def.effort = effort;
+    mgr.definitions_mut().push(def);
+    agent.services.orchestration.subagent_manager = Some(mgr);
+    agent
+}
+
+fn overrides(provider: Option<&str>, effort: Option<ThinkingEffort>) -> SpawnOverrides {
+    SpawnOverrides {
+        provider: provider.map(ProviderName::new),
+        effort,
+    }
+}
+
+#[test]
+fn spawn_overrides_win_over_the_definition() {
+    let agent = agent_with_definition(Some("plain"), Some(ThinkingEffort::Low));
+    let p = agent
+        .provider_for_overridden_spawn(
+            "probe",
+            &overrides(Some("tunable"), Some(ThinkingEffort::High)),
+        )
+        .expect("override resolves");
+    assert_eq!(p.name(), "tunable");
+    assert_eq!(p.current_reasoning_effort().as_deref(), Some("high"));
+}
+
+#[test]
+fn definition_effort_applies_without_overrides() {
+    let agent = agent_with_definition(Some("tunable"), Some(ThinkingEffort::Low));
+    let p = agent
+        .provider_for_overridden_spawn("probe", &SpawnOverrides::default())
+        .expect("definition resolves");
+    assert_eq!(p.current_reasoning_effort().as_deref(), Some("low"));
+}
+
+#[test]
+fn unsupported_effort_does_not_refuse_the_spawn() {
+    let agent = agent_with_definition(Some("plain"), Some(ThinkingEffort::High));
+    let p = agent
+        .provider_for_overridden_spawn("probe", &SpawnOverrides::default())
+        .expect("spawn proceeds");
+    assert_eq!(p.name(), "plain");
+    assert_eq!(p.current_reasoning_effort(), None);
+}
+
+#[test]
+fn override_provider_outside_the_pool_is_refused() {
+    let agent = agent_with_definition(None, None);
+    let err = agent
+        .provider_for_overridden_spawn("probe", &overrides(Some("opus"), None))
+        .expect_err("unknown provider");
+    assert!(matches!(
+        err,
+        SubAgentError::UnknownProvider { ref provider, .. } if provider == "opus"
+    ));
+}
+
+#[test]
+fn resume_reuses_the_recorded_provider_and_effort() {
+    let agent = agent_with_definition(Some("plain"), Some(ThinkingEffort::Low));
+    let p = agent
+        .provider_for_resume(&ResumeTarget {
+            def_name: "probe".to_owned(),
+            provider: Some(ProviderName::new("tunable")),
+            effort: Some(ThinkingEffort::High),
+        })
+        .expect("recorded values resolve");
+    assert_eq!(p.name(), "tunable");
+    assert_eq!(p.current_reasoning_effort().as_deref(), Some("high"));
+}
+
+#[test]
+fn resume_with_a_removed_provider_falls_back_to_the_definition() {
+    let agent = agent_with_definition(Some("tunable"), Some(ThinkingEffort::Low));
+    let p = agent
+        .provider_for_resume(&ResumeTarget {
+            def_name: "probe".to_owned(),
+            provider: Some(ProviderName::new("removed")),
+            effort: None,
+        })
+        .expect("definition resolves");
+    assert_eq!(p.name(), "tunable");
+    assert_eq!(p.current_reasoning_effort().as_deref(), Some("low"));
 }
 
 fn blocks() -> Vec<InstructionBlock> {

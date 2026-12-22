@@ -57,6 +57,7 @@ impl<C: Channel> Agent<C> {
         }
 
         self.emit_compaction_status_signal(tokens_before).await; // 10
+        self.drain_call_usage().await;
         Ok(outcome) // 11
     }
 

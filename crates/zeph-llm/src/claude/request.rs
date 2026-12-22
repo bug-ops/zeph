@@ -539,6 +539,7 @@ pub(super) fn parse_tool_response(resp: ClaudeReply) -> ChatResponse {
     // inputs are incomplete JSON. Discard them and surface the partial text so
     // the agent loop can retry rather than executing a malformed tool call.
     let content = AssistantContent::new(blocks);
+    let thinking = content.thinking_texts();
     let tool_count = content.tool_calls().count();
     if truncated && tool_count > 0 {
         tracing::warn!(
@@ -546,17 +547,21 @@ pub(super) fn parse_tool_response(resp: ClaudeReply) -> ChatResponse {
             "response truncated by max_tokens with pending tool calls; discarding incomplete tool use"
         );
         let combined = text_parts.join("");
-        let mut response = ChatResponse::text(if combined.is_empty() {
+        let text = if combined.is_empty() {
             "[Response truncated: max_tokens limit reached. Please reduce the request scope.]"
                 .to_owned()
         } else {
             combined
-        });
-        response.set_replay(replay);
-        return with_compaction(response, compaction_summary);
+        };
+        return ChatResponse::Text {
+            text,
+            thinking,
+            replay,
+            compaction: compaction_summary,
+        };
     }
 
-    let response = if tool_count == 0 {
+    if tool_count == 0 {
         let combined = text_parts.join("");
         // Inject the truncation marker so the agent loop can emit StopReason::MaxTokens.
         let text = if truncated {
@@ -569,24 +574,19 @@ pub(super) fn parse_tool_response(resp: ClaudeReply) -> ChatResponse {
         } else {
             combined
         };
-        let mut response = ChatResponse::text(text);
-        response.set_replay(replay);
-        response
+        ChatResponse::Text {
+            text,
+            thinking,
+            replay,
+            compaction: compaction_summary,
+        }
     } else {
         ChatResponse::ToolUse {
             content,
             replay,
-            compaction: None,
+            compaction: compaction_summary,
         }
-    };
-    with_compaction(response, compaction_summary)
-}
-
-fn with_compaction(mut response: ChatResponse, summary: Option<String>) -> ChatResponse {
-    if let Some(summary) = summary {
-        response.attach_compaction(summary);
     }
-    response
 }
 
 fn push_tool_use_block(

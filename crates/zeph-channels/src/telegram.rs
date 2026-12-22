@@ -24,7 +24,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use crate::confirm::Inbox;
@@ -343,6 +343,12 @@ impl TelegramChannel {
     ///
     /// [`start`]: TelegramChannel::start
     /// [`with_stream_interval`]: TelegramChannel::with_stream_interval
+    ///
+    /// # Panics
+    ///
+    /// Panics when no process-default rustls `CryptoProvider` is installed: teloxide's HTTP
+    /// client ships without one. Install `rustls::crypto::aws_lc_rs` first, as the `zeph`
+    /// binary does at startup.
     #[must_use]
     pub fn new(token: impl Into<String>, allowlist: TelegramAllowlist) -> Self {
         let token = token.into();
@@ -622,6 +628,30 @@ impl TelegramChannel {
         Ok(self)
     }
 
+    /// teloxide's reqwest 0.12 client panics without a process-default rustls provider, which
+    /// only `main()` installs.
+    #[cfg(test)]
+    fn install_test_crypto_provider() {
+        static INSTALL: std::sync::Once = std::sync::Once::new();
+        INSTALL.call_once(|| {
+            rustls::crypto::aws_lc_rs::default_provider()
+                .install_default()
+                .expect("no other code installs a provider in this test binary");
+        });
+    }
+
+    #[cfg(test)]
+    fn test_bot() -> Bot {
+        Self::install_test_crypto_provider();
+        Bot::new("test_token")
+    }
+
+    #[cfg(test)]
+    fn test_channel(allowlist: TelegramAllowlist) -> Self {
+        Self::install_test_crypto_provider();
+        Self::new("test_token", allowlist)
+    }
+
     /// Creates a `TelegramChannel` with an injectable sender for unit tests.
     ///
     /// The returned `Sender` allows injecting `IncomingMessage` values directly
@@ -634,7 +664,7 @@ impl TelegramChannel {
     fn new_test(allowlist: TelegramAllowlist) -> (Self, mpsc::Sender<IncomingMessage>) {
         let (tx, rx) = mpsc::channel(64);
         let channel = Self {
-            bot: Bot::new("test_token"),
+            bot: Self::test_bot(),
             chat_id: None,
             rx: rx.into(),
             allowlist: Arc::new(allowlist),
@@ -794,7 +824,7 @@ impl TelegramChannel {
 ///
 /// Evicts one arbitrary entry when at capacity to bound memory usage.
 fn increment_bot_depth(counters: &BotReplyCounters, chat_id: ChatId) -> u32 {
-    let mut map = counters.lock().expect("bot_reply_counters poisoned");
+    let mut map = counters.lock().unwrap_or_else(PoisonError::into_inner);
     if map.len() >= MAX_TRACKED_CHATS && !map.contains_key(&chat_id) {
         // Evict one arbitrary entry to bound memory. HashMap has no insertion order,
         // so we evict the first key returned by the iterator (effectively random).
@@ -812,7 +842,7 @@ fn increment_bot_depth(counters: &BotReplyCounters, chat_id: ChatId) -> u32 {
 fn reset_bot_depth(counters: &BotReplyCounters, chat_id: ChatId) {
     counters
         .lock()
-        .expect("bot_reply_counters poisoned")
+        .unwrap_or_else(PoisonError::into_inner)
         .remove(&chat_id);
 }
 
@@ -1906,7 +1936,7 @@ mod tests {
             .await;
 
         let api_url = reqwest::Url::parse(&server.uri()).unwrap();
-        let bot = Bot::new("test_token").set_api_url(api_url);
+        let bot = TelegramChannel::test_bot().set_api_url(api_url);
         let (tx, rx) = mpsc::channel(64);
         let channel = TelegramChannel {
             bot,
@@ -2055,7 +2085,7 @@ mod tests {
 
     #[test]
     fn buffer_should_flush_on_first_chunk() {
-        let channel = TelegramChannel::new("test_token".to_string(), TelegramAllowlist::default());
+        let channel = TelegramChannel::test_channel(TelegramAllowlist::default());
         assert!(channel.buffer.should_flush());
     }
 
@@ -2070,8 +2100,7 @@ mod tests {
 
     #[test]
     fn buffer_should_not_flush_within_threshold() {
-        let mut channel =
-            TelegramChannel::new("test_token".to_string(), TelegramAllowlist::default());
+        let mut channel = TelegramChannel::test_channel(TelegramAllowlist::default());
         channel.buffer.push("x");
         channel.buffer.mark_flushed();
         assert!(!channel.buffer.should_flush());
@@ -2090,7 +2119,7 @@ mod tests {
     #[test]
     fn with_stream_interval_clamps_below_500ms() {
         // Verify clamping doesn't panic and builder succeeds
-        let channel = TelegramChannel::new("test_token".to_string(), TelegramAllowlist::default())
+        let channel = TelegramChannel::test_channel(TelegramAllowlist::default())
             .with_stream_interval(Duration::from_millis(100));
         // After clamping to 500ms, buffer should be ready to flush (no last_edit yet)
         assert!(channel.buffer.should_flush());
@@ -2099,7 +2128,7 @@ mod tests {
     #[test]
     fn with_stream_interval_default_is_3s() {
         // Just verify the builder compiles and returns a valid channel
-        let channel = TelegramChannel::new("test_token", TelegramAllowlist::default());
+        let channel = TelegramChannel::test_channel(TelegramAllowlist::default());
         assert!(channel.buffer.should_flush()); // no prior edit
     }
 
@@ -2117,7 +2146,7 @@ mod tests {
 
     #[test]
     fn start_rejects_bot_to_bot_with_empty_bot_allowlist() {
-        let result = TelegramChannel::new("test_token".to_string(), allow_user(1))
+        let result = TelegramChannel::test_channel(allow_user(1))
             .with_bot_to_bot(true, 3)
             .start();
         assert_matches!(result.unwrap_err(), ChannelError::Other(_));
@@ -2125,8 +2154,7 @@ mod tests {
 
     #[test]
     fn start_rejects_empty_allowed_users() {
-        let result =
-            TelegramChannel::new("test_token".to_string(), TelegramAllowlist::default()).start();
+        let result = TelegramChannel::test_channel(TelegramAllowlist::default()).start();
         assert!(result.is_err());
         assert_matches!(result.unwrap_err(), ChannelError::Other(_));
     }
@@ -2151,7 +2179,7 @@ mod tests {
     /// `requires_input_sanitization`, not at the channel adapter.
     #[test]
     fn requires_input_sanitization_is_true() {
-        let channel = TelegramChannel::new("test_token".to_string(), TelegramAllowlist::default());
+        let channel = TelegramChannel::test_channel(TelegramAllowlist::default());
         assert!(channel.requires_input_sanitization());
     }
 
@@ -2971,7 +2999,7 @@ mod tests {
     async fn bot_to_bot_false_drops_bot_messages() {
         // With bot_to_bot=false, messages from bots must be silently dropped.
         let (tx, mut rx) = mpsc::channel::<IncomingMessage>(8);
-        let bot = Bot::new("test_token");
+        let bot = TelegramChannel::test_bot();
         let bot_reply_counters: BotReplyCounters = Arc::new(Mutex::new(HashMap::new()));
         let bot_to_bot_active = Arc::new(AtomicBool::new(false));
 
@@ -3030,7 +3058,7 @@ mod tests {
         let (tx, mut rx) = mpsc::channel::<IncomingMessage>(8);
         let counters: BotReplyCounters = Arc::new(Mutex::new(HashMap::new()));
         handle_telegram_message(
-            Bot::new("test_token"),
+            TelegramChannel::test_bot(),
             msg,
             tx.clone(),
             Arc::new(allowlist),

@@ -425,7 +425,7 @@ impl std::fmt::Display for CandidateId {
 /// Discriminates which subsystem produced a [`UsageRecord`] row (issue #6549).
 ///
 /// `Conversation` rows link to a persisted `messages.id` via [`UsageRecord::message_id`];
-/// the other three variants are background/orchestration calls that never produce a
+/// the other variants are background or orchestration calls that never produce a
 /// conversational `Message`, so `message_id` stays `None` on those rows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum UsageSource {
@@ -437,6 +437,12 @@ pub enum UsageSource {
     Aggregator,
     /// A verifier-ensemble member LLM call (`scheduler_loop.rs`).
     EnsembleMember,
+    /// A call made to shrink or describe the context: history summaries, tool-pair summaries,
+    /// goal extraction and the compaction probe.
+    Compaction,
+    /// A call that summarizes the session while the agent shuts down: the shutdown summary and
+    /// the session digest.
+    ShutdownSummary,
 }
 
 impl UsageSource {
@@ -456,6 +462,8 @@ impl UsageSource {
             Self::Planner => "planner",
             Self::Aggregator => "aggregator",
             Self::EnsembleMember => "ensemble_member",
+            Self::Compaction => "compaction",
+            Self::ShutdownSummary => "shutdown_summary",
         }
     }
 }
@@ -474,6 +482,8 @@ impl std::str::FromStr for UsageSource {
             "planner" => Ok(Self::Planner),
             "aggregator" => Ok(Self::Aggregator),
             "ensemble_member" => Ok(Self::EnsembleMember),
+            "compaction" => Ok(Self::Compaction),
+            "shutdown_summary" => Ok(Self::ShutdownSummary),
             other => Err(format!("unknown usage source: {other}")),
         }
     }
@@ -484,9 +494,8 @@ impl std::str::FromStr for UsageSource {
 /// Written alongside every production call site that feeds `CostTracker::record_usage`
 /// (the turn loop, planner, aggregator, and ensemble-member paths) so the sum of a UTC
 /// day's rows reconciles with `CostTracker::current_spend()`. `message_id`/`conversation_id`
-/// are `None` for background/orchestration rows ([`UsageSource::Planner`],
-/// [`UsageSource::Aggregator`], [`UsageSource::EnsembleMember`]) that have no persisted
-/// conversational `Message`.
+/// are `None` for background/orchestration rows (every [`UsageSource`] but
+/// [`UsageSource::Conversation`]) that have no persisted conversational `Message`.
 ///
 /// # Examples
 ///

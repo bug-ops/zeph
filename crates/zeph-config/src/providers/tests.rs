@@ -415,6 +415,27 @@ provider = "quality"
 }
 
 #[test]
+fn stt_provider_entry_name_match_ignores_case() {
+    let cfg = parse_llm(
+        r#"
+[llm]
+
+[[llm.providers]]
+type = "openai"
+name = "quality"
+model = "gpt-5.4"
+stt_model = "gpt-4o-mini-transcribe"
+
+[llm.stt]
+provider = "Quality"
+"#,
+    );
+    let entry = cfg.stt_provider_entry().expect("should find stt provider");
+    assert_eq!(entry.effective_name(), "quality");
+    assert!(cfg.validate_stt().is_ok());
+}
+
+#[test]
 fn stt_provider_entry_auto_detect_when_provider_empty() {
     let cfg = parse_llm(
         r#"

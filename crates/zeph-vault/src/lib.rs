@@ -20,8 +20,11 @@
 //!
 //! # Security model
 //!
-//! - Secrets are stored as a JSON object encrypted with [age](https://age-encryption.org) using
-//!   an x25519 keypair. Only the holder of the private key file can decrypt the vault.
+//! - Secrets are stored as a JSON object encrypted with [age](https://age-encryption.org) to the
+//!   post-quantum hybrid recipient (ML-KEM-768 + X25519). Only the holder of the private key
+//!   file can decrypt the vault.
+//! - Vaults from earlier releases are wrapped with classical X25519. They stay readable and
+//!   writable, log a warning, and are converted with [`AgeVaultProvider::migrate_to_pq`].
 //! - In-memory secret values are kept in [`zeroize::Zeroizing`] buffers, which overwrite the
 //!   memory on drop.
 //! - The key file is created with Unix permission `0600` (owner-read/write only). On non-Unix
@@ -33,7 +36,7 @@
 //!
 //! ```text
 //! ~/.config/zeph/
-//! ├── vault-key.txt   # age identity (private key), mode 0600
+//! ├── vault-key.txt   # age identities (private keys), mode 0600
 //! └── secrets.age     # age-encrypted JSON: {"KEY": "value", ...}
 //! ```
 //!
@@ -73,7 +76,7 @@ use std::pin::Pin;
 // can reference them without creating a circular dependency.
 pub use zeph_common::secret::{Secret, VaultError};
 
-pub use age::{AgeVaultError, AgeVaultProvider};
+pub use age::{AgeVaultError, AgeVaultProvider, KeyWrap, PqMigration};
 pub use arc::ArcAgeVaultProvider;
 pub use env::EnvVaultProvider;
 #[cfg(any(test, feature = "mock"))]
@@ -306,9 +309,8 @@ mod age_tests {
     use age::secrecy::ExposeSecret;
 
     use super::*;
-    use crate::age::decrypt_secrets;
 
-    fn encrypt_json(identity: &age::x25519::Identity, json: &serde_json::Value) -> Vec<u8> {
+    fn encrypt_json(identity: &age::pq::Identity, json: &serde_json::Value) -> Vec<u8> {
         let recipient = identity.to_public();
         let encryptor =
             age::Encryptor::with_recipients(std::iter::once(&recipient as &dyn age::Recipient))
@@ -323,7 +325,7 @@ mod age_tests {
     }
 
     fn write_temp_files(
-        identity: &age::x25519::Identity,
+        identity: &age::pq::Identity,
         ciphertext: &[u8],
     ) -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBuf) {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -336,7 +338,7 @@ mod age_tests {
 
     #[tokio::test]
     async fn age_vault_returns_existing_secret() {
-        let identity = age::x25519::Identity::generate();
+        let identity = age::pq::Identity::generate();
         let json = serde_json::json!({"KEY": "value"});
         let encrypted = encrypt_json(&identity, &json);
         let (_dir, key_path, vault_path) = write_temp_files(&identity, &encrypted);
@@ -348,7 +350,7 @@ mod age_tests {
 
     #[tokio::test]
     async fn age_vault_returns_none_for_missing() {
-        let identity = age::x25519::Identity::generate();
+        let identity = age::pq::Identity::generate();
         let json = serde_json::json!({"KEY": "value"});
         let encrypted = encrypt_json(&identity, &json);
         let (_dir, key_path, vault_path) = write_temp_files(&identity, &encrypted);
@@ -386,7 +388,7 @@ mod age_tests {
     fn age_vault_bad_vault_file() {
         use std::path::Path;
         let dir = tempfile::tempdir().unwrap();
-        let identity = age::x25519::Identity::generate();
+        let identity = age::pq::Identity::generate();
         let key_path = dir.path().join("key.txt");
         std::fs::write(&key_path, identity.to_string().expose_secret()).unwrap();
 
@@ -397,8 +399,8 @@ mod age_tests {
 
     #[test]
     fn age_vault_wrong_key() {
-        let identity = age::x25519::Identity::generate();
-        let wrong_identity = age::x25519::Identity::generate();
+        let identity = age::pq::Identity::generate();
+        let wrong_identity = age::pq::Identity::generate();
         let json = serde_json::json!({"KEY": "value"});
         let encrypted = encrypt_json(&identity, &json);
         let (_dir, _, vault_path) = write_temp_files(&identity, &encrypted);
@@ -413,7 +415,7 @@ mod age_tests {
 
     #[test]
     fn age_vault_invalid_json() {
-        let identity = age::x25519::Identity::generate();
+        let identity = age::pq::Identity::generate();
         let recipient = identity.to_public();
         let encryptor =
             age::Encryptor::with_recipients(std::iter::once(&recipient as &dyn age::Recipient))
@@ -430,7 +432,7 @@ mod age_tests {
 
     #[test]
     fn age_vault_debug_impl() {
-        let identity = age::x25519::Identity::generate();
+        let identity = age::pq::Identity::generate();
         let json = serde_json::json!({"KEY1": "value1", "KEY2": "value2"});
         let encrypted = encrypt_json(&identity, &json);
         let (_dir, key_path, vault_path) = write_temp_files(&identity, &encrypted);
@@ -444,7 +446,7 @@ mod age_tests {
 
     #[tokio::test]
     async fn age_vault_key_file_with_comments() {
-        let identity = age::x25519::Identity::generate();
+        let identity = age::pq::Identity::generate();
         let json = serde_json::json!({"KEY": "value"});
         let encrypted = encrypt_json(&identity, &json);
         let (_dir, key_path, vault_path) = write_temp_files(&identity, &encrypted);
@@ -502,7 +504,7 @@ mod age_tests {
 
     #[test]
     fn age_vault_set_and_list_keys() {
-        let identity = age::x25519::Identity::generate();
+        let identity = age::pq::Identity::generate();
         let json = serde_json::json!({"A": "1"});
         let encrypted = encrypt_json(&identity, &json);
         let (_dir, key_path, vault_path) = write_temp_files(&identity, &encrypted);
@@ -521,7 +523,7 @@ mod age_tests {
 
     #[test]
     fn age_vault_remove_secret() {
-        let identity = age::x25519::Identity::generate();
+        let identity = age::pq::Identity::generate();
         let json = serde_json::json!({"X": "val", "Y": "val2"});
         let encrypted = encrypt_json(&identity, &json);
         let (_dir, key_path, vault_path) = write_temp_files(&identity, &encrypted);
@@ -534,7 +536,7 @@ mod age_tests {
 
     #[tokio::test]
     async fn age_vault_save_roundtrip() {
-        let identity = age::x25519::Identity::generate();
+        let identity = age::pq::Identity::generate();
         let json = serde_json::json!({"ORIG": "value"});
         let encrypted = encrypt_json(&identity, &json);
         let (_dir, key_path, vault_path) = write_temp_files(&identity, &encrypted);
@@ -555,7 +557,7 @@ mod age_tests {
 
     #[test]
     fn age_vault_get_method_returns_str() {
-        let identity = age::x25519::Identity::generate();
+        let identity = age::pq::Identity::generate();
         let json = serde_json::json!({"FOO": "bar"});
         let encrypted = encrypt_json(&identity, &json);
         let (_dir, key_path, vault_path) = write_temp_files(&identity, &encrypted);
@@ -567,7 +569,7 @@ mod age_tests {
 
     #[test]
     fn age_vault_empty_secret_value() {
-        let identity = age::x25519::Identity::generate();
+        let identity = age::pq::Identity::generate();
         let json = serde_json::json!({"EMPTY": ""});
         let encrypted = encrypt_json(&identity, &json);
         let (_dir, key_path, vault_path) = write_temp_files(&identity, &encrypted);
@@ -592,7 +594,7 @@ mod age_tests {
 
     #[tokio::test]
     async fn age_vault_keys_sorted_after_roundtrip() {
-        let identity = age::x25519::Identity::generate();
+        let identity = age::pq::Identity::generate();
         // Insert keys intentionally out of lexicographic order.
         let json = serde_json::json!({"ZEBRA": "z", "APPLE": "a", "MANGO": "m"});
         let encrypted = encrypt_json(&identity, &json);
@@ -605,7 +607,7 @@ mod age_tests {
 
     #[test]
     fn age_vault_save_preserves_key_order() {
-        let identity = age::x25519::Identity::generate();
+        let identity = age::pq::Identity::generate();
         let json = serde_json::json!({"Z_KEY": "z", "A_KEY": "a", "M_KEY": "m"});
         let encrypted = encrypt_json(&identity, &json);
         let (_dir, key_path, vault_path) = write_temp_files(&identity, &encrypted);
@@ -623,7 +625,7 @@ mod age_tests {
 
     #[test]
     fn age_vault_decrypt_returns_btreemap_sorted() {
-        let identity = age::x25519::Identity::generate();
+        let identity = age::pq::Identity::generate();
         // Provide keys in reverse order; BTreeMap must sort them on deserialization.
         let json_str = r#"{"zoo":"z","bar":"b","alpha":"a"}"#;
         let recipient = identity.to_public();
@@ -635,8 +637,10 @@ mod age_tests {
         writer.write_all(json_str.as_bytes()).expect("write");
         writer.finish().expect("finish");
 
-        let ciphertext = encrypted;
-        let secrets = decrypt_secrets(&identity, &ciphertext).unwrap();
+        let (_dir, key_path, vault_path) = write_temp_files(&identity, &encrypted);
+        let secrets = AgeVaultProvider::load(&key_path, &vault_path)
+            .unwrap()
+            .secrets;
         let keys: Vec<&str> = secrets.keys().map(String::as_str).collect();
         // BTreeMap guarantees lexicographic order regardless of insertion order.
         assert_eq!(keys, vec!["alpha", "bar", "zoo"]);
@@ -647,7 +651,7 @@ mod age_tests {
     /// `load_async` offloads I/O and returns the same vault as the sync load.
     #[tokio::test]
     async fn age_vault_load_async_roundtrip() {
-        let identity = age::x25519::Identity::generate();
+        let identity = age::pq::Identity::generate();
         let json = serde_json::json!({"ASYNC_KEY": "async_val"});
         let encrypted = encrypt_json(&identity, &json);
         let (_dir, key_path, vault_path) = write_temp_files(&identity, &encrypted);
@@ -661,7 +665,7 @@ mod age_tests {
     /// `save_async` persists changes that can be read back via `load_async`.
     #[tokio::test]
     async fn age_vault_save_async_roundtrip() {
-        let identity = age::x25519::Identity::generate();
+        let identity = age::pq::Identity::generate();
         let json = serde_json::json!({"ORIG": "original"});
         let encrypted = encrypt_json(&identity, &json);
         let (_dir, key_path, vault_path) = write_temp_files(&identity, &encrypted);
@@ -697,7 +701,7 @@ mod age_tests {
     /// `save_async` leaves no `.tmp` file after a successful write.
     #[tokio::test]
     async fn age_vault_save_async_leaves_no_tmp() {
-        let identity = age::x25519::Identity::generate();
+        let identity = age::pq::Identity::generate();
         let json = serde_json::json!({"K": "v"});
         let encrypted = encrypt_json(&identity, &json);
         let (_dir, key_path, vault_path) = write_temp_files(&identity, &encrypted);
@@ -718,11 +722,13 @@ mod age_tests {
     fn age_vault_into_iter_consumes_all_entries() {
         // Regression: drain() was replaced with into_iter(). Verify all entries
         // are consumed and values are accessible without data loss.
-        let identity = age::x25519::Identity::generate();
+        let identity = age::pq::Identity::generate();
         let json = serde_json::json!({"K1": "v1", "K2": "v2", "K3": "v3"});
         let encrypted = encrypt_json(&identity, &json);
-        let ciphertext = encrypted;
-        let secrets = decrypt_secrets(&identity, &ciphertext).unwrap();
+        let (_dir, key_path, vault_path) = write_temp_files(&identity, &encrypted);
+        let secrets = AgeVaultProvider::load(&key_path, &vault_path)
+            .unwrap()
+            .secrets;
 
         let mut pairs: Vec<(String, String)> = secrets
             .into_iter()

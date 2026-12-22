@@ -163,12 +163,14 @@ impl<C: Channel> Agent<C> {
         let disambiguate =
             self.resolve_background_provider(&self.services.skill.disambiguate_provider_name);
         let compaction = self
-            .resolve_background_provider(&self.services.memory.compaction.compaction_provider_name);
+            .resolve_background_provider(&self.services.memory.compaction.compaction_provider_name)
+            .with_own_usage_slot();
         zeph_agent_context::state::ProviderHandles {
             primary: self.provider.clone(),
             embedding: self.embedding_provider.clone(),
             disambiguate,
             compaction,
+            on_usage: Some(self.usage_sink()),
         }
     }
 

@@ -24,6 +24,7 @@ use zeph_common::hash_chain::{
     verify_chained_prefix_with_checkpoint,
 };
 use zeph_common::trust_level::{TranscriptTrustSchema, TurnContextTrust};
+use zeph_config::ThinkingEffort;
 use zeph_llm::provider::{Message, MessagePart};
 
 use super::error::SubAgentError;
@@ -216,6 +217,12 @@ pub struct TranscriptMeta {
     /// `None` for sidecars written before the field existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider: Option<String>,
+    /// Reasoning effort the session ran with, reused on resume.
+    ///
+    /// `None` when the provider had no effort level set or supports none, and for sidecars
+    /// written before the field existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<ThinkingEffort>,
 }
 
 /// Highest trust tier tagged on any of `messages`; `None` when no message carries a tag.
@@ -1073,6 +1080,7 @@ mod tests {
             trust_schema: TranscriptTrustSchema::PerResult,
             inherited_trust: None,
             provider: None,
+            effort: None,
         }
     }
 

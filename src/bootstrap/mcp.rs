@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use std::sync::RwLock;
+use zeph_common::secret::Secret;
 use zeph_db::DbPool;
 use zeph_llm::any::AnyProvider;
 use zeph_memory::QdrantOps;
@@ -131,8 +132,17 @@ fn build_transport(
     {
         // OAuth transport: URL required
         let url = s.url.clone().unwrap_or_default();
+        let identity = zeph_mcp::OAuthIdentity::resolve(&oauth.client, |key| {
+            vault.and_then(|v| {
+                v.read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .get(key)
+                    .map(Secret::new)
+            })
+        });
         return zeph_mcp::McpTransport::OAuth {
             url,
+            identity,
             scopes: oauth.scopes.clone(),
             callback_port: oauth.callback_port,
             client_name: oauth.client_name.clone(),
