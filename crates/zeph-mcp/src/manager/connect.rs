@@ -378,11 +378,9 @@ impl McpManager {
     /// Must be called after the UI channel is running so that auth URLs are
     /// visible to the user. For each server requiring authorization, the
     /// browser is opened automatically and the callback is awaited (up to 300 s).
-    /// All OAuth handshakes run concurrently via `JoinSet`. Discovered tools are
-    /// published via `tools_watch_tx` after all connections complete.
-    ///
-    /// # Panics
-    ///
+    /// All OAuth handshakes run concurrently via `JoinSet`. After all connections complete,
+    /// discovered tools are published via `tools_watch_tx` and the per-server outcomes, failures
+    /// included, via [`subscribe_deferred_outcomes`](Self::subscribe_deferred_outcomes).
     #[cfg_attr(
         feature = "profiling",
         tracing::instrument(name = "mcp.manager.connect_oauth_deferred", skip_all)
@@ -395,10 +393,11 @@ impl McpManager {
         let join_set = self.spawn_oauth_connections(&self.last_refresh).await;
         let raw = drain_oauth_results(join_set).await;
         let outputs = self.process_oauth_results(raw, limits).await;
-        let (all_tools, _outcomes, snapshot) = self.commit_pending(outputs).await;
+        let (all_tools, outcomes, snapshot) = self.commit_pending(outputs).await;
         if !snapshot.is_empty() {
             let _ = self.tools_watch_tx.send(snapshot);
         }
+        self.deferred_outcomes_tx.send_replace(outcomes);
         self.record_tool_diagnostics(&all_tools).await;
     }
 
@@ -508,14 +507,7 @@ impl McpManager {
                         client_entry: None,
                         tools_entry: None,
                         tools: Vec::new(),
-                        outcome: ServerConnectOutcome {
-                            id: server_id,
-                            connected: false,
-                            tool_count: 0,
-                            error,
-                            input_schemas_dropped: 0,
-                            output_schemas_dropped: 0,
-                        },
+                        outcome: ServerConnectOutcome::failed(server_id, &error),
                         instructions: None,
                         fingerprints: None,
                     });
@@ -560,14 +552,7 @@ impl McpManager {
             tools: Vec::new(),
             instructions: None,
             fingerprints: None,
-            outcome: ServerConnectOutcome {
-                id: server_id.clone(),
-                connected: false,
-                tool_count: 0,
-                error,
-                input_schemas_dropped: 0,
-                output_schemas_dropped: 0,
-            },
+            outcome: ServerConnectOutcome::failed(server_id.clone(), &error),
         };
 
         match connect_result {
@@ -770,17 +755,19 @@ async fn run_oauth_handshake(
                     if let Some(ref stx) = status_tx {
                         let _ = stx.clear();
                     }
-                    tracing::warn!(%server_id, "OAuth callback failed: {e}");
                     Err(format!("OAuth callback failed: {e}"))
                 }
             }
         }
-        Err(e) => {
-            tracing::warn!(%server_id, "OAuth connection failed: {e:#}");
-            Err(format!("{e:#}"))
-        }
+        Err(e) => Err(format!("{e:#}")),
     };
 
+    // The only place the failure is logged: the raw error may echo the client secret.
+    let client_result = client_result.map_err(|e| {
+        let reason = identity.safe_reason(&e);
+        tracing::warn!(%server_id, "OAuth connection failed: {reason}");
+        reason
+    });
     (server_id, client_result)
 }
 

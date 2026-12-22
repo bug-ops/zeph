@@ -751,7 +751,7 @@ broadcast_capacity = 256           # Skill/config reload broadcast backlog share
 # permission_file = "~/.config/zeph/acp-permissions.toml"  # Path to persisted permission decisions
 # auth_bearer_token = ""           # Bearer token for ACP HTTP/WS auth (env: ZEPH_ACP_AUTH_TOKEN); omit for open mode (local use only)
 discovery_enabled = true           # Expose GET /.well-known/acp.json manifest endpoint (default: true)
-available_models = []              # Models advertised to IDE for switching: ["claude:claude-sonnet-5", "ollama:llama3"] (default: [])
+available_models = []              # "<[[llm.providers]] name>:<model>" keys, e.g. ["quality:claude-sonnet-5-6", "local:qwen3:8b"]; empty = one per entry, default first (default: [])
 additional_directories = []        # Extra workspace directories ACP clients may reference (default: [])
 auth_methods = ["agent"]           # Auth methods advertised in initialize (currently only "agent" supported) (default: ["agent"])
 message_ids_enabled = true         # Echo PromptRequest.message_id onto responses (default: true)
@@ -828,7 +828,7 @@ default_max_retries = 3                  # Retries for the "retry" strategy (def
 task_timeout_secs = 300                  # Per-task timeout in seconds, 0 = no timeout (default: 300)
 # default_idle_timeout_secs = 60         # Global default idle/no-progress timeout in seconds; individual tasks can override via `timeout` field. RESERVED — not yet enforced (see specs/075-orchestration-node-control-parity/spec.md)
 # planner_provider = "quality"            # Provider name from [[llm.providers]] for planning LLM calls; empty = primary provider
-planner_max_tokens = 4096                # Max tokens for planner LLM response (default: 4096; reserved — not yet enforced)
+# planner_max_tokens = 4096              # Optional output token cap for planner responses (default: unset; 0 is rejected)
 dependency_context_budget = 16384       # Character budget for cross-task context injection (default: 16384)
 confirm_before_execute = true           # Show task summary and require /plan confirm before executing (default: true)
 aggregator_max_tokens = 4096            # Token budget for the aggregation LLM call (default: 4096)

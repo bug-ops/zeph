@@ -90,8 +90,8 @@
 use super::{
     MigrateError, Migration, MigrationResult, migrate_a2a_card_trust_config,
     migrate_a2a_server_remove_inert_fields, migrate_acp_auth_clients_config,
-    migrate_acp_ide_mcp_config, migrate_acp_subagents_config, migrate_agent_budget_hint,
-    migrate_agent_retry_to_tools_retry, migrate_agent_time_reminder,
+    migrate_acp_ide_mcp_config, migrate_acp_model_keys, migrate_acp_subagents_config,
+    migrate_agent_budget_hint, migrate_agent_retry_to_tools_retry, migrate_agent_time_reminder,
     migrate_agents_delegation_mode, migrate_agents_instructions,
     migrate_agents_max_spawns_per_session, migrate_agents_peer_messaging_config,
     migrate_autodream_config, migrate_caveman_config, migrate_claude_compaction_trigger,
@@ -119,15 +119,15 @@ use super::{
     migrate_orchestration_idle_timeout, migrate_orchestration_orchestrator_provider,
     migrate_orchestration_persistence, migrate_orchestration_whole_plan_verifier_timeout,
     migrate_otel_filter, migrate_overflow_max_per_call_override, migrate_pii_filter_names,
-    migrate_planner_model_to_provider, migrate_plugins_reputation_config,
-    migrate_policy_provider_and_utility_window, migrate_provider_max_concurrent,
-    migrate_qdrant_api_key, migrate_qdrant_timeout_secs, migrate_quality_config,
-    migrate_rate_limit_advisory, migrate_retired_claude_sonnet_model, migrate_sandbox_config,
-    migrate_sandbox_egress_filter, migrate_scheduler_daemon_config, migrate_search_config,
-    migrate_secret_masking_config, migrate_security_provider_refs, migrate_serve_config,
-    migrate_session_persist_provider_overrides, migrate_session_persistence_config,
-    migrate_session_provider_persistence, migrate_session_recap_config,
-    migrate_session_resume_config, migrate_shadow_sentinel_config,
+    migrate_planner_max_tokens_default, migrate_planner_model_to_provider,
+    migrate_plugins_reputation_config, migrate_policy_provider_and_utility_window,
+    migrate_provider_max_concurrent, migrate_qdrant_api_key, migrate_qdrant_timeout_secs,
+    migrate_quality_config, migrate_rate_limit_advisory, migrate_retired_claude_sonnet_model,
+    migrate_sandbox_config, migrate_sandbox_egress_filter, migrate_scheduler_daemon_config,
+    migrate_search_config, migrate_secret_masking_config, migrate_security_provider_refs,
+    migrate_serve_config, migrate_session_persist_provider_overrides,
+    migrate_session_persistence_config, migrate_session_provider_persistence,
+    migrate_session_recap_config, migrate_session_resume_config, migrate_shadow_sentinel_config,
     migrate_shell_checkpoints_config, migrate_shell_risk_chain_window_turns,
     migrate_shell_transactional, migrate_skill_state_config, migrate_skill_trust_require_check,
     migrate_skills_registry, migrate_stt_to_provider, migrate_supervisor_config,
@@ -1553,8 +1553,8 @@ impl Migration for MigrateAgentsInstructions {
     }
 }
 
-/// Step 121 — rewrite the guardrail, quarantine and NLI provider keys to `[[llm.providers]]`
-/// entry names (#7270).
+/// Step 121 — rewrite the guardrail, quarantine, NLI and causal IPI provider keys to
+/// `[[llm.providers]]` entry names (#7270, #7301).
 pub(super) struct MigrateSecurityProviderRefs;
 impl Migration for MigrateSecurityProviderRefs {
     fn name(&self) -> &'static str {
@@ -1576,5 +1576,29 @@ impl Migration for MigrateMcpOauthClientConfig {
 
     fn apply(&self, toml_src: &str) -> Result<MigrationResult, MigrateError> {
         migrate_mcp_oauth_client_config(toml_src)
+    }
+}
+
+/// Step 123 — rewrite `[acp] available_models` prefixes from provider types to entry names (#7309).
+pub(super) struct MigrateAcpModelKeys;
+impl Migration for MigrateAcpModelKeys {
+    fn name(&self) -> &'static str {
+        "migrate_acp_model_keys"
+    }
+
+    fn apply(&self, toml_src: &str) -> Result<MigrationResult, MigrateError> {
+        migrate_acp_model_keys(toml_src)
+    }
+}
+
+/// Step 124 — comment out the former `[orchestration] planner_max_tokens` default (#7306).
+pub(super) struct MigratePlannerMaxTokensDefault;
+impl Migration for MigratePlannerMaxTokensDefault {
+    fn name(&self) -> &'static str {
+        "migrate_planner_max_tokens_default"
+    }
+
+    fn apply(&self, toml_src: &str) -> Result<MigrationResult, MigrateError> {
+        migrate_planner_max_tokens_default(toml_src)
     }
 }

@@ -456,6 +456,9 @@ impl AgeVaultProvider {
     /// Re-reads and re-parses the key file on each call. For CLI one-shot use this is
     /// acceptable; if used in a long-lived context consider caching the parsed identity.
     ///
+    /// A symlinked vault file is written through: the link stays and its target is replaced.
+    /// A link whose target is missing is reported as [`AgeVaultError::VaultWrite`].
+    ///
     /// This method performs blocking I/O on the calling thread. Use [`save_async`][Self::save_async]
     /// when calling from an async context to avoid stalling the tokio executor.
     ///
@@ -742,6 +745,9 @@ impl AgeVaultProvider {
             std::fs::create_dir_all(parent).map_err(AgeVaultError::VaultWrite)?;
         }
 
+        // Fail before the key is written if the vault path cannot be written through.
+        write_target(vault_path)?;
+
         let identity = age::pq::Identity::generate();
         write_private_file(key_path, key_file_entry(&identity).as_bytes())?;
 
@@ -870,8 +876,24 @@ fn encrypt_secrets(keys: &KeyRing, secrets: &Secrets) -> Result<Vec<u8>, AgeVaul
     Ok(ciphertext)
 }
 
+/// The file a vault write must replace: `path` itself, or the target of a symlink at `path`.
+///
+/// Renaming over a symlink would turn it into a regular file and leave its target stale.
+/// A symlink whose target is missing is an error, so the link is never replaced.
+fn write_target(path: &Path) -> Result<PathBuf, AgeVaultError> {
+    match std::fs::canonicalize(path) {
+        Ok(target) => Ok(target),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && !path.is_symlink() => {
+            Ok(path.to_owned())
+        }
+        // ASSUMPTION: a dangling link is refused, not followed to create its target.
+        Err(e) => Err(AgeVaultError::VaultWrite(e)),
+    }
+}
+
 pub(crate) fn atomic_write(path: &Path, data: &[u8]) -> Result<(), AgeVaultError> {
-    zeph_common::fs_secure::atomic_write_private(path, data).map_err(AgeVaultError::VaultWrite)
+    zeph_common::fs_secure::atomic_write_private(&write_target(path)?, data)
+        .map_err(AgeVaultError::VaultWrite)
 }
 
 pub(crate) fn write_private_file(path: &Path, data: &[u8]) -> Result<(), AgeVaultError> {
@@ -991,6 +1013,54 @@ mod tests {
         let new_key = std::fs::read(&key_path).unwrap();
 
         assert_ne!(original_key, new_key, "force must regenerate the keypair");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_writes_through_a_symlinked_vault() {
+        let dir = tempdir().unwrap();
+        let (key_path, vault_path) = init_temp_vault(dir.path());
+        let synced = dir.path().join("synced");
+        std::fs::create_dir(&synced).unwrap();
+        let target = synced.join("secrets.age");
+        std::fs::rename(&vault_path, &target).unwrap();
+        std::os::unix::fs::symlink("synced/secrets.age", &vault_path).unwrap();
+
+        let mut vault = AgeVaultProvider::load(&key_path, &vault_path).unwrap();
+        vault
+            .set_secret_mut("KEY".into(), "val".into(), false)
+            .unwrap();
+        vault.save().unwrap();
+
+        assert!(vault_path.is_symlink(), "the link must survive a save");
+        let stored = AgeVaultProvider::load(&key_path, &target).unwrap();
+        assert_eq!(stored.get("KEY"), Some("val"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_dangling_vault_symlink_is_never_replaced() {
+        let dir = tempdir().unwrap();
+        let (key_path, vault_path) = init_temp_vault(dir.path());
+        let mut vault = AgeVaultProvider::load(&key_path, &vault_path).unwrap();
+        vault
+            .set_secret_mut("KEY".into(), "val".into(), false)
+            .unwrap();
+        std::fs::remove_file(&vault_path).unwrap();
+        std::os::unix::fs::symlink("unmounted/secrets.age", &vault_path).unwrap();
+
+        assert_matches!(vault.save(), Err(AgeVaultError::VaultWrite(_)));
+        assert!(
+            vault_path.is_symlink(),
+            "the link must survive a failed save"
+        );
+
+        let fresh_key = dir.path().join("fresh-key.txt");
+        assert_matches!(
+            AgeVaultProvider::init_vault_at(&fresh_key, &vault_path, false),
+            Err(AgeVaultError::VaultWrite(_))
+        );
+        assert!(!fresh_key.exists(), "no key may be left without its vault");
     }
 
     #[test]

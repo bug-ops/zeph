@@ -963,7 +963,7 @@ mod tests {
             default_max_retries: 3,
             task_timeout_secs: 300,
             planner_provider: Default::default(),
-            planner_max_tokens: 4096,
+            planner_max_tokens: None,
             dependency_context_budget: 16384,
             confirm_before_execute: true,
             aggregator_max_tokens: 4096,

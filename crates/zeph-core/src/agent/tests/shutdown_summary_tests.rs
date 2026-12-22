@@ -778,14 +778,14 @@ async fn shutdown_summary_and_session_digest_calls_are_billed() {
     .unwrap();
     assert_eq!(
         rows,
-        vec![("shutdown_summary".to_owned(), 1000); 3],
-        "structured attempt, plain fallback and session digest"
+        vec![("shutdown_summary".to_owned(), 1000); 4],
+        "structured attempt and its resend, plain fallback and session digest"
     );
     let tracker = agent.runtime.metrics.cost_tracker.as_ref().unwrap();
     let expected = tracker.price_of(
         "gpt-4o",
         TokenUsage {
-            input: 3 * INPUT,
+            input: 4 * INPUT,
             ..TokenUsage::default()
         },
         zeph_config::ServiceSpeed::Standard,

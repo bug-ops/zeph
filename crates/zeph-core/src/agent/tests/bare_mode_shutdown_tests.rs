@@ -268,3 +268,63 @@ async fn maybe_store_session_digest_runs_when_not_bare() {
         "non-bare agent must reach the LLM call when digest_config.enabled = true"
     );
 }
+
+/// Agent whose shutdown summary blocks on a provider that does not answer within the test.
+async fn agent_with_hanging_shutdown_summary() -> (
+    crate::agent::Agent<MockChannel>,
+    Arc<SemanticMemory>,
+    zeph_memory::ConversationId,
+) {
+    let provider = AnyProvider::Mock(MockProvider::default().with_delay(60_000));
+    let channel = MockChannel::new(vec![]);
+    let registry = create_test_registry();
+    let executor = MockToolExecutor::no_tools();
+    let (memory, cid) = memory_with_conversation().await;
+
+    let mut agent = crate::agent::Agent::new(provider, channel, registry, None, 5, executor)
+        .with_memory(Arc::clone(&memory), cid, 100, 5, 1000)
+        .with_shutdown_summary_config(true, 4, 20, 60);
+    for i in 0..5 {
+        agent.msg.messages.push(Message {
+            role: Role::User,
+            content: format!("user message {i}"),
+            parts: vec![],
+            metadata: MessageMetadata::default(),
+        });
+    }
+    (agent, memory, cid)
+}
+
+#[tokio::test]
+async fn shutdown_skips_llm_work_when_cancelled() {
+    let (mut agent, memory, cid) = agent_with_hanging_shutdown_summary().await;
+    let cancel = agent.cancel_signal();
+
+    let shutdown = agent.shutdown();
+    tokio::pin!(shutdown);
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(300), &mut shutdown)
+            .await
+            .is_err(),
+        "shutdown must be waiting for the summary call"
+    );
+    cancel.notify_waiters();
+
+    tokio::time::timeout(std::time::Duration::from_secs(5), shutdown)
+        .await
+        .expect("a cancel request must end shutdown without waiting for the provider");
+    assert!(!memory.has_session_summary(cid).await.unwrap());
+}
+
+#[tokio::test]
+async fn shutdown_ignores_a_cancel_permit_left_before_it_started() {
+    let (mut agent, _memory, _cid) = agent_with_hanging_shutdown_summary().await;
+    agent.cancel_signal().notify_one();
+
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(500), agent.shutdown())
+            .await
+            .is_err(),
+        "a stale permit from an earlier turn must not skip the shutdown summary"
+    );
+}

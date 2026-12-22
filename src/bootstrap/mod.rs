@@ -145,6 +145,8 @@ pub struct AppBuilder {
     /// PAAC secret mask registry, populated during `resolve_secrets_masked` when
     /// `security.content_isolation.secret_masking.enabled = true`. `None` when disabled.
     secret_registry: Option<Arc<zeph_sanitizer::secret_mask::SecretMaskRegistry>>,
+    /// Calls made by providers this builder hands to subsystems; agents charge them.
+    usage_queue: zeph_core::UsageQueue,
 }
 
 /// CLI-level vault arguments parsed from flags and config before the vault provider is constructed.
@@ -297,6 +299,7 @@ impl AppBuilder {
             qdrant_ops,
             resolved_overlay,
             secret_registry,
+            usage_queue: zeph_core::UsageQueue::default(),
         })
     }
 
@@ -450,6 +453,7 @@ impl AppBuilder {
         supervisor: &zeph_common::TaskSupervisor,
     ) -> Result<SemanticMemory, BootstrapError> {
         let embed_model = self.embedding_model();
+        let memory_provider = self.background_metered(provider.clone());
         // Resolve the database path: prefer database_url (PostgreSQL) over sqlite_path.
         let db_path: &str = self.config.memory.database_url.as_ref().map_or(
             self.config.memory.sqlite_path.as_str(),
@@ -468,7 +472,7 @@ impl AppBuilder {
             zeph_core::config::VectorBackend::Sqlite => {
                 SemanticMemory::with_sqlite_backend_and_pool_size(
                     db_path,
-                    provider.clone(),
+                    memory_provider.clone(),
                     &embed_model,
                     self.config.memory.semantic.vector_weight,
                     self.config.memory.semantic.keyword_weight,
@@ -490,7 +494,7 @@ impl AppBuilder {
                 SemanticMemory::with_qdrant_ops(
                     db_path,
                     ops,
-                    provider.clone(),
+                    memory_provider.clone(),
                     &embed_model,
                     self.config.memory.semantic.vector_weight,
                     self.config.memory.semantic.keyword_weight,
@@ -501,7 +505,7 @@ impl AppBuilder {
             }
             _ => SemanticMemory::with_sqlite_backend_and_pool_size(
                 db_path,
-                provider.clone(),
+                memory_provider.clone(),
                 &embed_model,
                 self.config.memory.semantic.vector_weight,
                 self.config.memory.semantic.keyword_weight,
@@ -804,6 +808,18 @@ impl AppBuilder {
         memory.with_five_signal(runtime)
     }
 
+    /// The queue the providers built for subsystems report into. Every agent attaches it with
+    /// `Agent::with_usage_queue`, or those calls are not billed.
+    pub(crate) fn usage_queue(&self) -> zeph_core::UsageQueue {
+        self.usage_queue.clone()
+    }
+
+    /// Meter a provider handed to a subsystem that does not bill its own calls.
+    pub(crate) fn background_metered(&self, provider: AnyProvider) -> AnyProvider {
+        self.usage_queue
+            .meter(provider, zeph_memory::UsageSource::Background)
+    }
+
     /// Build a minimal ephemeral memory for bare mode.
     ///
     /// Uses an in-process `SQLite` `:memory:` database with no Qdrant, no graph store,
@@ -815,7 +831,7 @@ impl AppBuilder {
         let embed_model = self.embedding_model();
         SemanticMemory::with_sqlite_backend_and_pool_size(
             ":memory:",
-            provider.clone(),
+            self.background_metered(provider.clone()),
             &embed_model,
             self.config.memory.semantic.vector_weight,
             self.config.memory.semantic.keyword_weight,
@@ -921,7 +937,7 @@ impl AppBuilder {
                         provider = %p.name(),
                         "A-MAC admission provider configured"
                     );
-                    control = control.with_provider(p);
+                    control = control.with_provider(self.background_metered(p));
                 }
                 Err(e) => {
                     tracing::warn!(
@@ -948,7 +964,7 @@ impl AppBuilder {
                     &self.config.memory.admission.goal_utility_provider,
                     &self.config,
                 ) {
-                    Ok(p) => Some(p),
+                    Ok(p) => Some(self.background_metered(p)),
                     Err(e) => {
                         tracing::warn!(
                             provider = %self.config.memory.admission.goal_utility_provider,
@@ -1015,7 +1031,7 @@ impl AppBuilder {
         if !qg_cfg.quality_gate_provider.is_empty() {
             match create_named_provider(qg_cfg.quality_gate_provider.as_str(), &self.config) {
                 Ok(p) => {
-                    gate = gate.with_llm_provider(p);
+                    gate = gate.with_llm_provider(self.background_metered(p));
                     tracing::info!(
                         provider = %qg_cfg.quality_gate_provider,
                         "write quality gate: LLM scoring enabled"
@@ -1436,6 +1452,60 @@ impl AppBuilder {
         )
     }
 
+    /// Build the dedicated provider of the causal IPI analyzer.
+    ///
+    /// Returns `Ok(None)` when the analyzer is disabled or names no provider; it then probes on
+    /// the session's main provider.
+    ///
+    /// # Errors
+    ///
+    /// Returns `BootstrapError::Provider`, naming `security.causal_ipi.provider`, when the named
+    /// entry is unknown or the provider cannot be built.
+    pub fn build_causal_ipi_provider(&self) -> Result<Option<AnyProvider>, BootstrapError> {
+        let causal = &self.config.security.causal_ipi;
+        self.build_named_control_provider(
+            "security.causal_ipi.provider",
+            causal.enabled,
+            causal.provider.as_deref(),
+        )
+    }
+
+    /// Build the dedicated provider of the NLI entailment check.
+    ///
+    /// Returns `Ok(None)` when the check is disabled or names no provider; it then runs on the
+    /// session's main provider.
+    ///
+    /// # Errors
+    ///
+    /// Returns `BootstrapError::Provider`, naming `security.content_isolation.nli.provider`, when
+    /// the named entry is unknown or the provider cannot be built.
+    pub fn build_nli_provider(&self) -> Result<Option<AnyProvider>, BootstrapError> {
+        let nli = &self.config.security.content_isolation.nli;
+        self.build_named_control_provider(
+            "security.content_isolation.nli.provider",
+            nli.enabled,
+            nli.provider.as_non_empty(),
+        )
+    }
+
+    fn build_named_control_provider(
+        &self,
+        field: &str,
+        enabled: bool,
+        name: Option<&str>,
+    ) -> Result<Option<AnyProvider>, BootstrapError> {
+        let Some(name) = name.filter(|name| enabled && !name.is_empty()) else {
+            return Ok(None);
+        };
+        let provider = provider::create_security_control_provider(
+            field,
+            &zeph_config::ProviderName::new(name),
+            &self.config,
+        )?;
+        tracing::info!(provider = %provider.name(), field, "security control provider configured");
+        Ok(Some(provider))
+    }
+
     /// Build the quarantine summarizer provider when `security.content_isolation.quarantine.enabled = true`.
     ///
     /// Returns `Ok(None)` only when the quarantine is disabled, so an enabled one is never
@@ -1477,8 +1547,9 @@ impl AppBuilder {
     ///
     /// # Errors
     ///
-    /// Returns `BootstrapError::Provider`, naming `security.guardrail.provider`, when the named
-    /// entry is unknown, the provider cannot be built, or it is not a leaf provider.
+    /// Returns `BootstrapError::Provider`, naming `security.guardrail.provider` or
+    /// `security.guardrail.model`, when the named entry is unknown, the provider cannot be built,
+    /// it is not a leaf provider, or `model` is set for a `candle` entry.
     pub fn build_guardrail_provider(
         &self,
     ) -> Result<Option<(AnyProvider, zeph_sanitizer::guardrail::GuardrailConfig)>, BootstrapError>
@@ -1487,11 +1558,7 @@ impl AppBuilder {
         if !gc.enabled {
             return Ok(None);
         }
-        let provider = provider::create_security_control_provider(
-            "security.guardrail.provider",
-            &gc.provider,
-            &self.config,
-        )?;
+        let provider = provider::create_guardrail_provider(&self.config)?;
         zeph_sanitizer::guardrail::GuardrailFilter::new(provider.clone(), gc)
             .map_err(|e| BootstrapError::Provider(format!("security.guardrail.provider: {e}")))?;
         tracing::info!(provider = %provider.name(), model = ?gc.model, "guardrail provider configured");
@@ -1582,7 +1649,7 @@ impl AppBuilder {
         };
         if let Some(p) = provider {
             Some(zeph_llm::classifier::llm::LlmClassifier::new(
-                std::sync::Arc::new(p),
+                std::sync::Arc::new(self.background_metered(p)),
             ))
         } else {
             tracing::warn!(
@@ -1664,7 +1731,7 @@ impl AppBuilder {
         match create_named_provider(name, &self.config) {
             Ok(p) => {
                 tracing::info!(provider = %name, "compression guidelines provider configured");
-                Some(p)
+                Some(self.background_metered(p))
             }
             Err(e) => {
                 tracing::warn!(
@@ -1689,7 +1756,7 @@ impl AppBuilder {
         match create_named_provider(name, &self.config) {
             Ok(p) => {
                 tracing::info!(provider = %name, "consolidation provider configured");
-                Some(p)
+                Some(self.background_metered(p))
             }
             Err(e) => {
                 tracing::warn!(
@@ -1711,7 +1778,7 @@ impl AppBuilder {
         match create_named_provider(name.as_str(), &self.config) {
             Ok(p) => {
                 tracing::info!(provider = %name, "Hebbian consolidation provider configured");
-                Some(p)
+                Some(self.background_metered(p))
             }
             Err(e) => {
                 tracing::warn!(
@@ -1735,7 +1802,7 @@ impl AppBuilder {
         match create_named_provider(name, &self.config) {
             Ok(p) => {
                 tracing::info!(provider = %name, "tree consolidation provider configured");
-                Some(p)
+                Some(self.background_metered(p))
             }
             Err(e) => {
                 tracing::warn!(
@@ -1764,7 +1831,7 @@ impl AppBuilder {
         match create_named_provider(name, &self.config) {
             Ok(p) => {
                 tracing::info!(provider = %name, "episodic consolidation provider configured");
-                Some(p)
+                Some(self.background_metered(p))
             }
             Err(e) => {
                 tracing::warn!(
@@ -1789,7 +1856,7 @@ impl AppBuilder {
         match create_named_provider(name, &self.config) {
             Ok(p) => {
                 tracing::info!(provider = %name, "optical forgetting compress provider configured");
-                Some(p)
+                Some(self.background_metered(p))
             }
             Err(e) => {
                 tracing::warn!(
@@ -1814,7 +1881,7 @@ impl AppBuilder {
         match create_named_provider(name, &self.config) {
             Ok(p) => {
                 tracing::info!(provider = %name, "tiered retrieval classifier provider configured");
-                Some(p)
+                Some(self.background_metered(p))
             }
             Err(e) => {
                 tracing::warn!(
@@ -1839,7 +1906,7 @@ impl AppBuilder {
         match create_named_provider(name, &self.config) {
             Ok(p) => {
                 tracing::info!(provider = %name, "tiered retrieval validator provider configured");
-                Some(p)
+                Some(self.background_metered(p))
             }
             Err(e) => {
                 tracing::warn!(
@@ -1925,6 +1992,9 @@ impl AppBuilder {
             timeout_secs = cfg.classify_timeout_secs,
             "adaptorch: topology advisor initialized"
         );
+        let classify_provider = self
+            .usage_queue
+            .meter(classify_provider, zeph_memory::UsageSource::Orchestration);
         Some(std::sync::Arc::new(
             zeph_orchestration::TopologyAdvisor::new(
                 std::sync::Arc::new(classify_provider),
@@ -2094,7 +2164,7 @@ impl AppBuilder {
         match create_named_provider(name, &self.config) {
             Ok(p) => {
                 tracing::info!(provider = %name, "scene consolidation provider configured");
-                Some(p)
+                Some(self.background_metered(p))
             }
             Err(e) => {
                 tracing::warn!(
@@ -2117,6 +2187,7 @@ impl AppBuilder {
             qdrant_ops: None,
             resolved_overlay: zeph_plugins::ResolvedOverlay::default(),
             secret_registry: None,
+            usage_queue: zeph_core::UsageQueue::default(),
         }
     }
 

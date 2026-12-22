@@ -17,7 +17,8 @@ use zeph_config::{ServiceSpeed, StreamLimits};
 
 use crate::claude::StreamUsage;
 use crate::claude::reply::{lenient_transformation, refusal_details, refusal_from_json};
-use crate::error::{LlmError, check_refusal};
+use crate::error::{ApiErrorDetail, LlmError, check_refusal};
+use crate::openai::check_refusal_field;
 use crate::provider::{ChatStream, StreamChunk, ThinkingBlock, ToolUseRequest};
 use crate::thinking_replay::ThinkingReplay;
 use crate::usage::UsageTracker;
@@ -328,8 +329,61 @@ pub(crate) fn gemini_sse_to_stream(response: reqwest::Response) -> ChatStream {
 }
 
 /// Convert an `OpenAI` streaming response into a `ChatStream`.
-pub(crate) fn openai_sse_to_stream(response: reqwest::Response) -> ChatStream {
-    stateless_sse_to_stream(response, parse_openai_sse_event)
+///
+/// A refusal arrives as `delta.refusal` fragments; they are collected and reported as one
+/// [`LlmError::Refused`] naming `provider` when the reply ends.
+pub(crate) fn openai_sse_to_stream(response: reqwest::Response, provider: &str) -> ChatStream {
+    let mut refusal = RefusalDeltas::new(provider);
+    Box::pin(async_stream::stream! {
+        let mut events = std::pin::pin!(response.bytes_stream().eventsource());
+        while let Some(event) = events.next().await {
+            match event {
+                Ok(event) => {
+                    if let Some(item) = parse_openai_sse_event(&event.data, &mut refusal) {
+                        yield item;
+                    }
+                }
+                Err(e) => {
+                    yield Err(refusal
+                        .take()
+                        .err()
+                        .unwrap_or_else(|| LlmError::SseParse(e.to_string())));
+                }
+            }
+        }
+        if let Err(refused) = refusal.take() {
+            yield Err(refused);
+        }
+    })
+}
+
+/// Refusal text collected from the deltas of one `OpenAI` stream.
+struct RefusalDeltas {
+    provider: String,
+    text: String,
+}
+
+impl RefusalDeltas {
+    fn new(provider: &str) -> Self {
+        Self {
+            provider: provider.to_owned(),
+            text: String::new(),
+        }
+    }
+
+    fn push(&mut self, fragment: &str) {
+        let remaining = ApiErrorDetail::MAX_MESSAGE_CHARS
+            .saturating_mul(char::MAX_LEN_UTF8)
+            .saturating_sub(self.text.len());
+        self.text.push_str(zeph_common::text::truncate_to_bytes_ref(
+            fragment, remaining,
+        ));
+    }
+
+    /// The collected refusal as an error, reported once.
+    fn take(&mut self) -> Result<(), LlmError> {
+        check_refusal_field(&self.provider, Some(&std::mem::take(&mut self.text)))
+    }
 }
 
 /// Shared helper for stateless SSE providers: applies `parse_fn` to each event and
@@ -633,14 +687,25 @@ fn append_capped(buf: &mut String, add: &str, cap: usize) {
     buf.push_str(zeph_common::text::truncate_to_bytes_ref(add, remaining));
 }
 
-fn parse_openai_sse_event(data: &str) -> Option<Result<StreamChunk, LlmError>> {
+fn parse_openai_sse_event(
+    data: &str,
+    refusal: &mut RefusalDeltas,
+) -> Option<Result<StreamChunk, LlmError>> {
     if data == "[DONE]" {
-        return None;
+        return refusal.take().err().map(Err);
     }
 
     match serde_json::from_str::<OpenAiStreamChunk>(data) {
         Ok(chunk) => {
             let choice = chunk.choices.first()?;
+            if let Some(fragment) = choice.delta.refusal.as_deref() {
+                refusal.push(fragment);
+            }
+            if choice.finish_reason.is_some()
+                && let Err(refused) = refusal.take()
+            {
+                return Some(Err(refused));
+            }
             let reasoning = choice
                 .delta
                 .reasoning_content
@@ -670,6 +735,8 @@ struct OpenAiStreamChunk {
 #[derive(Deserialize)]
 struct OpenAiStreamChoice {
     delta: OpenAiStreamDelta,
+    #[serde(default)]
+    finish_reason: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -678,6 +745,8 @@ struct OpenAiStreamDelta {
     content: Option<String>,
     #[serde(default)]
     reasoning_content: Option<String>,
+    #[serde(default)]
+    refusal: Option<String>,
 }
 
 fn parse_gemini_sse_event(data: &str) -> Option<Result<StreamChunk, LlmError>> {
@@ -886,30 +955,69 @@ mod tests {
         assert!(results.is_empty());
     }
 
+    fn parse_openai(data: &str) -> Option<Result<StreamChunk, LlmError>> {
+        parse_openai_sse_event(data, &mut RefusalDeltas::new("my-openai"))
+    }
+
+    fn assert_refused(item: Option<Result<StreamChunk, LlmError>>, expected: &str) {
+        let Some(Err(LlmError::Refused {
+            provider,
+            explanation: Some(text),
+            ..
+        })) = item
+        else {
+            panic!("expected a refusal, got {item:?}");
+        };
+        assert_eq!((provider.as_str(), text.as_str()), ("my-openai", expected));
+    }
+
+    #[test]
+    fn openai_refusal_deltas_become_one_refused_error() {
+        let mut refusal = RefusalDeltas::new("my-openai");
+        for data in [
+            r#"{"choices":[{"delta":{"role":"assistant","content":null,"refusal":""}}]}"#,
+            r#"{"choices":[{"delta":{"refusal":"I can't "}}]}"#,
+            r#"{"choices":[{"delta":{"refusal":"help."}}]}"#,
+        ] {
+            assert!(parse_openai_sse_event(data, &mut refusal).is_none());
+        }
+        let end = r#"{"choices":[{"delta":{},"finish_reason":"stop"}]}"#;
+        assert_refused(parse_openai_sse_event(end, &mut refusal), "I can't help.");
+        assert!(parse_openai_sse_event("[DONE]", &mut refusal).is_none());
+    }
+
+    #[test]
+    fn openai_refusal_without_finish_reason_is_reported_at_done() {
+        let mut refusal = RefusalDeltas::new("my-openai");
+        let data = r#"{"choices":[{"delta":{"refusal":"no"}}]}"#;
+        assert!(parse_openai_sse_event(data, &mut refusal).is_none());
+        assert_refused(parse_openai_sse_event("[DONE]", &mut refusal), "no");
+    }
+
     #[test]
     fn openai_parse_text_chunk() {
         let data = r#"{"choices":[{"delta":{"content":"hi"},"finish_reason":null}]}"#;
-        let result = parse_openai_sse_event(data);
+        let result = parse_openai(data);
         let chunk = result.unwrap().unwrap();
         assert_matches!(chunk, StreamChunk::Content(s) if s == "hi");
     }
 
     #[test]
     fn openai_parse_done_signal() {
-        let result = parse_openai_sse_event("[DONE]");
+        let result = parse_openai("[DONE]");
         assert!(result.is_none());
     }
 
     #[test]
     fn openai_parse_empty_content() {
         let data = r#"{"choices":[{"delta":{},"finish_reason":"stop"}]}"#;
-        let result = parse_openai_sse_event(data);
+        let result = parse_openai(data);
         assert!(result.is_none());
     }
 
     #[test]
     fn openai_parse_invalid_json() {
-        let result = parse_openai_sse_event("not json");
+        let result = parse_openai("not json");
         let err = result.unwrap().unwrap_err();
         assert!(err.to_string().contains("failed to parse SSE data"));
     }
@@ -946,7 +1054,7 @@ mod tests {
     fn openai_parse_reasoning_content_chunk() {
         let data =
             r#"{"choices":[{"delta":{"reasoning_content":"Let me reason"},"finish_reason":null}]}"#;
-        let result = parse_openai_sse_event(data);
+        let result = parse_openai(data);
         let chunk = result.unwrap().unwrap();
         assert_matches!(chunk, StreamChunk::Thinking(s) if s == "Let me reason");
     }

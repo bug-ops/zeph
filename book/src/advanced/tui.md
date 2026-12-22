@@ -89,7 +89,7 @@ Note: Enabling this increases network traffic between parent and sub-agents. Onl
 |-----|--------|
 | `i` | Enter Insert mode (focus input) |
 | `q` | Quit application |
-| `Ctrl+C` | Cancel current agent turn if busy; when idle, requires double-press within ~500ms to quit (shows prompt: "Press Ctrl+C again to exit") |
+| `Ctrl+C` | Cancel current agent turn if busy; when idle, requires double-press within ~500ms to quit (shows prompt: "Press Ctrl+C again to exit"); during shutdown, skips the remaining LLM work (summaries, trace extraction) |
 | `Up` / `k` | Scroll chat up |
 | `Down` / `j` | Scroll chat down |
 | `Page Up/Down` | Scroll chat one page |

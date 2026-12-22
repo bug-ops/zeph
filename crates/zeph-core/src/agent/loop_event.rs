@@ -32,6 +32,9 @@ pub(crate) enum LoopEvent {
     /// The configuration file changed; config must be reloaded.
     ConfigReload,
 
+    /// OAuth MCP servers finished connecting; their outcomes must reach the server status.
+    McpOutcomes(Vec<zeph_mcp::ServerConnectOutcome>),
+
     /// An update notification string should be forwarded to the channel.
     UpdateNotification(String),
 

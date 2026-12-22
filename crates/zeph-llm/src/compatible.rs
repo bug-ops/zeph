@@ -120,7 +120,8 @@ impl CompatibleProvider {
             context_window: None,
             completion_tokens_param: cfg.completion_tokens_param,
             vision: cfg.vision,
-        });
+        })
+        .with_provider_name(provider_name.clone());
         Self {
             inner,
             provider_name,
@@ -371,6 +372,10 @@ impl LlmProvider for CompatibleProvider {
 
     fn last_response_usage(&self) -> Option<crate::provider::ResponseUsage> {
         self.inner.last_response_usage()
+    }
+
+    fn supersede_response_usage(&self) {
+        self.inner.supersede_response_usage();
     }
 
     fn thinking_binding(&self) -> crate::provider::ThinkingBinding {

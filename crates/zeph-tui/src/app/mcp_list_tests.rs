@@ -8,6 +8,7 @@
 use tokio::sync::mpsc;
 
 use super::App;
+use crate::metrics::{McpServerConnectionStatus, McpServerStatus};
 
 fn app() -> App {
     let (user_tx, _user_rx) = mpsc::channel(4);
@@ -30,4 +31,24 @@ fn format_mcp_list_lists_exactly_the_loaded_tools() {
 fn format_mcp_list_reports_none_only_when_no_tools_are_loaded() {
     let app = app();
     assert_eq!(app.format_mcp_list(), "No MCP tools available.");
+}
+
+/// Regression for #7304: a failed server and its reason show even when no tool is loaded.
+#[test]
+fn format_mcp_list_shows_failed_servers_with_reason() {
+    let mut app = app();
+    app.metrics.mcp_servers = vec![McpServerStatus {
+        id: "linear".to_owned(),
+        status: McpServerConnectionStatus::Failed,
+        tool_count: 0,
+        error: "OAuth client secret is missing".to_owned(),
+        input_schemas_dropped: 0,
+        output_schemas_dropped: 0,
+        shadowed_tools: 0,
+    }];
+    let out = app.format_mcp_list();
+    assert!(
+        out.contains("linear: OAuth client secret is missing"),
+        "{out}"
+    );
 }

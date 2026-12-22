@@ -330,6 +330,7 @@ impl ZephAcpAgentState {
             .attach_ide_mcp_servers(&session_id, &args.mcp_servers)
             .await;
         entry.ide_mcp_lease = attachment.install(&mut acp_ctx);
+        let usage_queue = entry.usage_queue.clone();
         self.sessions.lock().insert(session_id.clone(), entry);
 
         let conversation_id = self.create_session_conversation(&session_id).await;
@@ -337,6 +338,7 @@ impl ZephAcpAgentState {
             session_id: session_id.clone(),
             conversation_id,
             working_dir: session_cwd,
+            usage_queue,
         };
 
         let spawner = Arc::clone(&self.spawner);
@@ -453,6 +455,10 @@ impl ZephAcpAgentState {
     }
 
     #[tracing::instrument(skip_all, name = "acp.handler.load_session", fields(session_id = %args.session_id))]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "strictly sequential session setup, mirrors do_new_session"
+    )]
     pub(crate) async fn do_load_session(
         &self,
         args: acp::v1::schema::LoadSessionRequest,
@@ -550,12 +556,14 @@ impl ZephAcpAgentState {
             .await;
         entry.ide_mcp_lease = attachment.install(&mut acp_ctx);
 
+        let usage_queue = entry.usage_queue.clone();
         self.sessions.lock().insert(args.session_id.clone(), entry);
 
         let session_ctx = SessionContext {
             session_id: args.session_id.clone(),
             conversation_id,
             working_dir: session_cwd,
+            usage_queue,
         };
 
         let spawner = Arc::clone(&self.spawner);
@@ -826,12 +834,14 @@ impl ZephAcpAgentState {
             .await;
         entry.ide_mcp_lease = attachment.install(&mut acp_ctx);
 
+        let usage_queue = entry.usage_queue.clone();
         self.sessions.lock().insert(new_id.clone(), entry);
 
         let session_ctx = SessionContext {
             session_id: new_id.clone(),
             conversation_id: new_conversation_id,
             working_dir: args.cwd.clone(),
+            usage_queue,
         };
 
         let spawner = Arc::clone(&self.spawner);
@@ -978,12 +988,14 @@ impl ZephAcpAgentState {
             .await;
         entry.ide_mcp_lease = attachment.install(&mut acp_ctx);
 
+        let usage_queue = entry.usage_queue.clone();
         self.sessions.lock().insert(args.session_id.clone(), entry);
 
         let session_ctx = SessionContext {
             session_id: args.session_id.clone(),
             conversation_id,
             working_dir: args.cwd,
+            usage_queue,
         };
 
         let spawner = Arc::clone(&self.spawner);
@@ -1314,7 +1326,7 @@ impl ZephAcpAgentState {
         session_id: &acp::v1::schema::SessionId,
         user_text: &str,
     ) {
-        let (should_generate, current_model, notify_tx) = {
+        let (should_generate, current_model, notify_tx, usage_queue) = {
             let sessions = self.sessions.lock();
             let Some(entry) = sessions.get(session_id) else {
                 return;
@@ -1326,7 +1338,7 @@ impl ZephAcpAgentState {
             entry.first_prompt_done.store(true, Ordering::Relaxed);
             let model = entry.current_model.lock().clone();
             let tx = entry.notify_tx.clone();
-            (true, model, tx)
+            (true, model, tx, entry.usage_queue.clone())
         };
         if !should_generate {
             return;
@@ -1335,6 +1347,7 @@ impl ZephAcpAgentState {
             && !current_model.is_empty()
             && let Some(provider) = factory(&current_model)
         {
+            let provider = usage_queue.meter(provider, zeph_memory::UsageSource::Background);
             let user_text = user_text.to_owned();
             let sid = session_id.clone();
             let store = self.store.clone();
@@ -1428,6 +1441,7 @@ impl ZephAcpAgentState {
             current_model: Mutex::new(initial_model),
             current_mode: Mutex::new(acp::v1::schema::SessionModeId::new(DEFAULT_MODE_ID)),
             first_prompt_done: AtomicBool::new(false),
+            usage_queue: zeph_core::UsageQueue::default(),
             title: Mutex::new(None),
             thinking_enabled: AtomicBool::new(config.thinking_enabled),
             auto_approve_level: Mutex::new(config.auto_approve_level),

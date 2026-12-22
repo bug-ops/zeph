@@ -398,7 +398,10 @@ impl<C: Channel> Agent<C> {
         let n_cursors = self.services.sidequest.tool_output_cursors.len();
         // Clone the provider so the spawn closure owns it without borrowing self. PAAC secret
         // masking (#5437) is structural at the provider boundary — this clone is already masked.
-        let provider = self.summary_or_primary_provider().clone();
+        let provider = self.metered(
+            self.summary_or_primary_provider().clone(),
+            zeph_memory::UsageSource::Compaction,
+        );
 
         let eviction_future = async move {
             let msgs = [Message {

@@ -63,6 +63,7 @@ impl McpManager {
         let (refresh_tx, refresh_rx) = mpsc::channel(16);
         let (elicitation_tx, elicitation_rx) = mpsc::channel(elicitation_queue_capacity.max(1));
         let (tools_watch_tx, _) = watch::channel(Vec::new());
+        let (deferred_outcomes_tx, _) = watch::channel(Vec::new());
         let server_trust: HashMap<McpServerId, _> = configs
             .iter()
             .map(|c| {
@@ -108,6 +109,7 @@ impl McpManager {
             refresh_tx: SyncMutex::new(Some(refresh_tx)),
             refresh_rx: SyncMutex::new(Some(refresh_rx)),
             tools_watch_tx,
+            deferred_outcomes_tx,
             last_refresh: Arc::new(DashMap::new()),
             oauth_credentials: HashMap::new(),
             status_tx: None,

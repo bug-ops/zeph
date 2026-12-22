@@ -1,7 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Andrei G <bug-ops>
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-use std::sync::Arc;
 use std::time::Instant;
 
 use zeph_llm::any::AnyProvider;
@@ -32,21 +31,6 @@ pub(crate) struct CostTarget<'a> {
     pub provider_name: &'a str,
     pub kind: &'a str,
     pub model: &'a str,
-}
-
-#[cfg(feature = "scheduler")]
-impl<'a> CostTarget<'a> {
-    /// Target for a call served by `provider`, priced by its effective (router-resolved) model.
-    pub(crate) fn serving(
-        provider_name: &'a str,
-        provider: &'a zeph_llm::any::AnyProvider,
-    ) -> Self {
-        Self {
-            provider_name,
-            kind: provider.provider_kind_str(),
-            model: provider.effective_model_identifier(),
-        }
-    }
 }
 
 /// Fetch entity/edge/community counts from `store`, defaulting each to `0` on a per-metric error.
@@ -387,6 +371,13 @@ impl<C: Channel> Agent<C> {
     ///
     /// Without cost tracking nothing is charged and no row is written.
     pub(crate) async fn record_call(&mut self, call: &CallUsage, source: UsageSource) {
+        if let Some(record) = self.charge_call(call, source) {
+            self.write_usage_row(&record).await;
+        }
+    }
+
+    /// The charge of [`Self::record_call`], returning the ledger row still to be written.
+    fn charge_call(&self, call: &CallUsage, source: UsageSource) -> Option<UsageRecord> {
         self.record_cost_for(
             CostTarget {
                 provider_name: &call.provider_name,
@@ -397,9 +388,7 @@ impl<C: Channel> Agent<C> {
             call.usage.output,
             Some(call.usage),
         );
-        if let Some(record) = self.usage_record(call, source) {
-            self.write_usage_row(&record).await;
-        }
+        self.usage_record(call, source)
     }
 
     /// [`Self::record_call`] for the call `provider` just served, started at `started`.
@@ -411,6 +400,12 @@ impl<C: Channel> Agent<C> {
         source: UsageSource,
         started: Instant,
     ) {
+        if provider.is_metered() {
+            return;
+        }
+        for call in provider.take_discarded_usage() {
+            self.record_call(&call, source).await;
+        }
         if let Some(call) = CallUsage::from_provider(provider, elapsed_ms(started)) {
             self.record_call(&call, source).await;
         }
@@ -431,18 +426,57 @@ impl<C: Channel> Agent<C> {
         }
     }
 
-    /// Sink for calls made outside the turn loop's own code: it queues them for
+    /// Sink for compaction calls made outside the turn loop's own code: it queues them for
     /// [`Self::drain_call_usage`], so that background tasks can report at any time.
     pub(crate) fn usage_sink(&self) -> UsageSink {
-        let queue = Arc::clone(&self.runtime.metrics.pending_call_usage);
-        Arc::new(move |call| queue.lock().push(call))
+        self.runtime
+            .metrics
+            .usage_queue
+            .sink(UsageSource::Compaction)
     }
 
-    /// Record every call queued through [`Self::usage_sink`] since the last drain.
+    /// Return `provider` reporting its calls into the agent's queue under `source`, for code
+    /// that does not bill its own calls.
+    ///
+    /// The calls are charged to this agent at the end of the turn and at shutdown.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// # fn meter<C: zeph_core::channel::Channel>(
+    /// #     agent: &zeph_core::agent::Agent<C>,
+    /// #     provider: zeph_llm::any::AnyProvider,
+    /// # ) {
+    /// let provider = agent.metered(provider, zeph_memory::UsageSource::Background);
+    /// assert!(provider.is_metered());
+    /// # }
+    /// ```
+    #[must_use]
+    pub fn metered(&self, provider: AnyProvider, source: UsageSource) -> AnyProvider {
+        self.runtime.metrics.usage_queue.meter(provider, source)
+    }
+
+    /// Record every queued call, and the billed attempts of the main provider that were not
+    /// served, since the last drain.
     pub(crate) async fn drain_call_usage(&mut self) {
-        let calls = std::mem::take(&mut *self.runtime.metrics.pending_call_usage.lock());
-        for call in calls {
-            self.record_call(&call, UsageSource::Compaction).await;
+        for call in self.provider.take_discarded_usage() {
+            self.record_call(&call, UsageSource::Conversation).await;
+        }
+        let mut own = self.runtime.metrics.usage_queue.take();
+        if let Some(ref session) = self.runtime.metrics.session_usage_queue {
+            own.extend(session.take());
+        }
+        for (source, call) in own {
+            self.record_call(&call, source).await;
+        }
+        let Some(ref shared) = self.runtime.metrics.shared_usage_queue else {
+            return;
+        };
+        for (source, call) in shared.take() {
+            if let Some(mut record) = self.charge_call(&call, source) {
+                record.conversation_id = None;
+                self.write_usage_row(&record).await;
+            }
         }
     }
 
@@ -456,22 +490,33 @@ impl<C: Channel> Agent<C> {
         }
     }
 
-    /// Target of the main turn: the agent's active provider name and configured model.
-    fn main_cost_target(&self) -> CostTarget<'_> {
-        let provider_name = if self.runtime.config.active_provider_name.is_empty() {
-            self.provider.name()
-        } else {
-            self.runtime.config.active_provider_name.as_str()
+    /// Name and model of the provider that served the last main-provider request: a router
+    /// names the child that answered, and an ACP provider override replaces both.
+    ///
+    /// The configured values apply only while the provider cannot tell.
+    fn main_serving(&self) -> (String, String) {
+        let name = self.provider.serving_provider_name().unwrap_or_else(|| {
+            if self.runtime.config.active_provider_name.is_empty() {
+                self.provider.name().to_owned()
+            } else {
+                self.runtime.config.active_provider_name.clone()
+            }
+        });
+        let model = match self.provider.effective_model_identifier() {
+            "" | "router" => self.runtime.config.model_name.clone(),
+            model => model.to_owned(),
         };
-        CostTarget {
-            provider_name,
-            kind: self.provider.provider_kind_str(),
-            model: &self.runtime.config.model_name,
-        }
+        (name, model)
     }
 
     fn record_cost(&self, input_tokens: u64, output_tokens: u64, usage: Option<ResponseUsage>) {
-        self.record_cost_for(self.main_cost_target(), input_tokens, output_tokens, usage);
+        let (provider_name, model) = self.main_serving();
+        let target = CostTarget {
+            provider_name: &provider_name,
+            kind: self.provider.provider_kind_str(),
+            model: &model,
+        };
+        self.record_cost_for(target, input_tokens, output_tokens, usage);
     }
 
     /// Fold one call's usage into the cost tracker and billing totals, attributed to `target`.
@@ -545,11 +590,11 @@ impl<C: Channel> Agent<C> {
         latency_ms: u64,
         stream_ttft_ms: Option<u64>,
     ) -> Option<UsageRecord> {
-        let target = self.main_cost_target();
+        let (provider_name, model) = self.main_serving();
         let call = CallUsage {
-            provider_name: target.provider_name.to_owned(),
+            provider_name,
             provider_kind: self.provider.provider_kind_str(),
-            model: target.model.to_owned(),
+            model,
             usage: ResponseUsage {
                 input: input_tokens,
                 output: output_tokens,

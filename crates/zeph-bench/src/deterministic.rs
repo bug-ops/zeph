@@ -33,6 +33,7 @@ pub fn deterministic_overrides() -> GenerationOverrides {
         top_k: None,
         frequency_penalty: None,
         presence_penalty: None,
+        max_tokens: None,
     }
 }
 

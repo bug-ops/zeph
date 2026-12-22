@@ -1186,6 +1186,8 @@ impl<C: crate::channel::Channel> Agent<C> {
                             .or(self.services.orchestration.verify_provider.as_ref())
                             .unwrap_or(&self.provider)
                             .clone();
+                        let predicate_provider = self
+                            .metered(predicate_provider, zeph_memory::UsageSource::Orchestration);
 
                         let prior_reason = scheduler
                             .predicate_failure_reason(task_id)
@@ -1273,6 +1275,8 @@ impl<C: crate::channel::Channel> Agent<C> {
                             .as_ref()
                             .unwrap_or(&self.provider)
                             .clone();
+                        let verify_provider =
+                            self.metered(verify_provider, zeph_memory::UsageSource::Orchestration);
                         let threshold = self
                             .services
                             .orchestration
@@ -1340,7 +1344,7 @@ impl<C: crate::channel::Channel> Agent<C> {
                                 > = std::sync::Arc::new(self.services.security.sanitizer.clone());
                                 let ev = ensemble_verifier.get_or_insert_with(|| {
                                     EnsembleVerifier::new(
-                                        self.services.orchestration.ensemble_members.clone(),
+                                        self.metered_ensemble_members(),
                                         std::time::Duration::from_secs(member_timeout_secs),
                                         EnsembleTracker::new(
                                             ensemble_cfg.ema_alpha.get(),
@@ -1350,16 +1354,17 @@ impl<C: crate::channel::Channel> Agent<C> {
                                     )
                                 });
 
-                                let verify_start = std::time::Instant::now();
-                                match ev
+                                let attempt = ev
                                     .verify(
                                         &task,
                                         &output,
                                         resolved_tool_trace.as_deref(),
                                         &ensemble_sanitizer,
                                     )
-                                    .await
-                                {
+                                    .await;
+                                // Every member call is billed, whether or not it made a ballot.
+                                self.drain_call_usage().await;
+                                match attempt {
                                     EnsembleAttempt::Merged { result, outcome } => {
                                         tracing::debug!(
                                             task_id = %task_id,
@@ -1369,98 +1374,6 @@ impl<C: crate::channel::Channel> Agent<C> {
                                             tie_broken = outcome.tie_broken,
                                             "ensemble per-task verification result"
                                         );
-                                        // Members are dispatched in parallel (join_all), so the
-                                        // whole-verify wall-clock elapsed is the best available
-                                        // per-member latency approximation (#6549) — no
-                                        // per-member timing is tracked inside EnsembleVerifier.
-                                        let verify_latency_ms =
-                                            u64::try_from(verify_start.elapsed().as_millis())
-                                                .unwrap_or(u64::MAX);
-                                        if let Some(tracker) =
-                                            self.runtime.metrics.cost_tracker.clone()
-                                        {
-                                            for usage in ev.last_usage() {
-                                                let member_provider = self
-                                                    .services
-                                                    .orchestration
-                                                    .ensemble_members
-                                                    .iter()
-                                                    .find(|(name, _)| name == &usage.member);
-                                                let member_usage = member_provider
-                                                    .and_then(|(_, p)| p.last_response_usage());
-                                                let target = member_provider.map_or(
-                                                    super::utils::CostTarget {
-                                                        provider_name: &usage.member,
-                                                        kind: "cloud",
-                                                        model: usage.member.as_str(),
-                                                    },
-                                                    |(_, p)| {
-                                                        super::utils::CostTarget::serving(
-                                                            &usage.member,
-                                                            p,
-                                                        )
-                                                    },
-                                                );
-                                                let model = target.model;
-                                                self.record_cost_for(
-                                                    target,
-                                                    usage.input_tokens,
-                                                    usage.output_tokens,
-                                                    member_usage,
-                                                );
-
-                                                // Issue #6549: durable ledger row, priced via
-                                                // the exact same tracker.price_of the fold used.
-                                                let zeph_llm::provider::CacheUsage {
-                                                    creation: cache_write,
-                                                    read: cache_read,
-                                                } = member_usage
-                                                    .and_then(|u| u.cache)
-                                                    .unwrap_or_default();
-                                                let speed = member_usage
-                                                    .map_or_else(Default::default, |u| u.speed);
-                                                // Auxiliary usage (a member's schema
-                                                // resend) is charged by `record_cost_for`
-                                                // above, so the row counts it too.
-                                                let call_usage = zeph_llm::provider::TokenUsage {
-                                                    input: usage.input_tokens,
-                                                    output: usage.output_tokens,
-                                                    cache_read,
-                                                    cache_write,
-                                                } + member_usage
-                                                    .and_then(|u| u.auxiliary)
-                                                    .unwrap_or_default();
-                                                let cost_cents =
-                                                    tracker.price_of(model, call_usage, speed);
-                                                let (ttft_ms, reasoning_tokens) = member_provider
-                                                    .map_or((None, None), |(_, p)| {
-                                                        (
-                                                            p.last_ttft_ms(),
-                                                            p.last_response_usage()
-                                                                .and_then(|u| u.reasoning),
-                                                        )
-                                                    });
-                                                let record = zeph_memory::UsageRecord {
-                                                    message_id: None,
-                                                    conversation_id: self
-                                                        .services
-                                                        .memory
-                                                        .persistence
-                                                        .conversation_id,
-                                                    source:
-                                                        zeph_memory::UsageSource::EnsembleMember,
-                                                    provider_name: usage.member.clone(),
-                                                    model_name: model.to_owned(),
-                                                    usage: call_usage,
-                                                    reasoning_tokens,
-                                                    cost_cents,
-                                                    latency_ms: verify_latency_ms,
-                                                    ttft_ms,
-                                                    tokens_per_sec: None,
-                                                };
-                                                self.write_usage_row(&record).await;
-                                            }
-                                        }
                                         let member_stats = ev.tracker().snapshot();
                                         self.update_metrics(|m| {
                                             m.orchestration.ensemble_last_agreement_ratio =
@@ -1759,9 +1672,13 @@ impl<C: crate::channel::Channel> Agent<C> {
             // PAAC secret masking (#5437) is structural at the provider boundary — this loop is
             // explicitly stripped of interactive-session machinery (sanitizer, PII scrub), but
             // `self.provider` still masks registered secrets transparently before dispatch.
-            let response = self.provider.chat_with_tools(&messages, &tool_defs).await?;
+            let provider = self.provider.clone().with_own_usage_slot();
+            let started = std::time::Instant::now();
+            let response = provider.chat_with_tools(&messages, &tool_defs).await;
+            self.record_provider_call(&provider, zeph_memory::UsageSource::Orchestration, started)
+                .await;
 
-            match response {
+            match response? {
                 ChatResponse::Text { text, .. } => {
                     tracing::debug!(iteration, "inline tool loop: text response, returning");
                     return Ok(InlineLoopOutcome { text, tool_trace });
@@ -1940,6 +1857,29 @@ impl<C: crate::channel::Channel> Agent<C> {
             text: last_text,
             tool_trace,
         })
+    }
+
+    /// The ensemble members, each reporting every request it makes into the usage queue under
+    /// its configured name, including those of members that miss quorum or time out.
+    fn metered_ensemble_members(&self) -> Vec<(String, zeph_llm::any::AnyProvider)> {
+        self.services
+            .orchestration
+            .ensemble_members
+            .iter()
+            .map(|(name, provider)| {
+                let queue = self
+                    .runtime
+                    .metrics
+                    .usage_queue
+                    .sink(zeph_memory::UsageSource::EnsembleMember);
+                let member = name.clone();
+                let sink: zeph_llm::UsageSink = Arc::new(move |mut call| {
+                    call.provider_name.clone_from(&member);
+                    queue(call);
+                });
+                (name.clone(), provider.clone().metered(sink))
+            })
+            .collect()
     }
 
     /// Build the real tool-call trace for a spawn-path task from its sub-agent transcript

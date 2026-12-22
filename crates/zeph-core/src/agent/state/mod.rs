@@ -206,8 +206,11 @@ pub(crate) struct McpState {
     pub(crate) tool_rx: Option<tokio::sync::watch::Receiver<Vec<zeph_mcp::McpTool>>>,
     /// Servers whose tools this agent accepts from `tool_rx`.
     pub(crate) tool_scope: crate::agent::McpToolScope,
-    /// Per-server connection outcomes from the initial `connect_all()` call.
+    /// Per-server connection outcomes: from `connect_all()`, `/mcp add` and, later, OAuth servers.
     pub(crate) server_outcomes: Vec<zeph_mcp::ServerConnectOutcome>,
+    /// Outcomes of OAuth servers, which connect after the agent is built.
+    pub(crate) deferred_outcomes_rx:
+        Option<tokio::sync::watch::Receiver<Vec<zeph_mcp::ServerConnectOutcome>>>,
     /// Per-message cache for MCP tool pruning results (#2298).
     ///
     /// Reset at the start of each user turn and whenever the MCP tool list
@@ -704,7 +707,11 @@ pub(crate) struct MetricsState {
     pub(crate) pending_usage: Option<zeph_memory::UsageRecord>,
     /// Calls reported through [`zeph_llm::UsageSink`] that have not been charged yet. Background
     /// tasks push here; `Agent::drain_call_usage` empties it.
-    pub(crate) pending_call_usage: Arc<parking_lot::Mutex<Vec<zeph_llm::CallUsage>>>,
+    pub(crate) usage_queue: crate::UsageQueue,
+    /// Calls made for this agent's session by providers built outside it.
+    pub(crate) session_usage_queue: Option<crate::UsageQueue>,
+    /// Calls of providers shared between agents, which belong to no conversation.
+    pub(crate) shared_usage_queue: Option<crate::UsageQueue>,
     /// True time-to-first-token (milliseconds) captured by
     /// `SpeculativeStreamDrainer::drive` on the speculative-decoding streaming path (issue
     /// #6549). Set by `dispatch_chat_with_tools` right after a stream call returns; consumed
@@ -1322,6 +1329,39 @@ impl MessageState {
 }
 
 impl McpState {
+    /// Store `outcome`, replacing an earlier one for the same server.
+    pub(crate) fn record_outcome(&mut self, outcome: zeph_mcp::ServerConnectOutcome) {
+        match self.server_outcomes.iter_mut().find(|o| o.id == outcome.id) {
+            Some(existing) => *existing = outcome,
+            None => self.server_outcomes.push(outcome),
+        }
+    }
+
+    /// Drop the outcome of a server that failed to connect; returns whether there was one.
+    pub(crate) fn forget_failed(&mut self, server_id: &str) -> bool {
+        let before = self.server_outcomes.len();
+        self.server_outcomes
+            .retain(|o| o.connected || o.id != server_id);
+        before != self.server_outcomes.len()
+    }
+
+    /// `(total, connected)` server counts. Without recorded outcomes both are the number of
+    /// servers that provide a tool.
+    pub(crate) fn server_counts(&self) -> (usize, usize) {
+        if self.server_outcomes.is_empty() {
+            let providing = self
+                .tools
+                .iter()
+                .map(|t| &t.server_id)
+                .collect::<std::collections::HashSet<_>>()
+                .len();
+            (providing, providing)
+        } else {
+            let connected = self.server_outcomes.iter().filter(|o| o.connected).count();
+            (self.server_outcomes.len(), connected)
+        }
+    }
+
     /// Per-server status snapshot for metrics, including how many of each server's tools are
     /// shadowed by an earlier server's tool with the same `sanitized_id`.
     pub(crate) fn server_statuses(&self) -> Vec<crate::metrics::McpServerStatus> {
@@ -1573,6 +1613,7 @@ impl Default for McpState {
             tool_rx: None,
             tool_scope: crate::agent::McpToolScope::AllServers,
             server_outcomes: Vec::new(),
+            deferred_outcomes_rx: None,
             pruning_cache: zeph_mcp::PruningCache::new(),
             pruning_provider: None,
             pruning_enabled: false,
@@ -1899,7 +1940,9 @@ impl MetricsState {
             metrics_tx: None,
             cost_tracker: None,
             pending_usage: None,
-            pending_call_usage: Arc::default(),
+            usage_queue: crate::UsageQueue::default(),
+            session_usage_queue: None,
+            shared_usage_queue: None,
             stream_ttft_ms: None,
             token_counter,
             extended_context: false,

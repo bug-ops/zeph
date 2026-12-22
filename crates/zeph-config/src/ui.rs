@@ -691,7 +691,8 @@ pub struct AcpConfig {
     /// Path to the ACP permission TOML file controlling per-session tool access.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub permission_file: Option<std::path::PathBuf>,
-    /// List of `{provider}:{model}` identifiers advertised to the IDE for model switching.
+    /// List of `{provider}:{model}` identifiers advertised to the IDE for model switching, where
+    /// `{provider}` is the name of a `[[llm.providers]]` entry. The first one starts a session.
     /// Example: `["claude:claude-sonnet-4-5", "ollama:llama3"]`
     #[serde(default)]
     pub available_models: Vec<String>,

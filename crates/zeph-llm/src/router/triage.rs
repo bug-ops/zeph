@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use zeph_common::text::{estimate_tokens, truncate_chars};
 
@@ -19,7 +20,9 @@ use crate::provider::{
     ToolDefinition,
 };
 use crate::status::StatusSender;
+use crate::usage::CallUsage;
 
+use super::state::{MAX_DISCARDED_CALLS, ServedUsage};
 use super::{messages_contain_image, strip_image_parts};
 
 /// Complexity tier for input classification.
@@ -126,6 +129,10 @@ impl TriageMetrics {
 /// Sentinel for `last_provider_idx` meaning "no request completed yet".
 const NO_LAST_PROVIDER: usize = usize::MAX;
 
+fn elapsed_ms(started: std::time::Instant) -> u64 {
+    u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
 /// Pre-inference complexity router. Classifies each request with a cheap triage model,
 /// then delegates to the appropriate tier provider.
 #[derive(Clone)]
@@ -146,6 +153,12 @@ pub struct TriageRouter {
     /// Shared via `Arc` so `Clone` copies see the same last-used state.
     /// Value `NO_LAST_PROVIDER` means no request has completed yet.
     last_provider_idx: Arc<AtomicUsize>,
+    /// Usage of classification calls and superseded responses, billed but never the served
+    /// response. Belongs to the usage slot, like `last_provider_idx`.
+    discarded: Arc<Mutex<Vec<CallUsage>>>,
+    /// Usage of the served response, copied from the tier instance that made the call: a clone
+    /// of a tier starts with an empty tracker. Belongs to the usage slot.
+    served: Arc<Mutex<Option<ServedUsage>>>,
     /// Router display name.
     name: String,
     /// Provider explicitly flagged `embed = true` in `[[llm.providers]]`, if configured.
@@ -201,6 +214,8 @@ impl TriageRouter {
             _max_triage_tokens: max_triage_tokens,
             metrics: Arc::new(TriageMetrics::default()),
             last_provider_idx: Arc::new(AtomicUsize::new(NO_LAST_PROVIDER)),
+            discarded: Arc::default(),
+            served: Arc::default(),
             name: "triage".to_owned(),
             dedicated_embed_provider: None,
         }
@@ -210,13 +225,47 @@ impl TriageRouter {
     fn forget_last_provider(&self) {
         self.last_provider_idx
             .store(NO_LAST_PROVIDER, Ordering::Relaxed);
+        *self.served.lock() = None;
+    }
+
+    /// Record that tier `idx` served the call with the usage `served` reports.
+    fn record_tier_call(&self, idx: usize, served: ServedUsage) {
+        self.last_provider_idx.store(idx, Ordering::Relaxed);
+        *self.served.lock() = Some(served);
     }
 
     /// Give this clone a last-used tier slot of its own, so that concurrent calls on other
     /// clones do not change which tier its usage is read from.
     pub(crate) fn with_own_usage_slot(mut self) -> Self {
         self.last_provider_idx = Arc::new(AtomicUsize::new(NO_LAST_PROVIDER));
+        self.discarded = Arc::default();
+        self.served = Arc::default();
         self
+    }
+
+    /// Take the usage of the classification calls and of the tiers' own discarded attempts.
+    pub(crate) fn take_discarded_usage(&self) -> Vec<CallUsage> {
+        let mut calls = std::mem::take(&mut *self.discarded.lock());
+        for (_, provider) in &self.tier_providers {
+            calls.extend(provider.take_discarded_usage());
+        }
+        calls
+    }
+
+    fn discard_classification(&self, provider: &AnyProvider, started: std::time::Instant) {
+        provider
+            .take_discarded_usage()
+            .into_iter()
+            .chain(CallUsage::from_provider(provider, elapsed_ms(started)))
+            .for_each(|call| self.push_discarded(call));
+    }
+
+    fn push_discarded(&self, call: CallUsage) {
+        let mut discarded = self.discarded.lock();
+        if discarded.len() >= MAX_DISCARDED_CALLS {
+            discarded.remove(0);
+        }
+        discarded.push(call);
     }
 
     /// Register the provider explicitly flagged `embed = true` in `[[llm.providers]]`.
@@ -229,6 +278,15 @@ impl TriageRouter {
     pub fn with_embed_provider(mut self, provider: AnyProvider) -> Self {
         self.dedicated_embed_provider = Some(Arc::new(provider));
         self
+    }
+
+    /// Apply `overrides` to every tier provider.
+    pub(crate) fn override_tiers(&mut self, overrides: &crate::provider::GenerationOverrides) {
+        for (_, provider) in &mut self.tier_providers {
+            *provider = provider
+                .clone()
+                .with_generation_overrides(overrides.clone());
+        }
     }
 
     /// Propagate a status sender to all tier providers.
@@ -257,6 +315,14 @@ impl TriageRouter {
                     .supports_embeddings()
                     .then(|| self.triage_provider.clone())
             })
+    }
+
+    /// Name of the tier provider that served the last request, `None` before the first one.
+    pub(crate) fn serving_provider_name(&self) -> Option<String> {
+        let idx = self.last_provider_idx.load(Ordering::Relaxed);
+        self.tier_providers
+            .get(idx)
+            .map(|(_, p)| p.name().to_owned())
     }
 
     /// Returns a reference to the metrics.
@@ -405,11 +471,11 @@ impl TriageRouter {
             metadata: MessageMetadata::default(),
         };
 
-        let triage_result = tokio::time::timeout(
-            self.triage_timeout,
-            self.triage_provider.chat(&[triage_msg]),
-        )
-        .await;
+        let classifier = self.triage_provider.attempt_instance();
+        let started = std::time::Instant::now();
+        let triage_result =
+            tokio::time::timeout(self.triage_timeout, classifier.chat(&[triage_msg])).await;
+        self.discard_classification(&classifier, started);
 
         let raw = match triage_result {
             Ok(Ok(text)) => text,
@@ -776,8 +842,9 @@ impl LlmProvider for TriageRouter {
                 provider = provider.name(),
                 "triage routing: chat"
             );
+            let started = std::time::Instant::now();
             let result = provider.chat(&messages).await;
-            router.last_provider_idx.store(idx, Ordering::Relaxed);
+            router.record_tier_call(idx, ServedUsage::of(provider, elapsed_ms(started)));
             result
         })
     }
@@ -802,8 +869,9 @@ impl LlmProvider for TriageRouter {
                 provider = provider.name(),
                 "triage routing: chat_stream"
             );
+            let started = std::time::Instant::now();
             let result = provider.chat_stream(&messages).await;
-            router.last_provider_idx.store(idx, Ordering::Relaxed);
+            router.record_tier_call(idx, ServedUsage::of_stream(provider, elapsed_ms(started)));
             result
         })
     }
@@ -857,8 +925,9 @@ impl LlmProvider for TriageRouter {
                 provider = provider.name(),
                 "triage routing: chat_with_tools"
             );
+            let started = std::time::Instant::now();
             let result = provider.chat_with_tools(&messages, &tools).await;
-            router.last_provider_idx.store(idx, Ordering::Relaxed);
+            router.record_tier_call(idx, ServedUsage::of(provider, elapsed_ms(started)));
             result
         })
     }
@@ -884,23 +953,18 @@ impl LlmProvider for TriageRouter {
     }
 
     fn last_response_usage(&self) -> Option<crate::provider::ResponseUsage> {
-        let idx = self.last_provider_idx.load(Ordering::Relaxed);
-        if idx == NO_LAST_PROVIDER {
-            return None;
+        self.served.lock().as_ref()?.usage()
+    }
+
+    fn supersede_response_usage(&self) {
+        let served = self.served.lock().take();
+        if let Some(call) = served.and_then(ServedUsage::into_call) {
+            self.push_discarded(call);
         }
-        self.tier_providers
-            .get(idx)
-            .and_then(|(_, p)| p.last_response_usage())
     }
 
     fn last_ttft_ms(&self) -> Option<u64> {
-        let idx = self.last_provider_idx.load(Ordering::Relaxed);
-        if idx == NO_LAST_PROVIDER {
-            return None;
-        }
-        self.tier_providers
-            .get(idx)
-            .and_then(|(_, p)| p.last_ttft_ms())
+        self.served.lock().as_ref()?.ttft_ms()
     }
 
     fn debug_request_json(

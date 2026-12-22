@@ -116,6 +116,8 @@ orchestrator_provider  = "quality"   # provider for the orchestrator's own LLM c
 
 - `planner_provider: String` — provider name for goal decomposition. Empty string means "use the agent's primary provider".
 - `orchestrator_provider: String` — provider name for `LlmAggregator` and `AgentRouter` LLM calls. Empty string means "use the agent's primary provider". If unset, defaults to `planner_provider`.
+- `planner_max_tokens: Option<NonZeroU32>` (#7306): opt-in output cap for the planner and the plan-cache adapter, unset by default. When set it only lowers the provider's limit, never raises it (Claude extended thinking adds its budget on top, adaptive and always-on models keep their thinking floor, Gemini adds a positive budget on top); when unset the providers are untouched. `0` is rejected at load. Reasoning models spend the cap on reasoning, so plans can be truncated or empty. `--migrate-config` comments out the former default `4096` (an inline `orchestration = { ... }` table is left as is)
+- Orchestration LLM calls (planner, aggregator, verifier, predicate, goal supervisor, inline sub-task loop, ensemble members) are all billed ([[082-per-message-usage-cost-tracking/spec]])
 - `planner_model` has been removed (dead field, cleaned up pre-v1.0.0). Config migration `migrate_planner_model_to_provider()` rewrites any existing `planner_model` key with a warning to use `planner_provider` instead.
 
 ### Provider selection rule

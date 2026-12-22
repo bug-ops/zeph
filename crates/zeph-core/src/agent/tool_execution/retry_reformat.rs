@@ -238,7 +238,9 @@ impl<C: Channel> Agent<C> {
 
         let provider_name = self.tool_orchestrator.parameter_reformat_provider.clone();
         let provider = match self.resolve_pool_entry_provider(&provider_name) {
-            super::super::learning::PoolProviderResolution::Resolved(p) => *p,
+            super::super::learning::PoolProviderResolution::Resolved(p) => {
+                self.metered(*p, zeph_memory::UsageSource::Background)
+            }
             super::super::learning::PoolProviderResolution::RegistryNotWired => {
                 self.resolve_background_provider(&provider_name)
             }

@@ -42,7 +42,7 @@ impl<C: Channel> Agent<C> {
             if name.is_empty() {
                 self.summary_or_primary_provider().clone()
             } else {
-                self.resolve_background_provider(&name)
+                self.resolve_background_provider(&name).unmetered()
             }
         };
         SummarizationDeps {
@@ -75,6 +75,7 @@ impl<C: Channel> Agent<C> {
             self.summary_or_primary_provider().clone()
         } else {
             self.resolve_background_provider(condense_provider.as_str())
+                .unmetered()
         };
         SummarizationDeps {
             provider: provider.with_own_usage_slot(),

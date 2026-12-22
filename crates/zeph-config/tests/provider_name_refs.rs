@@ -45,3 +45,35 @@ fn validate_enabled_quarantine_with_unknown_provider_fails() {
         "{err}"
     );
 }
+
+#[test]
+fn validate_enabled_nli_with_unknown_provider_fails() {
+    let mut cfg = config();
+    cfg.security.content_isolation.nli =
+        toml::from_str("enabled = true\nprovider = \"nope\"").unwrap();
+    let err = cfg.validate().expect_err("unknown provider");
+    assert!(
+        err.to_string()
+            .contains("security.content_isolation.nli.provider"),
+        "{err}"
+    );
+}
+
+#[test]
+fn validate_enabled_causal_ipi_with_unknown_provider_fails() {
+    let mut cfg = config();
+    cfg.security.causal_ipi = toml::from_str("enabled = true\nprovider = \"nope\"").unwrap();
+    let err = cfg.validate().expect_err("unknown provider");
+    assert!(
+        err.to_string().contains("security.causal_ipi.provider"),
+        "{err}"
+    );
+}
+
+#[test]
+fn validate_disabled_nli_and_causal_ipi_ignore_an_unknown_provider() {
+    let mut cfg = config();
+    cfg.security.content_isolation.nli = toml::from_str("provider = \"nope\"").unwrap();
+    cfg.security.causal_ipi = toml::from_str("provider = \"nope\"").unwrap();
+    cfg.validate().expect("disabled controls are not checked");
+}

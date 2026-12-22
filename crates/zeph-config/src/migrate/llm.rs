@@ -7,7 +7,10 @@
 //! the [`Migration`](super::Migration) trait, and the [`MIGRATIONS`](super::MIGRATIONS)
 //! registry remain in the parent module.
 
-use super::{MigrateError, MigrationResult, section_header_present, value_to_toml_string};
+use super::{
+    MigrateError, MigrationResult, section_header_present, section_span, top_level_lines,
+    value_to_toml_string,
+};
 
 #[expect(
     clippy::format_push_string,
@@ -921,6 +924,66 @@ pub fn migrate_planner_model_to_provider(toml_src: &str) -> Result<MigrationResu
         output: doc.to_string(),
         changed_count: 1,
         sections_changed: vec!["orchestration.planner_provider".to_owned()],
+    })
+}
+
+/// Comment out `[orchestration] planner_max_tokens = 4096`, the former default (#7306).
+///
+/// The cap is opt-in: the old default was written into generated configs while it had no effect,
+/// and keeping it would now cap the planner. Any other value is kept. Running the step twice
+/// changes nothing.
+///
+/// # Errors
+///
+/// Returns [`MigrateError::Parse`] if the input TOML is invalid.
+///
+/// # Examples
+///
+/// ```
+/// use zeph_config::migrate::migrate_planner_max_tokens_default;
+///
+/// let src = "[orchestration]\nplanner_max_tokens = 4096\n";
+/// let out = migrate_planner_max_tokens_default(src)?.output;
+/// assert_eq!(out, "[orchestration]\n# planner_max_tokens = 4096\n");
+/// # Ok::<(), zeph_config::migrate::MigrateError>(())
+/// ```
+pub fn migrate_planner_max_tokens_default(toml_src: &str) -> Result<MigrationResult, MigrateError> {
+    const KEY: &str = "planner_max_tokens";
+    let doc = toml_src.parse::<toml_edit::DocumentMut>()?;
+    let unchanged = MigrationResult {
+        output: toml_src.to_owned(),
+        changed_count: 0,
+        sections_changed: Vec::new(),
+    };
+    let value = doc.get("orchestration").and_then(|t| t.get(KEY));
+    if value.and_then(toml_edit::Item::as_integer) != Some(4096) {
+        return Ok(unchanged);
+    }
+
+    let assigns = |line: &str, key: &str| {
+        line.trim_start()
+            .strip_prefix(key)
+            .is_some_and(|rest| rest.trim_start().starts_with('='))
+    };
+    let in_section = section_span(toml_src, "orchestration").and_then(|span| {
+        top_level_lines(toml_src).find(|(at, line)| span.contains(at) && assigns(line, KEY))
+    });
+    // A dotted key is only valid for this table ahead of the first header.
+    let dotted = || {
+        top_level_lines(toml_src)
+            .take_while(|(_, line)| !line.trim_start().starts_with('['))
+            .find(|(_, line)| assigns(line, "orchestration.planner_max_tokens"))
+    };
+    let Some((at, _)) = in_section.or_else(dotted) else {
+        return Ok(unchanged);
+    };
+
+    let mut output = toml_src.to_owned();
+    output.insert_str(at, "# ");
+    Ok(MigrationResult {
+        output,
+        changed_count: 1,
+        sections_changed: vec!["orchestration.planner_max_tokens".to_owned()],
     })
 }
 

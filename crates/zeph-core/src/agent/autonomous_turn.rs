@@ -42,6 +42,7 @@ pub(super) struct GoalSupervisorSpec {
     )>,
     secret_registry: Option<std::sync::Arc<zeph_sanitizer::secret_mask::SecretMaskRegistry>>,
     fallback: zeph_llm::any::AnyProvider,
+    usage_sink: zeph_llm::UsageSink,
     timeout: Duration,
 }
 
@@ -60,7 +61,7 @@ impl GoalSupervisorSpec {
                 .ok()
             })
             .unwrap_or(self.fallback);
-        GoalSupervisor::new(provider, self.timeout)
+        GoalSupervisor::new(provider.metered(self.usage_sink), self.timeout)
     }
 }
 
@@ -294,6 +295,11 @@ impl<C: Channel> Agent<C> {
             named,
             secret_registry: self.services.security.secret_registry.clone(),
             fallback: self.provider.clone(),
+            usage_sink: self
+                .runtime
+                .metrics
+                .usage_queue
+                .sink(zeph_memory::UsageSource::Background),
             timeout: Duration::from_secs(self.runtime.config.goals.supervisor_timeout_secs),
         }
     }

@@ -265,6 +265,32 @@ model = "qwen3:8b"
 }
 
 #[test]
+fn effective_model_and_provider_follow_the_default_entry() {
+    let cfg = parse_llm(
+        r#"
+[llm]
+
+[[llm.providers]]
+name = "fast"
+type = "openai"
+model = "gpt-4o-mini"
+
+[[llm.providers]]
+name = "quality"
+type = "claude"
+model = "claude-sonnet-5"
+default = true
+"#,
+    );
+    assert_eq!(cfg.effective_model(), "claude-sonnet-5");
+    assert_eq!(cfg.effective_provider(), ProviderKind::Claude);
+    assert_eq!(
+        cfg.primary_provider().and_then(|e| e.name.as_deref()),
+        Some("quality")
+    );
+}
+
+#[test]
 fn effective_model_skips_embed_only_provider() {
     let cfg = parse_llm(
         r#"

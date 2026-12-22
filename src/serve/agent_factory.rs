@@ -109,13 +109,17 @@ pub(crate) async fn build_agent_factory(
         None
     };
 
+    let session_usage_queue = zeph_core::UsageQueue::default();
+
     let (session_sink, preloaded_messages) = if deps.session_persistence_config.enabled {
         hydrate_session_sink(
             &deps.session_persistence_config,
             &deps.memory,
             session_id.clone(),
             conversation_id,
-            &deps.resume_condenser,
+            &deps
+                .resume_condenser
+                .with_usage_sink(session_usage_queue.sink(zeph_memory::UsageSource::Compaction)),
             deps.resume_token_counter.as_ref(),
             deps.session_config.budget_tokens,
         )
@@ -278,7 +282,10 @@ pub(crate) async fn build_agent_factory(
                 let sentinel_cfg = &deps.shadow_sentinel_config;
                 let pool = deps.memory.sqlite().pool().clone();
                 let llm_probe = zeph_core::agent::shadow_sentinel::LlmSafetyProbe::new(
-                    Arc::new(deps.shadow_sentinel_probe_provider.clone()),
+                    Arc::new(session_usage_queue.meter(
+                        deps.shadow_sentinel_probe_provider.clone(),
+                        zeph_memory::UsageSource::Background,
+                    )),
                     sentinel_cfg.probe_timeout_ms,
                     sentinel_cfg.deny_on_timeout,
                 );
@@ -360,6 +367,8 @@ pub(crate) async fn build_agent_factory(
         .with_session_sink(session_sink)
         .with_session_persistence_config(Some(deps.session_persistence_config))
         .with_provider_pool(deps.provider_pool.clone(), deps.provider_config_snapshot)
+        .with_session_usage_queue(session_usage_queue)
+        .with_usage_queue(deps.usage_queue.clone())
         // #7056: `[memory.store_routing]`, matching src/runner.rs/src/acp.rs/src/daemon.rs.
         .with_routing(deps.store_routing)
         // #5951: wire the self-check quality pipeline, matching src/runner.rs/src/acp.rs/
@@ -1024,6 +1033,7 @@ mod tests {
         let (condenser, token_counter) = make_test_condenser();
 
         let deps = ServeAgentDeps {
+            usage_queue: zeph_core::UsageQueue::default(),
             provider: AnyProvider::Mock(zeph_llm::mock::MockProvider::default()),
             embedding_provider: AnyProvider::Mock(zeph_llm::mock::MockProvider::default()),
             registry: Arc::new(parking_lot::RwLock::new(
@@ -1134,6 +1144,7 @@ mod tests {
         let (condenser, token_counter) = make_test_condenser();
 
         let deps = ServeAgentDeps {
+            usage_queue: zeph_core::UsageQueue::default(),
             provider: AnyProvider::Mock(zeph_llm::mock::MockProvider::default()),
             embedding_provider: AnyProvider::Mock(zeph_llm::mock::MockProvider::default()),
             registry: Arc::new(parking_lot::RwLock::new(
@@ -1243,6 +1254,7 @@ mod tests {
         let (condenser, token_counter) = make_test_condenser();
 
         let deps = ServeAgentDeps {
+            usage_queue: zeph_core::UsageQueue::default(),
             provider: AnyProvider::Mock(zeph_llm::mock::MockProvider::default()),
             embedding_provider: AnyProvider::Mock(zeph_llm::mock::MockProvider::default()),
             registry: Arc::new(parking_lot::RwLock::new(
@@ -1420,6 +1432,7 @@ mod tests {
                 .expect("single-skill matcher construction must succeed with a constant embed_fn");
 
         let deps = ServeAgentDeps {
+            usage_queue: zeph_core::UsageQueue::default(),
             provider: AnyProvider::Mock(zeph_llm::mock::MockProvider::default()),
             embedding_provider: AnyProvider::Mock(zeph_llm::mock::MockProvider::default()),
             registry: Arc::new(parking_lot::RwLock::new(
@@ -1547,6 +1560,7 @@ mod tests {
                 .expect("single-skill matcher construction must succeed with a constant embed_fn");
 
         let deps = ServeAgentDeps {
+            usage_queue: zeph_core::UsageQueue::default(),
             provider: AnyProvider::Mock(zeph_llm::mock::MockProvider::default()),
             embedding_provider: AnyProvider::Mock(zeph_llm::mock::MockProvider::default()),
             registry: Arc::new(parking_lot::RwLock::new(
@@ -1679,6 +1693,7 @@ mod tests {
         };
 
         let deps = ServeAgentDeps {
+            usage_queue: zeph_core::UsageQueue::default(),
             provider: AnyProvider::Mock(zeph_llm::mock::MockProvider::default()),
             embedding_provider: AnyProvider::Mock(zeph_llm::mock::MockProvider::default()),
             registry: Arc::new(parking_lot::RwLock::new(
@@ -1797,6 +1812,7 @@ mod tests {
         let (condenser, token_counter) = make_test_condenser();
 
         let deps = ServeAgentDeps {
+            usage_queue: zeph_core::UsageQueue::default(),
             provider: AnyProvider::Mock(zeph_llm::mock::MockProvider::default()),
             embedding_provider: AnyProvider::Mock(zeph_llm::mock::MockProvider::default()),
             registry: Arc::new(parking_lot::RwLock::new(
@@ -1903,6 +1919,7 @@ mod tests {
         policy_gate_pieces: crate::agent_setup::PolicyGatePieces,
     ) -> ServeAgentDeps {
         ServeAgentDeps {
+            usage_queue: zeph_core::UsageQueue::default(),
             provider: AnyProvider::Mock(zeph_llm::mock::MockProvider::default()),
             embedding_provider: AnyProvider::Mock(zeph_llm::mock::MockProvider::default()),
             registry: Arc::new(parking_lot::RwLock::new(

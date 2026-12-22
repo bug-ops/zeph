@@ -62,6 +62,26 @@ impl McpManager {
         self.tools_watch_tx.subscribe()
     }
 
+    /// Subscribe to the connect outcomes of OAuth servers.
+    ///
+    /// The value is empty until [`connect_oauth_deferred`](Self::connect_oauth_deferred)
+    /// finishes, then holds one [`ServerConnectOutcome`](super::ServerConnectOutcome) per OAuth
+    /// server, failed ones included. A subscriber that may be created after the connection
+    /// finished must read the current value.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use zeph_mcp::{McpManager, PolicyEnforcer};
+    ///
+    /// let manager = McpManager::new(vec![], vec![], PolicyEnforcer::new(vec![]));
+    /// assert!(manager.subscribe_deferred_outcomes().borrow().is_empty());
+    /// ```
+    #[must_use]
+    pub fn subscribe_deferred_outcomes(&self) -> watch::Receiver<Vec<super::ServerConnectOutcome>> {
+        self.deferred_outcomes_tx.subscribe()
+    }
+
     /// Live flattened tool list of every connected server, in deterministic order (configured
     /// servers first, then the rest ascending).
     ///

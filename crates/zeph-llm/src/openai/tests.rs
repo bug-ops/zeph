@@ -2613,6 +2613,7 @@ fn with_generation_overrides_stores_overrides() {
         top_k: None,
         frequency_penalty: Some(0.1),
         presence_penalty: Some(0.2),
+        max_tokens: None,
     };
     let patched = provider.with_generation_overrides(overrides);
     let ov = patched
@@ -3512,5 +3513,103 @@ async fn null_content_reply_is_billed_and_is_an_empty_response() {
     assert_eq!(router.chat(&messages).await.unwrap(), "good answer");
 }
 
-const NULL_CONTENT_REPLY: &str = r#"{"choices":[{"message":{"role":"assistant","content":null,"refusal":"no"}}],
+const NULL_CONTENT_REPLY: &str = r#"{"choices":[{"message":{"role":"assistant","content":null}}],
     "usage":{"prompt_tokens":7,"completion_tokens":2}}"#;
+
+const REFUSAL_REPLY: &str = r#"{"choices":[{"message":{"role":"assistant","content":null,"refusal":"I can't help."}}],
+    "usage":{"prompt_tokens":7,"completion_tokens":2}}"#;
+
+/// A `refusal` reply is a typed refusal on every non-streaming path: billed, shown as declined,
+/// and never retried on another provider.
+#[tokio::test]
+async fn refusal_reply_is_billed_and_is_a_refusal_on_every_path() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(REFUSAL_REPLY))
+        .mount(&server)
+        .await;
+    let provider = logprobs_test_provider(server.uri()).with_provider_name("my-openai");
+    let messages = logprobs_test_messages();
+    let tools = vec![ToolDefinition {
+        name: "bash".into(),
+        description: "Execute a shell command".into(),
+        parameters: serde_json::json!({"type": "object"}),
+        output_schema: None,
+    }];
+    let check = |err: LlmError| {
+        assert!(
+            matches!(
+                &err,
+                LlmError::Refused { provider, explanation: Some(text), .. }
+                    if provider == "my-openai" && text == "I can't help."
+            ),
+            "{err:?}"
+        );
+        let usage = provider.last_response_usage().unwrap();
+        assert_eq!((usage.input, usage.output), (7, 2));
+    };
+
+    check(provider.chat(&messages).await.unwrap_err());
+    check(provider.chat_with_extras(&messages).await.unwrap_err());
+    check(
+        provider
+            .chat_typed::<serde_json::Value>(&messages)
+            .await
+            .unwrap_err(),
+    );
+    check(
+        provider
+            .chat_with_tools(&messages, &tools)
+            .await
+            .unwrap_err(),
+    );
+
+    let router = crate::router::RouterProvider::new(vec![
+        crate::any::AnyProvider::OpenAi(provider),
+        crate::any::AnyProvider::Mock(crate::mock::MockProvider::with_responses(vec![
+            "good answer".into(),
+        ])),
+    ]);
+    assert_matches!(router.chat(&messages).await, Err(LlmError::Refused { .. }));
+}
+
+/// The stream is cut after the refusal delta, without `finish_reason` or `[DONE]`.
+#[tokio::test]
+async fn compatible_provider_stream_refusal_carries_its_name() {
+    use tokio_stream::StreamExt as _;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    let body = "data: {\"choices\":[{\"delta\":{\"refusal\":\"no\"}}]}\n\n";
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(body, "text/event-stream"))
+        .mount(&server)
+        .await;
+    let provider =
+        crate::compatible::CompatibleProvider::new(crate::compatible::CompatibleConfig {
+            provider_name: "local-vllm".into(),
+            api_key: "k".into(),
+            base_url: server.uri(),
+            model: "m".into(),
+            max_tokens: 16,
+            embedding_model: None,
+            completion_tokens_param: None,
+            vision: None,
+        });
+    let items: Vec<_> = provider
+        .chat_stream(&logprobs_test_messages())
+        .await
+        .unwrap()
+        .collect()
+        .await;
+    assert_matches!(
+        items.as_slice(),
+        [Err(LlmError::Refused { provider, .. })] if provider == "local-vllm"
+    );
+}

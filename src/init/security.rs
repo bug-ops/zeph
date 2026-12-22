@@ -363,9 +363,13 @@ pub(super) fn step_security(state: &mut WizardState) -> anyhow::Result<()> {
                 "The guardrail runs on the primary provider. To use another [[llm.providers]] entry, \
                  add it and set security.guardrail.provider to its name."
             );
+            println!(
+                "The guardrail model replaces the model of that entry and must be available to it \
+                 (for Ollama: `ollama pull <model>`)."
+            );
 
             state.guardrail_model = dialoguer::Input::new()
-                .with_prompt("Guardrail model")
+                .with_prompt("Guardrail model (empty = the entry's model)")
                 .default(
                     if state.provider.unwrap_or(ProviderKind::Ollama) == ProviderKind::Ollama {
                         "llama-guard-3:1b".to_owned()

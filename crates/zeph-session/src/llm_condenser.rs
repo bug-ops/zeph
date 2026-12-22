@@ -44,6 +44,23 @@ impl LlmCondenser {
             keep_recent,
         }
     }
+
+    /// A copy of this condenser that reports the usage of its calls to `sink`, so that one
+    /// session's condensation is billed to that session.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// # fn scoped(condenser: &zeph_session::LlmCondenser, sink: zeph_llm::UsageSink) {
+    /// let for_one_session = condenser.with_usage_sink(sink);
+    /// # }
+    /// ```
+    #[must_use]
+    pub fn with_usage_sink(&self, sink: zeph_llm::UsageSink) -> Self {
+        let mut deps = self.deps.clone();
+        deps.on_usage = Some(sink);
+        Self::new(deps, self.threshold, self.keep_recent)
+    }
 }
 
 impl Condenser for LlmCondenser {

@@ -156,7 +156,8 @@ pub struct NliConfig {
 
     /// Provider name from `[[llm.providers]]` to use for NLI inference.
     ///
-    /// An empty [`ProviderName`] falls back to the default provider. Prefer a fast, cheap model.
+    /// An empty [`ProviderName`] falls back to the default provider. An enabled check that names an
+    /// unknown entry, or whose provider cannot be built, fails startup. Prefer a fast, cheap model.
     #[serde(default)]
     pub provider: ProviderName,
 
@@ -509,7 +510,11 @@ pub struct GuardrailConfig {
     /// fails startup.
     #[serde(default)]
     pub provider: ProviderName,
-    /// Model to use (e.g. `"llama-guard-3:1b"`).
+    /// Model that classifies (e.g. `"llama-guard-3:1b"`), overriding the model of the
+    /// `provider` entry; unset or empty keeps that entry's model.
+    ///
+    /// Rejected at startup for `candle` entries, which take their model from
+    /// `[llm.providers.candle]`.
     #[serde(default)]
     pub model: Option<String>,
     /// Timeout for each guardrail LLM call in milliseconds.
@@ -753,7 +758,8 @@ pub struct CausalIpiConfig {
     /// LLM provider name from `[[llm.providers]]` for probe calls.
     ///
     /// Should reference a fast/cheap provider — probes run on every tool batch return.
-    /// When `None`, falls back to the agent's default provider.
+    /// When `None`, falls back to the agent's default provider. An enabled analyzer that names an
+    /// unknown entry, or whose provider cannot be built, fails startup.
     #[serde(default)]
     pub provider: Option<String>,
 

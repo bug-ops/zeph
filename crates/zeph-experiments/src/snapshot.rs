@@ -243,6 +243,7 @@ impl ConfigSnapshot {
             top_k: Some(self.top_k.round() as usize),
             frequency_penalty: Some(self.frequency_penalty),
             presence_penalty: Some(self.presence_penalty),
+            max_tokens: None,
         }
     }
 }

@@ -590,6 +590,17 @@ impl ClaudeProvider {
         }
     }
 
+    /// Lower `max_tokens` to `cap` plus the room thinking needs; never raises it.
+    fn cap_max_tokens(&mut self, cap: std::num::NonZeroU32) {
+        let cap = cap.get();
+        let allowed = match self.thinking {
+            Some(ThinkingConfig::Extended { budget_tokens }) => budget_tokens.saturating_add(cap),
+            Some(_) => cap.max(MIN_MAX_TOKENS_WITH_THINKING),
+            None => Self::max_tokens_without_thinking(self.model_kind, cap),
+        };
+        self.max_tokens = self.max_tokens.min(allowed);
+    }
+
     fn capabilities(&self) -> ModelCapabilities {
         self.model_kind.capabilities()
     }
@@ -646,7 +657,10 @@ impl ClaudeProvider {
     /// reported once and ignored.
     #[must_use]
     pub fn with_generation_overrides(mut self, overrides: GenerationOverrides) -> Self {
-        self.generation_overrides = Some(overrides);
+        if let Some(cap) = overrides.max_tokens {
+            self.cap_max_tokens(cap);
+        }
+        self.generation_overrides = Some(overrides.merged_over(self.generation_overrides.take()));
         self
     }
 
@@ -1984,7 +1998,25 @@ impl ClaudeProvider {
     }
 }
 
+impl ClaudeProvider {
+    /// A clone that reads and writes this instance's usage, for a stream that reports its
+    /// usage only after the call returned.
+    pub(crate) fn sharing_usage_clone(&self) -> Self {
+        let mut clone = self.clone();
+        clone.usage = Arc::clone(&self.usage);
+        clone
+    }
+
+    pub(crate) fn take_superseded_usage(&self) -> Vec<crate::provider::ResponseUsage> {
+        self.usage.take_superseded()
+    }
+}
+
 impl LlmProvider for ClaudeProvider {
+    fn supersede_response_usage(&self) {
+        self.usage.supersede();
+    }
+
     fn context_window(&self) -> Option<usize> {
         let cap = self.capabilities();
         let window = if self.enable_extended_context {
@@ -2089,6 +2121,7 @@ impl LlmProvider for ClaudeProvider {
                     tool.name.as_str()
                 ),
             ));
+            self.supersede_response_usage();
             input = self.call_typed_tool(&nudged, &tool, mode).await?;
         }
         let input = input.ok_or_else(no_tool_use)?;

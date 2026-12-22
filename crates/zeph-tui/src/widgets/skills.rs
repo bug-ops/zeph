@@ -58,7 +58,12 @@ pub(crate) fn sections(
     let mut skills_content = vec![skills_header];
     skills_content.extend(skill_lines);
 
-    let has_mcp = !metrics.active_mcp_tools.is_empty() || metrics.mcp_tool_count() > 0;
+    let has_mcp = !metrics.active_mcp_tools.is_empty()
+        || metrics.mcp_tool_count() > 0
+        || metrics
+            .mcp_servers
+            .iter()
+            .any(|s| s.status == McpServerConnectionStatus::Failed);
     let mut mcp_lines: Vec<Line<'static>> = Vec::new();
     if has_mcp {
         mcp_lines.push(Line::from(Span::styled(

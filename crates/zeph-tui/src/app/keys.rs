@@ -12,6 +12,7 @@ use crate::app::reducer::{reduce, run_effects};
 use crate::command::TuiCommand;
 use crate::file_picker::FileIndex;
 use crate::layout::truncate_to_width;
+use crate::metrics::McpServerConnectionStatus;
 use crate::status_board::StatusLane;
 
 use super::{
@@ -502,21 +503,34 @@ impl App {
     }
 
     pub(crate) fn format_mcp_list(&self) -> String {
-        if self.metrics.mcp_tools.is_empty() {
-            return "No MCP tools available.".to_owned();
-        }
-        let lines: Vec<String> = self
+        let mut out = if self.metrics.mcp_tools.is_empty() {
+            "No MCP tools available.".to_owned()
+        } else {
+            let lines: Vec<String> = self
+                .metrics
+                .mcp_tools
+                .iter()
+                .map(|t| format!("  - {t}"))
+                .collect();
+            format!(
+                "MCP servers: {}  Tools ({}):\n{}",
+                self.metrics.mcp_server_count,
+                self.metrics.mcp_tool_count(),
+                lines.join("\n")
+            )
+        };
+        let failed: Vec<String> = self
             .metrics
-            .mcp_tools
+            .mcp_servers
             .iter()
-            .map(|t| format!("  - {t}"))
+            .filter(|s| s.status == McpServerConnectionStatus::Failed)
+            .map(|s| format!("  - {}: {}", s.id, s.error))
             .collect();
-        format!(
-            "MCP servers: {}  Tools ({}):\n{}",
-            self.metrics.mcp_server_count,
-            self.metrics.mcp_tool_count(),
-            lines.join("\n")
-        )
+        if !failed.is_empty() {
+            out.push_str("\nFailed MCP servers:\n");
+            out.push_str(&failed.join("\n"));
+        }
+        out
     }
 
     pub(crate) fn format_memory_stats(&self) -> String {

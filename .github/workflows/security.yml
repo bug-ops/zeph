@@ -24,6 +24,11 @@ jobs:
         with:
           tool: cargo-deny
       - name: Check advisories and licenses
-        run: cargo deny --config .github/deny.toml check
+        run: cargo deny --features full --config .github/deny.toml check
+        env:
+          RUSTC_WRAPPER: ""
+      # zeph-fuzz is its own workspace with its own lockfile; it is unpublished, so no licenses.
+      - name: Check the fuzz lockfile
+        run: cargo deny --manifest-path fuzz/Cargo.toml --all-features --config .github/deny.toml check advisories bans sources
         env:
           RUSTC_WRAPPER: ""

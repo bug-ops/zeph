@@ -29,10 +29,12 @@ use crate::gemini::GeminiProvider;
 #[cfg(feature = "gonka")]
 use crate::gonka::GonkaProvider;
 use crate::masking::{MaskedProvider, OutboundMasker};
+use crate::metered::MeteredProvider;
 #[cfg(any(test, feature = "testing"))]
 use crate::mock::MockProvider;
 use crate::ollama::OllamaProvider;
 use crate::openai::OpenAiProvider;
+use crate::usage::{CallUsage, UsageSink};
 use schemars::JsonSchema;
 use serde::de::DeserializeOwned;
 use std::sync::Arc;
@@ -70,6 +72,7 @@ macro_rules! delegate_provider {
             // outbound messages before delegating to its inner provider) covers all of them for
             // free — no per-method or per-call-site enumeration needed.
             AnyProvider::Masked($p) => $expr,
+            AnyProvider::Metered($p) => $expr,
         }
     };
 }
@@ -115,6 +118,22 @@ pub enum AnyProvider {
     /// built (`zeph_core::provider_factory::build_provider_from_entry`) — this is a structural
     /// choke point, not a per-call-site opt-in.
     Masked(Box<MaskedProvider>),
+    /// Wraps another provider so every `chat*` call reports its usage to a
+    /// [`UsageSink`].
+    ///
+    /// Constructed via [`AnyProvider::metered`].
+    Metered(Box<MeteredProvider>),
+}
+
+/// The part of `overrides` that routers and Candle apply.
+fn candidate_cap(overrides: &GenerationOverrides) -> Option<GenerationOverrides> {
+    if overrides.temperature.is_some() || overrides.top_p.is_some() || overrides.top_k.is_some() {
+        tracing::warn!("sampling overrides not supported for this provider variant");
+    }
+    overrides.max_tokens.map(|max_tokens| GenerationOverrides {
+        max_tokens: Some(max_tokens),
+        ..GenerationOverrides::default()
+    })
 }
 
 /// Runtime reasoning-effort level for the `/reasoning-effort` slash command.
@@ -218,6 +237,178 @@ impl AnyProvider {
         Self::Masked(Box::new(MaskedProvider::new(self, masker)))
     }
 
+    /// Wrap `self` so every `chat*` call reports its usage to `sink`.
+    ///
+    /// An existing metering layer is replaced, so a call is never reported twice.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::sync::Arc;
+    /// use zeph_llm::UsageSink;
+    /// use zeph_llm::any::AnyProvider;
+    /// use zeph_llm::ollama::OllamaProvider;
+    ///
+    /// let provider =
+    ///     AnyProvider::Ollama(OllamaProvider::new("http://localhost:11434", "m".into(), "e".into()));
+    /// let sink: UsageSink = Arc::new(|_| {});
+    /// assert!(provider.metered(sink).is_metered());
+    /// ```
+    #[must_use]
+    pub fn metered(self, sink: UsageSink) -> Self {
+        Self::Metered(Box::new(MeteredProvider::new(self.unmetered(), sink)))
+    }
+
+    /// Whether this provider reports its own usage, looking through the masking layer.
+    ///
+    /// Such a provider must not be billed again by its caller.
+    #[must_use]
+    pub fn is_metered(&self) -> bool {
+        match self {
+            Self::Metered(_) => true,
+            Self::Masked(p) => p.inner().is_metered(),
+            _ => false,
+        }
+    }
+
+    /// Remove any metering layer, for a caller that accounts for the calls itself.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::sync::Arc;
+    /// use zeph_llm::any::AnyProvider;
+    /// use zeph_llm::ollama::OllamaProvider;
+    ///
+    /// let provider =
+    ///     AnyProvider::Ollama(OllamaProvider::new("http://localhost:11434", "m".into(), "e".into()));
+    /// assert!(!provider.metered(Arc::new(|_| {})).unmetered().is_metered());
+    /// ```
+    #[must_use]
+    pub fn unmetered(self) -> Self {
+        match self {
+            Self::Metered(p) => p.inner.unmetered(),
+            Self::Masked(masked) => Self::Masked(Box::map(masked, |mut masked| {
+                masked.inner = Box::map(masked.inner, Self::unmetered);
+                masked
+            })),
+            other => other,
+        }
+    }
+
+    /// A handle that reads the usage a stream opened on `self` reports when it ends.
+    pub(crate) fn usage_reader(&self) -> Self {
+        match self {
+            Self::Claude(p) => Self::Claude(p.sharing_usage_clone()),
+            Self::Masked(masked) => {
+                let mut reader = masked.clone();
+                reader.inner = Box::new(masked.inner.usage_reader());
+                Self::Masked(reader)
+            }
+            // Router and Triage clones share their usage slot.
+            other => other.clone(),
+        }
+    }
+
+    /// Take the usage of billed calls whose response was not the one served: failed or rejected
+    /// router attempts, the triage classification call, and responses a resend of the same call
+    /// replaced (see [`LlmProvider::supersede_response_usage`]).
+    ///
+    /// A caller that bills `last_response_usage` must also bill these, once.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use zeph_llm::any::AnyProvider;
+    /// use zeph_llm::ollama::OllamaProvider;
+    ///
+    /// let provider = AnyProvider::Ollama(OllamaProvider::new(
+    ///     "http://localhost:11434",
+    ///     "llama3.2".into(),
+    ///     "embed".into(),
+    /// ));
+    /// assert!(provider.take_discarded_usage().is_empty(), "nothing was called yet");
+    /// ```
+    #[must_use]
+    pub fn take_discarded_usage(&self) -> Vec<CallUsage> {
+        match self {
+            Self::Ollama(p) => self.superseded_calls(p.take_superseded_usage()),
+            Self::Claude(p) => self.superseded_calls(p.take_superseded_usage()),
+            Self::Gemini(p) => self.superseded_calls(p.take_superseded_usage()),
+            #[cfg(any(test, feature = "testing"))]
+            Self::Mock(p) => self.superseded_calls(p.take_superseded_usage()),
+            Self::Router(r) => r.state.take_discarded(),
+            Self::Triage(t) => t.take_discarded_usage(),
+            Self::Masked(p) => p.inner().take_discarded_usage(),
+            Self::Metered(p) => p.inner().take_discarded_usage(),
+            _ => Vec::new(),
+        }
+    }
+
+    fn superseded_calls(&self, usages: Vec<crate::provider::ResponseUsage>) -> Vec<CallUsage> {
+        usages
+            .into_iter()
+            .map(|usage| CallUsage {
+                provider_name: self.name().to_owned(),
+                provider_kind: self.provider_kind_str(),
+                model: self.effective_model_identifier().to_owned(),
+                usage,
+                latency_ms: 0,
+                ttft_ms: None,
+            })
+            .collect()
+    }
+
+    /// Name of the provider that served the last call: the routed child for a router or triage,
+    /// this provider's own name otherwise. `None` for a router that has served nothing yet.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use zeph_llm::any::AnyProvider;
+    /// use zeph_llm::ollama::OllamaProvider;
+    ///
+    /// let provider = AnyProvider::Ollama(
+    ///     OllamaProvider::new("http://localhost:11434", "llama3.2".into(), "embed".into())
+    ///         .with_provider_name("fast"),
+    /// );
+    /// assert_eq!(provider.serving_provider_name().as_deref(), Some("fast"));
+    /// ```
+    #[must_use]
+    pub fn serving_provider_name(&self) -> Option<String> {
+        match self {
+            Self::Router(r) => r.serving_provider_name(),
+            Self::Triage(t) => t.serving_provider_name(),
+            Self::Masked(p) => p.inner().serving_provider_name(),
+            Self::Metered(p) => p.inner().serving_provider_name(),
+            other => Some(other.name().to_owned()),
+        }
+    }
+
+    /// The instance one router dispatch attempt calls.
+    ///
+    /// The `OpenAI`, compatible, Ollama and Gemini backends keep the usage of their last
+    /// response until the next one arrives, so a failed call would leave the previous usage to
+    /// be billed again. They are cloned, which starts an empty usage slot. The other backends
+    /// clear their usage when a request opens and are used as they are.
+    pub(crate) fn attempt_instance(&self) -> std::borrow::Cow<'_, Self> {
+        use std::borrow::Cow;
+        match self {
+            Self::OpenAi(_) | Self::Compatible(_) | Self::Ollama(_) | Self::Gemini(_) => {
+                Cow::Owned(self.clone())
+            }
+            Self::Masked(p) => match p.inner().attempt_instance() {
+                Cow::Owned(inner) => {
+                    let mut masked = p.clone();
+                    *masked.inner = inner;
+                    Cow::Owned(Self::Masked(masked))
+                }
+                Cow::Borrowed(_) => Cow::Borrowed(self),
+            },
+            other => Cow::Borrowed(other),
+        }
+    }
+
     /// Number of outbound calls that had at least one secret masked, or `None` when this
     /// provider is not wrapped via [`AnyProvider::masked`]. Exposed for the
     /// `secret_mask_applied` observability metric.
@@ -240,6 +431,7 @@ impl AnyProvider {
         match self {
             AnyProvider::Router(r) => r.set_memory_confidence(confidence),
             AnyProvider::Masked(p) => p.inner().set_memory_confidence(confidence),
+            AnyProvider::Metered(p) => p.inner().set_memory_confidence(confidence),
             _ => {
                 tracing::trace!(
                     provider_variant = self.name(),
@@ -315,6 +507,7 @@ impl AnyProvider {
             // Model discovery is not message content — recurse into the inner provider
             // unmasked, no secrets involved.
             AnyProvider::Masked(p) => Box::pin(p.inner().list_models_remote()).await,
+            AnyProvider::Metered(p) => Box::pin(p.inner().list_models_remote()).await,
         }
     }
 
@@ -334,6 +527,7 @@ impl AnyProvider {
                 );
             }
             Self::Masked(p) => Box::pin(p.inner().save_router_state()).await,
+            Self::Metered(p) => Box::pin(p.inner().save_router_state()).await,
             _ => {}
         }
     }
@@ -358,6 +552,7 @@ impl AnyProvider {
         match self {
             Self::Router(_) => true,
             Self::Masked(p) => p.inner().is_router(),
+            Self::Metered(p) => p.inner().is_router(),
             _ => false,
         }
     }
@@ -384,6 +579,7 @@ impl AnyProvider {
         match self {
             Self::Router(r) => r.keepalive_backend(target).unwrap_or(self),
             Self::Masked(p) => p.inner().keepalive_backend(target),
+            Self::Metered(p) => p.inner().keepalive_backend(target),
             _ => self,
         }
     }
@@ -424,6 +620,10 @@ impl AnyProvider {
                 masked.inner = Box::map(masked.inner, Self::with_own_usage_slot);
                 masked
             })),
+            Self::Metered(metered) => Self::Metered(Box::new(MeteredProvider::new(
+                metered.inner.as_ref().clone().with_own_usage_slot(),
+                Arc::clone(&metered.sink),
+            ))),
             other => other,
         }
     }
@@ -454,6 +654,7 @@ impl AnyProvider {
             // Cocoon is a metered TEE network — treat as cloud for cost tracking.
             Self::Cocoon(_) => "cloud",
             Self::Masked(p) => p.inner().provider_kind_str(),
+            Self::Metered(p) => p.inner().provider_kind_str(),
             _ => "cloud",
         }
     }
@@ -482,7 +683,20 @@ impl AnyProvider {
                 )
                 .await
             }
-            _ => Err(crate::LlmError::Unavailable),
+            AnyProvider::Metered(p) => Box::pin(p.chat_with_tools_stream(messages, tools)).await,
+            AnyProvider::Ollama(_)
+            | AnyProvider::OpenAi(_)
+            | AnyProvider::Gemini(_)
+            | AnyProvider::Compatible(_)
+            | AnyProvider::Router(_)
+            | AnyProvider::Triage(_)
+            | AnyProvider::Cocoon(_) => Err(crate::LlmError::Unavailable),
+            #[cfg(feature = "candle")]
+            AnyProvider::Candle(_) => Err(crate::LlmError::Unavailable),
+            #[cfg(feature = "gonka")]
+            AnyProvider::Gonka(_) => Err(crate::LlmError::Unavailable),
+            #[cfg(any(test, feature = "testing"))]
+            AnyProvider::Mock(_) => Err(crate::LlmError::Unavailable),
         }
     }
 
@@ -498,6 +712,7 @@ impl AnyProvider {
         match self {
             Self::Router(p) => p.record_quality_outcome(target, success),
             Self::Masked(p) => p.inner().record_quality_outcome(target, success),
+            Self::Metered(p) => p.inner().record_quality_outcome(target, success),
             _ => {
                 tracing::trace!(
                     ?target,
@@ -517,14 +732,16 @@ impl AnyProvider {
         match self {
             Self::Router(p) => p.thompson_stats(),
             Self::Masked(p) => p.inner().router_thompson_stats(),
+            Self::Metered(p) => p.inner().router_thompson_stats(),
             _ => vec![],
         }
     }
 
     /// Clone and patch this provider with generation parameter overrides.
     ///
-    /// Used by the experiment engine to evaluate each variation with its specific parameters.
-    /// `Router` and `Triage` variants are returned unchanged (overrides not supported).
+    /// Used by the experiment engine to evaluate each variation with its specific parameters,
+    /// and to cap the response length of a call. `Router` and `Triage` variants apply only
+    /// [`GenerationOverrides::max_tokens`]; their sampling parameters are left unchanged.
     #[must_use]
     pub fn with_generation_overrides(self, overrides: GenerationOverrides) -> Self {
         match self {
@@ -536,25 +753,36 @@ impl AnyProvider {
             #[cfg(any(test, feature = "testing"))]
             Self::Mock(p) => Self::Mock(p.with_generation_overrides(overrides)),
             #[cfg(feature = "candle")]
-            Self::Candle(p) => {
-                tracing::warn!("generation overrides not supported for Candle provider");
+            Self::Candle(mut p) => {
+                if let Some(cap) = candidate_cap(&overrides).and_then(|o| o.max_tokens) {
+                    p.cap_max_tokens(cap);
+                }
                 Self::Candle(p)
             }
             #[cfg(feature = "gonka")]
             Self::Gonka(p) => Self::Gonka(Box::new(p.with_generation_overrides(overrides))),
             Self::Cocoon(p) => Self::Cocoon(Box::new(p.with_generation_overrides(overrides))),
-            Self::Router(_) | Self::Triage(_) => {
-                tracing::warn!("generation overrides not supported for this provider variant");
-                self
+            Self::Router(mut r) => {
+                if let Some(cap) = candidate_cap(&overrides) {
+                    r.override_candidates(&cap);
+                }
+                Self::Router(r)
             }
-            Self::Masked(p) => {
-                let inner = p.inner().clone();
-                let masker = Arc::clone(&p.masker);
-                Self::Masked(Box::new(MaskedProvider::new(
-                    inner.with_generation_overrides(overrides),
-                    masker,
-                )))
+            Self::Triage(mut t) => {
+                if let Some(cap) = candidate_cap(&overrides) {
+                    t.override_tiers(&cap);
+                }
+                Self::Triage(t)
             }
+            // In place, so the masking counter shared by clones is kept.
+            Self::Masked(mut p) => {
+                *p.inner = p.inner.clone().with_generation_overrides(overrides);
+                Self::Masked(p)
+            }
+            Self::Metered(p) => Self::Metered(Box::new(MeteredProvider::new(
+                p.inner().clone().with_generation_overrides(overrides),
+                Arc::clone(&p.sink),
+            ))),
         }
     }
 
@@ -578,6 +806,10 @@ impl AnyProvider {
                 p.inner().with_prompt_cache_disabled(),
                 Arc::clone(&p.masker),
             ))),
+            Self::Metered(p) => Self::Metered(Box::new(MeteredProvider::new(
+                p.inner().with_prompt_cache_disabled(),
+                Arc::clone(&p.sink),
+            ))),
             // OpenAI: no request-body opt-out for server-side automatic caching; no-op clone.
             // Cache separation is achieved via distinct system prompts (Proposer ≠ Checker).
             other => other.clone(),
@@ -598,6 +830,7 @@ impl AnyProvider {
             Self::OpenAi(p) => p.set_reasoning_effort(effort),
             Self::Compatible(p) => p.set_reasoning_effort(effort),
             Self::Masked(p) => p.inner.set_reasoning_effort(effort),
+            Self::Metered(p) => p.inner.set_reasoning_effort(effort),
             _ => {}
         }
     }
@@ -643,6 +876,7 @@ impl AnyProvider {
             #[cfg(any(test, feature = "testing"))]
             Self::Mock(p) => p.set_thinking_budget(budget),
             Self::Masked(p) => p.inner.set_thinking_budget(budget),
+            Self::Metered(p) => p.inner.set_thinking_budget(budget),
             Self::Router(r) => r.set_thinking_budget_delegated(budget),
             Self::Triage(t) => t.set_thinking_budget_delegated(budget),
             other => Err(crate::LlmError::ModelCapabilityMismatch {
@@ -692,6 +926,7 @@ impl AnyProvider {
                 Ok(())
             }
             Self::Masked(p) => p.inner.apply_reasoning_effort(effort),
+            Self::Metered(p) => p.inner.apply_reasoning_effort(effort),
             Self::Router(r) => r.apply_reasoning_effort_delegated(effort),
             Self::Triage(t) => t.apply_reasoning_effort_delegated(effort),
             other => Err(crate::LlmError::ModelCapabilityMismatch {
@@ -722,6 +957,7 @@ impl AnyProvider {
             #[cfg(any(test, feature = "testing"))]
             Self::Mock(p) => p.thinking_budget(),
             Self::Masked(p) => p.inner().current_thinking_budget(),
+            Self::Metered(p) => p.inner().current_thinking_budget(),
             Self::Router(r) => r.current_thinking_budget_delegated(),
             Self::Triage(t) => t.current_thinking_budget_delegated(),
             _ => None,
@@ -745,6 +981,7 @@ impl AnyProvider {
             Self::Compatible(p) => p.current_reasoning_effort(),
             Self::Gemini(p) => p.current_reasoning_effort(),
             Self::Masked(p) => p.inner().current_reasoning_effort(),
+            Self::Metered(p) => p.inner().current_reasoning_effort(),
             Self::Router(r) => r.current_reasoning_effort_delegated(),
             Self::Triage(t) => t.current_reasoning_effort_delegated(),
             _ => None,
@@ -767,6 +1004,7 @@ impl AnyProvider {
             Self::Router(r) => r.capability_delegation_advisory(),
             Self::Triage(t) => t.capability_delegation_advisory(),
             Self::Masked(p) => p.inner().capability_delegation_advisory(),
+            Self::Metered(p) => p.inner().capability_delegation_advisory(),
             _ => None,
         }
     }
@@ -805,6 +1043,9 @@ impl AnyProvider {
             #[cfg(any(test, feature = "testing"))]
             Self::Mock(_) => {}
             Self::Masked(p) => {
+                p.inner.set_status_tx(tx);
+            }
+            Self::Metered(p) => {
                 p.inner.set_status_tx(tx);
             }
         }
@@ -910,6 +1151,10 @@ impl LlmProvider for AnyProvider {
 
     fn last_ttft_ms(&self) -> Option<u64> {
         delegate_provider!(self, |p| p.last_ttft_ms())
+    }
+
+    fn supersede_response_usage(&self) {
+        delegate_provider!(self, |p| p.supersede_response_usage());
     }
 
     async fn keepalive_ping(
@@ -1453,6 +1698,7 @@ mod tests {
             top_k: None,
             frequency_penalty: None,
             presence_penalty: None,
+            max_tokens: None,
         };
         let patched = provider.with_generation_overrides(overrides);
         assert_matches!(
@@ -1579,6 +1825,121 @@ mod tests {
             .unwrap();
         assert_eq!(provider.current_reasoning_effort().as_deref(), Some("high"));
         assert!(provider.current_thinking_budget().is_none());
+    }
+
+    fn token_cap(n: u32) -> GenerationOverrides {
+        GenerationOverrides {
+            max_tokens: std::num::NonZeroU32::new(n),
+            ..GenerationOverrides::default()
+        }
+    }
+
+    #[test]
+    fn output_cap_lowers_and_never_raises_the_configured_limit() {
+        let lowered =
+            AnyProvider::OpenAi(openai_provider()).with_generation_overrides(token_cap(1));
+        assert!(
+            format!("{lowered:?}").contains("max_tokens: 1,"),
+            "{lowered:?}"
+        );
+        let kept = lowered.with_generation_overrides(token_cap(9000));
+        assert!(format!("{kept:?}").contains("max_tokens: 1,"), "{kept:?}");
+    }
+
+    #[test]
+    fn output_cap_keeps_earlier_sampling_overrides() {
+        let provider = AnyProvider::OpenAi(openai_provider())
+            .with_generation_overrides(GenerationOverrides {
+                temperature: Some(0.25),
+                ..GenerationOverrides::default()
+            })
+            .with_generation_overrides(token_cap(16));
+        assert!(format!("{provider:?}").contains("temperature: Some(0.25)"));
+    }
+
+    #[test]
+    fn output_cap_leaves_room_for_claude_extended_thinking() {
+        let mut claude = ClaudeProvider::new("k".into(), "claude-sonnet-4-6".into(), 64_000);
+        claude
+            .set_thinking(Some(ThinkingConfig::Extended {
+                budget_tokens: 20_000,
+            }))
+            .unwrap();
+        let capped = AnyProvider::Claude(claude).with_generation_overrides(token_cap(1000));
+        assert!(
+            format!("{capped:?}").contains("max_tokens: 21000,"),
+            "{capped:?}"
+        );
+    }
+
+    #[test]
+    fn output_cap_applies_to_reasoning_setups() {
+        let openai = |model: &str, effort: Option<&str>| {
+            AnyProvider::OpenAi(crate::openai::OpenAiProvider::new(
+                crate::openai::OpenAiConfig {
+                    api_key: "key".into(),
+                    base_url: "https://api.openai.com/v1".into(),
+                    model: model.into(),
+                    max_tokens: 32_000,
+                    embedding_model: None,
+                    reasoning_effort: effort.map(Into::into),
+                    context_window: None,
+                    completion_tokens_param: None,
+                    vision: None,
+                },
+            ))
+        };
+        let gemini = |budget: Option<i32>| {
+            let mut p = GeminiProvider::new("k".into(), "gemini-2.5-pro".into(), 32_000);
+            p.set_thinking_budget(budget).unwrap();
+            AnyProvider::Gemini(p)
+        };
+        let claude = |model: &str, thinking: Option<ThinkingConfig>| {
+            let mut p = ClaudeProvider::new("k".into(), model.into(), 32_000);
+            p.set_thinking(thinking).unwrap();
+            AnyProvider::Claude(p)
+        };
+        let adaptive = Some(ThinkingConfig::Adaptive { effort: None });
+        for (provider, limit) in [
+            (openai("gpt-4o", Some("high")), "max_tokens: 16,"),
+            (openai("gpt-5.4", None), "max_tokens: 16,"),
+            (gemini(None), "max_output_tokens: 16,"),
+            (gemini(Some(-1)), "max_output_tokens: 16,"),
+            (claude("claude-sonnet-4-6", adaptive), "max_tokens: 16000,"),
+            (claude("claude-sonnet-5", None), "max_tokens: 16000,"),
+        ] {
+            let capped = provider.with_generation_overrides(token_cap(16));
+            assert!(format!("{capped:?}").contains(limit), "{capped:?}");
+        }
+    }
+
+    #[test]
+    fn output_cap_adds_a_known_gemini_thinking_budget() {
+        let mut gemini = GeminiProvider::new("k".into(), "gemini-2.5-pro".into(), 32_000);
+        gemini.set_thinking_budget(Some(1000)).unwrap();
+        let capped = AnyProvider::Gemini(gemini).with_generation_overrides(token_cap(16));
+        assert!(format!("{capped:?}").contains("1016"), "{capped:?}");
+    }
+
+    #[test]
+    fn output_cap_reaches_every_router_candidate() {
+        let router = AnyProvider::Router(Box::new(crate::router::RouterProvider::new(vec![
+            AnyProvider::OpenAi(openai_provider()),
+            AnyProvider::Claude(ClaudeProvider::new(
+                "k".into(),
+                "claude-haiku-4-5".into(),
+                8192,
+            )),
+        ])));
+        let AnyProvider::Router(capped) = router.with_generation_overrides(token_cap(1)) else {
+            panic!("router variant");
+        };
+        for provider in capped.state.providers.iter() {
+            assert!(
+                format!("{provider:?}").contains("max_tokens: 1,"),
+                "{provider:?}"
+            );
+        }
     }
 
     #[test]

@@ -221,32 +221,7 @@ impl<C: Channel> super::Agent<C> {
             return;
         }
 
-        // Resolve the update provider.
-        let provider = if cfg.update_provider.is_empty() {
-            self.provider.clone()
-        } else if let (Some(entry), Some(snapshot)) = (
-            zeph_config::find_provider(
-                &self.runtime.providers.provider_pool,
-                cfg.update_provider.as_str(),
-            ),
-            self.runtime.providers.provider_config_snapshot.as_ref(),
-        ) {
-            crate::provider_factory::build_provider_for_switch(
-                entry,
-                snapshot,
-                self.services.security.secret_registry.as_ref(),
-            )
-            .unwrap_or_else(|e| {
-                tracing::warn!(
-                    provider = cfg.update_provider.as_str(),
-                    error = %e,
-                    "magic_docs: failed to build update_provider, falling back"
-                );
-                self.provider.clone()
-            })
-        } else {
-            self.provider.clone()
-        };
+        let provider = self.resolve_background_provider(cfg.update_provider.as_str());
 
         let max_iterations = cfg.max_iterations;
         tracing::info!(

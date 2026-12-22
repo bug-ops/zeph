@@ -802,6 +802,61 @@ fn make_oauth_entry(id: &str) -> ServerEntry {
     }
 }
 
+/// Regression for #7304: a failed OAuth connection must reach subscribers with its reason,
+/// not only the log.
+#[tokio::test]
+async fn connect_oauth_deferred_publishes_failed_outcome_with_reason() {
+    let mut entry = make_oauth_entry("oauth-srv");
+    let McpTransport::OAuth {
+        ref mut identity, ..
+    } = entry.transport
+    else {
+        unreachable!("make_oauth_entry builds an OAuth transport");
+    };
+    *identity = crate::OAuthIdentity::PreRegistered {
+        client_id: zeph_config::OAuthClientId::parse("zeph").unwrap(),
+        auth: crate::OAuthClientAuth::MissingVaultKey("ZEPH_MCP_MISSING".into()),
+    };
+    let mgr = McpManager::new(vec![entry], vec![], PolicyEnforcer::new(vec![]))
+        .with_oauth_credential_store(
+            "oauth-srv",
+            Arc::new(rmcp::transport::auth::InMemoryCredentialStore::default())
+                as Arc<dyn rmcp::transport::auth::CredentialStore>,
+        );
+    let rx = mgr.subscribe_deferred_outcomes();
+
+    mgr.connect_oauth_deferred().await;
+
+    let outcomes = rx.borrow().clone();
+    assert_eq!(outcomes.len(), 1);
+    assert_eq!(outcomes[0].id.as_str(), "oauth-srv");
+    assert!(!outcomes[0].connected);
+    assert!(
+        outcomes[0].error.contains("ZEPH_MCP_MISSING"),
+        "reason must name the missing vault key: {}",
+        outcomes[0].error
+    );
+}
+
+#[test]
+fn failed_outcome_reason_is_scrubbed_and_bounded() {
+    let reason = format!(
+        "denied \u{1b}[31m https://user:hunter2pass@auth.example/token sk-test-abc123def456 {}",
+        "x".repeat(2000)
+    );
+    let outcome = ServerConnectOutcome::failed("s".into(), &reason);
+
+    assert!(!outcome.connected);
+    assert!(!outcome.error.contains('\u{1b}'), "{}", outcome.error);
+    assert!(!outcome.error.contains("hunter2pass"), "{}", outcome.error);
+    assert!(
+        !outcome.error.contains("sk-test-abc123def456"),
+        "{}",
+        outcome.error
+    );
+    assert!(outcome.error.chars().count() <= super::MAX_FAILURE_REASON_CHARS + 1);
+}
+
 /// Regression for #6118: `spawn_oauth_connections` must insert the server ID into
 /// `tool_list_locked` before the handshake runs, exactly like `spawn_non_oauth_connections`
 /// does for stdio/HTTP servers — otherwise `lock_tool_list = true` silently exempts

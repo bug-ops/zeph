@@ -174,7 +174,7 @@ impl AgeVaultProvider {
 - **At rest**: Secrets are encrypted; only the private key can decrypt them
 - **In memory**: All secret values are wrapped in `zeroize::Zeroizing<String>`, which overwrites memory on drop
 - **Key file permissions**: Created with `0600` (Unix) to prevent other users from reading the private key
-- **Atomic writes**: Updates via temp-file-then-rename prevent corruption on crash
+- **Atomic writes**: Updates via temp-file-then-rename (on the symlink target, §3.5) prevent corruption on crash
 - **No plaintext in logs**: Vault errors do not leak secret values
 
 ### 3.5 Post-Quantum Key Wrapping (#7266)
@@ -182,7 +182,7 @@ impl AgeVaultProvider {
 - New vaults are created with an age `pq` identity. `AgeVaultProvider::key_wrap() -> KeyWrap { PostQuantum, ClassicalX25519 }` is derived from the header of the loaded file
 - `PostQuantum` only when the header has at least one recipient stanza (grease ignored) and every one is the `pq` hybrid tag; anything else reports `ClassicalX25519`, which therefore means "has a classical or unrecognized recipient"
 - Every non-comment line of the key file must be an age identity
-- `migrate_to_pq` follows a symlinked key file and a symlinked vault file
+- Every vault write, `migrate_to_pq` included, writes through a symlinked key or vault file: the link target is replaced and the link stays; a dangling link is an error (`AgeVaultError::VaultWrite`), and `init_vault_at` checks the target before writing the key (#7303)
 - An un-migrated x25519 vault stays readable and writable, with a WARN at load and in `zeph doctor`
 - The key file may hold several identities: decryption tries all, encryption uses the `pq` one when present
 - `zeph vault migrate-pq` (`migrate_to_pq -> Result<PqMigration, AgeVaultError>`, `PqMigration { Migrated, AlreadyPostQuantum }`): load with the old key; atomically write the key file with the `pq` identity first and the x25519 line kept; re-encrypt; verify by decrypting in memory; atomically write the vault. A crash at any point leaves a readable vault, a re-run reuses the `pq` identity, and a concurrent writer can lose its update, so agents are stopped first

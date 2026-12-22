@@ -181,8 +181,9 @@ impl<C: Channel> Agent<C> {
                     parts: vec![],
                     metadata: MessageMetadata::default(),
                 }];
-                match self
-                    .provider
+                let provider =
+                    self.metered(self.provider.clone(), zeph_memory::UsageSource::Background);
+                match provider
                     .chat_typed::<zeph_skills::evolution::SkillEvaluation>(&eval_messages)
                     .await
                 {
@@ -330,7 +331,10 @@ impl<C: Channel> Agent<C> {
 
         // PAAC secret masking (#5437) is structural at the provider boundary — `self.provider`
         // masks registered secrets from `messages` transparently before this dispatch.
-        self.provider.chat(&messages).await.map_err(Into::into)
+        self.metered(self.provider.clone(), zeph_memory::UsageSource::Background)
+            .chat(&messages)
+            .await
+            .map_err(Into::into)
     }
 
     pub(crate) async fn store_improved_version(
@@ -393,8 +397,9 @@ impl<C: Channel> Agent<C> {
                 parts: vec![],
                 metadata: MessageMetadata::default(),
             }];
-            match self
-                .provider
+            let provider =
+                self.metered(self.provider.clone(), zeph_memory::UsageSource::Background);
+            match provider
                 .chat_typed::<zeph_skills::evolution::DomainGateResult>(&gate_messages)
                 .await
             {

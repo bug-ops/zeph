@@ -7,7 +7,11 @@
 //! structured session summary via the LLM (with plain-text fallback), persisting it,
 //! and emitting tombstone `ToolResult` parts for any unpaired `ToolUse` left in history.
 
+use std::sync::Arc;
 use std::time::Instant;
+
+use futures::FutureExt as _;
+use zeph_common::task_supervisor::BlockingHandle;
 
 use super::Agent;
 use crate::channel::Channel;
@@ -29,6 +33,7 @@ impl<C: Channel> Agent<C> {
     ) -> Option<zeph_memory::StructuredSummary> {
         let provider = self
             .resolve_background_provider(&self.services.memory.compaction.shutdown_summary_provider)
+            .unmetered()
             .with_own_usage_slot();
         let timeout_dur = std::time::Duration::from_secs(
             self.services
@@ -289,12 +294,22 @@ impl<C: Channel> Agent<C> {
     /// 7. **Skill state** — Self-learning engine saves evolved skill definitions
     ///
     /// Call this before dropping the agent to ensure no data loss.
+    ///
+    /// A `notify_waiters` on [`Agent::cancel_signal`] (Ctrl+C) received while this runs skips the
+    /// remaining LLM work (trace extraction, session summary and digest). State that needs no LLM
+    /// call is persisted either way.
     #[tracing::instrument(name = "core.agent.shutdown", skip_all, level = "debug")]
     #[expect(
         clippy::too_many_lines,
         reason = "shutdown keeps ordered steps together because they share state and control flow"
     )]
     pub async fn shutdown(&mut self) {
+        let cancel_signal = Arc::clone(&self.runtime.lifecycle.cancel_signal);
+        // A permit left by an earlier `notify_one` belongs to a finished turn.
+        let _ = cancel_signal.notified().now_or_never();
+        // Created before the first status reaches the screen, so no later Ctrl+C is lost.
+        let interrupted = cancel_signal.notified();
+
         self.channel
             .send_status_best_effort("Shutting down...")
             .await;
@@ -410,20 +425,6 @@ impl<C: Channel> Agent<C> {
         // Abort learning tasks (JoinSet detached at turn boundaries but not on shutdown).
         self.services.learning_engine.learning_tasks.abort_all();
 
-        // Await the AutoSkill trace extraction task so it is not silently dropped.
-        // Bounded to avoid hanging shutdown when the LLM call inside the task stalls.
-        if let Some(h) = self.services.learning_engine.trace_extraction_handle.take() {
-            let deadline = std::time::Duration::from_mins(2);
-            match tokio::time::timeout(deadline, h.join()).await {
-                Ok(Ok(())) => {}
-                Ok(Err(e)) => tracing::warn!("trace_extraction: task error at shutdown: {e}"),
-                Err(_) => tracing::warn!(
-                    "trace_extraction: timed out at shutdown ({}s), aborting",
-                    deadline.as_secs()
-                ),
-            }
-        }
-
         // Abort the heuristic promotion loop (periodic task; abort is safe because
         // promotion_already_evaluated ensures idempotent retry on next startup).
         if let Some(h) = self
@@ -440,6 +441,41 @@ impl<C: Channel> Agent<C> {
             sentinel.drain_pending().await;
         }
 
+        let trace_extraction = self.services.learning_engine.trace_extraction_handle.take();
+        let trace_abort = trace_extraction.as_ref().map(BlockingHandle::abort_handle);
+        tokio::select! {
+            biased;
+            () = interrupted => {
+                tracing::info!("shutdown interrupted, skipping the remaining LLM work");
+                if let Some(abort) = trace_abort {
+                    abort.abort();
+                }
+                self.channel.clear_status_best_effort().await;
+            }
+            () = self.finish_shutdown_llm_work(trace_extraction) => {}
+        }
+        self.drain_call_usage().await;
+
+        tracing::info!("agent shutdown complete");
+    }
+
+    /// The LLM-bound tail of shutdown: the pending trace extraction, then the session summary and
+    /// digest. [`Self::shutdown`] drops it at any await point when the user interrupts.
+    async fn finish_shutdown_llm_work(&mut self, trace_extraction: Option<BlockingHandle<()>>) {
+        // Await the AutoSkill trace extraction task so it is not silently dropped.
+        // Bounded to avoid hanging shutdown when the LLM call inside the task stalls.
+        if let Some(h) = trace_extraction {
+            let deadline = std::time::Duration::from_mins(2);
+            match tokio::time::timeout(deadline, h.join()).await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => tracing::warn!("trace_extraction: task error at shutdown: {e}"),
+                Err(_) => tracing::warn!(
+                    "trace_extraction: timed out at shutdown ({}s), aborting",
+                    deadline.as_secs()
+                ),
+            }
+        }
+
         // Allow cancelled tasks to release their HTTP connections before the summary LLM call.
         // abort_all() posts cancellation signals but does not drain tasks; aborted futures only
         // observe cancellation at their next .await point. Without yielding here the summary
@@ -450,9 +486,6 @@ impl<C: Channel> Agent<C> {
 
         self.maybe_store_shutdown_summary().await;
         self.maybe_store_session_digest().await;
-        self.drain_call_usage().await;
-
-        tracing::info!("agent shutdown complete");
     }
 
     /// Flush buffered durable journal entries, finalize the P1 agent-turn execution, then abort

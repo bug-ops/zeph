@@ -119,11 +119,12 @@ pub fn plugins_dir() -> PathBuf {
 /// # use std::path::Path;
 /// # let config = Config::load(Path::new("/nonexistent")).unwrap();
 /// # let provider = AnyProvider::Mock(zeph_llm::mock::MockProvider::default());
-/// let evaluator = crate::bootstrap::skills::build_skill_evaluator(&config, &provider);
+/// let evaluator = crate::bootstrap::skills::build_skill_evaluator(&config, &provider, |p| p);
 /// ```
 pub fn build_skill_evaluator(
     config: &Config,
     primary: &AnyProvider,
+    meter: impl Fn(AnyProvider) -> AnyProvider,
 ) -> Option<Arc<zeph_skills::evaluator::SkillEvaluator>> {
     let eval_cfg = &config.skills.evaluation;
     if !eval_cfg.enabled {
@@ -153,7 +154,7 @@ pub fn build_skill_evaluator(
     };
 
     Some(Arc::new(zeph_skills::evaluator::SkillEvaluator::new(
-        critic,
+        meter(critic),
         weights,
         eval_cfg.quality_threshold,
         eval_cfg.fail_open_on_error,
@@ -233,6 +234,7 @@ pub fn build_skill_writer(
     eval_weights: zeph_skills::evaluator::EvaluationWeights,
     eval_threshold: f32,
     skills_paths: &[PathBuf],
+    meter: impl Fn(AnyProvider) -> AnyProvider,
 ) -> Option<Arc<dyn zeph_memory::compression::promotion::SkillWriter>> {
     let spectrum_cfg = &config.memory.compression_spectrum;
     if !spectrum_cfg.enabled {
@@ -264,7 +266,7 @@ pub fn build_skill_writer(
     };
 
     Some(Arc::new(GeneratorSkillWriter {
-        provider,
+        provider: meter(provider),
         output_dir,
         evaluator,
         eval_weights,

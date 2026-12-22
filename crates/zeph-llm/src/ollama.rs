@@ -245,6 +245,9 @@ fn apply_generation_overrides(
     overrides: &GenerationOverrides,
 ) -> ChatMessageRequest {
     let mut opts = ModelOptions::default();
+    if let Some(n) = overrides.max_tokens {
+        opts = opts.num_predict(i32::try_from(n.get()).unwrap_or(i32::MAX));
+    }
     if let Some(t) = overrides.temperature {
         tracing::debug!(temperature = t, "applying generation override: temperature");
         opts = opts.temperature(t as f32);
@@ -308,7 +311,7 @@ impl OllamaProvider {
     /// and will be silently ignored.
     #[must_use]
     pub fn with_generation_overrides(mut self, overrides: GenerationOverrides) -> Self {
-        self.generation_overrides = Some(overrides);
+        self.generation_overrides = Some(overrides.merged_over(self.generation_overrides.take()));
         self
     }
 
@@ -577,6 +580,7 @@ impl OllamaProvider {
             request = apply_generation_overrides(request, ov);
         }
 
+        self.usage.clear_response();
         let response = self
             .send_chat_request(&request, "Ollama chat request", want_logprobs)
             .await?;
@@ -627,6 +631,7 @@ impl OllamaProvider {
             request = apply_generation_overrides(request, ov);
         }
 
+        self.usage.clear_response();
         let response = self
             .send_chat_request(&request, "Ollama chat_with_tools request", want_logprobs)
             .await?;
@@ -670,7 +675,17 @@ impl OllamaProvider {
     }
 }
 
+impl OllamaProvider {
+    pub(crate) fn take_superseded_usage(&self) -> Vec<ResponseUsage> {
+        self.usage.take_superseded()
+    }
+}
+
 impl LlmProvider for OllamaProvider {
+    fn supersede_response_usage(&self) {
+        self.usage.supersede();
+    }
+
     fn context_window(&self) -> Option<usize> {
         self.context_window_size
     }
@@ -714,6 +729,7 @@ impl LlmProvider for OllamaProvider {
         fields(provider = self.name(), model = self.model_identifier())
     )]
     async fn chat_stream(&self, messages: &[Message]) -> Result<ChatStream, LlmError> {
+        self.usage.clear_response();
         let visible = AgentVisible::new(messages);
         let has_images = visible
             .iter()
@@ -2379,6 +2395,7 @@ mod tests {
             top_k: Some(40),
             frequency_penalty: None,
             presence_penalty: None,
+            max_tokens: None,
         };
         let patched = provider.with_generation_overrides(overrides);
         let ov = patched
@@ -2388,6 +2405,18 @@ mod tests {
         assert_eq!(ov.temperature, Some(0.5));
         assert_eq!(ov.top_p, Some(0.9));
         assert_eq!(ov.top_k, Some(40));
+    }
+
+    #[test]
+    fn output_cap_sets_num_predict() {
+        let overrides = GenerationOverrides {
+            max_tokens: std::num::NonZeroU32::new(16),
+            ..GenerationOverrides::default()
+        };
+        let request =
+            apply_generation_overrides(ChatMessageRequest::new("m".into(), Vec::new()), &overrides);
+        let json = serde_json::to_value(&request).unwrap();
+        assert_eq!(json["options"]["num_predict"], 16, "{json}");
     }
 
     #[tokio::test]
