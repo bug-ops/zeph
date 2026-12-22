@@ -153,14 +153,19 @@ pub struct EnvProxyPlan {
     pub no: Option<String>,
 }
 
-/// Replaces the `user:password@` part of a proxy URL with `***@`.
+/// Replaces the `user:password@` part of a proxy URL, with or without a scheme, by `***@`.
 fn redact_proxy_credentials(url: &str) -> String {
-    let Some((scheme, rest)) = url.split_once("://") else {
-        return url.to_owned();
+    let (prefix, rest) = url
+        .split_once("://")
+        .map_or(("", url), |(scheme, rest)| (scheme, rest));
+    let scheme_part = if prefix.is_empty() {
+        String::new()
+    } else {
+        format!("{prefix}://")
     };
     let (authority, tail) = rest.split_at(rest.find(['/', '?', '#']).unwrap_or(rest.len()));
     match authority.rsplit_once('@') {
-        Some((_, host)) => format!("{scheme}://***@{host}{tail}"),
+        Some((_, host)) => format!("{scheme_part}***@{host}{tail}"),
         None => url.to_owned(),
     }
 }
@@ -227,6 +232,18 @@ pub fn env_proxy_plan(lookup: impl Fn(&str) -> Option<String>) -> EnvProxyPlan {
 /// Proxies for the process environment, empty when none apply.
 ///
 /// An invalid value that reqwest rejects is skipped with a warning.
+///
+/// # Examples
+///
+/// ```
+/// // Empty unless a proxy variable is set in the environment.
+/// let proxies = zeph_common::http::env_proxies();
+/// let _client = proxies
+///     .into_iter()
+///     .fold(reqwest::Client::builder().no_proxy(), reqwest::ClientBuilder::proxy)
+///     .build()
+///     .unwrap();
+/// ```
 #[must_use]
 pub fn env_proxies() -> Vec<reqwest::Proxy> {
     let plan =
@@ -253,6 +270,15 @@ pub fn env_proxies() -> Vec<reqwest::Proxy> {
 /// `reqwest` additionally reads the operating-system proxy settings by default, which can route a
 /// pinned or LLM-facing client through an unexpected proxy. This drops those and keeps the
 /// environment variables, with the same routing as hyper-util.
+///
+/// # Examples
+///
+/// ```
+/// use zeph_common::http::EnvProxyOnly as _;
+///
+/// let client = reqwest::Client::builder().env_proxies_only().build().unwrap();
+/// # drop(client);
+/// ```
 pub trait EnvProxyOnly {
     /// Replaces the default proxy discovery with [`env_proxies`].
     #[must_use]
@@ -283,6 +309,24 @@ mod tests {
         );
         assert!(debug.contains("***@proxy.example:8080"), "{debug}");
         assert!(debug.contains("https://proxy.example:8443/path"), "{debug}");
+    }
+
+    #[test]
+    fn scheme_less_proxy_credentials_are_redacted() {
+        for (raw, expected) in [
+            ("user:pw@host:3128", "***@host:3128"),
+            ("user:pw@host:3128/path", "***@host:3128/path"),
+            ("host:3128", "host:3128"),
+            ("socks5://u:p@h:1080", "socks5://***@h:1080"),
+        ] {
+            assert_eq!(super::redact_proxy_credentials(raw), expected);
+        }
+        let plan = super::EnvProxyPlan {
+            http: Some("user:pw@host:3128".into()),
+            https: None,
+            no: None,
+        };
+        assert!(!format!("{plan:?}").contains("pw"));
     }
 
     use std::assert_matches;

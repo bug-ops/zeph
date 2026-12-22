@@ -5054,3 +5054,100 @@ async fn messages_call_does_not_follow_redirects_or_leak_the_key() {
     );
     assert!(elsewhere.received_requests().await.unwrap().is_empty());
 }
+
+fn message_reply(
+    content: &serde_json::Value,
+    stop_reason: &str,
+    input: u64,
+    output: u64,
+) -> serde_json::Value {
+    serde_json::json!({
+        "id": "msg_1", "type": "message", "role": "assistant", "model": "claude-opus-5-5",
+        "content": content, "stop_reason": stop_reason, "stop_sequence": null,
+        "usage": {"input_tokens": input, "output_tokens": output}
+    })
+}
+
+#[tokio::test]
+async fn resent_structured_reply_keeps_the_first_attempt_in_usage() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+    struct Out {
+        value: String,
+    }
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(message_reply(
+            &serde_json::json!([{"type": "text", "text": "{"}]),
+            "schema_enforcement_failed",
+            10,
+            5,
+        )))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(message_reply(
+            &serde_json::json!([{"type": "text", "text": "{\"value\":\"ok\"}"}]),
+            "end_turn",
+            20,
+            7,
+        )))
+        .mount(&server)
+        .await;
+    let provider = ClaudeProvider::new("key".into(), "claude-opus-5-5".into(), 1024)
+        .with_base_url(server.uri());
+    let out: Out = provider
+        .chat_typed(&[Message::from_legacy(Role::User, "go")])
+        .await
+        .unwrap();
+    assert_eq!(out.value, "ok");
+    assert_eq!(server.received_requests().await.unwrap().len(), 2);
+
+    let usage = provider.last_response_usage().unwrap();
+    assert_eq!((usage.input, usage.output), (20, 7));
+    let aux = usage
+        .auxiliary
+        .expect("first attempt is billed as auxiliary");
+    assert_eq!((aux.input, aux.output), (10, 5));
+}
+
+#[tokio::test]
+async fn usage_is_recorded_before_an_invalid_response_is_rejected() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(message_reply(
+            &serde_json::json!([{"type": "tool_use", "id": "toolu_1", "name": "bash"}]),
+            "tool_use",
+            3,
+            4,
+        )))
+        .mount(&server)
+        .await;
+    let provider = ClaudeProvider::new("key".into(), "claude-opus-5-5".into(), 1024)
+        .with_base_url(server.uri());
+    let tools = [ToolDefinition {
+        name: "bash".into(),
+        description: "run".into(),
+        parameters: serde_json::json!({"type": "object"}),
+        output_schema: None,
+    }];
+    let err = provider
+        .chat_with_tools(&[Message::from_legacy(Role::User, "go")], &tools)
+        .await
+        .unwrap_err();
+    assert_matches!(err, LlmError::InvalidResponse { .. });
+    let usage = provider
+        .last_response_usage()
+        .expect("billed call is recorded");
+    assert_eq!((usage.input, usage.output), (3, 4));
+}

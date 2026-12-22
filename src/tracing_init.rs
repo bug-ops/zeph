@@ -1325,6 +1325,15 @@ mod tests {
         assert!(layers.is_empty(), "no layer should be appended");
     }
 
+    #[test]
+    fn sdk_body_target_is_silenced_even_at_trace() {
+        let filter = silence_sdk_bodies(tracing_subscriber::EnvFilter::new("trace"));
+        assert!(
+            filter.to_string().contains("anthropic::http::body=off"),
+            "{filter}"
+        );
+    }
+
     /// Verify that the OTLP `EnvFilter` string is constructed correctly and suppresses
     /// transport-layer crates at `warn` level.
     ///
@@ -1335,15 +1344,6 @@ mod tests {
     /// Background: the absence of this filter was the root cause of the 100% CPU / 20 GB RAM
     /// regression in TUI mode (issue #2996). The feedback loop occurred because tonic/tower/hyper
     /// spans emitted during export were themselves captured by the OTLP layer.
-    #[test]
-    fn sdk_body_target_is_silenced_even_at_trace() {
-        let filter = silence_sdk_bodies(tracing_subscriber::EnvFilter::new("trace"));
-        assert!(
-            filter.to_string().contains("anthropic::http::body=off"),
-            "{filter}"
-        );
-    }
-
     #[test]
     fn otlp_filter_suppresses_transport_crates() {
         use tracing_subscriber::EnvFilter;

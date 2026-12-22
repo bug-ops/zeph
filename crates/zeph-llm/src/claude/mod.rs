@@ -572,6 +572,17 @@ impl ClaudeProvider {
     /// Override the API host base (no path), so wire tests can target a mock server.
     ///
     /// Available under `cfg(test)` and the `testing` feature.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # #[cfg(feature = "testing")] {
+    /// use zeph_llm::claude::ClaudeProvider;
+    ///
+    /// let _provider = ClaudeProvider::new("key".into(), "claude-sonnet-5-6".into(), 1024)
+    ///     .with_base_url("http://127.0.0.1:8080");
+    /// # }
+    /// ```
     #[cfg(any(test, feature = "testing"))]
     #[must_use]
     pub fn with_base_url(mut self, base_url: impl Into<String>) -> Self {
@@ -623,7 +634,10 @@ impl ClaudeProvider {
         self
     }
 
-    /// Replace the underlying HTTP client. Mainly used in tests to inject a mock transport.
+    /// Take the request timeout of `client` for the SDK transport.
+    ///
+    /// Only the timeout is used: the SDK always runs on its own non-redirecting client built with
+    /// the environment proxies, so `client` is never sent through.
     #[must_use]
     pub fn with_client(mut self, client: &crate::http::LlmHttp) -> Self {
         self.sdk_http = crate::http::no_redirect_llm_client(client.request_timeout().as_secs());
@@ -1172,6 +1186,18 @@ impl ClaudeProvider {
         record_api_usage(&self.usage, usage, self.effective_speed());
     }
 
+    /// Bill `earlier` (attempts of the same call that were resent) as auxiliary usage of the
+    /// response now on record, so a resend never makes the first attempt vanish from cost.
+    fn carry_earlier_usage(&self, earlier: Option<crate::provider::TokenUsage>) {
+        let Some(earlier) = earlier else { return };
+        self.usage.record(self.usage.last().map(|mut last| {
+            let mut total = last.auxiliary.unwrap_or_default();
+            total += earlier;
+            last.auxiliary = Some(total);
+            last
+        }));
+    }
+
     fn has_image_parts(messages: &[Message]) -> bool {
         messages
             .iter()
@@ -1554,7 +1580,15 @@ impl ClaudeProvider {
         posted: Posted,
     ) -> Result<Result<ClaudeReply, (reqwest::StatusCode, String)>, LlmError> {
         match posted {
-            Posted::Reply(raw) => Ok(Ok(ClaudeReply::decode(&raw, &self.provider_name)?)),
+            Posted::Reply(raw) => match ClaudeReply::decode(&raw, &self.provider_name) {
+                Ok(reply) => Ok(Ok(reply)),
+                Err(error) => {
+                    if let Some(usage) = ClaudeReply::usage_of(&raw) {
+                        self.store_cache_usage(&usage);
+                    }
+                    Err(error)
+                }
+            },
             Posted::Rejected(status, text) => Ok(Err((status, text))),
         }
     }
@@ -1788,6 +1822,7 @@ impl ClaudeProvider {
             speed: self.speed_wire(),
         };
         let mut schema_retries_left = STRUCTURED_SCHEMA_RETRIES;
+        let mut earlier_attempts: Option<crate::provider::TokenUsage> = None;
         loop {
             let beta = self.beta_header(false);
             let resp = match self
@@ -1807,6 +1842,7 @@ impl ClaudeProvider {
             if let Some(ref usage) = resp.usage {
                 log_cache_usage(usage);
                 self.store_cache_usage(usage);
+                self.carry_earlier_usage(earlier_attempts);
             }
             check_refusal(
                 &self.provider_name,
@@ -1820,6 +1856,16 @@ impl ClaudeProvider {
                     ));
                 }
                 schema_retries_left -= 1;
+                earlier_attempts = self.usage.last().map(|last| {
+                    let mut billed = crate::provider::TokenUsage {
+                        input: last.input,
+                        output: last.output,
+                        cache_write: last.cache.map_or(0, |c| c.creation),
+                        cache_read: last.cache.map_or(0, |c| c.read),
+                    };
+                    billed += last.auxiliary.unwrap_or_default();
+                    billed
+                });
                 tracing::warn!("claude structured output failed schema enforcement; resending");
                 continue;
             }

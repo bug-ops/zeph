@@ -59,6 +59,16 @@ pub(crate) async fn transcription_failure(response: reqwest::Response) -> LlmErr
 /// The budget is the client's request timeout. `send_with_retry` spends it across
 /// all attempts of one call, so retries can never multiply the configured timeout. Derefs to the
 /// inner [`reqwest::Client`] for building requests.
+///
+/// # Examples
+///
+/// ```
+/// use std::time::Duration;
+/// use zeph_llm::http::LlmHttp;
+///
+/// let http = LlmHttp::new(reqwest::Client::new(), Duration::from_secs(30));
+/// assert_eq!(http.request_timeout(), Duration::from_secs(30));
+/// ```
 #[derive(Debug, Clone)]
 pub struct LlmHttp {
     client: reqwest::Client,
@@ -140,6 +150,13 @@ impl NoRedirectClient {
 }
 
 /// Create a non-redirecting HTTP client for the Anthropic SDK; see [`llm_client`] for the timeout.
+///
+/// # Examples
+///
+/// ```
+/// let client = zeph_llm::http::no_redirect_llm_client(60);
+/// assert_eq!(client.request_timeout().as_secs(), 60);
+/// ```
 ///
 /// # Panics
 ///

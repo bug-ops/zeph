@@ -65,6 +65,11 @@ impl ClaudeReply {
         })
     }
 
+    /// The usage of a reply that could not be decoded in full, so a billed call is still recorded.
+    pub(super) fn usage_of(raw: &Unvalidated<BetaMessage>) -> Option<ApiUsage> {
+        decode_usage(raw)
+    }
+
     /// Whether any thinking block was dropped from the request before the model saw it.
     pub(super) fn thinking_replay(&self) -> ThinkingReplay {
         ThinkingReplay::from_transformations(&self.input_transformations)
