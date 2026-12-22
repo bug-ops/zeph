@@ -100,6 +100,9 @@ fn handle_show(name: &str, config_path: Option<&Path>) -> anyhow::Result<()> {
         "Model:       {}",
         def.model.as_ref().map_or("-", |m| m.as_str())
     );
+    if let Some(effort) = def.effort {
+        println!("Effort:      {effort:?}");
+    }
     println!("Mode:        {:?}", def.permissions.permission_mode);
     println!("Max turns:   {}", def.permissions.max_turns);
     println!("Background:  {}", def.permissions.background);

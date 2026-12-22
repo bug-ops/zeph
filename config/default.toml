@@ -671,6 +671,14 @@ strict = false
 # scopes = []                # request specific OAuth scopes, or leave empty for defaults
 # callback_port = 18766      # localhost port for the OAuth redirect; 0 = auto-assign
 # client_name = "Zeph"       # client name shown in authorization consent screen
+# Client identity, for authorization servers without dynamic client registration.
+# The secret is read from the age vault; only its key name is written here.
+# [mcp.servers.oauth.client]
+# type = "pre_registered"    # dynamic (default) | pre_registered | metadata_document
+# client_id = "<issued by the authorization server>"
+# client_secret_key = "ZEPH_MCP_CLIENT_SECRET_<SERVER>"   # confidential clients only
+# issuer = "https://auth.example.com"                     # required with client_secret_key
+# url = "https://example.com/client.json"                 # metadata_document only
 
 # LSP code intelligence via mcpls (https://github.com/bug-ops/mcpls)
 # Install: cargo install mcpls
@@ -976,12 +984,12 @@ autonomy_level = "supervised"
 [security.guardrail]
 # Enable the LLM-based guardrail content classifier (default: false)
 enabled = false
-# Provider for guardrail LLM calls (e.g. "ollama", "claude")
-# provider = "ollama"
+# Name of the [[llm.providers]] entry for guardrail calls; unset = primary entry
+# provider = "fast"
 # Model to use for classification (e.g. "llama-guard-3:1b")
 # model = "llama-guard-3:1b"
-# Timeout for each guardrail LLM call in milliseconds (default: 500)
-timeout_ms = 500
+# Timeout per call in milliseconds; unset = 3000 for cloud providers, 45000 for local ones
+# timeout_ms = 3000
 # Action on flagged content: "block" or "warn" (default: block)
 action = "block"
 # Behaviour on timeout or LLM error: "open" (allow) or "closed" (block, default)
@@ -1006,9 +1014,8 @@ spotlight_untrusted = true
 enabled = false
 # Source kinds to route through quarantine (default: web_scrape, a2a_message)
 sources = ["web_scrape", "a2a_message"]
-# Provider to use for quarantine LLM calls — must be a recognized provider name
-# (e.g. "claude", "ollama", "openai", or a compatible entry name)
-model = "claude"
+# Name of the [[llm.providers]] entry for quarantine calls; unset = primary entry
+# model = "fast"
 # Maximum time to wait for the quarantine LLM to respond, in milliseconds (default: 30000)
 timeout_ms = 30000
 # What to do when the quarantine LLM call fails (timeout, provider error, empty response):

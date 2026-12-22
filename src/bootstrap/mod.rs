@@ -1438,11 +1438,16 @@ impl AppBuilder {
 
     /// Build the quarantine summarizer provider when `security.content_isolation.quarantine.enabled = true`.
     ///
-    /// Returns `None` when quarantine is disabled or provider resolution fails.
-    /// Emits a `tracing::warn` on resolution failure (quarantine silently disabled).
+    /// Returns `Ok(None)` only when the quarantine is disabled, so an enabled one is never
+    /// dropped silently.
+    ///
+    /// # Errors
+    ///
+    /// Returns `BootstrapError::Provider`, naming `security.content_isolation.quarantine.model`,
+    /// when the named entry is unknown or the provider cannot be built.
     pub fn build_quarantine_provider(
         &self,
-    ) -> Option<(AnyProvider, zeph_sanitizer::QuarantineConfig)> {
+    ) -> Result<Option<(AnyProvider, zeph_sanitizer::QuarantineConfig)>, BootstrapError> {
         let ci = &self.config.security.content_isolation;
         let qc = &ci.quarantine;
         if !qc.enabled {
@@ -1454,72 +1459,43 @@ impl AppBuilder {
                      [security.content_isolation.quarantine] for full protection"
                 );
             }
-            return None;
+            return Ok(None);
         }
-        match create_named_provider(&qc.model, &self.config) {
-            Ok(p) => {
-                tracing::info!(model = %qc.model, "quarantine provider configured");
-                Some((p, qc.clone()))
-            }
-            Err(e) => {
-                tracing::warn!(
-                    model = %qc.model,
-                    error = %e,
-                    "quarantine provider resolution failed, quarantine disabled"
-                );
-                None
-            }
-        }
-    }
-
-    /// Build the guardrail filter when `security.guardrail.enabled = true`.
-    ///
-    /// Returns `None` when guardrail is disabled or provider resolution fails.
-    /// Emits a `tracing::warn` on resolution failure (guardrail silently disabled).
-    #[expect(
-        dead_code,
-        reason = "The guardrail builder remains available to bootstrap consumers that assemble the filter directly."
-    )]
-    pub fn build_guardrail_filter(&self) -> Option<zeph_sanitizer::guardrail::GuardrailFilter> {
-        let (provider, config) = self.build_guardrail_provider()?;
-        match zeph_sanitizer::guardrail::GuardrailFilter::new(provider, &config) {
-            Ok(filter) => Some(filter),
-            Err(e) => {
-                tracing::warn!(error = %e, "guardrail filter construction failed, guardrail disabled");
-                None
-            }
-        }
+        let provider = provider::create_security_control_provider(
+            "security.content_isolation.quarantine.model",
+            &qc.model,
+            &self.config,
+        )?;
+        tracing::info!(provider = %provider.name(), "quarantine provider configured");
+        Ok(Some((provider, qc.clone())))
     }
 
     /// Build the guardrail provider and config pair for use in multi-session contexts.
     ///
-    /// Returns `None` when guardrail is disabled or provider resolution fails.
+    /// Returns `Ok(None)` only when the guardrail is disabled. Also checks that a filter can be
+    /// constructed from the pair, so that wiring it later cannot drop the control.
+    ///
+    /// # Errors
+    ///
+    /// Returns `BootstrapError::Provider`, naming `security.guardrail.provider`, when the named
+    /// entry is unknown, the provider cannot be built, or it is not a leaf provider.
     pub fn build_guardrail_provider(
         &self,
-    ) -> Option<(AnyProvider, zeph_sanitizer::guardrail::GuardrailConfig)> {
+    ) -> Result<Option<(AnyProvider, zeph_sanitizer::guardrail::GuardrailConfig)>, BootstrapError>
+    {
         let gc = &self.config.security.guardrail;
         if !gc.enabled {
-            return None;
+            return Ok(None);
         }
-        let provider_name = gc.provider.as_deref().unwrap_or("ollama");
-        match create_named_provider(provider_name, &self.config) {
-            Ok(p) => {
-                tracing::info!(
-                    provider = %provider_name,
-                    model = ?gc.model,
-                    "guardrail provider configured"
-                );
-                Some((p, gc.clone()))
-            }
-            Err(e) => {
-                tracing::warn!(
-                    provider = %provider_name,
-                    error = %e,
-                    "guardrail provider resolution failed, guardrail disabled"
-                );
-                None
-            }
-        }
+        let provider = provider::create_security_control_provider(
+            "security.guardrail.provider",
+            &gc.provider,
+            &self.config,
+        )?;
+        zeph_sanitizer::guardrail::GuardrailFilter::new(provider.clone(), gc)
+            .map_err(|e| BootstrapError::Provider(format!("security.guardrail.provider: {e}")))?;
+        tracing::info!(provider = %provider.name(), model = ?gc.model, "guardrail provider configured");
+        Ok(Some((provider, gc.clone())))
     }
 
     /// Build a dedicated provider for the judge detector when `detector_mode = judge`.

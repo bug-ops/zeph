@@ -263,6 +263,28 @@ impl Channel for TuiChannel {
 
     #[cfg_attr(
         feature = "profiling",
+        tracing::instrument(name = "tui.channel.send_thinking_chunk", skip_all)
+    )]
+    #[cfg_attr(
+        not(feature = "profiling"),
+        expect(
+            clippy::unused_async_trait_impl,
+            reason = "send_thinking_chunk implements the Channel async interface and only enqueues a non-blocking UI event."
+        )
+    )]
+    async fn send_thinking_chunk(&mut self, chunk: &str) -> Result<(), ChannelError> {
+        // Non-critical: display-only text, the turn continues without it.
+        if let Err(e) = self
+            .agent_event_tx
+            .try_send(AgentEvent::ThinkingChunk(chunk.to_owned()))
+        {
+            tracing::warn!(error = %e, "TuiChannel: dropping thinking chunk");
+        }
+        Ok(())
+    }
+
+    #[cfg_attr(
+        feature = "profiling",
         tracing::instrument(name = "tui.channel.flush_chunks", skip_all)
     )]
     async fn flush_chunks(&mut self) -> Result<(), ChannelError> {
@@ -592,6 +614,16 @@ mod tests {
         drop(user_tx);
         let msg = ch.recv().await.unwrap();
         assert!(msg.is_none());
+    }
+
+    #[tokio::test]
+    async fn send_thinking_chunk_forwards_thinking_event() {
+        let (mut ch, _user_tx, mut agent_rx) = make_channel();
+        ch.send_thinking_chunk("let me add").await.unwrap();
+        assert_matches!(
+            agent_rx.recv().await,
+            Some(AgentEvent::ThinkingChunk(t)) if t == "let me add"
+        );
     }
 
     #[tokio::test]

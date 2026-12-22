@@ -106,7 +106,7 @@ use super::{
     migrate_hooks_turn_complete_config, migrate_integrity_config, migrate_interaction_config,
     migrate_knowledge_config, migrate_llm_stream_limits, migrate_magic_docs_config,
     migrate_mcp_elicitation_config, migrate_mcp_max_connect_attempts, migrate_mcp_media_config,
-    migrate_mcp_retry_and_tool_timeout, migrate_mcp_trust_levels,
+    migrate_mcp_oauth_client_config, migrate_mcp_retry_and_tool_timeout, migrate_mcp_trust_levels,
     migrate_memory_consent_gate_config, migrate_memory_context_layout, migrate_memory_graph_config,
     migrate_memory_graph_recall_include_imported, migrate_memory_hebbian_config,
     migrate_memory_hebbian_consolidation_config, migrate_memory_hebbian_spread_config,
@@ -124,7 +124,7 @@ use super::{
     migrate_qdrant_api_key, migrate_qdrant_timeout_secs, migrate_quality_config,
     migrate_rate_limit_advisory, migrate_retired_claude_sonnet_model, migrate_sandbox_config,
     migrate_sandbox_egress_filter, migrate_scheduler_daemon_config, migrate_search_config,
-    migrate_secret_masking_config, migrate_serve_config,
+    migrate_secret_masking_config, migrate_security_provider_refs, migrate_serve_config,
     migrate_session_persist_provider_overrides, migrate_session_persistence_config,
     migrate_session_provider_persistence, migrate_session_recap_config,
     migrate_session_resume_config, migrate_shadow_sentinel_config,
@@ -1550,5 +1550,31 @@ impl Migration for MigrateAgentsInstructions {
 
     fn apply(&self, toml_src: &str) -> Result<MigrationResult, MigrateError> {
         migrate_agents_instructions(toml_src)
+    }
+}
+
+/// Step 121 — rewrite the guardrail, quarantine and NLI provider keys to `[[llm.providers]]`
+/// entry names (#7270).
+pub(super) struct MigrateSecurityProviderRefs;
+impl Migration for MigrateSecurityProviderRefs {
+    fn name(&self) -> &'static str {
+        "migrate_security_provider_refs"
+    }
+
+    fn apply(&self, toml_src: &str) -> Result<MigrationResult, MigrateError> {
+        migrate_security_provider_refs(toml_src)
+    }
+}
+
+/// Step 122 — advertise the `[mcp.servers.oauth.client]` table to configs that use MCP OAuth
+/// (#6914).
+pub(super) struct MigrateMcpOauthClientConfig;
+impl Migration for MigrateMcpOauthClientConfig {
+    fn name(&self) -> &'static str {
+        "migrate_mcp_oauth_client_config"
+    }
+
+    fn apply(&self, toml_src: &str) -> Result<MigrationResult, MigrateError> {
+        migrate_mcp_oauth_client_config(toml_src)
     }
 }

@@ -17,6 +17,7 @@ use std::time::Duration;
 
 use tracing::Instrument as _;
 use tracing::info_span;
+use zeph_config::tools::adversarial_timeout_for_provider_kind;
 use zeph_llm::any::AnyProvider;
 use zeph_llm::provider::{LlmProvider, Message, Role};
 
@@ -194,6 +195,10 @@ impl std::fmt::Debug for GuardrailFilter {
 impl GuardrailFilter {
     /// Construct a new filter.
     ///
+    /// When `config.timeout_ms` is unset, the per-call timeout follows the kind of `provider`
+    /// (see [`adversarial_timeout_for_provider_kind`]): a local model needs far longer than a
+    /// cloud API, and a too short budget would block every message under a closed fail strategy.
+    ///
     /// # Errors
     ///
     /// Returns an error string when the configured provider kind is `orchestrator` or
@@ -207,11 +212,14 @@ impl GuardrailFilter {
                 provider.name()
             ));
         }
+        let timeout_ms = config
+            .timeout_ms
+            .unwrap_or_else(|| adversarial_timeout_for_provider_kind(provider.provider_kind_str()));
         Ok(Self {
             provider,
             action: config.action,
             fail_strategy: config.fail_strategy,
-            timeout: Duration::from_millis(config.timeout_ms),
+            timeout: Duration::from_millis(timeout_ms),
             max_input_chars: config.max_input_chars,
             scan_tool_output: config.scan_tool_output,
             total_checks: AtomicU64::new(0),
@@ -431,7 +439,7 @@ mod tests {
     fn default_config() -> GuardrailConfig {
         GuardrailConfig {
             enabled: true,
-            provider: Some("ollama".to_owned()),
+            provider: "ollama".into(),
             model: Some("llama-guard-3:1b".to_owned()),
             ..GuardrailConfig::default()
         }
@@ -596,7 +604,7 @@ mod tests {
         // Use tokio::time::pause() + advance() to simulate timeout without wall-clock wait.
         tokio::time::pause();
         let config = GuardrailConfig {
-            timeout_ms: 100,
+            timeout_ms: Some(100),
             fail_strategy: GuardrailFailStrategy::Closed,
             ..default_config()
         };
@@ -625,7 +633,7 @@ mod tests {
     async fn check_timeout_open_strategy() {
         tokio::time::pause();
         let config = GuardrailConfig {
-            timeout_ms: 100,
+            timeout_ms: Some(100),
             fail_strategy: GuardrailFailStrategy::Open,
             ..default_config()
         };
@@ -725,7 +733,8 @@ mod tests {
     fn config_defaults() {
         let cfg = GuardrailConfig::default();
         assert!(!cfg.enabled);
-        assert_eq!(cfg.timeout_ms, 500);
+        assert!(cfg.provider.is_empty());
+        assert_eq!(cfg.timeout_ms, None);
         assert_eq!(cfg.action, GuardrailAction::Block);
         assert_eq!(cfg.fail_strategy, GuardrailFailStrategy::Closed);
         assert!(!cfg.scan_tool_output);
@@ -736,9 +745,9 @@ mod tests {
     fn config_serde_roundtrip() {
         let cfg = GuardrailConfig {
             enabled: true,
-            provider: Some("ollama".to_owned()),
+            provider: "ollama".into(),
             model: Some("llama-guard-3:1b".to_owned()),
-            timeout_ms: 750,
+            timeout_ms: Some(750),
             action: GuardrailAction::Warn,
             fail_strategy: GuardrailFailStrategy::Open,
             scan_tool_output: true,
@@ -747,6 +756,45 @@ mod tests {
         let toml_str = toml::to_string(&cfg).expect("serialize");
         let back: GuardrailConfig = toml::from_str(&toml_str).expect("deserialize");
         assert_eq!(cfg, back);
+    }
+
+    // --- #7270: unset timeout follows the provider kind ---
+
+    fn ollama_provider() -> AnyProvider {
+        AnyProvider::Ollama(zeph_llm::ollama::OllamaProvider::new(
+            "http://127.0.0.1:1",
+            "guard".to_owned(),
+            "embed".to_owned(),
+        ))
+    }
+
+    #[test]
+    fn unset_timeout_is_scaled_by_provider_kind() {
+        let config = GuardrailConfig::default();
+        let cloud = make_filter(Vec::new(), &config);
+        assert_eq!(cloud.timeout_ms(), 3_000);
+        let local = GuardrailFilter::new(ollama_provider(), &config).expect("leaf provider");
+        assert_eq!(local.timeout_ms(), 45_000);
+    }
+
+    #[test]
+    fn explicit_timeout_wins_over_provider_kind() {
+        let config = GuardrailConfig {
+            timeout_ms: Some(500),
+            ..GuardrailConfig::default()
+        };
+        let local = GuardrailFilter::new(ollama_provider(), &config).expect("leaf provider");
+        assert_eq!(local.timeout_ms(), 500);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unset_timeout_lets_a_provider_slower_than_the_old_default_answer() {
+        let provider = AnyProvider::Mock(
+            MockProvider::with_responses(vec!["SAFE".to_owned()]).with_delay(1_500),
+        );
+        let filter =
+            GuardrailFilter::new(provider, &GuardrailConfig::default()).expect("leaf provider");
+        assert_matches!(filter.check("hello").await, GuardrailVerdict::Safe);
     }
 
     // --- IMPL-02 regression: SAFE prefix must not over-match ---

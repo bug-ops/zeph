@@ -1,0 +1,1 @@
+9{"uri":"file:///src/main.rs","diagnostics":[]}

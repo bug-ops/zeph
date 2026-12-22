@@ -5,6 +5,7 @@
 
 mod ask_user;
 mod collect;
+pub use collect::ResumeTarget;
 mod peer_api;
 mod secrets;
 mod spawn;

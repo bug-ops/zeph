@@ -1613,6 +1613,7 @@ fn write_completed_meta(dir: &std::path::Path, agent_id: &str, def_name: &str) {
         trust_schema: zeph_common::trust_level::TranscriptTrustSchema::PerResult,
         inherited_trust: None,
         provider: None,
+        effort: None,
     };
     TranscriptWriter::write_meta(dir, agent_id, &meta).unwrap();
     // Create the empty JSONL so TranscriptReader::load succeeds.
@@ -3052,7 +3053,7 @@ fn resume_with_spawn_context_wires_debug_dump_sink_to_resumed_loop() {
 }
 
 #[test]
-fn def_name_for_resume_returns_def_name() {
+fn resume_target_returns_def_name() {
     let rt = tokio::runtime::Runtime::new().unwrap();
 
     let tmp = tempfile::tempdir().unwrap();
@@ -3062,14 +3063,12 @@ fn def_name_for_resume_returns_def_name() {
     let mgr = make_manager();
     let cfg = make_cfg_with_dir(tmp.path());
 
-    let name = rt
-        .block_on(mgr.def_name_for_resume("aaaabbbb", &cfg))
-        .unwrap();
-    assert_eq!(name, "bot");
+    let target = rt.block_on(mgr.resume_target("aaaabbbb", &cfg)).unwrap();
+    assert_eq!(target.def_name, "bot");
 }
 
 #[test]
-fn def_name_for_resume_not_found_returns_error() {
+fn resume_target_not_found_returns_error() {
     let rt = tokio::runtime::Runtime::new().unwrap();
 
     let tmp = tempfile::tempdir().unwrap();
@@ -3077,7 +3076,7 @@ fn def_name_for_resume_not_found_returns_error() {
     let cfg = make_cfg_with_dir(tmp.path());
 
     let err = rt
-        .block_on(mgr.def_name_for_resume("notexist", &cfg))
+        .block_on(mgr.resume_target("notexist", &cfg))
         .unwrap_err();
     assert_matches!(err, SubAgentError::NotFound(_));
 }

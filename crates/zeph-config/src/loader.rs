@@ -587,37 +587,39 @@ impl Config {
     }
 
     fn validate_provider_names(&self) -> Result<(), ConfigError> {
-        let known = self.known_provider_names();
-        self.validate_named_provider_refs(&known)?;
-        self.validate_optional_provider_refs(&known)?;
-        Ok(())
+        self.validate_named_provider_refs()?;
+        self.validate_optional_provider_refs()?;
+        self.validate_security_control_refs()
     }
 
-    /// Build the set of declared provider names from all `[[llm.providers]]` entries.
-    fn known_provider_names(&self) -> std::collections::HashSet<String> {
-        self.llm
-            .providers
-            .iter()
-            .map(super::providers::ProviderEntry::effective_name)
-            .collect()
+    /// Reject an enabled security control that names an undeclared provider.
+    ///
+    /// A disabled control is not checked, so a stale name in an unused section stays harmless.
+    fn validate_security_control_refs(&self) -> Result<(), ConfigError> {
+        let guardrail = &self.security.guardrail;
+        if guardrail.enabled {
+            self.check_provider_refs(&[("security.guardrail.provider", &guardrail.provider)])?;
+        }
+        let quarantine = &self.security.content_isolation.quarantine;
+        if quarantine.enabled {
+            self.check_provider_refs(&[(
+                "security.content_isolation.quarantine.model",
+                &quarantine.model,
+            )])?;
+        }
+        Ok(())
     }
 
     /// Validate every required `*_provider` field references a declared provider.
     ///
     /// The field table lists all subsystem provider references. Each non-empty value must
-    /// match a name in `known`.
-    fn validate_named_provider_refs(
-        &self,
-        known: &std::collections::HashSet<String>,
-    ) -> Result<(), ConfigError> {
-        self.validate_core_provider_refs(known)?;
-        self.validate_tool_and_quality_provider_refs(known)
+    /// name a `[[llm.providers]]` entry.
+    fn validate_named_provider_refs(&self) -> Result<(), ConfigError> {
+        self.validate_core_provider_refs()?;
+        self.validate_tool_and_quality_provider_refs()
     }
 
-    fn validate_core_provider_refs(
-        &self,
-        known: &std::collections::HashSet<String>,
-    ) -> Result<(), ConfigError> {
+    fn validate_core_provider_refs(&self) -> Result<(), ConfigError> {
         let fields: &[(&str, &crate::providers::ProviderName)] = &[
             (
                 "memory.tiers.scene_provider",
@@ -696,13 +698,10 @@ impl Config {
                 &self.memory.compression_spectrum.promotion_provider,
             ),
         ];
-        Self::check_provider_refs(fields, known)
+        self.check_provider_refs(fields)
     }
 
-    fn validate_tool_and_quality_provider_refs(
-        &self,
-        known: &std::collections::HashSet<String>,
-    ) -> Result<(), ConfigError> {
+    fn validate_tool_and_quality_provider_refs(&self) -> Result<(), ConfigError> {
         let fields: &[(&str, &crate::providers::ProviderName)] = &[
             (
                 "security.shadow_sentinel.probe_provider",
@@ -731,15 +730,20 @@ impl Config {
             ("quality.proposer_provider", &self.quality.proposer_provider),
             ("quality.checker_provider", &self.quality.checker_provider),
         ];
-        Self::check_provider_refs(fields, known)
+        self.check_provider_refs(fields)
+    }
+
+    /// Whether `name` refers to a declared entry, by the one resolver every subsystem uses.
+    fn is_declared_provider(&self, name: &str) -> bool {
+        crate::providers::find_provider(&self.llm.providers, name).is_some()
     }
 
     fn check_provider_refs(
+        &self,
         fields: &[(&str, &crate::providers::ProviderName)],
-        known: &std::collections::HashSet<String>,
     ) -> Result<(), ConfigError> {
         for (field, name) in fields {
-            if !name.is_empty() && !known.contains(name.as_str()) {
+            if !name.is_empty() && !self.is_declared_provider(name.as_str()) {
                 return Err(ConfigError::Validation(format!(
                     "{field} = {:?} does not match any [[llm.providers]] entry",
                     name.as_str()
@@ -750,16 +754,13 @@ impl Config {
     }
 
     /// Validate optional provider references in complexity routing and router bandit config.
-    fn validate_optional_provider_refs(
-        &self,
-        known: &std::collections::HashSet<String>,
-    ) -> Result<(), ConfigError> {
+    fn validate_optional_provider_refs(&self) -> Result<(), ConfigError> {
         if let Some(triage) = self
             .llm
             .complexity_routing
             .as_ref()
             .and_then(|cr| cr.triage_provider.as_ref())
-            .filter(|t| !t.is_empty() && !known.contains(t.as_str()))
+            .filter(|t| !t.is_empty() && !self.is_declared_provider(t.as_str()))
         {
             return Err(ConfigError::Validation(format!(
                 "llm.complexity_routing.triage_provider = {:?} does not match any \
@@ -774,7 +775,7 @@ impl Config {
             .as_ref()
             .and_then(|r| r.bandit.as_ref())
             .map(|b| &b.embedding_provider)
-            .filter(|p| !p.is_empty() && !known.contains(p.as_str()))
+            .filter(|p| !p.is_empty() && !self.is_declared_provider(p.as_str()))
         {
             return Err(ConfigError::Validation(format!(
                 "llm.router.bandit.embedding_provider = {:?} does not match any \

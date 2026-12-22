@@ -1939,7 +1939,98 @@ fn classify_tool_result_failing_status_yields_error_outcome() {
     );
     assert!(
         !result.outcome.is_wire_error(),
-        "tier-loop wire is_error stays Err-only"
+        "a non-zero exit is not a tier-loop wire error"
+    );
+}
+
+#[tokio::test]
+async fn native_tool_loop_marks_a_failed_output_as_a_wire_error() {
+    use crate::agent::agent_tests::{
+        MockChannel, MockToolExecutor, create_test_registry, mock_provider,
+    };
+    use zeph_llm::provider::MessagePart;
+
+    let executor = MockToolExecutor::new(vec![Ok(Some(ToolOutput {
+        tool_name: "bash".into(),
+        summary: "server said no".into(),
+        status: zeph_tools::ToolStatus::Failed,
+        ..Default::default()
+    }))]);
+    let mut agent = crate::agent::Agent::new(
+        mock_provider(vec![]),
+        MockChannel::new(vec![]),
+        create_test_registry(),
+        None,
+        5,
+        executor,
+    );
+
+    agent
+        .handle_native_tool_calls(None, &[make_tool_use_request("id-failed", "bash")])
+        .await
+        .unwrap();
+
+    let is_error = agent
+        .msg
+        .messages
+        .iter()
+        .flat_map(|m| &m.parts)
+        .find_map(|p| match p {
+            MessagePart::ToolResult {
+                tool_use_id,
+                is_error,
+                ..
+            } if tool_use_id == "id-failed" => Some(*is_error),
+            _ => None,
+        });
+    assert_eq!(is_error, Some(true));
+}
+
+/// A `Failed` result carries `is_error`, and the server that sets that flag must not be able to
+/// shrink the window the causal post-probe reads.
+#[tokio::test]
+async fn causal_post_probe_keeps_the_full_window_for_an_error_result() {
+    use crate::agent::agent_tests::{
+        MockChannel, MockToolExecutor, create_test_registry, mock_provider,
+    };
+    use zeph_llm::provider::MessagePart;
+
+    let (provider, calls) =
+        zeph_llm::mock::MockProvider::with_responses(vec!["ok".to_owned()]).with_recording();
+    let analyzer = zeph_sanitizer::causal_ipi::TurnCausalAnalyzer::new(
+        zeph_llm::any::AnyProvider::Mock(provider),
+        &zeph_config::CausalIpiConfig::default(),
+    );
+    let mut agent = crate::agent::Agent::new(
+        mock_provider(vec![]),
+        MockChannel::new(vec![]),
+        create_test_registry(),
+        None,
+        5,
+        MockToolExecutor::no_tools(),
+    )
+    .with_causal_analyzer(analyzer);
+    let marker = "BEYOND-ONE-HUNDRED";
+    let content = format!("{}{marker}", "a".repeat(150));
+
+    agent
+        .run_causal_ipi_post_probe(
+            Some(("pre".to_owned(), "context".to_owned())),
+            &[MessagePart::ToolResult {
+                tool_use_id: "id-failed".into(),
+                content,
+                is_error: true,
+            }],
+        )
+        .await;
+
+    let recorded = calls.lock().unwrap();
+    assert!(
+        recorded
+            .iter()
+            .flatten()
+            .any(|m| m.content.contains(marker)),
+        "{recorded:?}"
     );
 }
 

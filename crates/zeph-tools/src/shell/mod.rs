@@ -2315,9 +2315,7 @@ async fn run_background_task_with_env(
         handle.child_pid = Some(pid);
     }
 
-    let stdout = child.stdout.take().expect("stdout piped");
-    let stderr = child.stderr.take().expect("stderr piped");
-    let (mut line_rx, _reader_tasks) = spawn_output_readers(stdout, stderr);
+    let (mut line_rx, _reader_tasks) = spawn_output_readers(&mut child);
 
     let mut combined = String::new();
     let mut stdout_buf = String::new();
@@ -2653,12 +2651,11 @@ fn extract_paths(code: &str) -> Vec<String> {
         match c {
             '"' | '\'' => {
                 let quote = c;
-                while let Some(&nc) = chars.peek() {
+                for nc in chars.by_ref() {
                     if nc == quote {
-                        chars.next();
                         break;
                     }
-                    current.push(chars.next().unwrap());
+                    current.push(nc);
                 }
             }
             c if c.is_whitespace() || matches!(c, ';' | '|' | '&') => {
@@ -3000,9 +2997,7 @@ async fn run_bash_command(
         Err(ref e) => return spawn_error_run(e),
     };
 
-    let stdout = child.stdout.take().expect("stdout piped");
-    let stderr = child.stderr.take().expect("stderr piped");
-    let (mut line_rx, _reader_tasks) = spawn_output_readers(stdout, stderr);
+    let (mut line_rx, _reader_tasks) = spawn_output_readers(&mut child);
 
     let mut combined = String::new();
     let mut stdout_buf = String::new();
@@ -3119,37 +3114,37 @@ fn spawn_error_run(e: &std::io::Error) -> BashRun {
 // Returns the line receiver and a JoinSet holding the two reader tasks. The caller must
 // keep the JoinSet alive for the duration of the read loop — dropping it aborts the readers.
 fn spawn_output_readers(
-    stdout: tokio::process::ChildStdout,
-    stderr: tokio::process::ChildStderr,
+    child: &mut tokio::process::Child,
 ) -> (
     tokio::sync::mpsc::Receiver<(bool, String)>,
     tokio::task::JoinSet<()>,
 ) {
-    use tokio::io::{AsyncBufReadExt, BufReader};
-
     let (line_tx, line_rx) = tokio::sync::mpsc::channel::<(bool, String)>(64);
     let mut readers = tokio::task::JoinSet::new();
 
-    let stdout_tx = line_tx.clone();
-    readers.spawn(async move {
-        let mut reader = BufReader::new(stdout);
-        let mut buf = String::new();
-        while reader.read_line(&mut buf).await.unwrap_or(0) > 0 {
-            let _ = stdout_tx.send((false, buf.clone())).await;
-            buf.clear();
-        }
-    });
-
-    readers.spawn(async move {
-        let mut reader = BufReader::new(stderr);
-        let mut buf = String::new();
-        while reader.read_line(&mut buf).await.unwrap_or(0) > 0 {
-            let _ = line_tx.send((true, buf.clone())).await;
-            buf.clear();
-        }
-    });
+    if let Some(stdout) = child.stdout.take() {
+        readers.spawn(forward_lines(stdout, false, line_tx.clone()));
+    }
+    if let Some(stderr) = child.stderr.take() {
+        readers.spawn(forward_lines(stderr, true, line_tx));
+    }
 
     (line_rx, readers)
+}
+
+async fn forward_lines(
+    stream: impl tokio::io::AsyncRead + Unpin,
+    is_stderr: bool,
+    line_tx: tokio::sync::mpsc::Sender<(bool, String)>,
+) {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    let mut reader = BufReader::new(stream);
+    let mut buf = String::new();
+    while reader.read_line(&mut buf).await.unwrap_or(0) > 0 {
+        let _ = line_tx.send((is_stderr, buf.clone())).await;
+        buf.clear();
+    }
 }
 
 /// Terminal condition of the streaming select loop.

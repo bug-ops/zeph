@@ -536,7 +536,10 @@ pub trait Channel: Send {
         }
     }
 
-    /// Send a thinking/reasoning token chunk. No-op by default.
+    /// Send display-only thinking text. No-op by default.
+    ///
+    /// The agent loop calls this once per thinking summary of a response, after filtering and
+    /// redaction. The text is never persisted or replayed, so implementers may ignore it.
     ///
     /// # Errors
     ///

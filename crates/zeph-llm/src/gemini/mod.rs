@@ -30,7 +30,7 @@ const DEFAULT_BASE_URL: &str = "https://generativelanguage.googleapis.com";
 use zeph_config::GeminiThinkingLevel as ThinkingLevel;
 
 pub struct GeminiProvider {
-    client: crate::http::LlmHttp,
+    client: crate::http::NoRedirectClient,
     api_key: String,
     base_url: String,
     model: String,
@@ -93,7 +93,7 @@ impl GeminiProvider {
     #[must_use]
     pub fn new(api_key: String, model: String, max_output_tokens: u32) -> Self {
         Self {
-            client: crate::http::llm_client(600),
+            client: crate::http::no_redirect_llm_client(600),
             api_key,
             base_url: DEFAULT_BASE_URL.to_owned(),
             model,
@@ -221,9 +221,23 @@ impl GeminiProvider {
         self.status_tx = Some(tx);
     }
 
+    /// Take the request timeout of `client` for this provider's HTTP calls.
+    ///
+    /// Only the timeout is used: the API key travels in a custom header that reqwest keeps across
+    /// hosts, so requests always go through an own client that never follows redirects (#7286).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use zeph_llm::gemini::GeminiProvider;
+    /// use zeph_llm::http::llm_client;
+    ///
+    /// let provider = GeminiProvider::new("key".into(), "gemini-2.5-flash".into(), 1024)
+    ///     .with_client(llm_client(60));
+    /// ```
     #[must_use]
     pub fn with_client(mut self, client: crate::http::LlmHttp) -> Self {
-        self.client = client;
+        self.client = client.into_no_redirect();
         self
     }
 
@@ -333,6 +347,7 @@ impl GeminiProvider {
             || {
                 let req = self
                     .client
+                    .client()
                     .post(&url)
                     .header("x-goog-api-key", &self.api_key)
                     .header("Content-Type", "application/json")
@@ -405,6 +420,7 @@ impl GeminiProvider {
             || {
                 let req = self
                     .client
+                    .client()
                     .post(&url)
                     .header("x-goog-api-key", &self.api_key)
                     .header("Content-Type", "application/json")
@@ -454,6 +470,7 @@ impl GeminiProvider {
             || {
                 let req = self
                     .client
+                    .client()
                     .post(&url)
                     .header("x-goog-api-key", &self.api_key)
                     .header("Content-Type", "application/json")
@@ -495,6 +512,7 @@ impl GeminiProvider {
             || {
                 let req = self
                     .client
+                    .client()
                     .get(&url)
                     .header("x-goog-api-key", &self.api_key);
                 async move { req.send().await }
@@ -1428,6 +1446,7 @@ impl LlmProvider for GeminiProvider {
             || {
                 let req = self
                     .client
+                    .client()
                     .post(&url)
                     .header("x-goog-api-key", &self.api_key)
                     .header("Content-Type", "application/json")

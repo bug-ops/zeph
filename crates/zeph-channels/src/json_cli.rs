@@ -287,9 +287,9 @@ impl Channel for JsonCliChannel {
 
     fn send_thinking_chunk(
         &mut self,
-        _chunk: &str,
+        chunk: &str,
     ) -> impl std::future::Future<Output = Result<(), ChannelError>> + Send {
-        // v1: thinking chunks are not emitted in JSON mode.
+        self.sink.emit(&JsonEvent::ThinkingChunk { text: chunk });
         std::future::ready(Ok(()))
     }
 
@@ -546,12 +546,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn send_thinking_chunk_emits_thinking_event_without_response_end() {
+        let (sink, read) = make_test_sink();
+        let mut ch = JsonCliChannel::new(Arc::clone(&sink), false);
+        ch.send_thinking_chunk("let me add").await.unwrap();
+        ch.flush_chunks().await.unwrap();
+        let lines = read();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert_eq!(event_field(&lines[0], "event"), "thinking_chunk");
+        assert_eq!(event_field(&lines[0], "text"), "let me add");
+    }
+
+    #[tokio::test]
     async fn no_ops_do_not_error() {
         use zeph_core::channel::{ToolOutputEvent, ToolStartEvent};
         let (sink, _read) = make_test_sink();
         let mut ch = JsonCliChannel::new(Arc::clone(&sink), false);
         assert!(ch.send_typing().await.is_ok());
-        assert!(ch.send_thinking_chunk("...").await.is_ok());
         assert!(
             ch.send_tool_start(ToolStartEvent {
                 tool_name: "shell".into(),

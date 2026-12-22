@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 use dialoguer::{Confirm, Input, Select};
+use zeph_config::ProviderKind;
 
 use super::WizardState;
 
@@ -358,21 +359,20 @@ pub(super) fn step_security(state: &mut WizardState) -> anyhow::Result<()> {
             .interact()?;
 
         if state.guardrail_enabled {
-            let provider_options = &["ollama", "claude", "openai", "compatible"];
-            let provider_idx = Select::new()
-                .with_prompt("Guardrail provider")
-                .items(provider_options)
-                .default(0)
-                .interact()?;
-            provider_options[provider_idx].clone_into(&mut state.guardrail_provider);
+            println!(
+                "The guardrail runs on the primary provider. To use another [[llm.providers]] entry, \
+                 add it and set security.guardrail.provider to its name."
+            );
 
             state.guardrail_model = dialoguer::Input::new()
                 .with_prompt("Guardrail model")
-                .default(if state.guardrail_provider == "ollama" {
-                    "llama-guard-3:1b".to_owned()
-                } else {
-                    String::new()
-                })
+                .default(
+                    if state.provider.unwrap_or(ProviderKind::Ollama) == ProviderKind::Ollama {
+                        "llama-guard-3:1b".to_owned()
+                    } else {
+                        String::new()
+                    },
+                )
                 .allow_empty(true)
                 .interact_text()?;
 
@@ -385,10 +385,10 @@ pub(super) fn step_security(state: &mut WizardState) -> anyhow::Result<()> {
             action_options[action_idx].clone_into(&mut state.guardrail_action);
 
             let timeout_str: String = dialoguer::Input::new()
-                .with_prompt("Guardrail timeout (ms)")
-                .default("500".to_owned())
+                .with_prompt("Guardrail timeout in ms (empty = scaled by provider kind)")
+                .allow_empty(true)
                 .interact_text()?;
-            state.guardrail_timeout_ms = timeout_str.parse().unwrap_or(500);
+            state.guardrail_timeout_ms = timeout_str.trim().parse().ok();
         }
     }
 
@@ -401,23 +401,10 @@ pub(super) fn step_security(state: &mut WizardState) -> anyhow::Result<()> {
             .interact()?;
 
         if state.nli_enabled {
-            let provider_options = &[
-                "(primary provider)",
-                "ollama",
-                "claude",
-                "openai",
-                "compatible",
-            ];
-            let provider_idx = Select::new()
-                .with_prompt("NLI provider (prefer a fast/cheap model — runs on every tool output)")
-                .items(provider_options)
-                .default(0)
-                .interact()?;
-            state.nli_provider = if provider_idx == 0 {
-                String::new()
-            } else {
-                provider_options[provider_idx].to_owned()
-            };
+            println!(
+                "The NLI check runs on the primary provider, on every tool output. To use a cheaper \
+                 [[llm.providers]] entry, add it and set security.content_isolation.nli.provider."
+            );
         }
     }
 

@@ -1021,8 +1021,10 @@ pub(crate) fn apply_guardrail<C: Channel>(
     if let Some((provider, config)) = guardrail {
         match zeph_sanitizer::guardrail::GuardrailFilter::new(provider, &config) {
             Ok(filter) => agent.with_guardrail(filter),
+            // Unreachable for a pair from `AppBuilder::build_guardrail_provider`, which has
+            // already constructed the filter once.
             Err(e) => {
-                tracing::warn!(error = %e, "guardrail filter construction failed, guardrail disabled");
+                tracing::error!(error = %e, "guardrail filter construction failed, guardrail disabled");
                 agent
             }
         }

@@ -227,6 +227,17 @@ Discord channel registers slash commands (`/reset`, `/skills`, `/agent`) at star
 
 ---
 
+## Thinking Display (#7287)
+
+- `Channel::send_thinking_chunk` receives text that is already filtered and redacted; implementers may ignore it. Delivery is per response, not per token
+- One forwarding point in the tier loop: for a text reply after response verification passes, for a tool-use reply before the tool content is handled; skipped on a durable replayed turn
+- The text passes the response verifier and the exfiltration guard, then `maybe_redact`. Blocked thinking is dropped with a `warn`, the turn continues, and no security event, metric or trajectory signal is raised (those describe replies only)
+- Outputs: JSON CLI `thinking_chunk` ([[047-cli-modes/spec]]), TUI dimmed thinking message ([[011-tui/spec]]), ACP's existing mapping. CLI, Telegram, Discord, Slack, A2A and `serve` are no-ops
+- A send failure is a `warn`, never a turn failure
+- NEVER forward redacted thinking or thinking signatures to a channel, and NEVER persist or replay the display text
+
+---
+
 ## TelegramApiClient — Raw HTTP Wrapper (Bot API 10.0)
 
 Issue #3728. `crates/zeph-channels/src/telegram_api_ext.rs`.

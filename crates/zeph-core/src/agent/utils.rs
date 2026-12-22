@@ -1,15 +1,26 @@
 // SPDX-FileCopyrightText: 2026 Andrei G <bug-ops>
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+use std::sync::Arc;
+use std::time::Instant;
+
+use zeph_llm::any::AnyProvider;
 use zeph_llm::provider::{
     CacheUsage, LlmProvider, Message, MessagePart, ResponseUsage, Role, TokenUsage,
 };
+use zeph_llm::{CallUsage, UsageSink};
+use zeph_memory::{UsageRecord, UsageSource};
 
 use super::{Agent, CODE_CONTEXT_PREFIX};
 use crate::channel::Channel;
 use crate::metrics::{MetricsSnapshot, SecurityEvent};
 use zeph_common::SecurityEventCategory;
 use zeph_tools::FilterStats;
+
+/// Milliseconds elapsed since `started`, saturating.
+fn elapsed_ms(started: Instant) -> u64 {
+    u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
 
 /// Who served a billed call: the provider name, its price family and the model that is priced.
 ///
@@ -23,6 +34,7 @@ pub(crate) struct CostTarget<'a> {
     pub model: &'a str,
 }
 
+#[cfg(feature = "scheduler")]
 impl<'a> CostTarget<'a> {
     /// Target for a call served by `provider`, priced by its effective (router-resolved) model.
     pub(crate) fn serving(
@@ -369,27 +381,79 @@ impl<C: Channel> Agent<C> {
         self.record_cost(input_tokens, output_tokens, usage);
     }
 
-    /// Like [`Self::record_cost_and_cache`] for background calls (planner, aggregator) served by
-    /// `serving`: cache, reasoning and speed come from the serving provider's last response and
-    /// the call is priced at its effective model. Its auxiliary usage is dropped because when
-    /// `serving` is the main provider it belongs to an earlier, already billed call.
-    #[cfg(feature = "scheduler")]
-    pub(crate) fn record_background_cost(
-        &self,
-        input_tokens: u64,
-        output_tokens: u64,
-        serving: &zeph_llm::any::AnyProvider,
-    ) {
-        let usage = serving.last_response_usage().map(|u| ResponseUsage {
-            auxiliary: None,
-            ..u
-        });
+    /// Charge one call and write its ledger row, both from the same `call`, so the two cannot
+    /// disagree. The call is priced at the model of the provider that served it, auxiliary
+    /// usage included.
+    ///
+    /// Without cost tracking nothing is charged and no row is written.
+    pub(crate) async fn record_call(&mut self, call: &CallUsage, source: UsageSource) {
         self.record_cost_for(
-            CostTarget::serving(serving.name(), serving),
-            input_tokens,
-            output_tokens,
-            usage,
+            CostTarget {
+                provider_name: &call.provider_name,
+                kind: call.provider_kind,
+                model: &call.model,
+            },
+            call.usage.input,
+            call.usage.output,
+            Some(call.usage),
         );
+        if let Some(record) = self.usage_record(call, source) {
+            self.write_usage_row(&record).await;
+        }
+    }
+
+    /// [`Self::record_call`] for the call `provider` just served, started at `started`.
+    ///
+    /// Bills failed calls too: the provider holds usage whenever the model answered.
+    pub(crate) async fn record_provider_call(
+        &mut self,
+        provider: &AnyProvider,
+        source: UsageSource,
+        started: Instant,
+    ) {
+        if let Some(call) = CallUsage::from_provider(provider, elapsed_ms(started)) {
+            self.record_call(&call, source).await;
+        }
+    }
+
+    /// Bill the turn-loop call that just failed, from the usage the main provider still holds.
+    ///
+    /// Must run before any fallback request, which would overwrite that usage. The row carries no
+    /// `message_id`, because a failed call persists no message.
+    pub(crate) async fn record_failed_turn_call(&mut self, started: Instant) {
+        let Some(usage) = self.provider.last_response_usage() else {
+            return;
+        };
+        self.record_cost_and_cache(usage.input, usage.output);
+        let record = self.build_usage_record(usage.input, usage.output, elapsed_ms(started), None);
+        if let Some(record) = record {
+            self.write_usage_row(&record).await;
+        }
+    }
+
+    /// Sink for calls made outside the turn loop's own code: it queues them for
+    /// [`Self::drain_call_usage`], so that background tasks can report at any time.
+    pub(crate) fn usage_sink(&self) -> UsageSink {
+        let queue = Arc::clone(&self.runtime.metrics.pending_call_usage);
+        Arc::new(move |call| queue.lock().push(call))
+    }
+
+    /// Record every call queued through [`Self::usage_sink`] since the last drain.
+    pub(crate) async fn drain_call_usage(&mut self) {
+        let calls = std::mem::take(&mut *self.runtime.metrics.pending_call_usage.lock());
+        for call in calls {
+            self.record_call(&call, UsageSource::Compaction).await;
+        }
+    }
+
+    /// Append `record` to the durable usage ledger, when memory is attached.
+    pub(crate) async fn write_usage_row(&mut self, record: &UsageRecord) {
+        let Some(memory) = self.services.memory.persistence.memory.clone() else {
+            return;
+        };
+        if let Err(e) = memory.sqlite().record_usage_row(record).await {
+            tracing::warn!(error = %e, source = %record.source, "failed to record usage_records row");
+        }
     }
 
     /// Target of the main turn: the agent's active provider name and configured model.
@@ -464,93 +528,72 @@ impl<C: Channel> Agent<C> {
         }
     }
 
-    /// Build a durable [`zeph_memory::UsageRecord`] for one LLM call, or `None` when cost
-    /// tracking is disabled (mirrors [`Self::record_cost_and_cache`]'s no-op gating, issue
-    /// #6549 — usage-row writes follow the existing `[cost] enabled` switch).
+    /// Build the durable ledger row of the turn-loop call the main provider just served, or
+    /// `None` when cost tracking is disabled (issue #6549: rows follow the `[cost] enabled`
+    /// switch).
     ///
-    /// `provider` supplies the call-specific transient state (`last_response_usage`,
-    /// `last_ttft_ms`) — pass the exact [`zeph_llm::any::AnyProvider`]
-    /// instance that served this call (e.g. `orchestrator_provider` for `plan.rs`'s
-    /// planner/aggregator sites), since each provider clone owns an independent usage tracker.
-    /// Naming and pricing resolve exactly as the matching cost fold does, which keeps this
-    /// row's cost identical to the value folded into the live daily aggregate (M2): a
-    /// conversation row uses the agent's configured provider and model
-    /// ([`Self::record_cost_and_cache`]); planner and aggregator rows use `provider` itself
-    /// ([`Self::record_background_cost`]).
+    /// Naming and pricing resolve exactly as [`Self::record_cost_and_cache`] does, so the row
+    /// costs what was charged. `message_id` is filled in once the paired `messages` row is
+    /// persisted.
     ///
-    /// `message_id`/`conversation_id` are left to the caller: the turn-loop path fills
-    /// `message_id` in only once the paired `messages` row is persisted; `plan.rs`/
-    /// `scheduler_loop.rs` background call sites pass `None` for `message_id` (no persisted
-    /// conversational message exists for them).
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "This boundary accepts distinct operation inputs together; callers do not repeat a grouping that would justify a shared context type"
-    )] // mirrors CostTracker::record_usage's own allow — a *Params struct would be more verbose without simplifying the call sites
+    /// `stream_ttft_ms` is the first-content-token time of a streamed call and takes priority
+    /// over the provider's time-to-first-byte proxy (issue #6549 S1).
     pub(crate) fn build_usage_record(
         &self,
-        provider: &zeph_llm::any::AnyProvider,
-        source: zeph_memory::UsageSource,
-        message_id: Option<zeph_memory::MessageId>,
-        conversation_id: Option<zeph_memory::ConversationId>,
         input_tokens: u64,
         output_tokens: u64,
         latency_ms: u64,
         stream_ttft_ms: Option<u64>,
-    ) -> Option<zeph_memory::UsageRecord> {
-        let tracker = self.runtime.metrics.cost_tracker.as_ref()?;
-        let usage = provider.last_response_usage();
-        let CacheUsage {
-            creation: cache_write,
-            read: cache_read,
-        } = usage.and_then(|u| u.cache).unwrap_or_default();
-        let auxiliary = usage.and_then(|u| u.auxiliary).unwrap_or_default();
-        let reasoning_tokens = usage.and_then(|u| u.reasoning);
-        let speed = usage.map_or_else(Default::default, |u| u.speed);
-        // Issue #6549 S1: prefer the true first-content-token time captured at the SSE stream
-        // consumption point (speculative-decoding path) over the provider-level TTFB proxy —
-        // `stream_ttft_ms` is `Some` only when this call actually streamed.
-        let ttft_ms = stream_ttft_ms.or_else(|| provider.last_ttft_ms());
-        let CostTarget {
-            provider_name,
-            model,
-            ..
-        } = match source {
-            zeph_memory::UsageSource::Conversation => self.main_cost_target(),
-            zeph_memory::UsageSource::Planner
-            | zeph_memory::UsageSource::Aggregator
-            | zeph_memory::UsageSource::EnsembleMember => {
-                CostTarget::serving(provider.name(), provider)
-            }
+    ) -> Option<UsageRecord> {
+        let target = self.main_cost_target();
+        let call = CallUsage {
+            provider_name: target.provider_name.to_owned(),
+            provider_kind: self.provider.provider_kind_str(),
+            model: target.model.to_owned(),
+            usage: ResponseUsage {
+                input: input_tokens,
+                output: output_tokens,
+                ..self.provider.last_response_usage().unwrap_or_default()
+            },
+            latency_ms,
+            ttft_ms: stream_ttft_ms.or_else(|| self.provider.last_ttft_ms()),
         };
-        let total_usage = TokenUsage {
-            input: input_tokens,
-            output: output_tokens,
-            cache_read,
-            cache_write,
-        } + auxiliary;
-        let cost_cents = tracker.price_of(model, total_usage, speed);
+        self.usage_record(&call, UsageSource::Conversation)
+    }
+
+    /// The one place a ledger row is built: priced like the charge for the same counters.
+    fn usage_record(&self, call: &CallUsage, source: UsageSource) -> Option<UsageRecord> {
+        let tracker = self.runtime.metrics.cost_tracker.as_ref()?;
+        let usage = call.usage;
+        let cache = usage.cache.unwrap_or_default();
+        let total = TokenUsage {
+            input: usage.input,
+            output: usage.output,
+            cache_read: cache.read,
+            cache_write: cache.creation,
+        } + usage.auxiliary.unwrap_or_default();
         // Generation-window throughput: only derivable once TTFT/TTFB is known and the
         // remaining window (latency - ttft) is positive.
-        let tokens_per_sec = ttft_ms.and_then(|ttft| {
-            if latency_ms <= ttft {
+        let tokens_per_sec = call.ttft_ms.and_then(|ttft| {
+            if call.latency_ms <= ttft {
                 return None;
             }
             #[expect(clippy::cast_precision_loss, reason = "window_secs uses approximate floating-point values for ranking, display, or telemetry, where integer precision is not part of the contract")]
-            let window_secs = (latency_ms - ttft) as f64 / 1000.0;
-            #[expect(clippy::cast_precision_loss, reason = "record_successful_task uses approximate floating-point values for ranking, display, or telemetry, where integer precision is not part of the contract")]
-            Some(output_tokens as f64 / window_secs)
+            let window_secs = (call.latency_ms - ttft) as f64 / 1000.0;
+            #[expect(clippy::cast_precision_loss, reason = "tokens per second is an approximate display value, where integer precision is not part of the contract")]
+            Some(usage.output as f64 / window_secs)
         });
-        Some(zeph_memory::UsageRecord {
-            message_id,
-            conversation_id,
+        Some(UsageRecord {
+            message_id: None,
+            conversation_id: self.services.memory.persistence.conversation_id,
             source,
-            provider_name: provider_name.to_owned(),
-            model_name: model.to_owned(),
-            usage: total_usage,
-            reasoning_tokens,
-            cost_cents,
-            latency_ms,
-            ttft_ms,
+            provider_name: call.provider_name.clone(),
+            model_name: call.model.clone(),
+            usage: total,
+            reasoning_tokens: usage.reasoning,
+            cost_cents: tracker.price_of(&call.model, total, usage.speed),
+            latency_ms: call.latency_ms,
+            ttft_ms: call.ttft_ms,
             tokens_per_sec,
         })
     }
@@ -1314,7 +1357,6 @@ mod tests {
         assert_eq!(billed_snap.context_tokens, 1000);
     }
 
-    #[cfg(feature = "scheduler")]
     fn serving_fast_provider() -> zeph_llm::any::AnyProvider {
         zeph_llm::any::AnyProvider::Mock(
             zeph_llm::mock::MockProvider::with_responses(vec![])
@@ -1330,19 +1372,20 @@ mod tests {
         )
     }
 
-    #[cfg(feature = "scheduler")]
     #[tokio::test]
     async fn background_cost_bills_serving_provider_model_speed_and_cache() {
         use zeph_llm::provider::LlmProvider as _;
 
-        let (agent, rx) = billing_agent(None);
+        let (mut agent, rx) = billing_agent(None);
         let serving = serving_fast_provider();
         serving
             .chat(&[zeph_llm::provider::Message::from_legacy(Role::User, "q")])
             .await
             .unwrap();
 
-        agent.record_background_cost(1000, 200, &serving);
+        let mut call = CallUsage::from_provider(&serving, 50).expect("the call reported usage");
+        (call.usage.input, call.usage.output) = (1000, 200);
+        agent.record_call(&call, UsageSource::Planner).await;
 
         let expected = crate::cost::CostTracker::new(crate::cost::DailyBudget::Limited(
             zeph_common::money::Cents::new(1000.0),
@@ -1366,34 +1409,41 @@ mod tests {
         assert_eq!(snap.cache_read_tokens, 1000);
     }
 
-    #[cfg(feature = "scheduler")]
+    /// A call that needed a schema resend: the ledger row costs exactly what was charged, both at
+    /// the serving provider's model and including the resent tokens.
     #[tokio::test]
-    async fn background_usage_record_prices_at_serving_provider_model() {
+    async fn record_call_row_cost_equals_the_charge() {
         use zeph_llm::provider::LlmProvider as _;
 
-        let (agent, rx) = billing_agent(None);
+        let (mut agent, rx) = billing_agent(None);
         let serving = serving_fast_provider();
         serving
             .chat(&[zeph_llm::provider::Message::from_legacy(Role::User, "q")])
             .await
             .unwrap();
 
-        agent.record_background_cost(1000, 200, &serving);
+        let mut call = CallUsage::from_provider(&serving, 50).expect("the call reported usage");
+        (call.usage.input, call.usage.output) = (1000, 200);
+        call.usage.auxiliary = Some(TokenUsage {
+            input: 4000,
+            output: 600,
+            cache_write: 0,
+            cache_read: 0,
+        });
+
+        agent.record_call(&call, UsageSource::Planner).await;
         let record = agent
-            .build_usage_record(
-                &serving,
-                zeph_memory::UsageSource::Planner,
-                None,
-                None,
-                1000,
-                200,
-                50,
-                None,
-            )
+            .usage_record(&call, UsageSource::Planner)
             .expect("cost tracker enabled");
 
         assert_eq!(record.model_name, "claude-opus-5-5");
-        assert_eq!(record.cost_cents, rx.borrow().cost_spent_cents);
+        assert_eq!(record.usage.input, 5000);
+        let charged = rx.borrow().cost_spent_cents.as_f64();
+        assert!(
+            (record.cost_cents.as_f64() - charged).abs() < 1e-9,
+            "{} vs {charged}",
+            record.cost_cents
+        );
     }
 
     #[test]
@@ -1407,18 +1457,8 @@ mod tests {
         let (plain, _) = billing_agent(None);
         let (billed, _) = billing_agent(Some(aux));
         let record = |agent: &Agent<MockChannel>| {
-            let provider = agent.provider.clone();
             agent
-                .build_usage_record(
-                    &provider,
-                    zeph_memory::UsageSource::Conversation,
-                    None,
-                    None,
-                    1000,
-                    200,
-                    50,
-                    None,
-                )
+                .build_usage_record(1000, 200, 50, None)
                 .expect("cost tracker enabled")
         };
 

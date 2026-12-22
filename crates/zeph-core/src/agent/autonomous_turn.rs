@@ -281,12 +281,7 @@ impl<C: Channel> Agent<C> {
             .map(zeph_config::ProviderName::as_str);
         let named = name.zip(self.runtime.providers.provider_config_snapshot.as_ref());
         let named = named.and_then(|(n, snapshot)| {
-            let entry = self
-                .runtime
-                .providers
-                .provider_pool
-                .iter()
-                .find(|e| e.name.as_deref() == Some(n));
+            let entry = zeph_config::find_provider(&self.runtime.providers.provider_pool, n);
             if entry.is_none() {
                 tracing::debug!(
                     provider = n,
@@ -584,6 +579,15 @@ mod tests {
                 .supervisor_spec()
                 .named
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn supervisor_spec_matches_entry_name_ignoring_case() {
+        let spec = spec_agent(Some("Fast"), &["fast"], true).supervisor_spec();
+        assert_eq!(
+            spec.named.as_ref().and_then(|(e, _)| e.name.as_deref()),
+            Some("fast")
         );
     }
 

@@ -5,6 +5,7 @@ pub use zeph_core::provider_factory::{BootstrapError, build_provider_from_entry}
 
 use std::sync::Arc;
 
+use zeph_config::{ProviderName, find_provider};
 use zeph_llm::any::AnyProvider;
 use zeph_llm::ollama::OllamaProvider;
 use zeph_llm::provider_dyn::LlmProviderDyn;
@@ -98,8 +99,7 @@ fn apply_coe(router: RouterProvider, config: &Config) -> RouterProvider {
             .find(|e| !e.embed)
             .and_then(|e| build_provider_from_entry(e, config, None).ok())
     } else {
-        pool.iter()
-            .find(|e| e.effective_name() == coe_cfg.secondary_provider.as_str())
+        find_provider(pool, coe_cfg.secondary_provider.as_str())
             .and_then(|e| build_provider_from_entry(e, config, None).ok())
     };
     let embed = if coe_cfg.embedding_provider.is_empty() {
@@ -107,8 +107,7 @@ fn apply_coe(router: RouterProvider, config: &Config) -> RouterProvider {
             .find(|e| e.embed)
             .and_then(|e| build_provider_from_entry(e, config, None).ok())
     } else {
-        pool.iter()
-            .find(|e| e.effective_name() == coe_cfg.embedding_provider.as_str())
+        find_provider(pool, coe_cfg.embedding_provider.as_str())
             .and_then(|e| build_provider_from_entry(e, config, None).ok())
     };
     if let (Some(sec), Some(emb)) = (secondary, embed) {
@@ -237,23 +236,49 @@ fn apply_routing_signals(router: RouterProvider, config: &Config) -> RouterProvi
     router
 }
 
-/// Look up a provider entry from the pool by name (exact match on `effective_name()`) or type.
+/// Build the `[[llm.providers]]` entry named `name`, ignoring ASCII case.
 ///
-/// Used by quarantine, guardrail, judge, and experiment eval model resolution.
+/// The one lookup behind every `*_provider` field (spec 001 §8a): a provider type string matches
+/// only an entry without an explicit `name`, whose effective name is its type.
+///
+/// # Errors
+///
+/// Returns `BootstrapError::Provider` when no entry has that name or the entry cannot be built.
 pub fn create_named_provider(
     name: impl AsRef<str>,
     config: &Config,
 ) -> Result<AnyProvider, BootstrapError> {
     let name = name.as_ref();
-    let entry = config
-        .llm
-        .providers
-        .iter()
-        .find(|e| e.effective_name() == name || e.provider_type.as_str() == name)
-        .ok_or_else(|| {
-            BootstrapError::Provider(format!("provider '{name}' not found in [[llm.providers]]"))
-        })?;
+    let entry = find_provider(&config.llm.providers, name).ok_or_else(|| {
+        BootstrapError::Provider(format!("provider '{name}' not found in [[llm.providers]]"))
+    })?;
     build_provider_from_entry(entry, config, None)
+}
+
+/// Build the provider of an enabled security control, whose config key is `field`.
+///
+/// An empty `name` means the primary entry and only that entry: the fall-through of
+/// [`build_single_provider_from_pool`] could hand the control to an embedding-only entry, which
+/// would fail every check.
+///
+/// # Errors
+///
+/// Returns `BootstrapError::Provider`, naming `field`, when the entry is unknown or cannot be
+/// built.
+pub(crate) fn create_security_control_provider(
+    field: &str,
+    name: &ProviderName,
+    config: &Config,
+) -> Result<AnyProvider, BootstrapError> {
+    let pool = &config.llm.providers;
+    let built = match name.as_non_empty() {
+        Some(name) => create_named_provider(name, config),
+        None => pool
+            .get(primary_provider_index(pool))
+            .ok_or_else(|| BootstrapError::Provider("[[llm.providers]] is empty".into()))
+            .and_then(|entry| build_provider_from_entry(entry, config, None)),
+    };
+    built.map_err(|e| BootstrapError::Provider(format!("{field} = {:?}: {e}", name.as_str())))
 }
 
 /// Resolve the embedding provider for the code indexer and retriever.
@@ -305,7 +330,7 @@ pub fn resolve_index_embed_provider(config: &Config, fallback: AnyProvider) -> A
 
 /// Create an `AnyProvider` for use as the summarization provider.
 ///
-/// `model_spec` format (set via `[llm] summary_model`):
+/// `model_spec` format (set via `[llm] summary_model`), tried in this order:
 /// - `<name>` — looks up a provider by name in `[[llm.providers]]`
 /// - `ollama/<model>` — Ollama shorthand: uses the ollama provider from pool with model override
 /// - `claude[/<model>]`, `openai[/<model>]`, `gemini[/<model>]` — type shorthand with optional model
@@ -313,25 +338,21 @@ pub fn create_summary_provider(
     model_spec: &str,
     config: &Config,
 ) -> Result<AnyProvider, BootstrapError> {
-    // Try direct name lookup first (e.g. "claude", "my-openai").
-    if let Some(entry) = config
-        .llm
-        .providers
-        .iter()
-        .find(|e| e.effective_name() == model_spec || e.provider_type.as_str() == model_spec)
-    {
+    // The summary provider is the one setting that also accepts the documented type shorthand.
+    let pool = &config.llm.providers;
+    let by_name_or_type = |spec: &str| {
+        find_provider(pool, spec).or_else(|| pool.iter().find(|e| e.provider_type.as_str() == spec))
+    };
+
+    if let Some(entry) = by_name_or_type(model_spec) {
         return build_provider_from_entry(entry, config, None);
     }
 
     // Handle `type/model` shorthand: override the model on a matching provider.
-    if let Some(((_, model), entry)) = model_spec.split_once('/').and_then(|(b, m)| {
-        config
-            .llm
-            .providers
-            .iter()
-            .find(|e| e.provider_type.as_str() == b || e.effective_name() == b)
-            .map(|e| ((b, m), e))
-    }) {
+    if let Some((entry, model)) = model_spec
+        .split_once('/')
+        .and_then(|(base, model)| by_name_or_type(base).map(|entry| (entry, model)))
+    {
         let mut cloned = entry.clone();
         cloned.model = Some(model.to_owned());
         // Cap summary max_tokens at 4096 — summaries are short.
@@ -447,9 +468,7 @@ fn create_provider_from_pool(config: &Config) -> Result<AnyProvider, BootstrapEr
             // Resolve embedding provider for feature vectors.
             let embed_provider = if bandit_cfg.embedding_provider.is_empty() {
                 None
-            } else if let Some(entry) = pool
-                .iter()
-                .find(|e| e.effective_name() == bandit_cfg.embedding_provider.as_str())
+            } else if let Some(entry) = find_provider(pool, bandit_cfg.embedding_provider.as_str())
             {
                 match build_provider_from_entry(entry, config, None) {
                     Ok(p) => Some(p),
@@ -625,16 +644,20 @@ fn build_triage_provider(
     Ok(AnyProvider::Triage(Box::new(router)))
 }
 
+/// Index of the primary entry: `default = true`, else the first entry that is not embed-only.
+fn primary_provider_index(pool: &[ProviderEntry]) -> usize {
+    pool.iter()
+        .position(|e| e.default)
+        .or_else(|| pool.iter().position(|e| !e.embed))
+        .unwrap_or(0)
+}
+
 /// Pick the default (or first) provider from the pool with fallback on failure.
 pub(crate) fn build_single_provider_from_pool(
     pool: &[ProviderEntry],
     config: &Config,
 ) -> Result<AnyProvider, BootstrapError> {
-    let primary_idx = pool
-        .iter()
-        .position(|e| e.default)
-        .or_else(|| pool.iter().position(|e| !e.embed))
-        .unwrap_or(0);
+    let primary_idx = primary_provider_index(pool);
     let primary = &pool[primary_idx];
     match build_provider_from_entry(primary, config, None) {
         Ok(p) => Ok(p),
@@ -783,6 +806,129 @@ mod tests {
         // For Ollama, provider construction succeeds without a live server.
         let result = build_single_provider_from_pool(&config.llm.providers, &config);
         assert!(result.is_ok(), "expected Ok but got: {result:?}");
+    }
+
+    // ── one resolver (#7270) ─────────────────────────────────────────────────
+
+    fn ollama_entry(name: &str, model: &str) -> ProviderEntry {
+        ProviderEntry {
+            provider_type: ProviderKind::Ollama,
+            name: Some(name.into()),
+            model: Some(model.into()),
+            ..ProviderEntry::default()
+        }
+    }
+
+    fn config_with(providers: Vec<ProviderEntry>) -> Config {
+        let mut config = Config::load(Path::new("/nonexistent")).unwrap();
+        config.llm.providers = providers;
+        config
+    }
+
+    fn unbuildable_entry(name: &str) -> ProviderEntry {
+        ProviderEntry {
+            provider_type: ProviderKind::Claude,
+            name: Some(name.into()),
+            ..ProviderEntry::default()
+        }
+    }
+
+    #[test]
+    fn named_provider_lookup_ignores_case_and_never_matches_a_type_string() {
+        let config = config_with(vec![ollama_entry("fast", "qwen3:8b")]);
+        assert!(super::create_named_provider("Fast", &config).is_ok());
+        assert!(super::create_named_provider("ollama", &config).is_err());
+    }
+
+    #[test]
+    fn summary_provider_accepts_a_name_or_the_type_shorthand() {
+        let config = config_with(vec![ollama_entry("fast", "qwen3:8b")]);
+        for spec in ["FAST", "ollama", "ollama/qwen3:1.7b", "Fast/qwen3:1.7b"] {
+            assert!(
+                super::create_summary_provider(spec, &config).is_ok(),
+                "{spec}"
+            );
+        }
+        assert!(super::create_summary_provider("claude", &config).is_err());
+    }
+
+    #[test]
+    fn security_control_uses_the_named_entry() {
+        use zeph_config::ProviderName;
+        use zeph_llm::provider::LlmProvider as _;
+
+        let config = config_with(vec![
+            ollama_entry("main", "main-model"),
+            ollama_entry("guard", "guard-model"),
+        ]);
+        let provider = super::create_security_control_provider(
+            "security.guardrail.provider",
+            &ProviderName::new("Guard"),
+            &config,
+        )
+        .unwrap();
+        assert_eq!(provider.effective_model_identifier(), "guard-model");
+    }
+
+    #[test]
+    fn security_control_without_a_name_uses_the_primary_entry_as_a_leaf_under_routing() {
+        use zeph_config::ProviderName;
+        use zeph_llm::provider::LlmProvider as _;
+
+        let mut config = config_with(vec![
+            ollama_entry("first", "first-model"),
+            ProviderEntry {
+                default: true,
+                ..ollama_entry("primary", "primary-model")
+            },
+        ]);
+        config.llm.routing = zeph_core::config::LlmRoutingStrategy::Ema;
+        let provider = super::create_security_control_provider(
+            "security.guardrail.provider",
+            &ProviderName::default(),
+            &config,
+        )
+        .unwrap();
+        assert!(!matches!(provider, AnyProvider::Router(_)));
+        assert_eq!(provider.effective_model_identifier(), "primary-model");
+    }
+
+    #[test]
+    fn security_control_names_its_field_for_an_unknown_entry() {
+        use zeph_config::ProviderName;
+
+        let config = config_with(vec![ollama_entry("fast", "qwen3:8b")]);
+        let err = super::create_security_control_provider(
+            "security.content_isolation.quarantine.model",
+            &ProviderName::new("ollama"),
+            &config,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("security.content_isolation.quarantine.model"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn security_control_does_not_fall_through_when_the_primary_cannot_be_built() {
+        use zeph_config::ProviderName;
+
+        let config = config_with(vec![
+            unbuildable_entry("primary"),
+            ollama_entry("other", "qwen3:8b"),
+        ]);
+        let err = super::create_security_control_provider(
+            "security.guardrail.provider",
+            &ProviderName::default(),
+            &config,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("security.guardrail.provider"),
+            "{err}"
+        );
     }
 
     // ── resolve_index_embed_provider ─────────────────────────────────────────

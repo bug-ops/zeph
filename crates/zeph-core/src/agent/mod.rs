@@ -1286,6 +1286,7 @@ impl<C: Channel> Agent<C> {
         self.runtime.debug.end_iteration_span(turn_idx, span_status);
 
         self.end_turn(t);
+        self.drain_call_usage().await;
         result
     }
 

@@ -21,14 +21,21 @@ cargo-fuzz = true
 arbitrary = { version = "1.5.0", features = ["derive"], optional = true }
 libfuzzer-sys = "0.4.13"
 toml = { version = "1.2.3", optional = true }
+zeph-a2a = { path = "../crates/zeph-a2a", features = ["fuzzing", "server"], optional = true }
+zeph-acp = { path = "../crates/zeph-acp", features = ["fuzzing"], optional = true }
 zeph-config = { path = "../crates/zeph-config", optional = true }
+zeph-gateway = { path = "../crates/zeph-gateway", features = ["fuzzing"], optional = true }
 zeph-index = { path = "../crates/zeph-index", features = ["sqlite"], optional = true }
 zeph-plugins = { path = "../crates/zeph-plugins", features = ["sqlite"], optional = true }
 zeph-skills = { path = "../crates/zeph-skills", optional = true }
 
 [features]
+a2a_jsonrpc = ["dep:zeph-a2a"]
+a2a_sse = ["dep:zeph-a2a"]
+acp_params = ["dep:zeph-acp"]
 chunk_file = ["dep:arbitrary", "dep:zeph-index"]
 config_toml = ["dep:toml", "dep:zeph-config"]
+gateway_webhook = ["dep:zeph-gateway"]
 plugin_manifest = ["dep:toml", "dep:zeph-plugins"]
 skill_extensions = ["dep:zeph-skills"]
 skill_frontmatter = ["dep:zeph-skills"]
@@ -72,3 +79,35 @@ test = false
 doc = false
 bench = false
 required-features = ["plugin_manifest"]
+
+[[bin]]
+name = "a2a_jsonrpc"
+path = "fuzz_targets/a2a_jsonrpc.rs"
+test = false
+doc = false
+bench = false
+required-features = ["a2a_jsonrpc"]
+
+[[bin]]
+name = "a2a_sse"
+path = "fuzz_targets/a2a_sse.rs"
+test = false
+doc = false
+bench = false
+required-features = ["a2a_sse"]
+
+[[bin]]
+name = "gateway_webhook"
+path = "fuzz_targets/gateway_webhook.rs"
+test = false
+doc = false
+bench = false
+required-features = ["gateway_webhook"]
+
+[[bin]]
+name = "acp_params"
+path = "fuzz_targets/acp_params.rs"
+test = false
+doc = false
+bench = false
+required-features = ["acp_params"]

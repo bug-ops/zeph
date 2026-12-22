@@ -14,7 +14,7 @@ use crate::fraction::UnitClosed;
 
 use super::{
     CandleConfig, CoeConfig, ComplexityRoutingConfig, LlmRoutingStrategy, ProviderEntry,
-    RouterConfig,
+    RouterConfig, find_provider,
 };
 
 fn default_response_cache_ttl_secs() -> u64 {
@@ -372,7 +372,7 @@ impl LlmConfig {
         } else {
             self.providers
                 .iter()
-                .find(|p| p.effective_name() == name_hint && p.stt_model.is_some())
+                .find(|p| p.is_named(name_hint) && p.stt_model.is_some())
         }
     }
 
@@ -471,11 +471,7 @@ impl LlmConfig {
         if stt.provider.is_empty() {
             return Ok(());
         }
-        let found = self
-            .providers
-            .iter()
-            .find(|p| p.effective_name() == stt.provider.as_str());
-        match found {
+        match find_provider(&self.providers, stt.provider.as_str()) {
             None => {
                 return Err(ConfigError::Validation(format!(
                     "[llm.stt].provider = {:?} does not match any [[llm.providers]] entry",
@@ -526,7 +522,7 @@ impl LlmConfig {
             return;
         }
         let name = provider_name.as_str();
-        let Some(entry) = self.providers.iter().find(|p| p.effective_name() == name) else {
+        let Some(entry) = find_provider(&self.providers, name) else {
             tracing::warn!(
                 provider = name,
                 "{feature_label} provider '{name}' not found in [[llm.providers]]"

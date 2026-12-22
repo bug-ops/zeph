@@ -189,8 +189,15 @@ The hand-written Claude client is replaced by the official `anthropic` SDK, pinn
 
 Live verification against the Claude API passed on 2026-12-22 (HEAD `9fe35592`): streaming and non-streaming calls, multi-turn tool use, thinking replay, prompt cache reads and `404`/`400` mapping. Not exercised live: the `429`/`retry-after` path and a degraded (dropped-block) reply.
 
-- **Thinking summaries** are requested (`thinking.display = "summarized"`) but not shown to users in any channel: the stream drainer drops `ThinkingChunk` and `send_thinking_chunk` has no production caller (#7287)
+- **Thinking summaries** are requested (`thinking.display = "summarized"`) and shown as display-only text (#7287): `ChatResponse::Text` carries `thinking: Vec<String>`, filled by both the non-streaming and the streaming paths. It is never replayed or persisted; `ThinkingBlock::Redacted` and signatures are never forwarded (see [[007-channels/spec]])
 - **Message form**: on the tool path plain-text history messages are sent as strings, not block arrays (see [[088-prompt-cache-prefix-stability/spec]] section 6a)
+
+## Redirects and Retry for Gemini and OpenAI (#7286, #7284)
+
+- Gemini builds its own `NoRedirectClient`, as Claude does: the key never follows a redirect and a `3xx` is an API error
+- Every OpenAI chat-completions request, `chat_typed` included, goes through one helper under `send_with_retry`, which also clears the stale usage of an earlier call
+- A non-streaming OpenAI, Cocoon or Gonka reply with `content: null` (refusal) is billed (usage stored first) and `chat`/`chat_typed` return `LlmError::EmptyResponse`, not `Refused`, so router fallback continues; `content: ""` still returns an empty string
+- Claude structured output sends a `oneOf` schema as `anyOf`; a union beside `type`/`properties` falls back to the tool path
 
 ## Shared Retry Policy (#7275, #6531, #6491)
 

@@ -44,6 +44,8 @@ use zeph_common::http_middleware::AuthConfig;
 use crate::error::A2aError;
 use crate::ibct::{IbctKey, ibct_scope_origin};
 use crate::types::AgentCard;
+#[cfg(feature = "fuzzing")]
+pub(crate) use handlers::decode_request;
 use router::{IbctConfig, build_router_with_full_config};
 pub use state::{AppState, ProcessorEvent, TaskManager, TaskProcessor};
 

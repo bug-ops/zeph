@@ -46,11 +46,12 @@ impl<C: Channel> Agent<C> {
             }
         };
         SummarizationDeps {
-            provider: compaction_provider,
+            provider: compaction_provider.with_own_usage_slot(),
             llm_timeout: std::time::Duration::from_secs(self.runtime.config.timeouts.llm_seconds),
             token_counter: token_counter_adapter,
             structured_summaries: self.services.memory.compaction.structured_summaries,
             on_anchored_summary,
+            on_usage: Some(self.usage_sink()),
         }
     }
 
@@ -76,11 +77,12 @@ impl<C: Channel> Agent<C> {
             self.resolve_background_provider(condense_provider.as_str())
         };
         SummarizationDeps {
-            provider,
+            provider: provider.with_own_usage_slot(),
             llm_timeout: std::time::Duration::from_secs(self.runtime.config.timeouts.llm_seconds),
             token_counter: token_counter_adapter,
             structured_summaries: self.services.memory.compaction.structured_summaries,
             on_anchored_summary: None,
+            on_usage: Some(self.usage_sink()),
         }
     }
 

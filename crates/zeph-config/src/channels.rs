@@ -1628,6 +1628,356 @@ pub struct McpRootEntry {
     pub name: Option<String>,
 }
 
+/// A rejected `[mcp.servers.oauth.client]` value.
+///
+/// The messages never echo the rejected input, which may carry a pasted secret.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum OAuthIdentityError {
+    /// `client_id` is empty or blank.
+    #[error("OAuth client_id must not be empty")]
+    EmptyClientId,
+    /// `url` is not usable as a client ID metadata document URL.
+    #[error(
+        "OAuth client metadata url must be an https URL with a non-root path and without \
+         credentials, fragment or whitespace"
+    )]
+    InvalidMetadataUrl,
+    /// `issuer` is not usable as an authorization server issuer identifier.
+    #[error(
+        "OAuth issuer must be an https URL (http on loopback only) without credentials, query, \
+         fragment or whitespace"
+    )]
+    InvalidIssuer,
+    /// `client_secret_key` is set without the `issuer` the secret belongs to.
+    #[error(
+        "OAuth client_secret_key requires `issuer`, the authorization server that issued the \
+         secret"
+    )]
+    SecretWithoutIssuer,
+}
+
+/// A non-empty OAuth client identifier issued by an authorization server.
+///
+/// # Examples
+///
+/// ```
+/// use zeph_config::OAuthClientId;
+///
+/// let id = OAuthClientId::parse("zeph-desktop")?;
+/// assert_eq!(id.as_str(), "zeph-desktop");
+/// assert!(OAuthClientId::parse("  ").is_err());
+/// # Ok::<_, zeph_config::OAuthIdentityError>(())
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct OAuthClientId(String);
+
+impl OAuthClientId {
+    /// Validate `raw` as a client identifier.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`OAuthIdentityError::EmptyClientId`] when `raw` is blank.
+    pub fn parse(raw: &str) -> Result<Self, OAuthIdentityError> {
+        if raw.trim().is_empty() {
+            return Err(OAuthIdentityError::EmptyClientId);
+        }
+        Ok(Self(raw.to_owned()))
+    }
+
+    /// The identifier as sent to the authorization server.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl TryFrom<String> for OAuthClientId {
+    type Error = OAuthIdentityError;
+
+    fn try_from(raw: String) -> Result<Self, Self::Error> {
+        Self::parse(&raw)
+    }
+}
+
+impl From<OAuthClientId> for String {
+    fn from(id: OAuthClientId) -> Self {
+        id.0
+    }
+}
+
+/// HTTPS URL of a Client ID Metadata Document, used verbatim as the client identifier.
+///
+/// The original spelling is kept: the authorization server compares it byte for byte with
+/// the `client_id` inside the hosted document.
+///
+/// # Examples
+///
+/// ```
+/// use zeph_config::ClientMetadataUrl;
+///
+/// assert!(ClientMetadataUrl::parse("https://example.com/zeph/client.json").is_ok());
+/// assert!(ClientMetadataUrl::parse("https://example.com/").is_err());
+/// assert!(ClientMetadataUrl::parse("http://example.com/client.json").is_err());
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct ClientMetadataUrl(String);
+
+impl ClientMetadataUrl {
+    /// Validate `raw` as a metadata document URL.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`OAuthIdentityError::InvalidMetadataUrl`] unless `raw` is an `https` URL with a
+    /// non-root path, no user info, no fragment and no whitespace.
+    pub fn parse(raw: &str) -> Result<Self, OAuthIdentityError> {
+        let invalid = OAuthIdentityError::InvalidMetadataUrl;
+        if raw.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            return Err(invalid);
+        }
+        let url = url::Url::parse(raw).map_err(|_| invalid)?;
+        let usable = url.scheme() == "https"
+            && url.path() != "/"
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.fragment().is_none();
+        if usable {
+            Ok(Self(raw.to_owned()))
+        } else {
+            Err(invalid)
+        }
+    }
+
+    /// The URL as configured.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl TryFrom<String> for ClientMetadataUrl {
+    type Error = OAuthIdentityError;
+
+    fn try_from(raw: String) -> Result<Self, Self::Error> {
+        Self::parse(&raw)
+    }
+}
+
+impl From<ClientMetadataUrl> for String {
+    fn from(url: ClientMetadataUrl) -> Self {
+        url.0
+    }
+}
+
+/// Issuer identifier of an authorization server (RFC 8414), pinning the server a
+/// pre-registered client belongs to.
+///
+/// The original spelling is kept: it is compared byte for byte with the `issuer` in the
+/// server's metadata. Plain `http` is accepted for loopback hosts only.
+///
+/// # Examples
+///
+/// ```
+/// use zeph_config::OAuthIssuer;
+///
+/// assert!(OAuthIssuer::parse("https://auth.example.com").is_ok());
+/// assert!(OAuthIssuer::parse("http://127.0.0.1:8080").is_ok());
+/// assert!(OAuthIssuer::parse("http://auth.example.com").is_err());
+/// assert!(OAuthIssuer::parse("https://auth.example.com/?tenant=a").is_err());
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct OAuthIssuer(String);
+
+impl OAuthIssuer {
+    /// Validate `raw` as an issuer identifier.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`OAuthIdentityError::InvalidIssuer`] unless `raw` is an `https` URL (or an
+    /// `http` URL of a loopback host) without user info, query, fragment or whitespace.
+    pub fn parse(raw: &str) -> Result<Self, OAuthIdentityError> {
+        let invalid = OAuthIdentityError::InvalidIssuer;
+        if raw.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            return Err(invalid);
+        }
+        let url = url::Url::parse(raw).map_err(|_| invalid)?;
+        let transport = match url.scheme() {
+            "https" => true,
+            "http" => url
+                .host_str()
+                .is_some_and(zeph_common::net::is_loopback_host),
+            _ => false,
+        };
+        let usable = transport
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.query().is_none()
+            && url.fragment().is_none();
+        if usable {
+            Ok(Self(raw.to_owned()))
+        } else {
+            Err(invalid)
+        }
+    }
+
+    /// The identifier as configured.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl TryFrom<String> for OAuthIssuer {
+    type Error = OAuthIdentityError;
+
+    fn try_from(raw: String) -> Result<Self, Self::Error> {
+        Self::parse(&raw)
+    }
+}
+
+impl From<OAuthIssuer> for String {
+    fn from(issuer: OAuthIssuer) -> Self {
+        issuer.0
+    }
+}
+
+/// How Zeph identifies itself to an MCP server's authorization server
+/// (`[mcp.servers.oauth.client]`).
+///
+/// # Examples
+///
+/// ```
+/// use zeph_config::{McpOAuthClient, McpOAuthConfig};
+///
+/// let oauth: McpOAuthConfig = toml::from_str(
+///     r#"
+///     enabled = true
+///     [client]
+///     type = "pre_registered"
+///     client_id = "zeph-desktop"
+///     client_secret_key = "ZEPH_MCP_CLIENT_SECRET_EXAMPLE"
+///     issuer = "https://auth.example.com"
+///     "#,
+/// )?;
+/// assert!(matches!(oauth.client, McpOAuthClient::PreRegistered { .. }));
+/// # Ok::<_, toml::de::Error>(())
+/// ```
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(try_from = "McpOAuthClientToml", into = "McpOAuthClientToml")]
+pub enum McpOAuthClient {
+    /// Dynamic Client Registration.
+    #[default]
+    Dynamic,
+    /// A client registered with the authorization server out of band.
+    PreRegistered {
+        /// Identifier issued by the authorization server.
+        client_id: OAuthClientId,
+        /// How the client authenticates and which server it belongs to.
+        auth: PreRegisteredAuth,
+    },
+    /// A Client ID Metadata Document; requires authorization server support.
+    MetadataDocument {
+        /// URL of the hosted document.
+        url: ClientMetadataUrl,
+    },
+}
+
+/// Authentication of a pre-registered client.
+///
+/// A client secret cannot be configured without the issuer it may be sent to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PreRegisteredAuth {
+    /// Public client without a secret.
+    Public {
+        /// Authorization server the client is registered with, verified when set.
+        issuer: Option<OAuthIssuer>,
+    },
+    /// Confidential client.
+    Confidential {
+        /// Age vault key holding the client secret; the secret itself is never written to
+        /// the config file.
+        client_secret_key: String,
+        /// The only authorization server the secret is sent to.
+        issuer: OAuthIssuer,
+    },
+}
+
+/// TOML shape of [`McpOAuthClient`].
+#[derive(Deserialize, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+enum McpOAuthClientToml {
+    Dynamic,
+    PreRegistered {
+        client_id: OAuthClientId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        client_secret_key: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        issuer: Option<OAuthIssuer>,
+    },
+    MetadataDocument {
+        url: ClientMetadataUrl,
+    },
+}
+
+impl TryFrom<McpOAuthClientToml> for McpOAuthClient {
+    type Error = OAuthIdentityError;
+
+    fn try_from(raw: McpOAuthClientToml) -> Result<Self, Self::Error> {
+        Ok(match raw {
+            McpOAuthClientToml::Dynamic => Self::Dynamic,
+            McpOAuthClientToml::PreRegistered {
+                client_id,
+                client_secret_key,
+                issuer,
+            } => Self::PreRegistered {
+                client_id,
+                auth: match client_secret_key {
+                    None => PreRegisteredAuth::Public { issuer },
+                    Some(client_secret_key) => PreRegisteredAuth::Confidential {
+                        client_secret_key,
+                        issuer: issuer.ok_or(OAuthIdentityError::SecretWithoutIssuer)?,
+                    },
+                },
+            },
+            McpOAuthClientToml::MetadataDocument { url } => Self::MetadataDocument { url },
+        })
+    }
+}
+
+impl From<McpOAuthClient> for McpOAuthClientToml {
+    fn from(client: McpOAuthClient) -> Self {
+        match client {
+            McpOAuthClient::Dynamic => Self::Dynamic,
+            McpOAuthClient::PreRegistered { client_id, auth } => {
+                let (client_secret_key, issuer) = match auth {
+                    PreRegisteredAuth::Public { issuer } => (None, issuer),
+                    PreRegisteredAuth::Confidential {
+                        client_secret_key,
+                        issuer,
+                    } => (Some(client_secret_key), Some(issuer)),
+                };
+                Self::PreRegistered {
+                    client_id,
+                    client_secret_key,
+                    issuer,
+                }
+            }
+            McpOAuthClient::MetadataDocument { url } => Self::MetadataDocument { url },
+        }
+    }
+}
+
+impl McpOAuthClient {
+    /// Whether this is the default identity, which `--init` leaves out of the config file.
+    #[must_use]
+    pub fn is_dynamic(&self) -> bool {
+        matches!(self, Self::Dynamic)
+    }
+}
+
 /// OAuth 2.1 configuration for an MCP server.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct McpOAuthConfig {
@@ -1646,6 +1996,9 @@ pub struct McpOAuthConfig {
     /// Client name sent during dynamic registration.
     #[serde(default = "default_oauth_client_name")]
     pub client_name: String,
+    /// Client identity presented to the authorization server.
+    #[serde(default, skip_serializing_if = "McpOAuthClient::is_dynamic")]
+    pub client: McpOAuthClient,
 }
 
 impl Default for McpOAuthConfig {
@@ -1656,6 +2009,7 @@ impl Default for McpOAuthConfig {
             scopes: Vec::new(),
             callback_port: default_oauth_callback_port(),
             client_name: default_oauth_client_name(),
+            client: McpOAuthClient::default(),
         }
     }
 }

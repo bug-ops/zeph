@@ -24,8 +24,10 @@
 //! When a server reconnects or refreshes its tool list (e.g. via `tools/list_changed`),
 //! the new tools MUST also be passed through `sanitize_tools()` before use.
 
+use std::num::NonZeroUsize;
 use std::sync::LazyLock;
 
+use lru::LruCache;
 use regex::Regex;
 use zeph_common::text::truncate_to_bytes;
 
@@ -637,39 +639,54 @@ fn detect_cross_tool_references(
 /// For hyphenated names, `\b` does not work correctly because hyphen is a word boundary
 /// character. A custom boundary set is used instead: whitespace and common punctuation.
 fn name_referenced_in(text: &str, tool_name: &str) -> bool {
-    use std::num::NonZeroUsize;
-    use std::sync::OnceLock;
-
-    use lru::LruCache;
+    static HYPHENATED: LazyLock<NameRegexCache> = LazyLock::new(new_name_regex_cache);
+    static PLAIN: LazyLock<NameRegexCache> = LazyLock::new(new_name_regex_cache);
 
     let lower_text = text.to_lowercase();
     let lower_name = tool_name.to_lowercase();
-    let capacity = || NonZeroUsize::new(NAME_REGEX_CACHE_CAPACITY).expect("capacity is non-zero");
+    let escaped = || regex::escape(&lower_name);
 
     if tool_name.contains('-') {
         // Custom word boundaries for hyphenated names.
-        static CACHE: OnceLock<parking_lot::Mutex<LruCache<String, Regex>>> = OnceLock::new();
-        let cache = CACHE.get_or_init(|| parking_lot::Mutex::new(LruCache::new(capacity())));
-        let mut guard = cache.lock();
-        let re = guard.get_or_insert(lower_name.clone(), || {
-            let escaped = regex::escape(&lower_name);
-            let pattern =
-                format!(r#"(?:^|[\s,;.()\[\]{{}}\"'`]){escaped}(?:[\s,;.()\[\]{{}}\"'`]|$)"#);
-            Regex::new(&pattern).expect("cross-ref hyphen regex")
-        });
-        re.is_match(&lower_text)
+        matches_cached(&HYPHENATED, &lower_text, &lower_name, || {
+            let escaped = escaped();
+            format!(r#"(?:^|[\s,;.()\[\]{{}}\"'`]){escaped}(?:[\s,;.()\[\]{{}}\"'`]|$)"#)
+        })
     } else {
         // Plain word boundary is fine for non-hyphenated names.
-        static CACHE: OnceLock<parking_lot::Mutex<LruCache<String, Regex>>> = OnceLock::new();
-        let cache = CACHE.get_or_init(|| parking_lot::Mutex::new(LruCache::new(capacity())));
-        let mut guard = cache.lock();
-        let re = guard.get_or_insert(lower_name.clone(), || {
-            let escaped = regex::escape(&lower_name);
-            let pattern = format!(r"\b{escaped}\b");
-            Regex::new(&pattern).expect("cross-ref word boundary regex")
-        });
-        re.is_match(&lower_text)
+        matches_cached(&PLAIN, &lower_text, &lower_name, || {
+            format!(r"\b{}\b", escaped())
+        })
     }
+}
+
+type NameRegexCache = parking_lot::Mutex<LruCache<String, Regex>>;
+
+fn new_name_regex_cache() -> NameRegexCache {
+    let capacity = NonZeroUsize::MIN.saturating_add(NAME_REGEX_CACHE_CAPACITY - 1);
+    parking_lot::Mutex::new(LruCache::new(capacity))
+}
+
+/// Match `lower_text` against the cached regex for `lower_name`.
+///
+/// A name long enough to exceed the regex size limit falls back to a substring match, which
+/// over-reports rather than missing a reference.
+fn matches_cached(
+    cache: &NameRegexCache,
+    lower_text: &str,
+    lower_name: &str,
+    pattern: impl FnOnce() -> String,
+) -> bool {
+    cache
+        .lock()
+        .try_get_or_insert(lower_name.to_owned(), || Regex::new(&pattern()))
+        .map_or_else(
+            |e| {
+                tracing::warn!(error = %e, "cross-reference regex rejected, matching substring");
+                lower_text.contains(lower_name)
+            },
+            |re| re.is_match(lower_text),
+        )
 }
 
 /// Sanitize and truncate server instructions.
@@ -1763,6 +1780,13 @@ mod tests {
                 .any(|r| { r.source_tool == "list_pages" && r.target_tool == "fetch-url" }),
             "hyphenated tool name 'fetch-url' must be matched via custom boundary regex"
         );
+    }
+
+    #[test]
+    fn name_too_long_for_a_regex_falls_back_to_substring_match() {
+        let name = "a".repeat(2_000_000);
+        // No word boundary around the name, so only the substring fallback can match.
+        assert!(name_referenced_in(&format!("x{name}y"), &name));
     }
 
     #[test]

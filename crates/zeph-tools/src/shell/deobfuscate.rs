@@ -19,23 +19,22 @@ use std::sync::LazyLock;
 use regex::Regex;
 use tracing;
 
+use crate::literal_regex;
+
 /// Maximum input length processed by the deobfuscator.
 ///
 /// Commands longer than this are silently truncated before normalization.
 const MAX_INPUT_BYTES: usize = 8192;
 
-static RE_HEX: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\\x([0-9a-fA-F]{2})").expect("RE_HEX"));
-static RE_OCT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\\([0-7]{1,3})").expect("RE_OCT"));
-static RE_UNI: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\\u([0-9a-fA-F]{4})").expect("RE_UNI"));
+static RE_HEX: LazyLock<Regex> = LazyLock::new(|| literal_regex(r"\\x([0-9a-fA-F]{2})"));
+static RE_OCT: LazyLock<Regex> = LazyLock::new(|| literal_regex(r"\\([0-7]{1,3})"));
+static RE_UNI: LazyLock<Regex> = LazyLock::new(|| literal_regex(r"\\u([0-9a-fA-F]{4})"));
 static RE_VAR_BRACE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}").expect("RE_VAR_BRACE"));
+    LazyLock::new(|| literal_regex(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}"));
 static RE_VAR_PLAIN: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\$([A-Za-z_][A-Za-z0-9_]*)").expect("RE_VAR_PLAIN"));
-static RE_BACKTICK: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"`([^`]*)`").expect("RE_BACKTICK"));
-static RE_SPACE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\s+").expect("RE_SPACE"));
+    LazyLock::new(|| literal_regex(r"\$([A-Za-z_][A-Za-z0-9_]*)"));
+static RE_BACKTICK: LazyLock<Regex> = LazyLock::new(|| literal_regex(r"`([^`]*)`"));
+static RE_SPACE: LazyLock<Regex> = LazyLock::new(|| literal_regex(r"\s+"));
 
 /// Normalize an obfuscated shell command string for blocklist and policy evaluation.
 ///

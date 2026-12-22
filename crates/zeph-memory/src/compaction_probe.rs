@@ -15,6 +15,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use zeph_llm::any::AnyProvider;
 use zeph_llm::provider::{LlmProvider as _, Message, MessageMetadata, MessagePart, Role};
+use zeph_llm::{UsageSink, report_call_usage};
 
 use crate::error::MemoryError;
 
@@ -462,6 +463,10 @@ pub async fn answer_probe_questions(
 ///
 /// The caller treats `None` as "no opinion" and proceeds with compaction.
 ///
+/// `on_usage` receives the usage of each probe request the model answered, including requests
+/// whose reply could not be used. Pass a provider with a usage slot of its own
+/// ([`AnyProvider::with_own_usage_slot`]).
+///
 /// # Errors
 ///
 /// Returns `MemoryError` if an LLM call fails. Callers should treat this as non-fatal
@@ -471,6 +476,7 @@ pub async fn validate_compaction(
     messages: Vec<Message>,
     summary: String,
     config: &CompactionProbeConfig,
+    on_usage: Option<&UsageSink>,
 ) -> Result<Option<CompactionProbeResult>, MemoryError> {
     if !config.enabled {
         return Ok(None);
@@ -480,7 +486,7 @@ pub async fn validate_compaction(
     let start = Instant::now();
 
     let result = tokio::time::timeout(timeout, async {
-        run_probe(provider, messages, summary, config).await
+        run_probe(provider, messages, summary, config, on_usage).await
     })
     .await;
 
@@ -507,6 +513,7 @@ async fn run_probe(
     messages: Vec<Message>,
     summary: String,
     config: &CompactionProbeConfig,
+    on_usage: Option<&UsageSink>,
 ) -> Result<Option<CompactionProbeResult>, MemoryError> {
     if summary.len() < 10 {
         tracing::warn!(
@@ -516,7 +523,10 @@ async fn run_probe(
         return Ok(None);
     }
 
-    let questions = generate_probe_questions(&provider, &messages, config.max_questions).await?;
+    let started = Instant::now();
+    let questions = generate_probe_questions(&provider, &messages, config.max_questions).await;
+    report_call_usage(on_usage, &provider, started);
+    let questions = questions?;
 
     if questions.len() < 2 {
         tracing::debug!(
@@ -545,7 +555,10 @@ async fn run_probe(
         }
     }
 
-    let answers = answer_probe_questions(&provider, &summary, &questions).await?;
+    let started = Instant::now();
+    let answers = answer_probe_questions(&provider, &summary, &questions).await;
+    report_call_usage(on_usage, &provider, started);
+    let answers = answers?;
 
     let (per_question_scores, _simple_avg) = score_answers(&questions, &answers);
 

@@ -1267,8 +1267,8 @@ pub(crate) async fn run_daemon(
     } else {
         agent
     };
-    let agent = agent_setup::apply_quarantine_provider(agent, app.build_quarantine_provider());
-    let agent = agent_setup::apply_guardrail(agent, app.build_guardrail_provider());
+    let agent = agent_setup::apply_quarantine_provider(agent, app.build_quarantine_provider()?);
+    let agent = agent_setup::apply_guardrail(agent, app.build_guardrail_provider()?);
     #[cfg(feature = "classifiers")]
     let agent = agent_setup::apply_three_class_classifier(agent, config);
     #[cfg(feature = "classifiers")]

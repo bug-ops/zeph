@@ -39,6 +39,7 @@ Sub-agents are managed via chat commands and the `zeph agents` CLI:
 /agent list                    # list available definitions
 /agent spawn researcher "summarize this PR"
 /agent bg worker "run tests"   # background execution
+/agent spawn researcher --model quality --effort high "audit the parser"   # per-run overrides
 /agent status                  # show active agents
 /agent cancel <id>             # cancel by ID prefix
 /agent approve <id>            # approve a pending confirmation
@@ -46,6 +47,8 @@ Sub-agents are managed via chat commands and the `zeph agents` CLI:
 /agent resume <id> "continue"  # resume session with transcript
 @researcher "what is Rust?"    # mention shorthand
 ```
+
+`--model` names a `[[llm.providers]]` entry and `--effort` takes `low`, `medium`, or `high`. Both win over the definition's `model` and `effort` frontmatter keys, which win over the parent's settings. `/agent resume` reuses the values recorded in the transcript.
 
 CLI management outside a session:
 

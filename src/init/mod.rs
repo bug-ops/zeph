@@ -243,14 +243,12 @@ pub(crate) struct WizardState {
     pub(crate) pre_execution_verify_enabled: bool,
     pub(crate) pre_execution_verify_allowed_paths: Vec<String>,
     pub(crate) guardrail_enabled: bool,
-    pub(crate) guardrail_provider: String,
     pub(crate) guardrail_model: String,
     pub(crate) guardrail_action: String,
-    pub(crate) guardrail_timeout_ms: u64,
+    /// `None` leaves the timeout to be scaled by provider kind.
+    pub(crate) guardrail_timeout_ms: Option<u64>,
     /// SONAR NLI entailment check stage (#5438).
     pub(crate) nli_enabled: bool,
-    /// Provider name from `[[llm.providers]]` for NLI inference; empty = primary provider.
-    pub(crate) nli_provider: String,
     /// PAAC secret placeholder masking registry (#5437).
     pub(crate) secret_masking_enabled: bool,
     #[cfg(feature = "classifiers")]
@@ -571,12 +569,10 @@ impl Default for WizardState {
             pre_execution_verify_enabled: true,
             pre_execution_verify_allowed_paths: Vec::new(),
             guardrail_enabled: false,
-            guardrail_provider: "ollama".to_owned(),
             guardrail_model: "llama-guard-3:1b".to_owned(),
             guardrail_action: "block".to_owned(),
-            guardrail_timeout_ms: 500,
+            guardrail_timeout_ms: None,
             nli_enabled: false,
-            nli_provider: String::new(),
             secret_masking_enabled: true,
             #[cfg(feature = "classifiers")]
             classifiers_enabled: false,
@@ -1488,7 +1484,6 @@ pub(crate) fn build_config(state: &WizardState) -> Config {
     config.skills.rl_routing_enabled = state.rl_routing_enabled;
     if state.guardrail_enabled {
         config.security.guardrail.enabled = true;
-        config.security.guardrail.provider = Some(state.guardrail_provider.clone());
         if !state.guardrail_model.is_empty() {
             config.security.guardrail.model = Some(state.guardrail_model.clone());
         }
@@ -1500,8 +1495,6 @@ pub(crate) fn build_config(state: &WizardState) -> Config {
     }
     if state.nli_enabled {
         config.security.content_isolation.nli.enabled = true;
-        config.security.content_isolation.nli.provider =
-            zeph_config::ProviderName::new(state.nli_provider.as_str());
     }
     if state.secret_masking_enabled {
         config.security.content_isolation.secret_masking.enabled = true;

@@ -31,6 +31,7 @@ use zeph_context::input::CorrectionConfig;
 use zeph_context::manager::ContextManager;
 use zeph_context::summarization::SummarizationDeps;
 use zeph_context::typed_page::TypedPagesState;
+use zeph_llm::UsageSink;
 use zeph_llm::any::AnyProvider;
 use zeph_llm::provider::{Message, TurnContextBlock};
 use zeph_memory::semantic::SemanticMemory;
@@ -519,6 +520,9 @@ pub struct ProviderHandles {
     ///
     /// Falls back to `primary` when the `[memory] compaction_provider` config field is empty.
     pub compaction: AnyProvider,
+    /// Receiver of the usage of the calls made with these handles, so that the caller can bill
+    /// them. Pass `None` when they are not accounted for.
+    pub on_usage: Option<UsageSink>,
 }
 
 /// Abstract status sink for emitting short progress strings to the channel.

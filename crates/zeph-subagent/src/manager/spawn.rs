@@ -9,7 +9,9 @@ use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 use zeph_common::trust_level::TranscriptTrustSchema;
-use zeph_config::{BgIsolation, ContentIsolationConfig, SubAgentConfig, SubagentInstructions};
+use zeph_config::{
+    BgIsolation, ContentIsolationConfig, SubAgentConfig, SubagentInstructions, ThinkingEffort,
+};
 use zeph_llm::any::AnyProvider;
 use zeph_llm::provider::{LlmProvider as _, Message, Role};
 use zeph_tools::FileExecutor;
@@ -646,6 +648,18 @@ pub(crate) fn build_context_summary(parent_messages: &[Message], max_chars: usiz
     zeph_common::text::truncate_chars(&joined, max_chars).to_owned()
 }
 
+/// The reasoning effort `provider` will run with, for the transcript and the spawn span.
+///
+/// `None` when the provider has no effort level set or uses one this vocabulary cannot name.
+fn effective_effort(provider: &AnyProvider) -> Option<ThinkingEffort> {
+    match provider.current_reasoning_effort()?.as_str() {
+        "low" => Some(ThinkingEffort::Low),
+        "medium" => Some(ThinkingEffort::Medium),
+        "high" => Some(ThinkingEffort::High),
+        _ => None,
+    }
+}
+
 /// Publishes a terminal `Failed` status before an early return from the cwd-lock/worktree
 /// setup block in [`SubAgentManager::spawn`]'s task closure.
 ///
@@ -697,7 +711,7 @@ impl SubAgentManager {
         reason = "spawn This boundary accepts distinct operation inputs together; callers do not repeat a grouping that would justify a shared context type; keeps ordered steps together because they share state and control flow"
     )]
     // complex algorithm function; both suppressions justified until the function is decomposed in a future refactor
-    #[tracing::instrument(name = "subagent.manager.spawn", skip_all, fields(def_name = def_name, provider = %provider.name(), instructions_bytes = tracing::field::Empty))]
+    #[tracing::instrument(name = "subagent.manager.spawn", skip_all, fields(def_name = def_name, provider = %provider.name(), effort = tracing::field::Empty, instructions_bytes = tracing::field::Empty))]
     pub async fn spawn(
         &mut self,
         def_name: &str,
@@ -772,6 +786,11 @@ impl SubAgentManager {
 
         apply_def_config_defaults(&mut def, config)?;
         apply_constraint_propagation(&mut def, &ctx);
+        // From here on the handle's definition carries the effort this run really uses.
+        def.effort = effective_effort(&provider);
+        if let Some(effort) = def.effort {
+            tracing::Span::current().record("effort", tracing::field::debug(effort));
+        }
         let network_denied = ctx.network_denied;
 
         let active = self
@@ -953,6 +972,7 @@ impl SubAgentManager {
             TranscriptTrustSchema::PerResult,
             inherited_trust,
             provider.name(),
+            def.effort,
         );
 
         // Captured before `ctx.content_isolation` is moved into `agent_loop_args` below
@@ -1133,6 +1153,8 @@ impl SubAgentManager {
             task_id,
             def_name,
             permission_mode = ?self.agents[&task_id].def.permissions.permission_mode,
+            provider = ?self.agents[&task_id].provider,
+            effort = ?self.agents[&task_id].def.effort,
             "sub-agent spawned"
         );
 
@@ -1288,7 +1310,7 @@ impl SubAgentManager {
         clippy::too_many_arguments,
         reason = "resume keeps ordered steps together because they share state and control flow; This boundary accepts distinct operation inputs together; callers do not repeat a grouping that would justify a shared context type"
     )]
-    #[tracing::instrument(name = "subagent.manager.resume", skip_all, fields(id_prefix = id_prefix, provider = %provider.name(), instructions_bytes = tracing::field::Empty))]
+    #[tracing::instrument(name = "subagent.manager.resume", skip_all, fields(id_prefix = id_prefix, provider = %provider.name(), effort = tracing::field::Empty, instructions_bytes = tracing::field::Empty))]
     pub async fn resume(
         &mut self,
         id_prefix: &str,
@@ -1394,6 +1416,10 @@ impl SubAgentManager {
 
         if let Some(ctx) = spawn_context {
             apply_constraint_propagation(&mut def, ctx);
+        }
+        def.effort = effective_effort(&provider);
+        if let Some(effort) = def.effort {
+            tracing::Span::current().record("effort", tracing::field::debug(effort));
         }
 
         let active = self
@@ -1521,6 +1547,7 @@ impl SubAgentManager {
             trust_schema,
             inherited_trust,
             provider.name(),
+            def.effort,
         );
 
         let resumed_mcp_tool_ids = spawn_context.and_then(|ctx| ctx.mcp_tool_ids.clone());

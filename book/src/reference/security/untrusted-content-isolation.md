@@ -198,6 +198,8 @@ Main agent context
 
 The quarantine LLM receives a hardcoded, non-configurable system prompt that instructs it to extract only factual statements from the data. It has **no tool access**, **no memory**, and **no conversation history** — it cannot be manipulated into taking actions.
 
+Provider names are matched without regard to case. An enabled quarantine that names an unknown entry, or whose provider cannot be built, stops Zeph at startup. Configs that name a provider type such as `claude` need `zeph migrate-config --in-place`.
+
 If the quarantine LLM fails (network error, timeout, rate limit), the pipeline falls back to the original sanitized content with all spotlighting and injection flags preserved. The agent loop is never blocked.
 
 ### Configuration
@@ -212,9 +214,12 @@ enabled = false
 # Valid values: "web_scrape", "a2a_message", "mcp_response", "memory_retrieval"
 sources = ["web_scrape", "a2a_message"]
 
-# Provider/model for the quarantine LLM. Uses the same provider resolution
-# as the main agent — "claude", "openai", "ollama", or a compatible entry name.
-model = "claude"
+# Name of the [[llm.providers]] entry that runs the quarantine LLM
+# (not a model id or provider type). Empty or unset = primary entry.
+model = "fast"
+
+# Time limit for one extraction call, in milliseconds.
+timeout_ms = 30000
 ```
 
 ### Re-sanitization
@@ -243,6 +248,21 @@ Enable the quarantined summarizer when:
 - Extra latency per external tool call is acceptable (one additional LLM round-trip)
 
 The quarantine call adds the full remote LLM round-trip latency to each qualifying tool result. Use a fast, inexpensive model for the quarantine provider to minimize cost and latency.
+
+## Guardrail
+
+The guardrail (feature `guardrail`) asks a classification model whether user input is a prompt injection before the agent acts on it.
+
+```toml
+[security.guardrail]
+enabled = true
+provider = "fast"        # [[llm.providers]] entry name; unset = primary entry
+# timeout_ms = 3000      # unset = 3000 for cloud providers, 45000 for local ones
+action = "block"         # or "warn"
+fail_strategy = "closed" # on timeout or error: "closed" blocks, "open" allows
+```
+
+`provider` follows the same rules as the quarantine `model` above: an entry name, not a type, and a startup failure if it cannot be built. Older configs carry `timeout_ms = 500`, which stays in force until you run `zeph migrate-config --in-place`.
 
 ## Exfiltration Guards
 

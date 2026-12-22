@@ -313,7 +313,7 @@ async fn sanitize_tool_output_quarantine_web_scrape_invoked() {
     let qcfg = QuarantineConfig {
         enabled: true,
         sources: vec!["web_scrape".to_owned()],
-        model: "claude".to_owned(),
+        model: "claude".into(),
         timeout_ms: 30_000,
         ..Default::default()
     };
@@ -382,7 +382,7 @@ async fn sanitize_tool_output_quarantine_receives_pii_scrubbed_content() {
     let qcfg = QuarantineConfig {
         enabled: true,
         sources: vec!["web_scrape".to_owned()],
-        model: "claude".to_owned(),
+        model: "claude".into(),
         timeout_ms: 30_000,
         ..Default::default()
     };
@@ -455,7 +455,7 @@ async fn sanitize_tool_output_quarantine_error_fail_closed_blocks() {
     let qcfg = QuarantineConfig {
         enabled: true,
         sources: vec!["web_scrape".to_owned()],
-        model: "claude".to_owned(),
+        model: "claude".into(),
         timeout_ms: 30_000,
         ..Default::default()
     };
@@ -531,7 +531,7 @@ async fn sanitize_tool_output_quarantine_error_fail_open_preserves_legacy_behavi
     let qcfg = QuarantineConfig {
         enabled: true,
         sources: vec!["web_scrape".to_owned()],
-        model: "claude".to_owned(),
+        model: "claude".into(),
         timeout_ms: 30_000,
         fail_strategy: GuardrailFailStrategy::Open,
     };
@@ -599,7 +599,7 @@ async fn sanitize_tool_output_quarantine_skips_shell_tool() {
     let qcfg = QuarantineConfig {
         enabled: true,
         sources: vec!["web_scrape".to_owned()], // only web_scrape, NOT shell
-        model: "claude".to_owned(),
+        model: "claude".into(),
         timeout_ms: 30_000,
         ..Default::default()
     };

@@ -31,6 +31,8 @@ use parking_lot::RwLock;
 use regex::Regex;
 use unicode_normalization::UnicodeNormalization as _;
 
+use crate::literal_regex;
+
 use zeph_config::tools::{
     DestructiveVerifierConfig, FirewallVerifierConfig, InjectionVerifierConfig,
     UrlGroundingVerifierConfig,
@@ -518,7 +520,7 @@ static INJECTION_BLOCK_PATTERNS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
         r"\.\.[/\\]\.\.[/\\]\.\.[/\\]",
     ]
     .iter()
-    .map(|s| Regex::new(s).expect("static pattern must compile"))
+    .map(|s| literal_regex(s))
     .collect()
 });
 
@@ -549,7 +551,7 @@ static SSRF_HOST_PATTERNS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
         r"^192\.168\.\d+\.\d+:",
     ]
     .iter()
-    .map(|s| Regex::new(s).expect("static pattern must compile"))
+    .map(|s| literal_regex(s))
     .collect()
 });
 

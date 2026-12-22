@@ -130,9 +130,10 @@ pub use calibration::{
     CalibrationError, ConfidenceCalibration, ConfidenceThreshold, DEFAULT_CORRECTION_CONFIDENCE,
 };
 pub use channels::{
-    A2aClientConfig, A2aServerConfig, CardTrustPolicy, ChannelSkillsConfig, DiscordConfig,
-    IbctKeyConfig, McpConfig, McpMediaConfig, McpOAuthConfig, McpPolicy, McpServerConfig,
-    McpTrustLevel, OAuthTokenStorage, RateLimit, SlackConfig, TelegramConfig, TelegramUserId,
+    A2aClientConfig, A2aServerConfig, CardTrustPolicy, ChannelSkillsConfig, ClientMetadataUrl,
+    DiscordConfig, IbctKeyConfig, McpConfig, McpMediaConfig, McpOAuthClient, McpOAuthConfig,
+    McpPolicy, McpServerConfig, McpTrustLevel, OAuthClientId, OAuthIdentityError, OAuthIssuer,
+    OAuthTokenStorage, PreRegisteredAuth, RateLimit, SlackConfig, TelegramConfig, TelegramUserId,
     ToolDiscoveryConfig, ToolDiscoveryStrategyConfig, ToolPruningConfig, TrustCalibrationConfig,
     TrustedAgentKey, is_skill_allowed, oauth_vault_key,
 };

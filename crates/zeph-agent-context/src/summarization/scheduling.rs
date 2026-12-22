@@ -14,6 +14,7 @@ use std::hash::Hash as _;
 use zeph_common::task_supervisor::BlockingHandle;
 use zeph_llm::any::AnyProvider;
 use zeph_llm::provider::{LlmProvider as _, Message, MessageMetadata, Role};
+use zeph_llm::{UsageSink, report_call_usage};
 
 use crate::compaction::{SubgoalExtractionResult, SubgoalRegistry};
 use crate::state::ContextSummarizationView;
@@ -105,9 +106,14 @@ pub(crate) fn maybe_refresh_task_goal(summ: &mut ContextSummarizationView<'_>) {
 
     *summ.task_goal_user_msg_hash = Some(hash);
     let recent = recent_user_assistant_excerpt(summ.messages, 10, false);
-    let provider = summ.summarization_deps.provider.clone();
+    let provider = summ
+        .summarization_deps
+        .provider
+        .clone()
+        .with_own_usage_slot();
     let handle = spawn_task_goal_extraction(
         provider,
+        summ.summarization_deps.on_usage.clone(),
         recent,
         &summ.task_supervisor,
         summ.status_tx.clone(),
@@ -161,9 +167,14 @@ pub(crate) fn maybe_refresh_subgoal(summ: &mut ContextSummarizationView<'_>) {
     *summ.subgoal_user_msg_hash = Some(hash);
 
     let recent = recent_user_assistant_excerpt(summ.messages, 6, true);
-    let provider = summ.summarization_deps.provider.clone();
+    let provider = summ
+        .summarization_deps
+        .provider
+        .clone()
+        .with_own_usage_slot();
     let handle = spawn_subgoal_extraction(
         provider,
+        summ.summarization_deps.on_usage.clone(),
         recent,
         &summ.task_supervisor,
         summ.status_tx.clone(),
@@ -373,6 +384,7 @@ fn format_conversation_excerpt(recent: &[(Role, String)]) -> String {
 /// Spawn a background task-goal extraction task.
 fn spawn_task_goal_extraction(
     provider: AnyProvider,
+    on_usage: Option<UsageSink>,
     recent: Vec<(Role, String)>,
     supervisor: &std::sync::Arc<zeph_common::TaskSupervisor>,
     status_tx: Option<zeph_llm::status::StatusSender>,
@@ -399,7 +411,11 @@ fn spawn_task_goal_extraction(
             metadata: MessageMetadata::default(),
         }];
 
-        match tokio::time::timeout(std::time::Duration::from_secs(30), provider.chat(&msgs)).await {
+        let started = std::time::Instant::now();
+        let response =
+            tokio::time::timeout(std::time::Duration::from_secs(30), provider.chat(&msgs)).await;
+        report_call_usage(on_usage.as_ref(), &provider, started);
+        match response {
             Ok(Ok(goal)) => {
                 let trimmed = goal.trim();
                 if trimmed.is_empty() {
@@ -440,6 +456,7 @@ fn spawn_task_goal_extraction(
 /// Spawn a background subgoal extraction task.
 fn spawn_subgoal_extraction(
     provider: AnyProvider,
+    on_usage: Option<UsageSink>,
     recent: Vec<(Role, String)>,
     supervisor: &std::sync::Arc<zeph_common::TaskSupervisor>,
     status_tx: Option<zeph_llm::status::StatusSender>,
@@ -471,20 +488,21 @@ fn spawn_subgoal_extraction(
             metadata: MessageMetadata::default(),
         }];
 
-        let response =
-            match tokio::time::timeout(std::time::Duration::from_secs(30), provider.chat(&msgs))
-                .await
-            {
-                Ok(Ok(r)) => r,
-                Ok(Err(e)) => {
-                    tracing::debug!("subgoal_extraction: LLM error: {e:#}");
-                    return None;
-                }
-                Err(_) => {
-                    tracing::debug!("subgoal_extraction: timed out");
-                    return None;
-                }
-            };
+        let started = std::time::Instant::now();
+        let outcome =
+            tokio::time::timeout(std::time::Duration::from_secs(30), provider.chat(&msgs)).await;
+        report_call_usage(on_usage.as_ref(), &provider, started);
+        let response = match outcome {
+            Ok(Ok(r)) => r,
+            Ok(Err(e)) => {
+                tracing::debug!("subgoal_extraction: LLM error: {e:#}");
+                return None;
+            }
+            Err(_) => {
+                tracing::debug!("subgoal_extraction: timed out");
+                return None;
+            }
+        };
 
         Some(parse_subgoal_extraction_response(&response))
     };

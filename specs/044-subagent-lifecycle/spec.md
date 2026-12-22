@@ -802,7 +802,7 @@ Every sub-agent tool result (the `Ok(Some)` summary and the `Err` text) is prote
 5. `ContentSanitizer::sanitize(raw, resolved.content_source(tool_name))` (`ResolvedToolSource::resolve`) (injection flags logged at `warn`); provenance is resolved per batch from `SpawnContext.mcp_tool_ids` (`snapshot()` of the parent's live registry when `Some`) joined with the live executor's MCP definitions, then joined with the result's `ClaimSource` and, for a replayed `read_overflow` body, its stored source (`ToolOutput.replayed_from`)
 6. `[tool output: name]` fence for results, `[tool error]:` prefix for errors
 
-`SpawnContext.credential_scrub: CredentialScrub { Enabled, Disabled }` (`Default = Enabled`, `From<bool>`) is set from `runtime.config.redact_credentials` when the context is built in `subagent_commands.rs` and threaded into `AgentLoopArgs`. The sub-agent wire `is_error` is `true` for `Err(_)` and for `Ok(Some(output))` with `output.status == ToolStatus::Failed` (#7194); `NonZeroExit` and `Synthetic(_)` outputs are `false` (a non-zero exit is not a sub-agent tool error), and sub-agent gate refusals are emitted as `is_error: true` parts before dispatch. The main tier loop stays `Err`-only, so the two loops differ for `Failed` (`[[006-tools/spec]]`).
+`SpawnContext.credential_scrub: CredentialScrub { Enabled, Disabled }` (`Default = Enabled`, `From<bool>`) is set from `runtime.config.redact_credentials` when the context is built in `subagent_commands.rs` and threaded into `AgentLoopArgs`. The sub-agent wire `is_error` is `true` for `Err(_)` and for `Ok(Some(output))` with `output.status == ToolStatus::Failed` (#7194); `NonZeroExit` and `Synthetic(_)` outputs are `false` (a non-zero exit is not a sub-agent tool error), and sub-agent gate refusals are emitted as `is_error: true` parts before dispatch. The main tier loop applies the same rule (#7264, `[[006-tools/spec]]` R9).
 
 ### Block recording and inherited trust (#7055, #7027)
 
@@ -875,6 +875,8 @@ The sub-agent loop (`handle_tool_step`, `crates/zeph-subagent/src/agent_loop.rs`
 - NEVER compare tool names with raw string equality in access-control or routing code; use `ToolMatchKey`
 - NEVER let a definition-level `permissions.instructions` override a global `[agents] instructions = "none"`
 - NEVER evict a pinned message in `trim_message_history_pinned`
+
+- **Effort and per-spawn overrides (#6917).** Definition frontmatter `effort` and `/agent spawn|bg <name> [--model <provider>] [--effort low|medium|high] <prompt>`; precedence spawn > definition > parent. The effective provider and effort are recorded in `TranscriptMeta` and on the spawn span, and resume reuses them. See [[107-subagent-reasoning-effort-and-per-spawn-model/spec]].
 
 ---
 

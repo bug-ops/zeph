@@ -13,6 +13,8 @@ description = "A2A protocol client and server with agent discovery for Zeph"
 readme = "README.md"
 
 [features]
+# Exposes private wire decoders to the `fuzz/` targets (#7037); not a stable API.
+fuzzing = []
 # MUST be enabled together with zeph-config's `card-signing` marker feature (root Cargo.toml's
 # `a2a` feature line pairs them) — zeph-config's Config::validate() gates
 # card_trust_policy = "require" on that marker as a proxy for whether the crypto here is

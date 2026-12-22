@@ -117,6 +117,10 @@ Secrets stored as JSON (not YAML) for forward compatibility:
 }
 ```
 
+## Post-Quantum Wrapping (#7266)
+
+New vaults use age `pq` (ML-KEM-768 + X25519). Un-migrated x25519 vaults stay readable and writable with a WARN; `zeph vault migrate-pq` converts them and is never run implicitly. Contract: [[038-vault/spec]] §3.5.
+
 ## Env Backend
 
 Development/testing backend that reads `ZEPH_SECRET_*` prefixed environment variables:

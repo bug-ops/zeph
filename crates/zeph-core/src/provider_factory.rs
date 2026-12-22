@@ -240,6 +240,7 @@ pub fn build_resume_condenser(
             ),
             structured_summaries: config.memory.structured_summaries,
             on_anchored_summary: None,
+            on_usage: None,
         },
         condense_config.threshold.get(),
         condense_config.keep_recent,

@@ -151,8 +151,8 @@ pub use zeph_tools::executor::{DiffData, ToolStatus};
 // Re-export vault module to preserve internal import paths (e.g., `crate::vault::VaultProvider`).
 pub mod vault {
     pub use zeph_vault::{
-        AgeVaultError, AgeVaultProvider, ArcAgeVaultProvider, Secret, VaultError, VaultProvider,
-        default_vault_dir,
+        AgeVaultError, AgeVaultProvider, ArcAgeVaultProvider, KeyWrap, PqMigration, Secret,
+        VaultError, VaultProvider, default_vault_dir,
     };
 
     /// Environment-variable backed vault provider.

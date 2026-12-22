@@ -636,8 +636,8 @@ pub(crate) async fn assemble_serve_deps(
         permission_policy,
         audit_logger,
         policy_gate_pieces,
-        quarantine_provider: app.build_quarantine_provider(),
-        guardrail_provider: app.build_guardrail_provider(),
+        quarantine_provider: app.build_quarantine_provider()?,
+        guardrail_provider: app.build_guardrail_provider()?,
         #[cfg(feature = "classifiers")]
         classifiers_config: config.classifiers.clone(),
         #[cfg(feature = "classifiers")]

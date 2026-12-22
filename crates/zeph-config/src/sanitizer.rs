@@ -243,9 +243,12 @@ pub struct QuarantineConfig {
     #[serde(default = "default_quarantine_sources")]
     pub sources: Vec<String>,
 
-    /// Provider name passed to `create_named_provider`.
-    #[serde(default = "default_quarantine_model")]
-    pub model: String,
+    /// `[[llm.providers]]` entry that runs the quarantine LLM; empty means the primary entry.
+    ///
+    /// An enabled quarantine that names an unknown entry, or whose provider cannot be built,
+    /// fails startup.
+    #[serde(default)]
+    pub model: ProviderName,
 
     /// Maximum time in milliseconds to wait for the quarantine LLM to respond.
     ///
@@ -271,10 +274,6 @@ fn default_quarantine_sources() -> Vec<String> {
     vec!["web_scrape".to_owned(), "a2a_message".to_owned()]
 }
 
-fn default_quarantine_model() -> String {
-    "claude".to_owned()
-}
-
 fn default_quarantine_timeout_ms() -> u64 {
     30_000
 }
@@ -284,7 +283,7 @@ impl Default for QuarantineConfig {
         Self {
             enabled: false,
             sources: default_quarantine_sources(),
-            model: default_quarantine_model(),
+            model: ProviderName::default(),
             timeout_ms: default_quarantine_timeout_ms(),
             fail_strategy: default_fail_strategy(),
         }
@@ -504,15 +503,21 @@ pub struct GuardrailConfig {
     /// Enable the guardrail (default: false).
     #[serde(default)]
     pub enabled: bool,
-    /// Provider to use for guardrail classification (e.g. `"ollama"`, `"claude"`).
+    /// `[[llm.providers]]` entry that runs the classification; empty means the primary entry.
+    ///
+    /// An enabled guardrail that names an unknown entry, or whose provider cannot be built,
+    /// fails startup.
     #[serde(default)]
-    pub provider: Option<String>,
+    pub provider: ProviderName,
     /// Model to use (e.g. `"llama-guard-3:1b"`).
     #[serde(default)]
     pub model: Option<String>,
-    /// Timeout for each guardrail LLM call in milliseconds (default: 500).
-    #[serde(default = "default_guardrail_timeout_ms")]
-    pub timeout_ms: u64,
+    /// Timeout for each guardrail LLM call in milliseconds.
+    ///
+    /// Unset, the filter derives it from the kind of its provider: 3 s for cloud providers,
+    /// 45 s for local ones. An explicit value always wins.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
     /// Action to take when a message is flagged (default: block).
     #[serde(default)]
     pub action: GuardrailAction,
@@ -526,9 +531,6 @@ pub struct GuardrailConfig {
     #[serde(default = "default_max_input_chars")]
     pub max_input_chars: usize,
 }
-fn default_guardrail_timeout_ms() -> u64 {
-    500
-}
 fn default_max_input_chars() -> usize {
     4096
 }
@@ -539,9 +541,9 @@ impl Default for GuardrailConfig {
     fn default() -> Self {
         Self {
             enabled: false,
-            provider: None,
+            provider: ProviderName::default(),
             model: None,
-            timeout_ms: default_guardrail_timeout_ms(),
+            timeout_ms: None,
             action: GuardrailAction::default(),
             fail_strategy: default_fail_strategy(),
             scan_tool_output: false,

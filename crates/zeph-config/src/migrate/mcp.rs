@@ -289,3 +289,148 @@ pub fn migrate_mcp_media_config(toml_src: &str) -> Result<MigrationResult, Migra
         sections_changed,
     })
 }
+
+/// Advisory block of [`migrate_mcp_oauth_client_config`].
+const OAUTH_CLIENT_ADVISORY: &str = "\n# MCP OAuth client identity, for authorization servers without dynamic client\n\
+     # registration. Place it below a server's [mcp.servers.oauth] table. The secret is\n\
+     # read from the age vault; only its key name is written here.\n\
+     # [mcp.servers.oauth.client]\n\
+     # type = \"pre_registered\"   # dynamic (default) | pre_registered | metadata_document\n\
+     # client_id = \"<issued by the authorization server>\"\n\
+     # client_secret_key = \"ZEPH_MCP_CLIENT_SECRET_<SERVER>\"   # confidential clients only\n\
+     # issuer = \"https://auth.example.com\"                     # required with client_secret_key\n\
+     # url = \"https://example.com/client.json\"                 # metadata_document only\n";
+
+/// Append a commented `[mcp.servers.oauth.client]` example to configs that already use MCP
+/// OAuth (#6914).
+///
+/// Behavior is unchanged: an absent table means dynamic client registration.
+///
+/// # Errors
+///
+/// Returns `MigrateError::Parse` if the TOML cannot be parsed.
+pub fn migrate_mcp_oauth_client_config(toml_src: &str) -> Result<MigrationResult, MigrateError> {
+    let doc = toml_src.parse::<toml_edit::DocumentMut>()?;
+    let oauth_tables: Vec<_> = doc
+        .get("mcp")
+        .and_then(toml_edit::Item::as_table)
+        .and_then(|mcp| mcp.get("servers"))
+        .and_then(toml_edit::Item::as_array_of_tables)
+        .into_iter()
+        .flatten()
+        .filter_map(|server| server.get("oauth")?.as_table_like())
+        .collect();
+
+    let documented = toml_src
+        .lines()
+        .any(|line| line.trim() == "# [mcp.servers.oauth.client]");
+    let configured = oauth_tables
+        .iter()
+        .any(|oauth| oauth.contains_key("client"));
+    if oauth_tables.is_empty() || documented || configured {
+        return Ok(MigrationResult {
+            output: toml_src.to_owned(),
+            changed_count: 0,
+            sections_changed: Vec::new(),
+        });
+    }
+
+    Ok(MigrationResult {
+        output: format!("{}\n{OAUTH_CLIENT_ADVISORY}", toml_src.trim_end()),
+        changed_count: 1,
+        sections_changed: vec!["mcp.servers.oauth.client".to_owned()],
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const OAUTH_SERVER: &str = "[[mcp.servers]]\nid = \"a\"\nurl = \"https://a.example.com\"\n\n\
+         [mcp.servers.oauth]\nenabled = true\n";
+
+    #[test]
+    fn oauth_client_advisory_is_added_once() {
+        let first = migrate_mcp_oauth_client_config(OAUTH_SERVER).unwrap();
+        assert_eq!(first.changed_count, 1);
+        assert!(first.output.starts_with(OAUTH_SERVER.trim_end()));
+        assert!(first.output.parse::<toml_edit::DocumentMut>().is_ok());
+
+        let second = migrate_mcp_oauth_client_config(&first.output).unwrap();
+        assert_eq!(second.changed_count, 0);
+        assert_eq!(second.output, first.output);
+    }
+
+    #[test]
+    fn oauth_client_advisory_leaves_other_configs_alone() {
+        let configured =
+            format!("{OAUTH_SERVER}\n[mcp.servers.oauth.client]\ntype = \"dynamic\"\n");
+        for src in [
+            "",
+            "[mcp]\nallowed_commands = []\n",
+            "[[mcp.servers]]\nid = \"a\"\ncommand = \"npx\"\n",
+            configured.as_str(),
+        ] {
+            let result = migrate_mcp_oauth_client_config(src).unwrap();
+            assert_eq!(result.changed_count, 0, "{src}");
+            assert_eq!(result.output, src);
+        }
+    }
+
+    #[test]
+    fn oauth_client_table_parses_for_every_identity() {
+        use crate::{McpOAuthClient, McpOAuthConfig, PreRegisteredAuth};
+
+        let parse = |client: &str| {
+            toml::from_str::<McpOAuthConfig>(&format!("enabled = true\n[client]\n{client}"))
+        };
+
+        assert_eq!(
+            toml::from_str::<McpOAuthConfig>("enabled = true")
+                .unwrap()
+                .client,
+            McpOAuthClient::Dynamic
+        );
+        let public = parse("type = \"pre_registered\"\nclient_id = \"zeph\"").unwrap();
+        assert!(matches!(
+            public.client,
+            McpOAuthClient::PreRegistered {
+                auth: PreRegisteredAuth::Public { issuer: None },
+                ..
+            }
+        ));
+        let confidential = parse(
+            "type = \"pre_registered\"\nclient_id = \"zeph\"\nclient_secret_key = \"KEY\"\n\
+             issuer = \"https://auth.example.com\"",
+        )
+        .unwrap();
+        let written = toml::to_string(&confidential).unwrap();
+        assert_eq!(
+            toml::from_str::<McpOAuthConfig>(&written).unwrap().client,
+            confidential.client
+        );
+        let document = "type = \"metadata_document\"\nurl = \"https://example.com/c.json\"";
+        let config = parse(document).unwrap();
+        let written = toml::to_string(&config).unwrap();
+        assert_eq!(
+            toml::from_str::<McpOAuthConfig>(&written).unwrap().client,
+            config.client
+        );
+
+        for rejected in [
+            "type = \"pre_registered\"",
+            "type = \"pre_registered\"\nclient_id = \"a\"\nclient_secret_key = \"K\"",
+            "type = \"pre_registered\"\nclient_id = \"a\"\nissuer = \"http://auth.example.com\"",
+            "type = \"pre_registered\"\nclient_id = \"a\"\nissuer = \"https://a.example/?q=1\"",
+            "type = \"pre_registered\"\nclient_id = \" \"",
+            "type = \"pre_registered\"\nclient_id = \"a\"\nclient_secret = \"value\"",
+            "type = \"pre_registered\"\nclient_id = \"a\"\nurl = \"https://example.com/c.json\"",
+            "type = \"metadata_document\"\nurl = \"http://example.com/c.json\"",
+            "type = \"metadata_document\"\nurl = \"https://example.com\"",
+            "type = \"metadata_document\"\nurl = \"https://user:pw@example.com/c.json\"",
+            "client_id = \"a\"",
+        ] {
+            assert!(parse(rejected).is_err(), "{rejected}");
+        }
+    }
+}

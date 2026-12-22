@@ -14,6 +14,7 @@ use zeph_agent_context::state::{
     CompactionPersistence, CompactionProbeCallback, MetricsCallback, ProbeOutcome,
     QdrantPersistFuture, ToolOutputArchive,
 };
+use zeph_llm::UsageSink;
 use zeph_llm::any::AnyProvider;
 use zeph_llm::provider::Message;
 use zeph_memory::{CategoryScore, CompactionProbeConfig};
@@ -132,6 +133,7 @@ impl MetricsCallback for MetricsCollectorCallback {
 pub(in crate::agent) struct AgentProbe {
     probe_cfg: CompactionProbeConfig,
     probe_provider: AnyProvider,
+    on_usage: UsageSink,
     metrics: MetricsCollectorCallback,
     debug_dumper: Option<crate::debug_dump::DebugDumper>,
 }
@@ -140,12 +142,17 @@ impl AgentProbe {
     /// Construct from cloned values extracted from `Agent<C>`.
     pub(in crate::agent) fn new<C: Channel>(agent: &Agent<C>) -> Self {
         let probe_cfg = agent.context_manager.compression.probe.clone();
-        let probe_provider = agent.probe_or_summary_provider().clone();
+        let probe_provider = agent
+            .probe_or_summary_provider()
+            .clone()
+            .with_own_usage_slot();
+        let on_usage = agent.usage_sink();
         let metrics = MetricsCollectorCallback::new(agent.runtime.metrics.metrics_tx.clone());
         let debug_dumper = agent.runtime.debug.debug_dumper.clone();
         Self {
             probe_cfg,
             probe_provider,
+            on_usage,
             metrics,
             debug_dumper,
         }
@@ -168,6 +175,7 @@ impl CompactionProbeCallback for AgentProbe {
                 to_compact.to_vec(),
                 summary.to_owned(),
                 &self.probe_cfg,
+                Some(&self.on_usage),
             )
             .await;
 

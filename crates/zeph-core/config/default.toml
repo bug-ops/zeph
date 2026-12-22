@@ -357,6 +357,19 @@ max_dynamic_servers = 10
 # url = "http://localhost:3001/mcp"
 # timeout = 30
 
+# OAuth 2.1 transport with a pre-registered or metadata-document client identity:
+# [[mcp.servers]]
+# id = "my-oauth-server"
+# url = "https://mcp.example.com"
+# [mcp.servers.oauth]
+# enabled = true
+# [mcp.servers.oauth.client]
+# type = "pre_registered"    # dynamic (default) | pre_registered | metadata_document
+# client_id = "<issued by the authorization server>"
+# client_secret_key = "ZEPH_MCP_CLIENT_SECRET_<SERVER>"   # age vault key; confidential clients only
+# issuer = "https://auth.example.com"                     # required with client_secret_key
+# url = "https://example.com/client.json"                 # metadata_document only
+
 # LSP code intelligence via mcpls (https://github.com/bug-ops/mcpls)
 # Install: cargo install mcpls
 # mcpls auto-detects language servers from project files (Cargo.toml → rust-analyzer, etc.)
@@ -560,9 +573,8 @@ mcp_to_acp_boundary = true
 enabled = false
 # Source kinds to route through quarantine (default: web_scrape, a2a_message)
 sources = ["web_scrape", "a2a_message"]
-# Provider to use for quarantine LLM calls — must be a recognized provider name
-# (e.g. "claude", "ollama", "openai", or a compatible entry name)
-model = "claude"
+# Name of the [[llm.providers]] entry for quarantine calls; unset = primary entry
+# model = "fast"
 # Maximum time to wait for the quarantine LLM to respond, in milliseconds (default: 30000)
 timeout_ms = 30000
 # What to do when the quarantine LLM call fails (timeout, provider error, empty response):
@@ -625,12 +637,12 @@ circuit_breaker_cooldown_secs = 30
 [security.guardrail]
 # Enable LLM-based prompt injection pre-screener (default: false)
 enabled = false
-# Provider for guardrail classification — must be a leaf provider (ollama, claude, openai, compatible)
-# provider = "ollama"
+# Name of the [[llm.providers]] entry for classification; unset = primary entry
+# provider = "fast"
 # Safety model to use (e.g. llama-guard-3:1b for Ollama)
 # model = "llama-guard-3:1b"
-# Timeout for each classification call in milliseconds (default: 500)
-timeout_ms = 500
+# Timeout per call in milliseconds; unset = 3000 for cloud providers, 45000 for local ones
+# timeout_ms = 3000
 # Action when input is flagged: "block" (default) or "warn"
 action = "block"
 # Behavior on timeout or LLM error: "closed" = block (default), "open" = allow

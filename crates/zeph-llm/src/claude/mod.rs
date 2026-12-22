@@ -113,6 +113,41 @@ const MAX_RETRIES: u32 = 3;
 use self::types::MIN_MAX_TOKENS_WITH_THINKING;
 use crate::sse::claude_events_to_tool_stream;
 
+/// Whether `model` is a Claude id this crate classifies, legacy generations included.
+///
+/// An unclassified id gets conservative wire behaviour and has no built-in price, so this is the
+/// signal that a newly published model needs a table entry.
+///
+/// # Examples
+///
+/// ```
+/// use zeph_llm::claude::is_known_model;
+///
+/// assert!(is_known_model("claude-sonnet-5-6"));
+/// assert!(!is_known_model("claude-nova-9"));
+/// ```
+#[must_use]
+pub fn is_known_model(model: &str) -> bool {
+    ClaudeModel::from_model_id(model) != ClaudeModel::Unknown
+}
+
+/// What the attempts of one call that were resent have been billed.
+#[derive(Debug, Clone, Copy)]
+struct ResentAttempts {
+    billed: crate::provider::TokenUsage,
+    /// Kept beside the counters, which carry none, so a fast-mode attempt is priced as one.
+    speed: ServiceSpeed,
+}
+
+impl From<ResponseUsage> for ResentAttempts {
+    fn from(last: ResponseUsage) -> Self {
+        Self {
+            billed: last.into(),
+            speed: last.speed,
+        }
+    }
+}
+
 /// [`LlmProvider`] backend for the Anthropic Claude API.
 ///
 /// Construct with [`ClaudeProvider::new`] and then chain optional builder methods:
@@ -1790,6 +1825,21 @@ impl ClaudeProvider {
         }
     }
 
+    /// Keep resent attempts on the books when the attempt that ended the call reported nothing.
+    ///
+    /// A non-empty slot already carries them (see [`Self::carry_earlier_usage`]), so it is left
+    /// alone.
+    fn restore_resent_usage(&self, resent: Option<ResentAttempts>) {
+        let Some(resent) = resent else { return };
+        if self.usage.last().is_none() {
+            self.usage.record(Some(ResponseUsage {
+                auxiliary: Some(resent.billed),
+                speed: resent.speed,
+                ..ResponseUsage::default()
+            }));
+        }
+    }
+
     /// Send one structured-output request and return the joined text of the response.
     ///
     /// The text is constrained by `output_config.format`, so no tool and no `tool_choice` is
@@ -1815,7 +1865,7 @@ impl ClaudeProvider {
             format: None,
         });
         output_config.format = Some(OutputFormat::JsonSchema { schema });
-        let mut body = StructuredTextRequestBody {
+        let body = StructuredTextRequestBody {
             model: &self.model,
             max_tokens: self.max_tokens,
             system: system_blocks,
@@ -1824,8 +1874,21 @@ impl ClaudeProvider {
             output_config,
             speed: self.speed_wire(),
         };
+        let mut resent = None;
+        let result = self.send_structured_text(body, &mut resent).await;
+        self.restore_resent_usage(resent);
+        result
+    }
+
+    /// Send `body` until a response passes schema enforcement or the call fails.
+    ///
+    /// `resent` collects what the attempts that were resent have been billed.
+    async fn send_structured_text(
+        &self,
+        mut body: StructuredTextRequestBody<'_>,
+        resent: &mut Option<ResentAttempts>,
+    ) -> Result<String, LlmError> {
         let mut schema_retries_left = STRUCTURED_SCHEMA_RETRIES;
-        let mut earlier_attempts: Option<crate::provider::TokenUsage> = None;
         loop {
             let beta = self.beta_header(false);
             let resp = match self
@@ -1845,7 +1908,7 @@ impl ClaudeProvider {
             if let Some(ref usage) = resp.usage {
                 log_cache_usage(usage);
                 self.store_cache_usage(usage);
-                self.carry_earlier_usage(earlier_attempts);
+                self.carry_earlier_usage(resent.map(|attempts| attempts.billed));
             }
             check_refusal(
                 &self.provider_name,
@@ -1859,16 +1922,9 @@ impl ClaudeProvider {
                     ));
                 }
                 schema_retries_left -= 1;
-                earlier_attempts = self.usage.last().map(|last| {
-                    let mut billed = crate::provider::TokenUsage {
-                        input: last.input,
-                        output: last.output,
-                        cache_write: last.cache.map_or(0, |c| c.creation),
-                        cache_read: last.cache.map_or(0, |c| c.read),
-                    };
-                    billed += last.auxiliary.unwrap_or_default();
-                    billed
-                });
+                if let Some(last) = self.usage.last() {
+                    *resent = Some(ResentAttempts::from(last));
+                }
                 tracing::warn!("claude structured output failed schema enforcement; resending");
                 continue;
             }

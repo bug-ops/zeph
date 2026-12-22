@@ -34,6 +34,10 @@ pub(crate) fn lane_clear(lane: ProducerLane) -> AgentEvent {
     }
 }
 
+/// How long the exiting process waits for the TUI thread to restore the terminal.
+#[cfg(feature = "tui")]
+const TUI_EXIT_TIMEOUT: Duration = Duration::from_secs(2);
+
 #[cfg(feature = "tui")]
 pub(crate) struct TuiRunParams<'a> {
     pub(crate) tui_handle: TuiHandle,
@@ -107,6 +111,34 @@ fn build_tui_theme(
                 EffectiveColorMode::Truecolor,
             )
         }
+    }
+}
+
+/// Ask the TUI to quit and wait for it to restore the terminal.
+///
+/// The TUI runs on a detached thread, so returning without this wait lets the process exit while
+/// the terminal is still on the alternate screen. The quit request is explicit because other
+/// sender clones keep the event channel open.
+#[cfg(feature = "tui")]
+async fn stop_tui(
+    agent_tx: tokio::sync::mpsc::Sender<zeph_tui::AgentEvent>,
+    tui_done: tokio::sync::oneshot::Receiver<anyhow::Result<()>>,
+) {
+    let stopped = tokio::time::timeout(TUI_EXIT_TIMEOUT, async {
+        if agent_tx.send(AgentEvent::Shutdown).await.is_err() {
+            tracing::debug!("TUI event channel already closed");
+        }
+        tui_done.await
+    })
+    .await;
+    match stopped {
+        Ok(Ok(Ok(()))) => {}
+        Ok(Ok(Err(e))) => tracing::warn!(error = %e, "TUI exited with an error"),
+        Ok(Err(_)) => tracing::warn!("TUI thread exited without sending result"),
+        Err(_) => tracing::warn!(
+            timeout_secs = TUI_EXIT_TIMEOUT.as_secs(),
+            "TUI did not exit in time; the terminal may need `reset`"
+        ),
     }
 }
 
@@ -352,7 +384,7 @@ pub(crate) async fn run_tui_agent<C: Channel + 'static>(
     } = params.tui_handle;
 
     // Determine TUI done-signal: reuse early-started thread or spawn a new one.
-    let (tui_done, agent_tx) = if let Some(early) = params.early_tui {
+    let (mut tui_done, agent_tx) = if let Some(early) = params.early_tui {
         // Phase-2 path: TUI is already rendering. Wire cancel signal and metrics
         // into the running App via AgentEvent so Ctrl+C and metrics panel work correctly.
         drop(user_tx);
@@ -454,18 +486,16 @@ pub(crate) async fn run_tui_agent<C: Channel + 'static>(
     let agent_future = agent.run();
 
     let run_result: anyhow::Result<()> = tokio::select! {
-        result = tui_done => {
+        result = &mut tui_done => {
             forwarders.abort_all();
             agent.shutdown().await;
             result.map_err(|_| anyhow::anyhow!("TUI thread exited without sending result"))?
         }
         result = agent_future => {
-            // Abort all forwarding tasks first, then drop our agent_tx clone.
-            // Once all senders are gone the agent_event_rx channel closes, which
-            // causes poll_agent_event to return None and the TUI thread to quit.
-            forwarders.abort_all();
-            drop(agent_tx);
+            // Forwarders stay up so shutdown progress still reaches the screen.
             agent.shutdown().await;
+            stop_tui(agent_tx, tui_done).await;
+            forwarders.abort_all();
             result.map_err(anyhow::Error::from)
         }
     };
@@ -666,6 +696,39 @@ pub(crate) async fn forward_tool_events_to_tui(
 mod tests {
     use super::*;
     use std::assert_matches;
+
+    #[tokio::test]
+    async fn stop_tui_returns_after_the_tui_has_restored_the_terminal() {
+        let (agent_tx, mut agent_rx) = tokio::sync::mpsc::channel::<zeph_tui::AgentEvent>(1);
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        let restored = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = std::sync::Arc::clone(&restored);
+        // A second sender keeps the channel open, as `TuiChannel` does in production.
+        let other_sender = agent_tx.clone();
+
+        let tui = async move {
+            assert_matches!(agent_rx.recv().await, Some(AgentEvent::Shutdown));
+            tokio::task::yield_now().await;
+            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            done_tx.send(Ok(())).unwrap();
+        };
+        tokio::join!(stop_tui(agent_tx, done_rx), tui);
+
+        assert!(restored.load(std::sync::atomic::Ordering::SeqCst));
+        drop(other_sender);
+    }
+
+    #[tokio::test]
+    async fn stop_tui_gives_up_on_a_hung_tui() {
+        let (agent_tx, _agent_rx) = tokio::sync::mpsc::channel::<zeph_tui::AgentEvent>(1);
+        agent_tx.try_send(AgentEvent::Typing).unwrap();
+        let (_done_tx, done_rx) = tokio::sync::oneshot::channel();
+        let start = tokio::time::Instant::now();
+
+        stop_tui(agent_tx, done_rx).await;
+
+        assert!(start.elapsed() >= TUI_EXIT_TIMEOUT);
+    }
 
     #[tokio::test]
     async fn forward_status_to_tui_delivers_messages() {

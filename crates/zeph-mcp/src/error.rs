@@ -121,6 +121,50 @@ pub enum McpError {
     #[error("OAuth error for server '{server_id}': {message}")]
     OAuthError { server_id: String, message: String },
 
+    /// The vault key named by `client_secret_key` does not exist. The server is not connected;
+    /// there is no fallback to dynamic registration.
+    #[error(
+        "OAuth client secret for server '{server_id}' is missing: vault key '{key}' named by \
+         [mcp.servers.oauth.client] client_secret_key is not set"
+    )]
+    OAuthClientSecretMissing { server_id: String, key: String },
+
+    /// The authorization server is not the one the configured `issuer` pins. Nothing that
+    /// identifies the client is sent to it.
+    #[error(
+        "authorization server of MCP server '{server_id}' is not the one \
+         [mcp.servers.oauth.client] issuer pins: expected '{expected}', metadata names '{}'",
+        .found.as_deref().unwrap_or("none")
+    )]
+    OAuthIssuerMismatch {
+        server_id: String,
+        expected: String,
+        found: Option<String>,
+    },
+
+    /// The pinned authorization server takes the client secret over an unencrypted endpoint.
+    #[error(
+        "token endpoint '{endpoint}' of MCP server '{server_id}' is not https, the client \
+         secret is not sent"
+    )]
+    OAuthInsecureTokenEndpoint { server_id: String, endpoint: String },
+
+    /// The authorization server offers no dynamic registration and no identity is configured.
+    #[error(
+        "authorization server of MCP server '{server_id}' offers no dynamic client registration; \
+         set `client_id` (with `client_secret_key` and `issuer` for a confidential client) or `url` under \
+         [mcp.servers.oauth.client]"
+    )]
+    OAuthRegistrationUnavailable { server_id: String },
+
+    /// A metadata document URL is configured but the authorization server does not accept one.
+    #[error(
+        "authorization server of MCP server '{server_id}' does not support client ID metadata \
+         documents; set `client_id` (with `client_secret_key` and `issuer` for a confidential client) under \
+         [mcp.servers.oauth.client]"
+    )]
+    OAuthCimdUnsupported { server_id: String },
+
     #[error("OAuth callback timed out for server '{server_id}' after {timeout_secs}s")]
     OAuthCallbackTimeout {
         server_id: String,
@@ -160,9 +204,14 @@ impl McpError {
             | Self::SsrfBlocked { .. }
             | Self::CommandNotAllowed { .. }
             | Self::EnvVarBlocked { .. } => Some(McpErrorCode::PolicyBlocked),
-            Self::OAuthError { .. } | Self::OAuthCallbackTimeout { .. } | Self::HttpAuth { .. } => {
-                Some(McpErrorCode::AuthFailure)
-            }
+            Self::OAuthError { .. }
+            | Self::OAuthClientSecretMissing { .. }
+            | Self::OAuthIssuerMismatch { .. }
+            | Self::OAuthInsecureTokenEndpoint { .. }
+            | Self::OAuthRegistrationUnavailable { .. }
+            | Self::OAuthCimdUnsupported { .. }
+            | Self::OAuthCallbackTimeout { .. }
+            | Self::HttpAuth { .. } => Some(McpErrorCode::AuthFailure),
             Self::InvalidUrl { .. } | Self::ToolListLocked { .. } => {
                 Some(McpErrorCode::InvalidInput)
             }

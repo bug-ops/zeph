@@ -702,6 +702,9 @@ pub(crate) struct MetricsState {
     /// `messages` row's id (issue #6549). Consumed (`.take()`) at the next assistant
     /// message persist — see `persistence::store::persist_message_inner`'s eager-take.
     pub(crate) pending_usage: Option<zeph_memory::UsageRecord>,
+    /// Calls reported through [`zeph_llm::UsageSink`] that have not been charged yet. Background
+    /// tasks push here; `Agent::drain_call_usage` empties it.
+    pub(crate) pending_call_usage: Arc<parking_lot::Mutex<Vec<zeph_llm::CallUsage>>>,
     /// True time-to-first-token (milliseconds) captured by
     /// `SpeculativeStreamDrainer::drive` on the speculative-decoding streaming path (issue
     /// #6549). Set by `dispatch_chat_with_tools` right after a stream call returns; consumed
@@ -1896,6 +1899,7 @@ impl MetricsState {
             metrics_tx: None,
             cost_tracker: None,
             pending_usage: None,
+            pending_call_usage: Arc::default(),
             stream_ttft_ms: None,
             token_counter,
             extended_context: false,

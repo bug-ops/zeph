@@ -5,7 +5,8 @@
 //!
 //! The API accepts a restricted JSON Schema dialect: every object must set
 //! `additionalProperties: false`, numeric/string/array bound keywords are rejected, only a fixed
-//! set of `format`s is allowed, and recursive `$ref` graphs are unsupported.
+//! set of `format`s is allowed, `oneOf` is not accepted (`anyOf` is, but not beside `type` or
+//! `properties`), and recursive `$ref` graphs are unsupported.
 
 use std::collections::{HashMap, HashSet};
 
@@ -58,6 +59,11 @@ impl SchemaVisitor for ClaudeStructuredVisitor {
         for key in UNSUPPORTED_KEYWORDS {
             obj.remove(*key);
         }
+        // `schemars` emits `oneOf` for enums with documented variants; the variants are disjoint,
+        // so `anyOf` accepts the same values.
+        if let Some(variants) = obj.remove("oneOf") {
+            obj.insert("anyOf".to_owned(), variants);
+        }
         if obj
             .get("format")
             .and_then(Value::as_str)
@@ -77,9 +83,10 @@ impl SchemaVisitor for ClaudeStructuredVisitor {
 /// Normalize `schema` for Claude structured outputs.
 ///
 /// Returns `None` when the schema cannot be expressed in the supported dialect (a recursive
-/// `$ref` graph), in which case the caller falls back to the tool-use path.
+/// `$ref` graph, a map type, or a union beside `type` or `properties`), in which case the caller
+/// falls back to the tool-use path.
 pub(super) fn claude_structured_schema(schema: &Value) -> Option<Value> {
-    if has_recursive_ref(schema) || has_map_schema(schema) {
+    if has_recursive_ref(schema) || has_map_schema(schema) || has_mixed_union(schema) {
         return None;
     }
     let mut normalized = schema.clone();
@@ -104,6 +111,23 @@ fn has_map_schema(node: &Value) -> bool {
                 || map.values().any(has_map_schema)
         }
         Value::Array(items) => items.iter().any(has_map_schema),
+        _ => false,
+    }
+}
+
+/// `true` when a node puts a union beside `type`, `properties` or a second union, which the
+/// dialect rejects even with `oneOf` rewritten.
+fn has_mixed_union(node: &Value) -> bool {
+    match node {
+        Value::Object(map) => {
+            let one_of = map.contains_key("oneOf");
+            let any_of = map.contains_key("anyOf");
+            let beside = map.contains_key("type") || map.contains_key("properties");
+            ((one_of || any_of) && beside)
+                || (one_of && any_of)
+                || map.values().any(has_mixed_union)
+        }
+        Value::Array(items) => items.iter().any(has_mixed_union),
         _ => false,
     }
 }
@@ -259,7 +283,6 @@ mod tests {
             "enum",
             "const",
             "anyOf",
-            "oneOf",
             "allOf",
             "$ref",
             "description",
@@ -278,6 +301,35 @@ mod tests {
             unexpected.is_empty(),
             "unsupported keywords: {unexpected:?}"
         );
+    }
+
+    /// Regression: `/plan` sent the `oneOf` that `schemars` emits for documented enum variants
+    /// and Claude rejected the request with a 400.
+    #[test]
+    fn documented_enum_variants_are_sent_as_any_of() {
+        #[derive(serde::Deserialize, schemars::JsonSchema)]
+        enum Mode {
+            /// Runs beside other tasks.
+            Parallel,
+            /// Runs alone.
+            Sequential,
+        }
+        let schema = serde_json::to_value(schemars::schema_for!(Vec<Mode>)).unwrap();
+        assert!(schema.to_string().contains("\"oneOf\""), "{schema}");
+
+        let out = claude_structured_schema(&schema).unwrap();
+
+        assert!(!out.to_string().contains("\"oneOf\""), "{out}");
+        assert_eq!(out["$defs"]["Mode"]["anyOf"][1]["const"], "Sequential");
+    }
+
+    #[test]
+    fn union_beside_type_falls_back_to_tool_use() {
+        let schema = json!({
+            "type": "object",
+            "oneOf": [{"type": "object", "properties": {}}]
+        });
+        assert!(claude_structured_schema(&schema).is_none());
     }
 
     #[test]

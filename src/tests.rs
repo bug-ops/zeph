@@ -10,6 +10,15 @@ use zeph_channels::{AnyChannel, CliChannel};
 use zeph_core::channel::Channel;
 use zeph_core::config::{Config, ProviderKind};
 
+/// teloxide's reqwest 0.12 client panics without a process-default rustls provider.
+fn install_crypto_provider() {
+    static INSTALL: std::sync::Once = std::sync::Once::new();
+    INSTALL.call_once(|| {
+        crate::tls_provider::install_process_crypto_provider()
+            .expect("tests that build a Telegram bot run in their own process under nextest");
+    });
+}
+
 #[tokio::test]
 async fn create_channel_returns_cli_when_no_telegram() {
     let config = Config::load(Path::new("/nonexistent/config.toml")).unwrap();
@@ -113,6 +122,7 @@ async fn create_channel_telegram_without_token() {
 #[test]
 fn any_channel_debug_telegram() {
     use zeph_channels::telegram::{TelegramAllowlist, TelegramChannel};
+    install_crypto_provider();
     let tg = TelegramChannel::new("test_token".to_string(), TelegramAllowlist::default());
     let ch = AnyChannel::Telegram(tg);
     let debug = format!("{ch:?}");
@@ -122,6 +132,7 @@ fn any_channel_debug_telegram() {
 #[tokio::test]
 async fn any_channel_telegram_send_typing() {
     use zeph_channels::telegram::{TelegramAllowlist, TelegramChannel};
+    install_crypto_provider();
     let tg = TelegramChannel::new(
         "invalid_token_for_test".to_string(),
         TelegramAllowlist::default(),
@@ -132,6 +143,7 @@ async fn any_channel_telegram_send_typing() {
 
 #[tokio::test]
 async fn create_channel_telegram_with_token() {
+    install_crypto_provider();
     let mut config = Config::load(Path::new("/nonexistent")).unwrap();
     config.telegram = Some(zeph_core::config::TelegramConfig {
         token: Some("test_token".to_string()),
@@ -158,6 +170,7 @@ async fn create_channel_telegram_with_token() {
 /// `guest_mode`, `bot_to_bot`, `max_bot_chain_depth`, and `allowed_bots_count`.
 #[tokio::test]
 async fn create_channel_telegram_wires_guest_mode_and_bot_to_bot_from_config() {
+    install_crypto_provider();
     let mut config = Config::load(Path::new("/nonexistent")).unwrap();
     config.telegram = Some(zeph_core::config::TelegramConfig {
         token: Some("test_token".to_string()),
@@ -221,6 +234,7 @@ async fn create_channel_slack_without_token_falls_through() {
 
 #[tokio::test]
 async fn create_channel_telegram_with_empty_allowed_users_errors() {
+    install_crypto_provider();
     let mut config = Config::load(Path::new("/nonexistent")).unwrap();
     config.telegram = Some(zeph_core::config::TelegramConfig {
         token: Some("test_token2".to_string()),
@@ -248,6 +262,7 @@ async fn create_channel_telegram_with_empty_allowed_users_errors() {
 
 #[tokio::test]
 async fn create_channel_telegram_bot_to_bot_without_bot_allowlist_errors() {
+    install_crypto_provider();
     let mut config = Config::load(Path::new("/nonexistent")).unwrap();
     config.telegram = Some(zeph_core::config::TelegramConfig {
         token: Some("test_token3".to_string()),
@@ -861,6 +876,17 @@ fn cli_parse_vault_rm() {
         }) => assert_eq!(key, "MY_KEY"),
         _ => panic!("expected VaultCommand::Rm"),
     }
+}
+
+#[test]
+fn cli_parse_vault_migrate_pq() {
+    let cli = Cli::try_parse_from(["zeph", "vault", "migrate-pq"]).unwrap();
+    assert!(matches!(
+        cli.command,
+        Some(Command::Vault {
+            command: VaultCommand::MigratePq
+        })
+    ));
 }
 
 // DurableCommand::RotateKey CLI parsing (#6447)

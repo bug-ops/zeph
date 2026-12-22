@@ -1063,6 +1063,8 @@ pub(crate) mod handlers;
 mod builder;
 mod ide_mcp;
 mod lsp_events;
+#[cfg(feature = "fuzzing")]
+pub(crate) use lsp_events::decode_notification;
 mod mcp_ext;
 mod model;
 mod reaper;

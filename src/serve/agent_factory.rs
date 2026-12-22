@@ -824,6 +824,7 @@ mod tests {
             ))),
             structured_summaries: true,
             on_anchored_summary: None,
+            on_usage: None,
         };
         let condenser = zeph_session::LlmCondenser::new(deps, 1.0, 1);
         let token_counter_adapter =

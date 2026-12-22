@@ -68,6 +68,7 @@ fn tool_use() -> ChatResponse {
 fn text_with(text: &str, replay: ThinkingReplay, compaction: Option<&str>) -> ChatResponse {
     ChatResponse::Text {
         text: text.into(),
+        thinking: Vec::new(),
         replay,
         compaction: compaction.map(str::to_owned),
     }

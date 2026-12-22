@@ -362,10 +362,17 @@ pub(crate) fn spawn_agent_connection(
     std::thread::Builder::new()
         .stack_size(ACP_AGENT_STACK_SIZE)
         .spawn(move || {
-            let rt = tokio::runtime::Builder::new_current_thread()
+            let rt = match tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
-                .expect("tokio current-thread runtime for ACP agent");
+            {
+                Ok(rt) => rt,
+                Err(e) => {
+                    // Returning drops the duplex ends, so the connection sees EOF.
+                    tracing::error!("failed to build the ACP agent runtime: {e}");
+                    return;
+                }
+            };
             let local = tokio::task::LocalSet::new();
             rt.block_on(local.run_until(async move {
                 let writer = agent_w.compat_write();

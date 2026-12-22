@@ -70,7 +70,7 @@ fn quarantine(sources: &[&str], facts: &str) -> QuarantinedSummarizer {
         &QuarantineConfig {
             enabled: true,
             sources: sources.iter().map(|s| (*s).to_owned()).collect(),
-            model: "mock".to_owned(),
+            model: "mock".into(),
             timeout_ms: 30_000,
             ..Default::default()
         },

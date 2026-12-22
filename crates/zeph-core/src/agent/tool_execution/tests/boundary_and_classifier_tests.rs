@@ -329,7 +329,7 @@ async fn sanitize_tool_output_cross_boundary_acp_mcp_quarantines() {
     let qcfg = QuarantineConfig {
         enabled: true,
         sources: vec![],
-        model: "mock".to_owned(),
+        model: "mock".into(),
         timeout_ms: 30_000,
         ..Default::default()
     };
@@ -401,7 +401,7 @@ async fn sanitize_tool_output_cross_boundary_quarantine_error_fail_closed_blocks
     let qcfg = QuarantineConfig {
         enabled: true,
         sources: vec![],
-        model: "mock".to_owned(),
+        model: "mock".into(),
         timeout_ms: 30_000,
         fail_strategy: GuardrailFailStrategy::Closed,
     };
@@ -473,7 +473,7 @@ async fn sanitize_tool_output_cross_boundary_quarantine_error_fail_open_preserve
     let qcfg = QuarantineConfig {
         enabled: true,
         sources: vec![],
-        model: "mock".to_owned(),
+        model: "mock".into(),
         timeout_ms: 30_000,
         fail_strategy: GuardrailFailStrategy::Open,
     };
@@ -537,7 +537,7 @@ async fn sanitize_tool_output_cross_boundary_disabled_skips_quarantine() {
     let qcfg = QuarantineConfig {
         enabled: true,
         sources: vec![],
-        model: "mock".to_owned(),
+        model: "mock".into(),
         timeout_ms: 30_000,
         ..Default::default()
     };
@@ -626,7 +626,7 @@ async fn sanitize_tool_output_cross_boundary_resolves_real_mcp_server_id() {
     let qcfg = QuarantineConfig {
         enabled: true,
         sources: vec![],
-        model: "mock".to_owned(),
+        model: "mock".into(),
         timeout_ms: 30_000,
         ..Default::default()
     };

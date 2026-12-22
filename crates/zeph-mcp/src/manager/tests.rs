@@ -786,6 +786,7 @@ fn make_oauth_entry(id: &str) -> ServerEntry {
             scopes: Vec::new(),
             callback_port: 0,
             client_name: "test-client".into(),
+            identity: crate::OAuthIdentity::Dynamic,
         },
         timeout: Duration::from_secs(5),
         trust_level: McpTrustLevel::Untrusted,

@@ -13,15 +13,37 @@ use agent_client_protocol as acp;
 
 use super::ZephAcpAgentState;
 
+#[derive(serde::Deserialize)]
+struct PublishDiagnosticsParams {
+    uri: String,
+    #[serde(default)]
+    diagnostics: Vec<crate::lsp::LspDiagnostic>,
+}
+
+#[derive(serde::Deserialize)]
+struct DidSaveParams {
+    uri: String,
+}
+
+/// Run the decoding of the peer payload named `method` over `params`, discarding the result.
+#[cfg(feature = "fuzzing")]
+pub(crate) fn decode_notification(method: &str, params: &str) {
+    match method {
+        "lsp/publishDiagnostics" => {
+            let _ = serde_json::from_str::<PublishDiagnosticsParams>(params);
+        }
+        "lsp/didSave" => {
+            let _ = serde_json::from_str::<DidSaveParams>(params);
+        }
+        "lsp/diagnostics" => {
+            let _ = serde_json::from_str::<Vec<crate::lsp::LspDiagnostic>>(params);
+        }
+        _ => {}
+    }
+}
+
 impl ZephAcpAgentState {
     pub(crate) fn handle_lsp_publish_diagnostics(&self, params: &str) {
-        #[derive(serde::Deserialize)]
-        struct PublishDiagnosticsParams {
-            uri: String,
-            #[serde(default)]
-            diagnostics: Vec<crate::lsp::LspDiagnostic>,
-        }
-
         match serde_json::from_str::<PublishDiagnosticsParams>(params) {
             Ok(p) => {
                 let max = self.lsp_config.max_diagnostics_per_file;
@@ -49,11 +71,6 @@ impl ZephAcpAgentState {
         params: &str,
         cx: &acp::v1::ConnectionTo<acp::Client>,
     ) {
-        #[derive(serde::Deserialize)]
-        struct DidSaveParams {
-            uri: String,
-        }
-
         if !self.lsp_config.auto_diagnostics_on_save {
             return;
         }

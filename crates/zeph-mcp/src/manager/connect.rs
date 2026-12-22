@@ -17,6 +17,7 @@ use tokio::task::JoinSet;
 use crate::client::{McpClient, OAuthConnectResult, ToolRefreshEvent};
 use crate::elicitation::ElicitationEvent;
 use crate::error::McpError;
+use crate::oauth::OAuthIdentity;
 use crate::tool::{McpTool, ToolCollision, detect_collisions};
 
 use zeph_common::types::McpServerId;
@@ -425,6 +426,7 @@ impl McpManager {
                 ref scopes,
                 callback_port,
                 ref client_name,
+                ref identity,
             } = config.transport
             else {
                 continue;
@@ -446,6 +448,7 @@ impl McpManager {
             let url = url.clone();
             let scopes = scopes.clone();
             let client_name = client_name.clone();
+            let identity = identity.clone();
             let server_id = config.id.clone();
             let trust_level = config.trust_level;
             let timeout = config.timeout;
@@ -467,6 +470,7 @@ impl McpManager {
                 scopes,
                 callback_port,
                 client_name,
+                identity,
                 credential_store,
                 trust_level,
                 tx,
@@ -703,6 +707,7 @@ async fn run_oauth_handshake(
     scopes: Vec<String>,
     callback_port: u16,
     client_name: String,
+    identity: OAuthIdentity,
     credential_store: Arc<dyn CredentialStore>,
     trust_level: McpTrustLevel,
     tx: mpsc::Sender<ToolRefreshEvent>,
@@ -717,6 +722,7 @@ async fn run_oauth_handshake(
         &scopes,
         callback_port,
         &client_name,
+        &identity,
         credential_store,
         trust_level,
         tx,
@@ -741,18 +747,22 @@ async fn run_oauth_handshake(
             let _ = open::that_in_background(pending.auth_url.clone());
 
             let callback_timeout = std::time::Duration::from_mins(5);
-            let listener = pending
-                .listener
-                .take()
-                .expect("listener always set by connect_url_oauth");
-            match crate::oauth::await_oauth_callback(listener, callback_timeout, server_id.as_str())
+            let callback = match pending.listener.take() {
+                Some(listener) => crate::oauth::await_oauth_callback(
+                    listener,
+                    callback_timeout,
+                    server_id.as_str(),
+                )
                 .await
-            {
-                Ok((code, csrf_token)) => {
+                .map_err(|e| format!("{e:#}")),
+                None => Err("callback listener is missing".to_owned()),
+            };
+            match callback {
+                Ok(callback) => {
                     if let Some(ref stx) = status_tx {
                         let _ = stx.clear();
                     }
-                    McpClient::complete_oauth(pending, &code, &csrf_token)
+                    McpClient::complete_oauth(pending, &callback)
                         .await
                         .map_err(|e| format!("OAuth token exchange failed: {e:#}"))
                 }
@@ -760,8 +770,8 @@ async fn run_oauth_handshake(
                     if let Some(ref stx) = status_tx {
                         let _ = stx.clear();
                     }
-                    tracing::warn!(%server_id, "OAuth callback failed: {e:#}");
-                    Err(format!("OAuth callback failed: {e:#}"))
+                    tracing::warn!(%server_id, "OAuth callback failed: {e}");
+                    Err(format!("OAuth callback failed: {e}"))
                 }
             }
         }

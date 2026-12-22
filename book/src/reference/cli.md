@@ -348,6 +348,7 @@ Manage age-encrypted secrets without manual `age` CLI invocations.
 | `vault get <KEY>` | Decrypt and print a secret value |
 | `vault list` | List stored secret keys (values are not printed) |
 | `vault rm <KEY>` | Remove a secret from the vault |
+| `vault migrate-pq` | Re-encrypt a classical vault with a post-quantum key. Stop agents first; see [Upgrading a Classical Vault](security.md#upgrading-a-classical-vault) |
 
 Default paths (created by `vault init`):
 
@@ -571,8 +572,8 @@ Manage sub-agents. See [Sub-Agent Orchestration](../advanced/sub-agents.md) for 
 | Subcommand | Description |
 |------------|-------------|
 | `/agent list` | Show available sub-agent definitions |
-| `/agent spawn <name> <prompt>` | Start a sub-agent with a task |
-| `/agent bg <name> <prompt>` | Alias for `spawn` |
+| `/agent spawn <name> [--model <provider>] [--effort <level>] <prompt>` | Start a sub-agent with a task and wait for its result, optionally [overriding its provider and effort](../advanced/sub-agents.md#choosing-model-and-effort-per-run) |
+| `/agent bg <name> [--model <provider>] [--effort <level>] <prompt>` | Start a sub-agent in the background; returns its ID without waiting for the result |
 | `/agent status` | Show active sub-agents with state and progress |
 | `/agent cancel <id>` | Cancel a running sub-agent (accepts ID prefix) |
 | `/agent resume <id> <prompt>` | Resume a completed sub-agent from its transcript |
@@ -779,7 +780,7 @@ channels.
 |------|-------------|
 | `--bare` | Strip the agent to essentials for scripted/CI usage: skips memory initialization, scheduler startup, skill loading, and watcher registration. Faster startup, suitable for piping and non-interactive workflows. Incompatible with `--tui`, `--acp`, and messaging channels |
 | `--safe-mode` | Disable project-context, plugins, skills (including hot-reload), hooks, and MCP servers for a single session for troubleshooting. Unlike `--bare` (which is for CI scripting), `--safe-mode` preserves the full agent loop and allows normal interaction — it just strips optional features. Also set via `ZEPH_SAFE_MODE=true` |
-| `--json` | Emit structured JSONL events to stdout (boot, chunk, response_end, tool_call, tool_result, cost, error) for programmatic integration. The `cost` event follows every LLM call and carries `input_tokens`, `output_tokens` and `cache_read_tokens` for that call plus `estimated_usd`, the session-cumulative estimated cost in US dollars; the former `total_usd` field was never emitted and is gone. All tool output is redacted. Incompatible with `--tui`, `--acp`, and messaging channels. Tracing redirected to stderr |
+| `--json` | Emit structured JSONL events to stdout (boot, response_chunk, thinking_chunk, response_end, tool_call, tool_result, cost, error) for programmatic integration. A `thinking_chunk` event (`{"event":"thinking_chunk","text":"..."}`) carries the thinking summary of one Claude response, filtered and redacted; treat it as display text, not as part of the answer. The `cost` event follows every LLM call and carries `input_tokens`, `output_tokens` and `cache_read_tokens` for that call plus `estimated_usd`, the session-cumulative estimated cost in US dollars; the former `total_usd` field was never emitted and is gone. All tool output is redacted. Incompatible with `--tui`, `--acp`, and messaging channels. Tracing redirected to stderr |
 | `-y` / `--auto` | Enable full autonomy: skip all tool confirmation prompts. Shell blocklist and adversarial policy enforcement remain active. Use in trusted scripted environments |
 | `--tui` | Run with the TUI dashboard (requires the `tui` feature) |
 | `--daemon` | Run as headless background agent with A2A endpoint (requires `a2a` feature). See [Daemon Mode](../guides/daemon-mode.md) |
@@ -797,7 +798,7 @@ channels.
 | `--reasoning-effort <LEVEL>` | Set the default reasoning-effort level (`low`/`medium`/`high`) at startup for every configured provider that supports it: Claude (adaptive thinking), OpenAI/Compatible (`reasoning_effort`), Gemini (thinking level). No startup equivalent exists for a thinking-token *budget* on non-Claude providers — configure `thinking_budget` in `config.toml` for Gemini, or use the runtime `/think-tokens` command. Can also be changed mid-session with `/reasoning-effort`, session-only |
 | `--ask-user` | Let the model ask clarifying questions for this session (the `ask_user` tool), overriding `tools.ask_user.enabled`. See [Ask User](../guides/ask-user.md) |
 | `--cache-keepalive` | Keep the provider prompt cache warm while idle for this session, overriding `llm.cache_keepalive.enabled`. See [Cache Keepalive](../guides/cache-keepalive.md) |
-| `--guardrail` | Enable LLM-based guardrail (prompt injection pre-screening). Overrides `security.guardrail.enabled` |
+| `--guardrail` | Enable LLM-based guardrail (prompt injection pre-screening). Overrides `security.guardrail.enabled`. Startup fails if the [guardrail provider](security/untrusted-content-isolation.md#guardrail) cannot be built |
 | `--graph-memory` | Enable graph-based knowledge memory for this session, overriding `memory.graph.enabled`. See [Graph Memory](../concepts/graph-memory.md) |
 | `--compression-guidelines` | Enable ACON failure-driven compression guidelines for this session, overriding `memory.compression_guidelines.enabled`. Requires `compression-guidelines` feature at compile time; silently ignored otherwise. See [Memory](../concepts/memory.md) |
 | `--lsp-context` | Enable automatic LSP context injection for this session, overriding `agent.lsp.enabled`. Injects diagnostics after file writes and hover info on reads. Requires mcpls MCP server and `lsp-context` feature. See [LSP Code Intelligence](../guides/lsp.md#lsp-context-injection) |

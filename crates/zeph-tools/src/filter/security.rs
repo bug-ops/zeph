@@ -5,6 +5,8 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 
+use crate::literal_regex;
+
 static SECURITY_PATTERNS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
     [
         r"warning:.*unused.*Result",
@@ -26,7 +28,7 @@ static SECURITY_PATTERNS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
         r"(?i)vulnerability detected",
     ]
     .iter()
-    .map(|s| Regex::new(s).unwrap())
+    .map(|s| literal_regex(s))
     .collect()
 });
 

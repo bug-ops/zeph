@@ -301,9 +301,11 @@ impl<C: Channel> Agent<C> {
 
         // PAAC secret masking (#5437) is structural at the provider boundary — `self.provider`
         // masks registered secrets from `chat_messages` transparently before this dispatch.
+        let provider = self.provider.clone().with_own_usage_slot();
+        let started = std::time::Instant::now();
         let tc = &self.runtime.metrics.token_counter;
         let result = generate_and_persist_digest(
-            &self.provider,
+            &provider,
             &memory,
             conversation_id,
             slice,
@@ -315,6 +317,12 @@ impl<C: Channel> Agent<C> {
         )
         .await;
 
+        self.record_provider_call(
+            &provider,
+            zeph_memory::UsageSource::ShutdownSummary,
+            started,
+        )
+        .await;
         self.channel.clear_status_best_effort().await;
 
         // Update the cached digest so it is available in the same session if re-used.

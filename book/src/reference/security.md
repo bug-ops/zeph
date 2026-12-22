@@ -8,6 +8,8 @@ Zeph can store secrets in an [age](https://age-encryption.org/)-encrypted vault 
 
 ### Setup
 
+New vaults use the post-quantum hybrid age recipient (ML-KEM-768 + X25519), so a copy of `secrets.age` stays protected against a future quantum attacker.
+
 ```bash
 zeph vault init                        # generate keypair + empty vault
 zeph vault set ZEPH_CLAUDE_API_KEY sk-ant-...
@@ -24,7 +26,28 @@ Enable the vault backend in config:
 backend = "age"
 ```
 
-The vault file path defaults to `~/.zeph/vault.age`. The private key path defaults to `~/.zeph/key.txt`.
+The vault file defaults to `~/.config/zeph/secrets.age` and the key file to `~/.config/zeph/vault-key.txt`.
+
+Every non-empty line of the key file that is not a `#` comment must be an age identity. Any other line stops the vault from loading.
+
+### Upgrading a Classical Vault
+
+A vault created by an earlier release uses classical X25519. It keeps working for reads and writes, but Zeph logs a warning when it loads it, and `zeph doctor` reports it in the `vault.key_wrap` check. To upgrade it:
+
+1. Stop every running agent. A secret written during the migration can be lost.
+2. Back up the key file and the vault.
+3. Run the migration:
+
+   ```bash
+   zeph vault migrate-pq
+   ```
+
+4. Rotate your secrets. Old copies of the vault stay readable with the classical key.
+
+The command adds a new post-quantum identity to the key file and keeps the old one, so earlier backups stay readable. It drops recipients that other tools added to the vault, and it prints `Vault is already post-quantum.` when there is nothing to do.
+
+> [!WARNING]
+> Releases without post-quantum support cannot read a new or migrated vault. Upgrade every host that shares the vault before you migrate. Zeph never migrates a vault on its own.
 
 ### Custom Secrets
 
@@ -50,12 +73,11 @@ See [Add Custom Skills — Secret-Gated Skills](../guides/custom-skills.md#secre
 
 ### Docker
 
-Mount the vault and key files as read-only volumes:
+The `docker/docker-compose.vault.yml` overlay mounts the key and vault files read-only and passes their paths to Zeph:
 
-```yaml
-volumes:
-  - ~/.zeph/vault.age:/home/zeph/.zeph/vault.age:ro
-  - ~/.zeph/key.txt:/home/zeph/.zeph/key.txt:ro
+```bash
+ZEPH_VAULT_KEY=~/.config/zeph/vault-key.txt ZEPH_VAULT_PATH=~/.config/zeph/secrets.age \
+  docker compose -f docker/docker-compose.yml -f docker/docker-compose.vault.yml up
 ```
 
 ### File Permissions
@@ -63,7 +85,7 @@ volumes:
 All sensitive files created by Zeph are now protected with mode `0600` (owner read/write only), independent of the process umask. This ensures your secrets are never accidentally readable by other users on the system.
 
 Protected files include:
-- Vault files (`~/.zeph/vault.age`, `~/.zeph/key.txt`)
+- Vault files (`~/.config/zeph/secrets.age`, `~/.config/zeph/vault-key.txt`)
 - SQLite databases (conversation history, embeddings, metrics)
 - Debug dumps (when enabled)
 - Audit logs (tool execution records, JSONL format)

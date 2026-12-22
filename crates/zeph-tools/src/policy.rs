@@ -366,7 +366,7 @@ fn load_policy_file(path: &Path) -> Result<Vec<PolicyRuleConfig>, PolicyCompileE
 /// absolute paths via a simple regex heuristic.
 fn extract_paths(params: &serde_json::Map<String, serde_json::Value>) -> Vec<String> {
     static ABS_PATH_RE: std::sync::LazyLock<Regex> =
-        std::sync::LazyLock::new(|| Regex::new(r"(/[^\s;|&<>]+)").expect("valid regex"));
+        std::sync::LazyLock::new(|| crate::literal_regex(r"(/[^\s;|&<>]+)"));
 
     let mut paths = Vec::new();
 

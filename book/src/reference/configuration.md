@@ -696,7 +696,7 @@ spotlight_untrusted = true  # Wrap untrusted content in XML delimiters
 [security.content_isolation.quarantine]
 enabled = false             # Opt-in: route high-risk sources through quarantine LLM
 sources = ["web_scrape", "a2a_message"]  # Source kinds to quarantine
-model = "claude"            # Provider/model for quarantine extraction
+model = ""                  # [[llm.providers]] entry name; empty = primary entry
 
 [security.exfiltration_guard]
 block_markdown_images = true  # Strip external markdown images from LLM output

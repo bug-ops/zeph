@@ -64,6 +64,11 @@ pub(super) fn is_retryable_connect_error(err: &McpError) -> bool {
         | McpError::InvalidUrl { .. }
         | McpError::PolicyViolation(_)
         | McpError::OAuthError { .. }
+        | McpError::OAuthClientSecretMissing { .. }
+        | McpError::OAuthIssuerMismatch { .. }
+        | McpError::OAuthInsecureTokenEndpoint { .. }
+        | McpError::OAuthRegistrationUnavailable { .. }
+        | McpError::OAuthCimdUnsupported { .. }
         | McpError::OAuthCallbackTimeout { .. }
         | McpError::ServerNotFound { .. }
         | McpError::ServerAlreadyConnected { .. }

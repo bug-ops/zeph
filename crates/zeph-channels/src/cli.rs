@@ -583,21 +583,19 @@ impl CliChannel {
     /// Ensure the background stdin reader is running and return a mutable
     /// reference to the receiver. Called from within an async context only.
     fn ensure_reader(&mut self) -> &mut mpsc::Receiver<ChannelMessage> {
-        if self.input_rx.is_none() {
-            let pending = self
-                .pending
-                .take()
-                .expect("PendingReader consumed before input_rx was set");
+        self.input_rx.get_or_insert_with(|| {
             let (tx, rx) = mpsc::channel(STDIN_CHANNEL_CAPACITY);
-            spawn_stdin_reader(
-                pending.is_tty,
-                pending.history,
-                tx,
-                Arc::clone(&self.stdin_coord),
-            );
-            self.input_rx = Some(rx);
-        }
-        self.input_rx.as_mut().expect("input_rx set above")
+            // `pending` is empty only if the reader already ran; `tx` then drops and `rx` is closed.
+            if let Some(pending) = self.pending.take() {
+                spawn_stdin_reader(
+                    pending.is_tty,
+                    pending.history,
+                    tx,
+                    Arc::clone(&self.stdin_coord),
+                );
+            }
+            rx
+        })
     }
 }
 

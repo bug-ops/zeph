@@ -3158,7 +3158,7 @@ mod tests {
             zeph_config::QuarantineConfig {
                 enabled: true,
                 sources: vec!["memory_retrieval".to_owned()],
-                model: "mock".to_owned(),
+                model: zeph_config::ProviderName::new("mock"),
                 timeout_ms: 30_000,
                 fail_strategy,
             }
@@ -4703,6 +4703,7 @@ mod tests {
                         token_counter: token_counter_adapter,
                         structured_summaries: false,
                         on_anchored_summary: None,
+                        on_usage: None,
                     },
                     task_supervisor: Arc::clone(&self.task_supervisor),
                     memory: None,

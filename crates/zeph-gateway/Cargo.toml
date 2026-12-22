@@ -14,6 +14,8 @@ readme = "README.md"
 
 [features]
 prometheus = ["dep:prometheus-client"]
+# Exposes private request decoders to the `fuzz/` targets (#7037); not a stable API.
+fuzzing = []
 
 [dependencies]
 axum.workspace = true

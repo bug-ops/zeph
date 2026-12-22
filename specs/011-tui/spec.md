@@ -429,6 +429,15 @@ multibyte UTF-8 input (Cyrillic, CJK characters). NEVER truncate at a byte bound
 
 ---
 
+## Thinking Display (#7287)
+
+- `AgentEvent::ThinkingChunk` renders as a dimmed `MessageRole::Thinking` message; it is display-only and never persisted ([[007-channels/spec]])
+
+## Agent-Initiated Shutdown (#7281)
+
+- When the agent branch ends first: `agent.shutdown()` with the forwarders still running, send `AgentEvent::Shutdown` (sets `should_quit`), await the TUI task with a 2 s timeout covering the send (WARN on elapse), then abort the forwarders
+- NEVER let the process exit before the terminal is restored, short of that timeout
+
 ## Ctrl+C Interrupt & Double-Press Quit Semantics (#6646)
 
 Unifies `Ctrl+C` in the TUI around the REPL pattern (Python/IPython): `Ctrl+C`

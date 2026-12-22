@@ -10,6 +10,7 @@
 use std::cmp::Reverse;
 
 use zeph_llm::provider::{LlmProvider as _, Message, MessageMetadata, MessagePart, Role};
+use zeph_llm::report_call_usage;
 
 use crate::error::ContextError;
 use crate::state::{ContextSummarizationView, ProviderHandles, StatusSink};
@@ -118,6 +119,7 @@ pub(crate) async fn maybe_summarize_tool_pair(
 ) {
     let cutoff = summ.tool_call_cutoff;
     let llm_timeout = summ.summarization_deps.llm_timeout;
+    let compaction = providers.compaction.clone().with_own_usage_slot();
     let mut summarized = 0usize;
     loop {
         let pair_count = count_unsummarized_pairs(summ.messages);
@@ -138,8 +140,10 @@ pub(crate) async fn maybe_summarize_tool_pair(
             metadata: MessageMetadata::default(),
         }];
         status.send_status("summarizing output...").await;
-        let chat_fut = providers.compaction.chat(&msgs);
-        let summary = match tokio::time::timeout(llm_timeout, chat_fut).await {
+        let started = std::time::Instant::now();
+        let response = tokio::time::timeout(llm_timeout, compaction.chat(&msgs)).await;
+        report_call_usage(providers.on_usage.as_ref(), &compaction, started);
+        let summary = match response {
             Ok(Ok(s)) => s,
             Ok(Err(e)) => {
                 tracing::warn!(%e, "tool pair summarization failed, stopping batch");

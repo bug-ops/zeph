@@ -56,6 +56,7 @@
 //! ```
 
 #![cfg_attr(not(test), warn(clippy::string_slice))]
+#![cfg_attr(not(test), warn(clippy::unwrap_used, clippy::expect_used))]
 
 // TODO(#6935): post-v1.0 — re-evaluate splitting executor / web / shell into sub-crates if compile times degrade.
 
@@ -199,3 +200,12 @@ pub use zeph_config::tools::{
     DestructiveVerifierConfig, FirewallVerifierConfig, InjectionVerifierConfig,
     PreExecutionVerifierConfig, UrlGroundingVerifierConfig,
 };
+
+/// Compile a regex literal that is part of the source code.
+#[expect(
+    clippy::expect_used,
+    reason = "only source literals reach this, and each static using it is exercised by tests"
+)]
+pub(crate) fn literal_regex(pattern: &'static str) -> regex::Regex {
+    regex::Regex::new(pattern).expect("literal regex compiles")
+}

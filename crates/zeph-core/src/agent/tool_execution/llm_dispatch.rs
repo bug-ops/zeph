@@ -221,6 +221,7 @@ impl<C: Channel> Agent<C> {
                 threshold,
                 self.speculative_dispatch_gate(),
             );
+            let started = std::time::Instant::now();
             let drain_fut = tokio::time::timeout(llm_timeout, drainer.drive().instrument(llm_span));
             let timeout_result = tokio::select! {
                 r = drain_fut => r,
@@ -232,6 +233,10 @@ impl<C: Channel> Agent<C> {
                     return Ok(None);
                 }
             };
+            // Billed here, before the non-streaming fallback overwrites the provider's usage.
+            if !matches!(timeout_result, Ok(Ok(_))) {
+                self.record_failed_turn_call(started).await;
+            }
             return self
                 .finish_stream_drain(timeout_result, &engine, tool_defs, llm_timeout)
                 .await;
@@ -296,6 +301,7 @@ impl<C: Channel> Agent<C> {
         llm_timeout: std::time::Duration,
         llm_span: tracing::Span,
     ) -> Result<Option<ChatResponse>, crate::agent::error::AgentError> {
+        let started = std::time::Instant::now();
         let chat_fut = tokio::time::timeout(
             llm_timeout,
             self.provider
@@ -311,6 +317,9 @@ impl<C: Channel> Agent<C> {
                 return Ok(None);
             }
         };
+        if matches!(timeout_result, Ok(Err(_))) {
+            self.record_failed_turn_call(started).await;
+        }
         match timeout_result {
             Ok(Ok(r)) => Ok(Some(r)),
             Ok(Err(e)) if e.is_refusal() => self.surface_refusal(&e).await,

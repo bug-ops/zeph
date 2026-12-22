@@ -70,6 +70,7 @@
 //! ```
 
 #![cfg_attr(not(test), warn(clippy::string_slice))]
+#![cfg_attr(not(test), warn(clippy::unwrap_used, clippy::expect_used))]
 
 // TODO(#6935): A-4 — evaluate channel-adapter collapse after spec 013 amendment for Send/!Send agent variant.
 
@@ -79,6 +80,9 @@ pub mod client_prompt;
 pub(crate) mod custom;
 pub mod error;
 pub mod fs;
+#[cfg(feature = "fuzzing")]
+#[cfg_attr(docsrs, doc(cfg(feature = "fuzzing")))]
+pub mod fuzzing;
 pub mod lsp;
 pub mod mcp_bridge;
 pub mod permission;

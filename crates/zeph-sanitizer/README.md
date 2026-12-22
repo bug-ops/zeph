@@ -105,7 +105,7 @@ max_content_size = 65536     # bytes; content truncated before injection detecti
 [security.content_isolation.quarantine]
 enabled       = false   # default: false — opt-in
 sources       = ["web_scrape", "a2a_message"]  # source kinds routed through quarantine
-model         = "claude-haiku-4-5-20251001"    # optional; defaults to primary provider
+model         = "fast"  # [[llm.providers]] entry name; optional, defaults to the primary entry
 timeout_ms    = 30000
 fail_strategy = "closed"   # "closed" (default, block on error) or "open" (allow)
 

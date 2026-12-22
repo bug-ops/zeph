@@ -36,14 +36,15 @@ impl RouterProvider {
         let p = self
             .bandit_select_provider(query.as_ref())
             .await
-            .ok_or(LlmError::NoProviders)?;
+            .ok_or(LlmError::NoProviders)
+            .inspect_err(|_| self.state.clear_served())?;
 
         status.show(format!("bandit: routing to {}", p.name()));
 
         let result = p.chat(messages).await;
+        self.state.record_served(&p);
         match &result {
             Ok(response) => {
-                self.state.record_served(&p);
                 let verdict = heuristic_score(response);
                 // Record reward even when embedding failed (use zero vector so the arm's
                 // update count increments — prevents permanent cold-start on flaky embedders).
@@ -173,10 +174,12 @@ impl RouterProvider {
             let start = std::time::Instant::now();
             match p.chat(messages).await {
                 Err(e) if e.forbids_provider_fallback() => {
+                    self.state.record_served(p);
                     tracing::warn!(provider = p.name(), error = %e, "cascade: error forbids provider fallback");
                     return Err(e);
                 }
                 Err(e) => {
+                    self.state.record_served(p);
                     // Network/API error: record availability failure but don't consume escalation budget.
                     let latency = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
                     self.record_availability(p.name(), false, latency);
@@ -278,6 +281,9 @@ impl RouterProvider {
                 "cascade: all providers exhausted, returning best-seen response"
             );
         } else {
+            if providers.is_empty() {
+                self.state.clear_served();
+            }
             tracing::warn!("cascade: all providers failed, no response available");
         }
         best.map(|(r, _)| r)
@@ -323,7 +329,10 @@ impl RouterProvider {
 
         // Try all providers except the last without consuming the escalation budget
         // for errors (only quality failures consume it).
-        let (last, early) = providers.split_last().ok_or(LlmError::NoProviders)?;
+        let (last, early) = providers
+            .split_last()
+            .ok_or(LlmError::NoProviders)
+            .inspect_err(|_| self.state.clear_served())?;
 
         for (idx, p) in early.iter().enumerate() {
             tracing::debug!(
@@ -338,10 +347,12 @@ impl RouterProvider {
             let start = std::time::Instant::now();
             let stream = match p.chat_stream(messages).await {
                 Err(e) if e.forbids_provider_fallback() => {
+                    self.state.record_served(p);
                     tracing::warn!(provider = p.name(), error = %e, "cascade stream: error forbids provider fallback");
                     return Err(e);
                 }
                 Err(e) => {
+                    self.state.record_served(p);
                     let latency = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
                     self.record_availability(p.name(), false, latency);
                     tracing::warn!(provider = p.name(), error = %e, "cascade stream: provider error");
@@ -357,10 +368,12 @@ impl RouterProvider {
 
             match buffered {
                 Err(e) if e.forbids_provider_fallback() => {
+                    self.state.record_served(p);
                     tracing::warn!(provider = p.name(), error = %e, "cascade stream: error forbids provider fallback");
                     return Err(e);
                 }
                 Err(e) => {
+                    self.state.record_served(p);
                     // Stream failed mid-delivery; treat as availability failure.
                     self.record_availability(p.name(), false, latency);
                     tracing::warn!(provider = p.name(), error = %e, "cascade stream: stream error");
@@ -467,10 +480,12 @@ impl RouterProvider {
                 Ok(stream)
             }
             Err(e) if e.forbids_provider_fallback() => {
+                self.state.record_served(last);
                 tracing::warn!(provider = last.name(), error = %e, "cascade stream: error forbids provider fallback");
                 Err(e)
             }
             Err(e) => {
+                self.state.record_served(last);
                 self.record_availability(
                     last.name(),
                     false,

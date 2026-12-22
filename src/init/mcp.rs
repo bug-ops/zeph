@@ -2,6 +2,9 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 use dialoguer::{Confirm, Input, Select};
+use zeph_config::{
+    ClientMetadataUrl, McpOAuthClient, OAuthClientId, OAuthIssuer, PreRegisteredAuth,
+};
 use zeph_core::config::{McpOAuthConfig, McpServerConfig, McpTrustLevel, OAuthTokenStorage};
 
 use super::WizardState;
@@ -98,6 +101,83 @@ file_patterns = ["**/*.rs"]
     Ok(())
 }
 
+/// Ask how Zeph identifies itself to the server's authorization server.
+fn prompt_oauth_client(server_id: &str) -> anyhow::Result<McpOAuthClient> {
+    let choices = [
+        "Dynamic client registration (default)",
+        "Pre-registered client ID",
+        "Client ID metadata document (URL)",
+    ];
+    let selection = Select::new()
+        .with_prompt("OAuth client identity")
+        .items(choices)
+        .default(0)
+        .interact()?;
+    Ok(match selection {
+        1 => {
+            let client_id: String = Input::new()
+                .with_prompt("Client ID")
+                .validate_with(|s: &String| OAuthClientId::parse(s).map(drop))
+                .interact_text()?;
+            McpOAuthClient::PreRegistered {
+                client_id: OAuthClientId::parse(&client_id)?,
+                auth: prompt_preregistered_auth(server_id)?,
+            }
+        }
+        2 => {
+            let url: String = Input::new()
+                .with_prompt("Client metadata document URL (https, with a path)")
+                .validate_with(|s: &String| ClientMetadataUrl::parse(s).map(drop))
+                .interact_text()?;
+            McpOAuthClient::MetadataDocument {
+                url: ClientMetadataUrl::parse(&url)?,
+            }
+        }
+        _ => McpOAuthClient::Dynamic,
+    })
+}
+
+/// A confidential client must name the issuer its secret may be sent to.
+fn prompt_preregistered_auth(server_id: &str) -> anyhow::Result<PreRegisteredAuth> {
+    let confidential = Confirm::new()
+        .with_prompt("Does the client have a secret?")
+        .default(false)
+        .interact()?;
+    if !confidential {
+        let issuer: String = Input::new()
+            .with_prompt("Issuer URL of the authorization server (empty to skip the check)")
+            .allow_empty(true)
+            .validate_with(|s: &String| {
+                if s.is_empty() {
+                    Ok(())
+                } else {
+                    OAuthIssuer::parse(s).map(drop)
+                }
+            })
+            .interact_text()?;
+        let issuer = (!issuer.is_empty())
+            .then(|| OAuthIssuer::parse(&issuer))
+            .transpose()?;
+        return Ok(PreRegisteredAuth::Public { issuer });
+    }
+    let client_secret_key: String = Input::new()
+        .with_prompt("Age vault key that holds the client secret")
+        .default(format!(
+            "ZEPH_MCP_CLIENT_SECRET_{}",
+            server_id.to_uppercase().replace('-', "_")
+        ))
+        .interact_text()?;
+    let issuer: String = Input::new()
+        .with_prompt("Issuer URL of the authorization server that issued the secret")
+        .validate_with(|s: &String| OAuthIssuer::parse(s).map(drop))
+        .interact_text()?;
+    println!("Store the secret with: zeph vault set {client_secret_key} <secret>");
+    Ok(PreRegisteredAuth::Confidential {
+        client_secret_key,
+        issuer: OAuthIssuer::parse(&issuer)?,
+    })
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "The remote MCP wizard validates and writes each server's auth settings in one interactive sequence."
@@ -178,12 +258,14 @@ pub(super) fn step_mcp_remote(state: &mut WizardState) -> anyhow::Result<()> {
                     .with_prompt("OAuth client name")
                     .default("Zeph".into())
                     .interact_text()?;
+                let client = prompt_oauth_client(&id)?;
                 oauth = Some(McpOAuthConfig {
                     enabled: true,
                     token_storage,
                     scopes,
                     callback_port,
                     client_name,
+                    client,
                 });
             }
             _ => {}

@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use zeph_core::redact::scrub_content;
-use zeph_core::vault::{AgeVaultProvider, VaultProvider};
+use zeph_core::vault::{AgeVaultProvider, KeyWrap, VaultProvider};
 
 /// Individual check outcome.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -395,6 +395,30 @@ fn check_durable_integrity_seal(
              executions remain (issue #6449)",
             elapsed_ms(start),
         )
+    }
+}
+
+/// Warns when the vault's file key is wrapped without post-quantum protection (#7266).
+fn check_vault_key_wrap(key_path: &Path, vault_path: &Path) -> CheckResult {
+    const NAME: &str = "vault.key_wrap";
+    let start = Instant::now();
+    match AgeVaultProvider::load(key_path, vault_path).map(|vault| vault.key_wrap()) {
+        Ok(KeyWrap::PostQuantum) => CheckResult::ok(
+            NAME,
+            "post-quantum (ML-KEM-768 + X25519)",
+            elapsed_ms(start),
+        ),
+        Ok(KeyWrap::ClassicalX25519) => CheckResult::warn(
+            NAME,
+            "a classical recipient, no post-quantum protection — stop running agents, run \
+             `zeph vault migrate-pq`, then rotate your secrets",
+            elapsed_ms(start),
+        ),
+        Err(e) => CheckResult::warn(
+            NAME,
+            format!("could not load the vault: {e}"),
+            elapsed_ms(start),
+        ),
     }
 }
 
@@ -1260,6 +1284,11 @@ async fn build_doctor_report(
     // 18. gateway.auth (issue #6487)
     results.push(check_gateway_auth(&config, &anchor_key_path, &anchor_vault_path).await);
 
+    // 19. vault.key_wrap (issue #7266)
+    if anchor_key_path.exists() && anchor_vault_path.exists() {
+        results.push(check_vault_key_wrap(&anchor_key_path, &anchor_vault_path));
+    }
+
     DoctorReport {
         elapsed_ms: elapsed_ms(total_start),
         results,
@@ -1661,6 +1690,19 @@ mod tests {
             &dir.path().join("vault-key.txt"),
             &dir.path().join("secrets.age"),
         );
+        assert_eq!(result.status, CheckStatus::Ok);
+    }
+
+    #[test]
+    fn check_vault_key_wrap_ok_on_a_new_vault() {
+        let dir = tempfile::tempdir().unwrap();
+        zeph_core::vault::AgeVaultProvider::init_vault(dir.path()).unwrap();
+
+        let result = check_vault_key_wrap(
+            &dir.path().join("vault-key.txt"),
+            &dir.path().join("secrets.age"),
+        );
+
         assert_eq!(result.status, CheckStatus::Ok);
     }
 

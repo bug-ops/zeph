@@ -68,6 +68,8 @@ pub enum MessageRole {
     System,
     /// Output from a tool call execution.
     Tool,
+    /// A display-only thinking summary of the model; never persisted or replayed.
+    Thinking,
 }
 
 /// A single entry in the TUI chat history buffer.

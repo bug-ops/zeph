@@ -12,6 +12,8 @@ use parking_lot::Mutex;
 
 use regex::Regex;
 
+use crate::literal_regex;
+
 // ---------------------------------------------------------------------------
 // FilterConfidence (#440)
 // ---------------------------------------------------------------------------
@@ -382,7 +384,7 @@ impl OutputFilterRegistry {
 // ---------------------------------------------------------------------------
 
 static ANSI_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\x1b\[[0-9;]*[a-zA-Z]|\x1b[()][A-B0-2]").unwrap());
+    LazyLock::new(|| literal_regex(r"\x1b\[[0-9;]*[a-zA-Z]|\x1b[()][A-B0-2]"));
 
 /// Strip only ANSI escape sequences, preserving newlines and whitespace.
 #[must_use]

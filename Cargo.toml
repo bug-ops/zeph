@@ -16,7 +16,7 @@ categories = ["command-line-utilities", "science"]
 publish = true
 
 [workspace.dependencies]
-age = { version = "0.12.1", default-features = false }
+age = { version = "0.13.0", default-features = false }
 # unstable_* may break in 5.x minors; zeph-acp exposes them in the `acp` bundle, so stay on one minor.
 agent-client-protocol = "~5.6.1"
 anthropic = { version = "=0.4.0", default-features = false, features = ["rustls", "reqwest-0_13"] }
@@ -92,6 +92,8 @@ rand_distr = "0.6"
 ratatui = "0.30.2"
 regex = "1.13.2"
 reqwest = { version = "0.13.5", default-features = false, features = ["query"] }
+# teloxide-core still speaks reqwest 0.12; declared only to pick its TLS features (#7252).
+reqwest012 = { package = "reqwest", version = "0.12.28", default-features = false }
 ripemd = "0.2"
 rmcp = "3.11.0"
 rubato = "5.1.0"

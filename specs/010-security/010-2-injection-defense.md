@@ -205,9 +205,9 @@ Config:
 ```toml
 [security.guardrail]
 enabled = false                    # Enable LLM-based guardrail classifier (default: false)
-# provider = "ollama"              # LLM provider for guardrail calls
+# provider = "fast"                # [[llm.providers]] name; unset = the primary entry (#7270)
 # model = "llama-guard-3:1b"       # Model to use for classification
-timeout_ms = 500                   # Timeout for each guardrail call (milliseconds)
+# timeout_ms = 500                 # Per call; unset = 3 s for cloud providers, 45 s for Ollama
 action = "block"                   # Action on flagged content: "block" or "warn"
 fail_strategy = "closed"           # On timeout/LLM error: "open" (allow) or "closed" (block)
 scan_tool_output = false           # Scan tool outputs before context (default: false)

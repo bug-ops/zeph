@@ -29,6 +29,13 @@ rustup toolchain install nightly
 | `chunk_file` | `zeph_index::chunker::chunk_file` across all 9 `Lang` variants (tree-sitter parse + chunk boundary logic) | structured `Input { lang_selector: u8, source: String }` |
 | `config_toml` | `toml::from_str::<zeph_config::Config>` — Zeph's config deserialization graph (defaults, validation), not the TOML tokenizer itself (already OSS-Fuzzed upstream) | raw `&str` |
 | `plugin_manifest` | `toml::from_str::<zeph_plugins::manifest::PluginManifest>` — the `plugin.toml` deserialization graph, parsed at multiple untrusted marketplace/registry ingestion points (`manager/registry.rs`, `store.rs`, `install.rs`, `security.rs`) | raw `&str` |
+| `a2a_jsonrpc` | `zeph_a2a::fuzzing::jsonrpc_request` — the `POST /a2a` and `POST /a2a/stream` request decoders, including method parameters | raw bytes |
+| `a2a_sse` | `zeph_a2a::fuzzing::sse_events` — the client's SSE pipeline: event size cap, SSE framing, `TaskEvent` decoding | 1 chunk-size byte, then the response body |
+| `gateway_webhook` | `zeph_gateway::fuzzing::webhook_payload` — `POST /webhook` body decoding and `validate()` | raw bytes |
+| `acp_params` | `zeph_acp::fuzzing` — ACP extension-method parameters and LSP payloads (JSON-RPC framing lives in the external SDK and is not covered) | 1 method-selector byte, then UTF-8 JSON |
+
+The last four reach private decoders through a non-default `fuzzing` feature of `zeph-a2a`,
+`zeph-gateway` and `zeph-acp`, which is not a stable API.
 
 `PluginSource` (`manager/registry.rs:561`) is a separate, also-untrusted TOML parse point — an
 attacker-bundled `.plugin-source.toml` inside a plugin archive — intentionally left unfuzzed by

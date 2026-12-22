@@ -90,6 +90,11 @@ impl LlmHttp {
     pub fn request_timeout(&self) -> Duration {
         self.request_timeout
     }
+
+    /// Replace this client with a non-redirecting one that has the same request timeout.
+    pub(crate) fn into_no_redirect(self) -> NoRedirectClient {
+        no_redirect_llm_client(self.request_timeout.as_secs())
+    }
 }
 
 impl std::ops::Deref for LlmHttp {
@@ -125,11 +130,13 @@ pub fn llm_client(request_timeout_secs: u64) -> LlmHttp {
     LlmHttp::new(client, request_timeout)
 }
 
-/// An HTTP client that never follows redirects, as the Anthropic SDK requires.
+/// An HTTP client that never follows redirects, for providers that authenticate with a custom
+/// header.
 ///
-/// The SDK follows redirects itself so it can drop credentials on a cross-origin hop; a client
-/// that also followed them could forward the API key to another host. Only
-/// [`no_redirect_llm_client`] builds one.
+/// reqwest drops only the standard credential headers on a cross-host redirect, so a following
+/// client would forward `x-api-key` (Claude) or `x-goog-api-key` (Gemini) to another host. The
+/// Anthropic SDK follows redirects itself and drops the key; Gemini reports a `3xx` as an API
+/// error. Only [`no_redirect_llm_client`] builds one.
 #[derive(Debug, Clone)]
 pub struct NoRedirectClient {
     client: reqwest::Client,
@@ -137,7 +144,7 @@ pub struct NoRedirectClient {
 }
 
 impl NoRedirectClient {
-    /// The wrapped client, for handing to the SDK.
+    /// The wrapped client, for building requests or handing to the SDK.
     pub(crate) fn client(&self) -> &reqwest::Client {
         &self.client
     }
@@ -149,7 +156,7 @@ impl NoRedirectClient {
     }
 }
 
-/// Create a non-redirecting HTTP client for the Anthropic SDK; see [`llm_client`] for the timeout.
+/// Create a non-redirecting HTTP client; see [`llm_client`] for the timeout.
 ///
 /// # Examples
 ///

@@ -762,3 +762,49 @@ async fn gonka_chat_typed_400_is_sanitized_in_error_and_logs() {
         .expect_err("400 must be an error");
     assert_no_leak(&err, &logs.contents());
 }
+
+/// A tool reply that cannot be decoded is still billed.
+#[tokio::test]
+async fn gonka_undecodable_tool_reply_keeps_its_usage() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_string(
+                r#"{"choices":[],"usage":{"prompt_tokens":7,"completion_tokens":2}}"#,
+            ),
+        )
+        .mount(&server)
+        .await;
+    let provider = make_provider(&server.uri());
+
+    let result = provider.chat_with_tools(&user_message("hi"), &[]).await;
+
+    assert!(result.is_err());
+    let usage = provider.last_response_usage().unwrap();
+    assert_eq!((usage.input, usage.output), (7, 2));
+}
+
+/// A refusal carries `content: null`: billed, and an error on both non-tool paths.
+#[tokio::test]
+async fn gonka_null_content_reply_is_billed_and_is_an_empty_response() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            r#"{"choices":[{"message":{"content":null}}],"usage":{"prompt_tokens":7,"completion_tokens":2}}"#,
+        ))
+        .mount(&server)
+        .await;
+    let provider = make_provider(&server.uri());
+
+    let chat = provider.chat(&user_message("hi")).await;
+    assert_matches!(chat, Err(crate::LlmError::EmptyResponse { .. }));
+    assert_eq!(provider.last_response_usage().unwrap().input, 7);
+
+    let typed = provider
+        .chat_typed::<serde_json::Value>(&user_message("hi"))
+        .await;
+    assert_matches!(typed, Err(crate::LlmError::EmptyResponse { .. }));
+    assert_eq!(provider.last_response_usage().unwrap().input, 7);
+}

@@ -419,6 +419,8 @@ The same `e` key toggles between compact and expanded for tool output blocks as 
 
 When using Ollama models that emit reasoning traces (DeepSeek, Qwen), the `<think>...</think>` segments are rendered in a darker color (DarkGray) to visually separate model reasoning from the final response. Incomplete thinking blocks during streaming are also shown in the darker style.
 
+Claude thinking summaries appear as a separate dimmed message. They are filtered and redacted like other output. ACP clients receive them as `agent_thought_chunk` updates, and [`--json`](../reference/cli.md#global-options) emits them as `thinking_chunk` events.
+
 ## Multi-Session Management
 
 Zeph supports multiple independent conversations in a single TUI session. Switch between conversations without losing history or context — each maintains its own message thread, input state, and view position.

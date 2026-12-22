@@ -27,6 +27,7 @@ fn meta(provider: Option<&str>) -> TranscriptMeta {
         trust_schema: TranscriptTrustSchema::PerResult,
         inherited_trust: None,
         provider: provider.map(str::to_owned),
+        effort: None,
     }
 }
 

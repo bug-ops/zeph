@@ -27,6 +27,7 @@ use rmcp::transport::auth::CredentialStore;
 use crate::client::{McpClient, ToolRefreshEvent};
 use crate::elicitation::ElicitationEvent;
 use crate::embedding_guard::EmbeddingAnomalyGuard;
+use crate::oauth::OAuthIdentity;
 use crate::policy::PolicyEnforcer;
 use crate::prober::DefaultMcpProber;
 use crate::tool::{McpTool, ToolCollision, ToolSecurityMeta};
@@ -75,6 +76,10 @@ pub enum McpTransport {
         scopes: Vec<String>,
         callback_port: u16,
         client_name: String,
+        /// Client identity with its resolved secret. Never deserialized, so ACP `mcp/add`
+        /// cannot set it, and never serialized.
+        #[serde(skip)]
+        identity: OAuthIdentity,
     },
 }
 
@@ -107,12 +112,14 @@ impl std::fmt::Debug for McpTransport {
                 scopes,
                 callback_port,
                 client_name,
+                identity,
             } => f
                 .debug_struct("OAuth")
                 .field("url", url)
                 .field("scopes", scopes)
                 .field("callback_port", callback_port)
                 .field("client_name", client_name)
+                .field("identity", identity)
                 .finish(),
         }
     }
@@ -144,6 +151,7 @@ impl serde::Serialize for McpTransport {
                 scopes,
                 callback_port,
                 client_name,
+                identity: _,
             } => {
                 let mut v = serializer.serialize_struct_variant("McpTransport", 2, "OAuth", 4)?;
                 v.serialize_field("url", url)?;

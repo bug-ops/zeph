@@ -8,7 +8,92 @@
 //!
 //! [`AgentsCommand`] handles definition CRUD operations (`/agents list`, `/agents create`, …).
 
+use zeph_config::{ProviderName, ThinkingEffort};
+
 use super::error::SubAgentError;
+
+/// Per-spawn overrides of a sub-agent definition's provider and reasoning effort.
+///
+/// Both win over the definition's `model` and `effort`, which in turn win over the parent's
+/// settings. Only `/agent spawn` and `/agent bg` accept them (`--model`, `--effort`).
+///
+/// # Examples
+///
+/// ```rust
+/// use zeph_subagent::{AgentCommand, SpawnOverrides, ThinkingEffort};
+///
+/// let cmd = AgentCommand::parse("/agent bg helper --model fast --effort low tidy up", &[])?;
+/// assert_eq!(cmd, AgentCommand::Background {
+///     name: "helper".to_owned(),
+///     prompt: "tidy up".to_owned(),
+///     overrides: SpawnOverrides {
+///         provider: Some("fast".into()),
+///         effort: Some(ThinkingEffort::Low),
+///     },
+/// });
+/// # Ok::<(), zeph_subagent::SubAgentError>(())
+/// ```
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SpawnOverrides {
+    /// `[[llm.providers]]` entry that serves this run.
+    pub provider: Option<ProviderName>,
+    /// Reasoning effort for this run.
+    pub effort: Option<ThinkingEffort>,
+}
+
+impl SpawnOverrides {
+    /// Split the leading `--model <provider>` and `--effort <level>` options off `args`,
+    /// returning the overrides and the remaining prompt.
+    fn parse_leading(args: &str) -> Result<(Self, &str), SubAgentError> {
+        let mut overrides = Self::default();
+        let mut rest = args.trim_start();
+        loop {
+            let (flag, tail) = split_word(rest);
+            if !matches!(flag, "--model" | "--effort") {
+                return Ok((overrides, rest));
+            }
+            let (value, tail) = split_word(tail);
+            if value.is_empty() || value.starts_with("--") {
+                return Err(SubAgentError::InvalidCommand(format!(
+                    "{flag} requires a value"
+                )));
+            }
+            let repeated = if flag == "--model" {
+                overrides
+                    .provider
+                    .replace(ProviderName::new(value))
+                    .is_some()
+            } else {
+                overrides.effort.replace(parse_effort(value)?).is_some()
+            };
+            if repeated {
+                return Err(SubAgentError::InvalidCommand(format!(
+                    "{flag} given more than once"
+                )));
+            }
+            rest = tail;
+        }
+    }
+}
+
+/// First whitespace-delimited word of `text` and the trimmed remainder.
+fn split_word(text: &str) -> (&str, &str) {
+    match text.split_once(char::is_whitespace) {
+        Some((word, rest)) => (word, rest.trim_start()),
+        None => (text, ""),
+    }
+}
+
+fn parse_effort(value: &str) -> Result<ThinkingEffort, SubAgentError> {
+    match value.to_ascii_lowercase().as_str() {
+        "low" => Ok(ThinkingEffort::Low),
+        "medium" => Ok(ThinkingEffort::Medium),
+        "high" => Ok(ThinkingEffort::High),
+        _ => Err(SubAgentError::InvalidCommand(format!(
+            "unknown effort '{value}': expected low, medium or high"
+        ))),
+    }
+}
 
 /// Typed representation of a parsed `/agents` command for definition CRUD operations.
 ///
@@ -123,6 +208,7 @@ impl AgentsCommand {
 /// assert_eq!(cmd, AgentCommand::Spawn {
 ///     name: "helper".to_owned(),
 ///     prompt: "fix the bug".to_owned(),
+///     overrides: Default::default(),
 /// });
 ///
 /// // @mention syntax routes to known agents.
@@ -139,9 +225,17 @@ pub enum AgentCommand {
     /// List all running sub-agent tasks.
     List,
     /// Spawn a foreground sub-agent and block until it completes.
-    Spawn { name: String, prompt: String },
+    Spawn {
+        name: String,
+        prompt: String,
+        overrides: SpawnOverrides,
+    },
     /// Spawn a background sub-agent that runs independently.
-    Background { name: String, prompt: String },
+    Background {
+        name: String,
+        prompt: String,
+        overrides: SpawnOverrides,
+    },
     /// Show a brief status summary of all running agents.
     Status,
     /// Cancel a running agent by task ID.
@@ -204,28 +298,7 @@ impl AgentCommand {
         match cmd {
             "list" => Ok(Self::List),
             "status" => Ok(Self::Status),
-            "spawn" | "bg" => {
-                let (name, prompt) = args.split_once(' ').ok_or_else(|| {
-                    SubAgentError::InvalidCommand(format!("usage: /agent {cmd} <name> <prompt>"))
-                })?;
-                let name = name.trim().to_owned();
-                let prompt = prompt.trim().to_owned();
-                if name.is_empty() {
-                    return Err(SubAgentError::InvalidCommand(
-                        "sub-agent name must not be empty".into(),
-                    ));
-                }
-                if prompt.is_empty() {
-                    return Err(SubAgentError::InvalidCommand(
-                        "prompt must not be empty".into(),
-                    ));
-                }
-                if cmd == "bg" {
-                    Ok(Self::Background { name, prompt })
-                } else {
-                    Ok(Self::Spawn { name, prompt })
-                }
-            }
+            "spawn" | "bg" => Self::parse_spawn(cmd, args),
             "cancel" => {
                 if args.is_empty() {
                     return Err(SubAgentError::InvalidCommand(
@@ -262,6 +335,43 @@ impl AgentCommand {
             other => Err(SubAgentError::InvalidCommand(format!(
                 "unknown subcommand '{other}'; try: list, spawn, bg, resume, status, cancel, approve, deny, msg, inbox"
             ))),
+        }
+    }
+
+    /// Parse the `spawn|bg <name> [options] <prompt>` subcommand's arguments.
+    fn parse_spawn(cmd: &str, args: &str) -> Result<Self, SubAgentError> {
+        let usage = || {
+            SubAgentError::InvalidCommand(format!(
+                "usage: /agent {cmd} <name> [--model <provider>] [--effort low|medium|high] \
+                 <prompt>"
+            ))
+        };
+        let (name, rest) = args.split_once(' ').ok_or_else(usage)?;
+        let name = name.trim().to_owned();
+        if name.is_empty() {
+            return Err(SubAgentError::InvalidCommand(
+                "sub-agent name must not be empty".into(),
+            ));
+        }
+        let (overrides, prompt) = SpawnOverrides::parse_leading(rest)?;
+        let prompt = prompt.trim().to_owned();
+        if prompt.is_empty() {
+            return Err(SubAgentError::InvalidCommand(
+                "prompt must not be empty".into(),
+            ));
+        }
+        if cmd == "bg" {
+            Ok(Self::Background {
+                name,
+                prompt,
+                overrides,
+            })
+        } else {
+            Ok(Self::Spawn {
+                name,
+                prompt,
+                overrides,
+            })
         }
     }
 
@@ -398,6 +508,7 @@ mod tests {
             AgentCommand::Spawn {
                 name: "helper".into(),
                 prompt: "do something useful".into(),
+                overrides: SpawnOverrides::default(),
             }
         );
     }
@@ -410,6 +521,7 @@ mod tests {
             AgentCommand::Background {
                 name: "reviewer".into(),
                 prompt: "check the code".into(),
+                overrides: SpawnOverrides::default(),
             }
         );
     }
@@ -525,8 +637,59 @@ mod tests {
             AgentCommand::Spawn {
                 name: "bot".into(),
                 prompt: "review the PR and suggest improvements".into(),
+                overrides: SpawnOverrides::default(),
             }
         );
+    }
+
+    #[test]
+    fn parse_spawn_overrides_in_any_order() {
+        for input in [
+            "/agent spawn bot --model fast --effort High fix it",
+            "/agent spawn bot --effort high --model fast fix it",
+        ] {
+            assert_eq!(
+                AgentCommand::parse(input, &[]).unwrap(),
+                AgentCommand::Spawn {
+                    name: "bot".into(),
+                    prompt: "fix it".into(),
+                    overrides: SpawnOverrides {
+                        provider: Some("fast".into()),
+                        effort: Some(ThinkingEffort::High),
+                    },
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn parse_spawn_options_after_the_prompt_start_stay_in_the_prompt() {
+        let cmd = AgentCommand::parse("/agent spawn bot run cargo --model x", &[]).unwrap();
+        assert_matches!(
+            cmd,
+            AgentCommand::Spawn { ref prompt, ref overrides, .. }
+                if prompt == "run cargo --model x" && *overrides == SpawnOverrides::default()
+        );
+    }
+
+    #[test]
+    fn parse_spawn_invalid_overrides_are_rejected() {
+        for (input, needle) in [
+            ("/agent spawn bot --effort extreme go", "extreme"),
+            ("/agent spawn bot --model", "requires a value"),
+            (
+                "/agent spawn bot --model --effort low go",
+                "requires a value",
+            ),
+            (
+                "/agent bg bot --effort low --effort high go",
+                "more than once",
+            ),
+            ("/agent bg bot --effort low", "prompt must not be empty"),
+        ] {
+            let err = AgentCommand::parse(input, &[]).unwrap_err().to_string();
+            assert!(err.contains(needle), "{input}: {err}");
+        }
     }
 
     // ── parse_mention() tests ─────────────────────────────────────────────────

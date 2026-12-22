@@ -53,6 +53,8 @@ pub enum JsonEvent<'a> {
     Query { text: &'a str, queue_len: usize },
     /// Streaming assistant text chunk.
     ResponseChunk { text: &'a str },
+    /// Display-only thinking summary of one LLM response, already filtered and redacted.
+    ThinkingChunk { text: &'a str },
     /// End-of-response marker.
     ResponseEnd,
     /// A tool invocation is about to run.
@@ -178,6 +180,13 @@ mod tests {
         assert!(s.contains("\"version\":\"0.1.0\""));
         assert!(s.contains("\"bare\":true"));
         assert!(s.contains("\"safe_mode\":false"));
+    }
+
+    #[test]
+    fn thinking_chunk_serializes_with_text() {
+        let event = JsonEvent::ThinkingChunk { text: "plan" };
+        let s = serde_json::to_string(&event).unwrap();
+        assert_eq!(s, r#"{"event":"thinking_chunk","text":"plan"}"#);
     }
 
     #[test]

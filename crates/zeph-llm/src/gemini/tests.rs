@@ -2253,3 +2253,29 @@ async fn embed_400_invalid_input_message_is_scrubbed_and_capped() {
     assert!(message.chars().count() <= crate::ApiErrorDetail::MAX_MESSAGE_CHARS);
     assert!(message.contains("bad request"));
 }
+
+/// Regression for #7286: the factory path (`with_client`) must not restore a following client.
+#[tokio::test]
+async fn gemini_with_client_does_not_follow_a_redirect() {
+    use wiremock::matchers::method;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let target = MockServer::start().await;
+    let origin = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(308).insert_header("location", target.uri().as_str()))
+        .mount(&origin)
+        .await;
+
+    let provider = GeminiProvider::new("key".into(), "gemini-2.5-flash".into(), 64)
+        .with_client(crate::http::llm_client(5))
+        .with_base_url(origin.uri());
+    let error = provider
+        .chat(&[Message::from_legacy(Role::User, "hi")])
+        .await
+        .unwrap_err()
+        .to_string();
+
+    assert!(error.contains("308"), "a 3xx is an API error: {error}");
+    assert!(target.received_requests().await.unwrap().is_empty());
+}

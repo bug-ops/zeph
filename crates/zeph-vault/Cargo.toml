@@ -16,7 +16,7 @@ readme = "README.md"
 mock = []
 
 [dependencies]
-age.workspace = true
+age = { workspace = true, features = ["legacy"] }
 serde_json.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["sync", "rt", "rt-multi-thread"] }
