@@ -716,6 +716,7 @@ circuit_breaker_cooldown_secs = 30  # Cooldown after a limit trips
 llm_seconds = 120           # LLM chat completion timeout
 embedding_seconds = 30      # Embedding generation timeout
 a2a_seconds = 30            # A2A remote call timeout
+llm_request_timeout_secs = 600  # HTTP budget of one LLM call, retries included
 
 [vault]
 backend = "age"  # "age" (default, recommended) or "env"; CLI --vault overrides this

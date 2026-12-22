@@ -84,7 +84,7 @@ LLM provider abstraction and backend implementations.
 - `MessagePart::Image` — image content part (raw bytes + MIME type) for multimodal input
 - `EmbedFuture` / `EmbedFn` — canonical type aliases for embedding closures, re-exported by downstream crates (`zeph-skills`, `zeph-mcp`)
 - `OllamaProvider` — local inference via ollama-rs
-- `ClaudeProvider` — Anthropic Messages API with SSE streaming
+- `ClaudeProvider` — Anthropic Messages API with streaming, via the official `anthropic` SDK
 - `OpenAiProvider` — OpenAI + compatible APIs (raw reqwest)
 - `CandleProvider` — local GGUF model inference via candle
 - `AnyProvider` — enum dispatch for runtime provider selection, generated via `delegate_provider!` macro

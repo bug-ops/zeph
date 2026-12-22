@@ -661,7 +661,7 @@ IDEs that support category-based grouping can organize the model picker and sett
 
 ### Temperature Presets
 
-The `temperature` option allows the IDE to control sampling behavior for the active LLM provider:
+The `temperature` option allows the IDE to control sampling behavior for the active LLM provider. Claude providers [ignore it](../guides/cloud-provider.md#claude).
 
 ```toml
 [acp.model_config]
