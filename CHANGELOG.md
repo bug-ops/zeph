@@ -8,6 +8,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- `llm`: Claude Opus 5.6 and Sonnet 5.6 models with pricing; `claude-sonnet-5-6` is the default and the retired-model replacement, requests send `thinking.display = "summarized"` and resend once on `schema_enforcement_failed`. (#7276) (#7285)
+- `llm`: `LlmError::InvalidResponse` for a reply whose tool call cannot be decoded. (#7277) (#7285)
 - `acp`: accept client system prompts in append mode (text blocks, up to 16 KiB) and advertise the `systemPrompt` session capability. (#7251)
 - `a2a`: the server serves its agent card at `/.well-known/agent-card.json`; `agent.json` remains as an alias. (#7251)
 - `ci`: PR change tiering (`ci_impact.py`), `ci:full` and `automerge` labels, sccache backend setup, repository hygiene and ast-grep invariant gates, `mise.toml` tool pins and tasks, opt-in AI spec review and issue dedup workflows. (#7251)
@@ -16,6 +18,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- `llm`: a Claude stream no longer ends successfully after lost text or tool input, an undecodable refusal or a cut before `message_stop`. (#7277) (#7285)
+- `llm`: Claude `chat()` returns all text blocks, usage is decoded field by field and kept for resent or rejected replies, and a 400 rejecting the API version is `LlmError::InvalidInput`. (#7277) (#7285)
 - `deps`: `ring` is off the `testcontainers`, `sqlx` and `ollama-rs` paths and the process installs the aws-lc-rs crypto provider first, so TLS prefers `X25519MLKEM768`; `ring` remains through `teloxide` and `qdrant-client`. (#7262)
 - `serve`: `max_daily_cents` is one shared daily ledger across all serve sessions per process, while session spend stays per session; `Agent::cost_tracker()` added. (#7262)
 - `skills`: the skill miner reads the GitHub token from stdin instead of `ZEPH_GITHUB_TOKEN`. **BREAKING:** `SkillMiner::new` takes a `GithubToken`; pipe `zeph vault get ZEPH_GITHUB_TOKEN` into `zeph-skills-miner`. (#7262)
@@ -41,11 +45,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- **BREAKING** `llm`: the hand-written Claude client is replaced by the official `anthropic` SDK with API version `2026-10-21`; `temperature`, `top_p` and `top_k` are ignored for Claude with a one-time warning. (#7277, #7034) (#7285)
+- **BREAKING** `llm`: `llm_client` returns `LlmHttp`, and `with_client` of the Claude, OpenAI and Gemini providers takes it. (#7275) (#7285)
+- **BREAKING** `http`: LLM providers and IP-pinned clients (scrape, search, MCP, OAuth, A2A, remote TUI, Whisper) no longer use OS proxy settings, only `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY`. (#7277) (#7285)
+- `llm`: one shared retry policy for LLM chat requests (429, 408, 409, 5xx, `x-should-retry`, `retry-after` capped at 60 s) with a per-call time budget; Claude also retries connection errors, so fallback from an unreachable API takes longer; OpenAI-compatible structured output (#7284) and Claude model listing are not covered. (#7275) (#7285)
+- `llm`: other clients of the binary now follow OS proxy settings, because the SDK enables them in `reqwest`. (#7277) (#7285)
 - **BREAKING** `skills`: removed the `zeph-skills-miner` binary and the `zeph-skills` `miner` feature; use `zeph skill mine`. (#7261) (#PR)
 - `skills`: registry token lookup (`skill search/get`, `plugin search/get`) honours `--vault` and `ZEPH_VAULT_BACKEND` over `vault.backend` and rejects an unknown backend name instead of ignoring it. (#7261) (#PR)
 - `config`: provider name lookups share `zeph_config::find_provider`. (#7196) (#PR)
 - `deps`: Rust minor and patch updates; `testcontainers` and `notify-debouncer-mini` stay on their current minors. (#7218)
 - `deps`: `notify` 9 and `notify-debouncer-mini` 0.8; file watchers reload or reindex when events are lost. (#7228)
+
+### Security
+
+- `plugins`: the archive size cap also applies without `Content-Length`. (#7277) (#7285)
+- `llm`: the Claude SDK client follows no redirects, SDK request and response bodies are never logged, proxy credentials are redacted from debug output, and ACP `ResourceLink` fetches ignore proxies. (#7277) (#7285)
 
 ## [0.25.0] - 2026-11-24
 
