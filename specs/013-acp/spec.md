@@ -548,7 +548,8 @@ to IDE clients alongside the `model` option (only when `available_models` is non
 both require the provider-factory machinery); changeable per-session via `set_config_option`.
 Applied to the session's *effective* provider (not just the advertised dropdown value) from the
 session's very first prompt, via the same `provider_with_temperature` rebuild mechanism used for
-explicit switches.
+explicit switches. Claude providers ignore the temperature with one warning, because API version
+`2026-10-21` accepts no sampling parameters ([[003-llm-providers/spec]]).
 
 `session/fork` and `session/resume` inherit `model`, `temperature_preset`, `thinking_enabled`,
 and `auto_approve_level` from the source session rather than resetting to configured defaults
