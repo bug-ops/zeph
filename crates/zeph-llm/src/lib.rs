@@ -99,6 +99,7 @@ pub mod gemini;
 pub mod gonka;
 pub mod http;
 pub mod masking;
+pub mod metered;
 #[cfg(any(test, feature = "testing"))]
 pub mod mock;
 pub mod model_cache;
@@ -125,6 +126,7 @@ pub use compatible::CompatibleConfig;
 pub use error::{ApiErrorDetail, LlmError, RefusalCategory};
 pub use extractor::Extractor;
 pub use masking::{MaskedProvider, OutboundMasker, mask_messages};
+pub use metered::MeteredProvider;
 pub use openai::{CompletionTokensParam, OpenAiConfig};
 pub use provider::{
     AssistantBlock, AssistantContent, AssistantContentBuilder, CacheUsage, ChatExtras, ChatStream,

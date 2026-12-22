@@ -592,6 +592,21 @@ impl MockProvider {
 }
 
 impl MockProvider {
+    pub(crate) fn take_superseded_usage(&self) -> Vec<crate::provider::ResponseUsage> {
+        self.published_usage
+            .as_ref()
+            .map_or_else(Vec::new, |published| {
+                published.sink.tracker().take_superseded()
+            })
+    }
+
+    /// Forget the previous response's usage, as real providers do when a request opens.
+    fn clear_published_usage(&self) {
+        if let Some(published) = &self.published_usage {
+            published.sink.tracker().clear_response();
+        }
+    }
+
     /// Record the configured published usage (if any) after a call finished.
     fn publish_usage(&self, ok: bool) {
         if let Some(published) = &self.published_usage {
@@ -604,6 +619,12 @@ impl MockProvider {
 }
 
 impl LlmProvider for MockProvider {
+    fn supersede_response_usage(&self) {
+        if let Some(published) = &self.published_usage {
+            published.sink.tracker().supersede();
+        }
+    }
+
     fn name(&self) -> &str {
         self.name_override.as_deref().unwrap_or("mock")
     }
@@ -616,6 +637,7 @@ impl LlmProvider for MockProvider {
         use std::sync::atomic::Ordering as AOrdering;
         let current = self.in_flight.fetch_add(1, AOrdering::SeqCst) + 1;
         self.peak_concurrent.fetch_max(current, AOrdering::SeqCst);
+        self.clear_published_usage();
 
         let call_delay = self
             .per_call_delays

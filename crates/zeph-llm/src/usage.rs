@@ -48,12 +48,18 @@ impl CallUsage {
     /// Snapshot the usage of the last response of `provider`.
     ///
     /// Call it on the serving instance before that instance sends its next request. Returns
-    /// `None` when the response reported no usage.
+    /// `None` when the response reported no usage, and for a
+    /// [metered](AnyProvider::metered) provider, which reports its own calls.
     #[must_use]
     pub fn from_provider(provider: &AnyProvider, latency_ms: u64) -> Option<Self> {
+        if provider.is_metered() {
+            return None;
+        }
         let usage = provider.last_response_usage()?;
         Some(Self {
-            provider_name: provider.name().to_owned(),
+            provider_name: provider
+                .serving_provider_name()
+                .unwrap_or_else(|| provider.name().to_owned()),
             provider_kind: provider.provider_kind_str(),
             model: provider.effective_model_identifier().to_owned(),
             usage,
@@ -78,6 +84,7 @@ pub type UsageSink = Arc<dyn Fn(CallUsage) + Send + Sync>;
 
 /// Hand the usage of the call `provider` just served, started at `started`, to `sink`.
 ///
+/// Billed calls that were not the served one, such as a failed router attempt, are reported too.
 /// Does nothing without a sink or without reported usage. Use it right after the call returns,
 /// whether it succeeded or failed: a failed call that reached the model is billed too.
 ///
@@ -96,11 +103,21 @@ pub type UsageSink = Arc<dyn Fn(CallUsage) + Send + Sync>;
 /// ```
 pub fn report_call_usage(sink: Option<&UsageSink>, provider: &AnyProvider, started: Instant) {
     let Some(sink) = sink else { return };
+    if provider.is_metered() {
+        return;
+    }
+    provider
+        .take_discarded_usage()
+        .into_iter()
+        .for_each(|call| sink(call));
     let latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     if let Some(call) = CallUsage::from_provider(provider, latency_ms) {
         sink(call);
     }
 }
+
+/// Cap of the superseded responses a tracker keeps for a caller that never drains them.
+const MAX_SUPERSEDED_RESPONSES: usize = 32;
 
 /// Holds the usage snapshot and time-to-first-byte of a provider's last response.
 ///
@@ -114,6 +131,8 @@ pub fn report_call_usage(sink: Option<&UsageSink>, provider: &AnyProvider, start
 #[derive(Debug, Default)]
 pub(crate) struct UsageTracker {
     last: parking_lot::Mutex<Option<ResponseUsage>>,
+    /// Responses a resend of the same call replaced and nothing has billed yet.
+    superseded: parking_lot::Mutex<Vec<ResponseUsage>>,
     /// Time-to-first-byte of the last HTTP round-trip, in milliseconds (issue #6549).
     ///
     /// Recorded by `retry::send_with_retry` (or the equivalent per-attempt retry loop for
@@ -136,7 +155,24 @@ impl UsageTracker {
     /// values from an earlier call behind. The TTFB survives because the HTTP layer records it
     /// for the request that is about to be sent.
     pub(crate) fn clear_response(&self) {
-        self.record(None);
+        *self.last.lock() = None;
+    }
+
+    /// Set the last response aside before a resend of the same call replaces it, so a billing
+    /// caller still finds it through [`take_superseded`](Self::take_superseded).
+    pub(crate) fn supersede(&self) {
+        if let Some(previous) = self.last.lock().take() {
+            let mut superseded = self.superseded.lock();
+            if superseded.len() >= MAX_SUPERSEDED_RESPONSES {
+                superseded.remove(0);
+            }
+            superseded.push(previous);
+        }
+    }
+
+    /// Take the usage of the responses a resend replaced.
+    pub(crate) fn take_superseded(&self) -> Vec<ResponseUsage> {
+        std::mem::take(&mut *self.superseded.lock())
     }
 
     /// Publish the usage of the most recent response; `None` clears the previous snapshot.

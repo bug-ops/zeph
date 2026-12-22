@@ -443,6 +443,12 @@ pub enum UsageSource {
     /// A call that summarizes the session while the agent shuts down: the shutdown summary and
     /// the session digest.
     ShutdownSummary,
+    /// Orchestration work outside planning and aggregation: inline sub-tasks, plan and task
+    /// verification, predicate evaluation and topology classification.
+    Orchestration,
+    /// Work done beside the turn on behalf of a subsystem: memory extraction and maintenance,
+    /// skill learning, quality checks, security checks and sub-agents.
+    Background,
 }
 
 impl UsageSource {
@@ -464,6 +470,8 @@ impl UsageSource {
             Self::EnsembleMember => "ensemble_member",
             Self::Compaction => "compaction",
             Self::ShutdownSummary => "shutdown_summary",
+            Self::Orchestration => "orchestration",
+            Self::Background => "background",
         }
     }
 }
@@ -484,6 +492,8 @@ impl std::str::FromStr for UsageSource {
             "ensemble_member" => Ok(Self::EnsembleMember),
             "compaction" => Ok(Self::Compaction),
             "shutdown_summary" => Ok(Self::ShutdownSummary),
+            "orchestration" => Ok(Self::Orchestration),
+            "background" => Ok(Self::Background),
             other => Err(format!("unknown usage source: {other}")),
         }
     }

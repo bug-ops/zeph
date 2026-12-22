@@ -836,47 +836,60 @@ pub(crate) type CodeIndexerSetup = (
     Option<tokio::sync::watch::Receiver<zeph_index::IndexProgress>>,
 );
 
+/// Turn Ctrl+C presses into cancellation and shutdown requests until `next_press` fails.
+///
+/// A press cancels the current operation, and a second press within 2s requests shutdown. Later
+/// presses cancel again, so the LLM work of [`Agent::shutdown`] stays interruptible.
+async fn handle_ctrl_c<F>(
+    mut next_press: impl FnMut() -> F,
+    cancel_signal: std::sync::Arc<tokio::sync::Notify>,
+    shutdown_tx: tokio::sync::watch::Sender<bool>,
+) where
+    F: Future<Output = std::io::Result<()>>,
+{
+    let mut last_ctrl_c: Option<tokio::time::Instant> = None;
+    let mut shutting_down = false;
+    while next_press().await.is_ok() {
+        let now = tokio::time::Instant::now();
+        if !shutting_down
+            && last_ctrl_c
+                .is_some_and(|prev| now.duration_since(prev) < std::time::Duration::from_secs(2))
+        {
+            tracing::info!("received second ctrl-c, shutting down");
+            let _ = shutdown_tx.send(true);
+            shutting_down = true;
+            continue;
+        }
+        tracing::info!("received ctrl-c, cancelling current operation");
+        cancel_signal.notify_waiters();
+        last_ctrl_c = Some(now);
+    }
+}
+
+/// Spawn [`handle_ctrl_c`] on the process SIGINT under a supervisor of its own.
+///
+/// The session supervisor cannot own it: the shutdown this handler requests cancels that
+/// supervisor's token, which would drop the handler before it can interrupt the shutdown.
 pub(crate) fn spawn_ctrl_c_handler(
     cancel_signal: std::sync::Arc<tokio::sync::Notify>,
     shutdown_tx: tokio::sync::watch::Sender<bool>,
-    supervisor: Option<&zeph_common::TaskSupervisor>,
-) {
-    let fut = async move {
-        let mut last_ctrl_c: Option<tokio::time::Instant> = None;
-        loop {
-            if tokio::signal::ctrl_c().await.is_err() {
-                break;
-            }
-            let now = tokio::time::Instant::now();
-            if let Some(prev) = last_ctrl_c
-                && now.duration_since(prev) < std::time::Duration::from_secs(2)
-            {
-                tracing::info!("received second ctrl-c, shutting down");
-                let _ = shutdown_tx.send(true);
-                break;
-            }
-            tracing::info!("received ctrl-c, cancelling current operation");
-            cancel_signal.notify_waiters();
-            last_ctrl_c = Some(now);
-        }
-    };
-    if let Some(sup) = supervisor {
-        let cell = std::sync::Arc::new(parking_lot::Mutex::new(Some(fut)));
-        sup.spawn(zeph_common::TaskDescriptor {
-            name: "ctrl_c_handler",
-            restart: zeph_common::RestartPolicy::RunOnce,
-            factory: move || {
-                let f = cell.lock().take();
-                async move {
-                    if let Some(f) = f {
-                        f.await;
-                    }
+) -> zeph_common::TaskSupervisor {
+    let supervisor = zeph_common::TaskSupervisor::new(tokio_util::sync::CancellationToken::new());
+    let fut = handle_ctrl_c(tokio::signal::ctrl_c, cancel_signal, shutdown_tx);
+    let cell = std::sync::Arc::new(parking_lot::Mutex::new(Some(fut)));
+    supervisor.spawn(zeph_common::TaskDescriptor {
+        name: "ctrl_c_handler",
+        restart: zeph_common::RestartPolicy::RunOnce,
+        factory: move || {
+            let f = cell.lock().take();
+            async move {
+                if let Some(f) = f {
+                    f.await;
                 }
-            },
-        });
-    } else {
-        tokio::spawn(fut); // EXEMPT(#5143): supervisor not available at this call site (standalone usage)
-    }
+            }
+        },
+    });
+    supervisor
 }
 
 pub(crate) fn apply_response_cache<C: Channel>(
@@ -1005,6 +1018,7 @@ pub(crate) fn apply_quarantine_provider<C: Channel>(
     quarantine: Option<(zeph_llm::any::AnyProvider, zeph_sanitizer::QuarantineConfig)>,
 ) -> Agent<C> {
     if let Some((provider, config)) = quarantine {
+        let provider = agent.metered(provider, zeph_memory::UsageSource::Background);
         let qs = zeph_sanitizer::quarantine::QuarantinedSummarizer::new(provider, &config);
         agent.with_quarantine_summarizer(qs)
     } else {
@@ -1019,6 +1033,7 @@ pub(crate) fn apply_guardrail<C: Channel>(
     )>,
 ) -> Agent<C> {
     if let Some((provider, config)) = guardrail {
+        let provider = agent.metered(provider, zeph_memory::UsageSource::Background);
         match zeph_sanitizer::guardrail::GuardrailFilter::new(provider, &config) {
             Ok(filter) => agent.with_guardrail(filter),
             // Unreachable for a pair from `AppBuilder::build_guardrail_provider`, which has
@@ -1425,46 +1440,9 @@ pub(crate) fn apply_vigil<C: Channel>(
     agent.with_vigil_config(vigil.clone())
 }
 
-pub(crate) fn apply_causal_analyzer<C: Channel>(
-    agent: zeph_core::agent::Agent<C>,
-    provider: zeph_llm::any::AnyProvider,
-    config: &Config,
-    secret_registry: Option<&Arc<zeph_sanitizer::secret_mask::SecretMaskRegistry>>,
-) -> zeph_core::agent::Agent<C> {
-    let resolved = config
-        .security
-        .causal_ipi
-        .provider
-        .as_deref()
-        .filter(|s| !s.is_empty())
-        .and_then(
-            |name| match crate::bootstrap::create_named_provider(name, config) {
-                Ok(p) => {
-                    tracing::info!(provider = %name, "causal IPI dedicated provider configured");
-                    Some(p)
-                }
-                Err(e) => {
-                    tracing::warn!(
-                        provider = %name,
-                        error = %e,
-                        "causal IPI provider resolution failed, falling back to primary"
-                    );
-                    None
-                }
-            },
-        );
-    apply_causal_analyzer_with_cfg(
-        agent,
-        provider,
-        resolved,
-        &config.security.causal_ipi,
-        secret_registry,
-    )
-}
-
-/// Wire the `TurnCausalAnalyzer` into the agent's security config (takes `CausalIpiConfig` directly).
+/// Wire the `TurnCausalAnalyzer` into the agent's security config.
 ///
-/// `resolved_provider` is an already-resolved named provider from `[[llm.providers]]` for probe
+/// `resolved_provider` comes from `AppBuilder::build_causal_ipi_provider` and serves the probe
 /// calls. When `None`, `provider` (the session's primary) is used as fallback.
 ///
 /// `secret_registry`, when `Some`, wraps the probe provider so its outbound `.chat()` calls
@@ -1482,7 +1460,10 @@ pub(crate) fn apply_causal_analyzer_with_cfg<C: Channel>(
     if !causal_config.enabled {
         return agent;
     }
-    let probe_provider = resolved_provider.unwrap_or(provider);
+    let probe_provider = agent.metered(
+        resolved_provider.unwrap_or(provider),
+        zeph_memory::UsageSource::Background,
+    );
     let probe_provider = match secret_registry {
         Some(registry) => probe_provider
             .masked(Arc::clone(registry) as Arc<dyn zeph_llm::masking::OutboundMasker>),
@@ -1500,39 +1481,8 @@ pub(crate) fn apply_causal_analyzer_with_cfg<C: Channel>(
 
 /// Wire the SONAR `NliSanitizer` into the agent's security config.
 ///
-/// Resolves `security.content_isolation.nli.provider` from `[[llm.providers]]`, falling back to
-/// the session's primary provider when unset or resolution fails (mirrors
-/// [`apply_causal_analyzer`]).
-pub(crate) fn apply_nli_sanitizer<C: Channel>(
-    agent: zeph_core::agent::Agent<C>,
-    provider: zeph_llm::any::AnyProvider,
-    config: &Config,
-    secret_registry: Option<&Arc<zeph_sanitizer::secret_mask::SecretMaskRegistry>>,
-) -> zeph_core::agent::Agent<C> {
-    let nli_config = &config.security.content_isolation.nli;
-    let resolved = nli_config.provider.as_non_empty().and_then(|name| {
-        match crate::bootstrap::create_named_provider(name, config) {
-            Ok(p) => {
-                tracing::info!(provider = %name, "NLI dedicated provider configured");
-                Some(p)
-            }
-            Err(e) => {
-                tracing::warn!(
-                    provider = %name,
-                    error = %e,
-                    "NLI provider resolution failed, falling back to primary"
-                );
-                None
-            }
-        }
-    });
-    apply_nli_sanitizer_with_cfg(agent, provider, resolved, nli_config, secret_registry)
-}
-
-/// Wire the SONAR `NliSanitizer` into the agent's security config (takes `NliConfig` directly).
-///
-/// `resolved_provider` is an already-resolved named provider from `[[llm.providers]]` for NLI
-/// entailment calls. When `None`, `provider` (the session's primary) is used as fallback.
+/// `resolved_provider` comes from `AppBuilder::build_nli_provider` and serves the entailment
+/// calls. When `None`, `provider` (the session's primary) is used as fallback.
 /// No-op when `nli_config.enabled` is `false`.
 ///
 /// `secret_registry`, when `Some`, wraps the NLI provider so its outbound entailment calls
@@ -1548,7 +1498,10 @@ pub(crate) fn apply_nli_sanitizer_with_cfg<C: Channel>(
     if !nli_config.enabled {
         return agent;
     }
-    let nli_provider = resolved_provider.unwrap_or(provider);
+    let nli_provider = agent.metered(
+        resolved_provider.unwrap_or(provider),
+        zeph_memory::UsageSource::Background,
+    );
     let nli_provider = match secret_registry {
         Some(registry) => {
             nli_provider.masked(Arc::clone(registry) as Arc<dyn zeph_llm::masking::OutboundMasker>)
@@ -2312,6 +2265,7 @@ pub(crate) struct PolicyGatePieces {
 async fn build_adversarial_gate_pieces(
     config: &Config,
     default_provider: &zeph_llm::any::AnyProvider,
+    usage_queue: &zeph_core::UsageQueue,
 ) -> (
     Option<Arc<zeph_tools::PolicyValidator>>,
     Option<Arc<dyn zeph_tools::PolicyLlmClient>>,
@@ -2407,7 +2361,7 @@ async fn build_adversarial_gate_pieces(
     };
 
     let llm_client: Arc<dyn zeph_tools::PolicyLlmClient> = Arc::new(AdversarialPolicyLlmAdapter {
-        provider: policy_provider,
+        provider: usage_queue.meter(policy_provider, zeph_memory::UsageSource::Background),
     });
 
     (Some(validator), Some(llm_client), Some(info))
@@ -2428,9 +2382,10 @@ async fn build_adversarial_gate_pieces(
 pub(crate) async fn build_policy_gate_pieces(
     config: &Config,
     default_provider: &zeph_llm::any::AnyProvider,
+    usage_queue: &zeph_core::UsageQueue,
 ) -> PolicyGatePieces {
     let (adversarial_validator, adversarial_llm_client, adv_policy_info) =
-        build_adversarial_gate_pieces(config, default_provider).await;
+        build_adversarial_gate_pieces(config, default_provider, usage_queue).await;
 
     // Merge authorization rules into policy: policy.rules evaluated first (first-match-wins),
     // then authorization.rules appended after.
@@ -2814,6 +2769,7 @@ pub(crate) fn apply_proactive_explorer<C: zeph_core::channel::Channel>(
         }
     };
 
+    let provider = agent.metered(provider, zeph_memory::UsageSource::Background);
     let generator = zeph_skills::SkillGenerator::new(provider, output_dir.clone())
         .with_generation_timeout_ms(exp_cfg.timeout_ms);
     let explorer = zeph_skills::proactive::ProactiveExplorer::new(
@@ -2863,6 +2819,7 @@ pub(crate) fn apply_promotion_engine<C: zeph_core::channel::Channel>(
         eval_weights,
         eval_threshold,
         skills_paths,
+        |provider| agent.metered(provider, zeph_memory::UsageSource::Background),
     ) else {
         return agent;
     };
@@ -2928,6 +2885,7 @@ pub(crate) fn spawn_memory_maintenance_loops(
     caller: &str,
 ) {
     let config = app.config();
+    let provider = &app.background_metered(provider.clone());
 
     if !skip_eviction {
         let store = std::sync::Arc::new(memory.sqlite().clone());
@@ -3459,6 +3417,55 @@ mod tests {
             config.skills.max_active_skills.get(),
             NoopExec,
         )
+    }
+
+    /// #7311: the LLM work of a shutdown started by a double Ctrl+C must stay interruptible.
+    #[tokio::test]
+    async fn ctrl_c_keeps_cancelling_after_it_requested_shutdown() {
+        let presses = Arc::new(tokio::sync::Semaphore::new(0));
+        let cancel = Arc::new(tokio::sync::Notify::new());
+        let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
+        let source = Arc::clone(&presses);
+        let handler = handle_ctrl_c(
+            move || {
+                let source = Arc::clone(&source);
+                async move {
+                    source
+                        .acquire_owned()
+                        .await
+                        .map(tokio::sync::OwnedSemaphorePermit::forget)
+                        .map_err(std::io::Error::other)
+                }
+            },
+            Arc::clone(&cancel),
+            shutdown_tx,
+        );
+        let user = async {
+            let limit = std::time::Duration::from_secs(1);
+
+            let first = cancel.notified();
+            presses.add_permits(1);
+            tokio::time::timeout(limit, first)
+                .await
+                .expect("first press");
+
+            presses.add_permits(1);
+            tokio::time::timeout(limit, shutdown_rx.wait_for(|stop| *stop))
+                .await
+                .expect("second press")
+                .unwrap();
+
+            for _ in 0..2 {
+                let later = cancel.notified();
+                presses.add_permits(1);
+                tokio::time::timeout(limit, later)
+                    .await
+                    .expect("press during shutdown");
+            }
+            presses.close();
+        };
+
+        tokio::join!(handler, user);
     }
 
     /// #5951 regression: `build_quality_pipeline` is the single shared helper every entry point
@@ -4624,7 +4631,12 @@ mod tests {
     #[tokio::test]
     async fn build_policy_gate_pieces_disabled_config_yields_all_none() {
         let config = Config::default();
-        let pieces = build_policy_gate_pieces(&config, &offline_provider()).await;
+        let pieces = build_policy_gate_pieces(
+            &config,
+            &offline_provider(),
+            &zeph_core::UsageQueue::default(),
+        )
+        .await;
         assert!(pieces.policy_enforcer.is_none());
         assert!(pieces.adversarial_validator.is_none());
         assert!(pieces.adversarial_llm_client.is_none());
@@ -4651,7 +4663,12 @@ mod tests {
             }],
             ..Default::default()
         };
-        let pieces = build_policy_gate_pieces(&config, &offline_provider()).await;
+        let pieces = build_policy_gate_pieces(
+            &config,
+            &offline_provider(),
+            &zeph_core::UsageQueue::default(),
+        )
+        .await;
         assert!(
             pieces.policy_enforcer.is_some(),
             "a valid enabled policy config must compile to Some(enforcer)"

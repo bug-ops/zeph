@@ -29,22 +29,6 @@ use crate::verifier::{
 use super::merge::{Ballot, MergeOutcome, merge};
 use super::tracker::EnsembleTracker;
 
-/// Estimated token usage for a single ensemble member's verification call.
-///
-/// Uses the same chars/4 estimation heuristic already used elsewhere in this codebase
-/// (`zeph-llm/src/claude/cache.rs`, `zeph-orchestration/src/aggregator.rs`) rather than a
-/// precise tokenizer — `PlanVerifier::verify()` does not record usage today, so this is
-/// net-new, best-effort instrumentation (FR-016), not a copy of an exact existing mechanism.
-#[derive(Debug, Clone)]
-pub struct MemberUsage {
-    /// Name of the `[[llm.providers]]` entry this usage is attributed to.
-    pub member: String,
-    /// Estimated input (prompt) tokens.
-    pub input_tokens: u64,
-    /// Estimated output (completion) tokens.
-    pub output_tokens: u64,
-}
-
 /// Outcome of a single [`EnsembleVerifier::verify`] attempt.
 pub enum EnsembleAttempt {
     /// Quorum was met and ballots were merged.
@@ -78,9 +62,6 @@ pub struct EnsembleVerifier {
     members: Vec<(String, AnyProvider)>,
     member_timeout: Duration,
     tracker: EnsembleTracker,
-    /// Per-member usage estimates from the most recent `verify()` call. Read by the caller
-    /// (which owns the `CostTracker`) after each call; cleared and repopulated on the next.
-    last_usage: Vec<MemberUsage>,
     /// Total times post-merge grounding overrode a merged `complete: true` verdict to `false`
     /// (spec 009 § Verifier Tool-Call Grounding, Observability).
     grounding_overrides_total: u64,
@@ -102,7 +83,6 @@ impl EnsembleVerifier {
             members,
             member_timeout,
             tracker,
-            last_usage: Vec::new(),
             grounding_overrides_total: 0,
             grounding_narrative_empty_claims_total: 0,
         }
@@ -140,12 +120,6 @@ impl EnsembleVerifier {
         &self.tracker
     }
 
-    /// Per-member usage estimates from the most recent `verify()` call.
-    #[must_use]
-    pub fn last_usage(&self) -> &[MemberUsage] {
-        &self.last_usage
-    }
-
     /// Fan a single verification task out to every configured member in parallel and merge
     /// the responses.
     ///
@@ -170,7 +144,6 @@ impl EnsembleVerifier {
         let quorum = self.quorum();
         let member_timeout = self.member_timeout;
         let messages = build_verify_prompt(task, output, tool_trace, sanitizer);
-        let input_chars: usize = messages.iter().map(|m| m.content.chars().count()).sum();
 
         let calls = self.members.iter().map(|(name, provider)| {
             let member_name = name.clone();
@@ -191,7 +164,6 @@ impl EnsembleVerifier {
         let responses = join_all(calls).await;
 
         let mut ballots = Vec::with_capacity(responses.len());
-        let mut usage = Vec::with_capacity(responses.len());
         // Union of claimed_executions across all responded members (S2): captured here,
         // before merge() discards it, since merge() itself stays pure/unchanged and only ever
         // sees {complete, confidence, gaps} via Ballot.
@@ -200,15 +172,6 @@ impl EnsembleVerifier {
         for (member, outcome) in responses {
             match outcome {
                 Ok(Ok(vr)) => {
-                    // 4 chars-per-token estimate (consistent with the codebase's existing
-                    // heuristic elsewhere — no exact tokenizer is available for chat_typed's
-                    // already-deserialized response).
-                    let output_chars = serde_json::to_string(&vr).map_or(0, |s| s.chars().count());
-                    usage.push(MemberUsage {
-                        member: member.clone(),
-                        input_tokens: (input_chars / 4) as u64,
-                        output_tokens: (output_chars / 4) as u64,
-                    });
                     claimed_union.extend(vr.claimed_executions.iter().cloned());
                     ballots.push(Ballot {
                         member,
@@ -235,8 +198,6 @@ impl EnsembleVerifier {
                 }
             }
         }
-        self.last_usage = usage;
-
         if ballots.len() < quorum {
             return EnsembleAttempt::QuorumNotMet {
                 responded: ballots.len(),
@@ -364,7 +325,6 @@ mod tests {
             }
             EnsembleAttempt::QuorumNotMet { .. } => panic!("expected quorum to be met"),
         }
-        assert_eq!(verifier.last_usage().len(), 3);
     }
 
     #[tokio::test]
@@ -423,11 +383,6 @@ mod tests {
             }
             EnsembleAttempt::QuorumNotMet { .. } => panic!("2 of 3 responders meets quorum=2"),
         }
-        assert_eq!(
-            verifier.last_usage().len(),
-            2,
-            "errored member has no usage record"
-        );
     }
 
     #[tokio::test]

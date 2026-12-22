@@ -934,7 +934,8 @@ pub(crate) async fn run_daemon(
     // through the daemon bypassed both gates entirely regardless of config. Wiring order
     // (outermost first): PolicyGateExecutor -> AdversarialPolicyGateExecutor -> TrustGateExecutor
     // -> inner_executor.
-    let policy_gate_pieces = agent_setup::build_policy_gate_pieces(config, &provider).await;
+    let policy_gate_pieces =
+        agent_setup::build_policy_gate_pieces(config, &provider, &app.usage_queue()).await;
     let tool_executor = agent_setup::apply_policy_gate_chain(
         trust_gated,
         &policy_gate_pieces,
@@ -1007,7 +1008,7 @@ pub(crate) async fn run_daemon(
                 None => probe_provider,
             };
             let llm_probe = zeph_core::agent::shadow_sentinel::LlmSafetyProbe::new(
-                std::sync::Arc::new(probe_provider),
+                std::sync::Arc::new(app.background_metered(probe_provider)),
                 sentinel_cfg.probe_timeout_ms,
                 sentinel_cfg.deny_on_timeout,
             );
@@ -1140,7 +1141,9 @@ pub(crate) async fn run_daemon(
         turn_trust_floor,
         clock,
     };
-    let agent = Box::pin(build_daemon_agent(deps, loopback_channel)).await;
+    let agent = Box::pin(build_daemon_agent(deps, loopback_channel))
+        .await
+        .with_session_usage_queue(app.usage_queue());
 
     // Security-relevant AgentBuilder setters — risk-chain accumulator (#6578), MAGE
     // trajectory-risk gate (#6579), typed-page CAM fidelity (#6574), trajectory risk
@@ -1261,16 +1264,18 @@ pub(crate) async fn run_daemon(
     let agent = agent_setup::apply_pii_classifier(agent, config);
     #[cfg(feature = "classifiers")]
     let agent = agent_setup::apply_pii_ner_classifier(agent, config);
-    let agent = agent_setup::apply_causal_analyzer(
+    let agent = agent_setup::apply_causal_analyzer_with_cfg(
         agent,
         provider.clone(),
-        config,
+        app.build_causal_ipi_provider()?,
+        &config.security.causal_ipi,
         app.secret_registry().as_ref(),
     );
-    let agent = agent_setup::apply_nli_sanitizer(
+    let agent = agent_setup::apply_nli_sanitizer_with_cfg(
         agent,
         provider.clone(),
-        config,
+        app.build_nli_provider()?,
+        &config.security.content_isolation.nli,
         app.secret_registry().as_ref(),
     );
 

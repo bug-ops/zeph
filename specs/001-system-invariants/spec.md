@@ -182,6 +182,7 @@ file I/O in the agent loop.
 - When `*_provider` is empty or absent, the subsystem falls back to the first (default) provider in the pool
 - An unknown `*_provider` name produces a warning and falls back to the default provider — never a hard error, except for the enabled security controls below
 - Name lookup is one rule (`find_provider`/`is_named`, ASCII-case-insensitive), used by every subsystem and by the load-time reference check (#7270)
+- Exception (#7301): an enabled NLI or causal IPI check with an unknown or unbuildable named provider fails startup
 - Exception (#7270): `[security.guardrail] provider` and the quarantine `model` key hold a provider name, empty by default, meaning the primary entry. Startup fails when an enabled control names an unknown provider or its provider cannot be built ([[040-sanitizer/spec]])
 - Exception (#7270): the summary provider is looked up by name first, then by its documented `type[/model]` form
 - `RoutingStrategy` is a property of the pool (`[llm] routing = "cascade"`), not a separate provider type

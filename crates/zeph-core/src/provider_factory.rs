@@ -210,10 +210,14 @@ pub fn resolve_named_provider(config: &Config, primary: &AnyProvider, name: &str
 /// uses) — cheap to construct twice: [`zeph_memory::TokenCounter::new`] is backed by a
 /// process-scoped `OnceLock`, so only the first call anywhere in the process pays for loading
 /// the BPE tokenizer.
+///
+/// The condensation calls are queued on `usage_queue`, for the agent attached to it with
+/// `Agent::with_usage_queue` to charge.
 #[must_use]
 pub fn build_resume_condenser(
     config: &Config,
     primary_provider: &AnyProvider,
+    usage_queue: &crate::UsageQueue,
 ) -> (
     zeph_session::LlmCondenser,
     std::sync::Arc<zeph_agent_context::memory_backend::TokenCounterAdapter>,
@@ -240,7 +244,7 @@ pub fn build_resume_condenser(
             ),
             structured_summaries: config.memory.structured_summaries,
             on_anchored_summary: None,
-            on_usage: None,
+            on_usage: Some(usage_queue.sink(zeph_memory::UsageSource::Compaction)),
         },
         condense_config.threshold.get(),
         condense_config.keep_recent,
@@ -1314,5 +1318,58 @@ mod tests {
                 "expected no health-check task to be spawned when vault key is absent"
             );
         }
+    }
+
+    /// Regression test for #7293: resume-time condensation runs before any agent exists, so its
+    /// calls must be queued for the agent attached to the queue later.
+    #[tokio::test]
+    async fn resume_condenser_queues_its_usage() {
+        use zeph_llm::any::AnyProvider;
+        use zeph_session::{Condenser as _, SessionEvent, SessionEventEnvelope};
+
+        use super::build_resume_condenser;
+
+        let summary = serde_json::json!({
+            "session_intent": "implement feature X",
+            "files_modified": ["src/lib.rs"],
+            "decisions_made": ["used approach A"],
+            "open_questions": [],
+            "next_steps": ["write tests"],
+        })
+        .to_string();
+        let primary = AnyProvider::Mock(
+            zeph_llm::mock::MockProvider::with_responses(vec![summary]).with_response_usage(
+                zeph_llm::provider::ResponseUsage {
+                    input: 100,
+                    output: 20,
+                    ..Default::default()
+                },
+            ),
+        );
+        let mut config = Config::default();
+        config.session.condense.keep_recent = 1;
+        let queue = crate::UsageQueue::default();
+        let (condenser, _) = build_resume_condenser(&config, &primary, &queue);
+        let events: Vec<_> = (1..=3)
+            .map(|seq| {
+                let text = format!("message {seq}");
+                SessionEventEnvelope::new(
+                    seq,
+                    None,
+                    None,
+                    SessionEvent::UserMessage {
+                        text,
+                        image_refs: vec![],
+                    },
+                )
+            })
+            .collect();
+
+        condenser.condense(&events, 0).await.unwrap();
+
+        let queued = queue.take();
+        assert_eq!(queued.len(), 1, "one queued call: {queued:?}");
+        assert_eq!(queued[0].0, zeph_memory::UsageSource::Compaction);
+        assert_eq!(queued[0].1.usage.input, 100);
     }
 }

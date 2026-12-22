@@ -364,7 +364,7 @@ Key `OrchestrationConfig` fields (TOML section `[orchestration]`):
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `planner_max_tokens` | u32 | `4096` | Token budget for the LLM goal-decomposition call |
+| `planner_max_tokens` | `Option<NonZeroU32>` | unset | Optional output token cap for the LLM goal-decomposition call |
 | `dependency_context_budget` | usize | `16384` | Character budget injected as cross-task context |
 | `confirm_before_execute` | bool | `true` | Require `/plan confirm` before executing a new plan |
 | `aggregator_max_tokens` | u32 | `4096` | Token budget for the `LlmAggregator` synthesis call; divided equally across completed tasks |

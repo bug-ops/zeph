@@ -4,6 +4,8 @@
 pub mod agent_tests; // path-preserving — DO NOT rename (used by 24+ modules via crate::agent::agent_tests::*)
 
 #[cfg(test)]
+mod background_billing_tests;
+#[cfg(test)]
 mod bare_mode_shutdown_tests;
 #[cfg(test)]
 mod bg_metrics_tick_race_tests;

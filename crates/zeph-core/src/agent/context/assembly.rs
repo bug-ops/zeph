@@ -162,8 +162,10 @@ impl<C: Channel> Agent<C> {
     pub(in crate::agent) fn providers(&self) -> zeph_agent_context::state::ProviderHandles {
         let disambiguate =
             self.resolve_background_provider(&self.services.skill.disambiguate_provider_name);
+        // Compaction charges its own calls through `on_usage`.
         let compaction = self
             .resolve_background_provider(&self.services.memory.compaction.compaction_provider_name)
+            .unmetered()
             .with_own_usage_slot();
         zeph_agent_context::state::ProviderHandles {
             primary: self.provider.clone(),
@@ -322,7 +324,10 @@ impl<C: Channel> Agent<C> {
         // PAAC secret masking (#5437) is structural at the provider boundary — `self.provider`
         // is already wrapped via `Agent::with_secret_registry`, so the cloned handle passed into
         // this detached task masks registered secrets transparently.
-        let provider = self.provider.clone();
+        let provider = self.metered(
+            self.provider.clone(),
+            zeph_memory::UsageSource::ShutdownSummary,
+        );
         let tc = self.runtime.metrics.token_counter.clone();
         let sanitizer = self.services.security.sanitizer.clone();
         let task_supervisor = Arc::clone(&self.runtime.lifecycle.task_supervisor);
@@ -2285,6 +2290,8 @@ impl<C: Channel> Agent<C> {
                             .pruning_provider
                             .clone()
                             .unwrap_or_else(|| self.provider.clone());
+                        let pruning_provider =
+                            self.metered(pruning_provider, zeph_memory::UsageSource::Background);
                         let tools_snapshot = self.services.mcp.tools().to_vec();
                         let params_snapshot = self.services.mcp.pruning_params.clone();
                         match zeph_mcp::prune_tools_cached(

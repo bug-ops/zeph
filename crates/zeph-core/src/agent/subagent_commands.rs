@@ -1358,7 +1358,7 @@ impl<C: Channel> Agent<C> {
         if let Some(effort) = overrides.effort.or_else(|| def.and_then(|d| d.effort)) {
             apply_subagent_effort(&mut provider, def_name, effort);
         }
-        Ok(provider)
+        Ok(self.metered(provider, zeph_memory::UsageSource::Background))
     }
 
     /// Provider for a resumed session: the recorded provider and effort, or the definition's
@@ -1402,7 +1402,7 @@ impl<C: Channel> Agent<C> {
         if let Some(effort) = effort {
             apply_subagent_effort(&mut provider, &target.def_name, effort);
         }
-        Ok(provider)
+        Ok(self.metered(provider, zeph_memory::UsageSource::Background))
     }
 
     /// The parent's rendered instruction block for a spawned sub-agent (#7157).

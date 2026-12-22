@@ -22,10 +22,20 @@ pub(crate) enum PoolProviderResolution {
 impl<C: Channel> Agent<C> {
     /// Resolve a named provider from the pool, falling back to the primary provider.
     /// Returns a clone of the primary provider if the name is empty, unknown, or resolution fails.
+    ///
+    /// The provider is metered under [`UsageSource::Background`]; a caller that charges its
+    /// calls itself takes [`AnyProvider::unmetered`](zeph_llm::any::AnyProvider::unmetered).
     pub(crate) fn resolve_background_provider(
         &self,
         provider_name: &str,
     ) -> zeph_llm::any::AnyProvider {
+        self.metered(
+            self.named_or_primary_provider(provider_name),
+            zeph_memory::UsageSource::Background,
+        )
+    }
+
+    fn named_or_primary_provider(&self, provider_name: &str) -> zeph_llm::any::AnyProvider {
         if provider_name.is_empty() {
             return self.provider.clone();
         }

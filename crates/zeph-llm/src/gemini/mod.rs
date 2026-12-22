@@ -109,6 +109,17 @@ impl GeminiProvider {
         }
     }
 
+    /// Thinking tokens count against `maxOutputTokens`, so a positive budget is added on top.
+    fn cap_max_tokens(&mut self, cap: std::num::NonZeroU32) {
+        let thinking = self
+            .thinking_budget
+            .and_then(|b| u32::try_from(b).ok())
+            .unwrap_or(0);
+        self.max_output_tokens = self
+            .max_output_tokens
+            .min(thinking.saturating_add(cap.get()));
+    }
+
     /// Set the name reported by [`LlmProvider::name`].
     ///
     /// Populate this from the TOML-configured `name` field of the `[[llm.providers]]` entry
@@ -249,7 +260,10 @@ impl GeminiProvider {
 
     #[must_use]
     pub fn with_generation_overrides(mut self, overrides: GenerationOverrides) -> Self {
-        self.generation_overrides = Some(overrides);
+        if let Some(cap) = overrides.max_tokens {
+            self.cap_max_tokens(cap);
+        }
+        self.generation_overrides = Some(overrides.merged_over(self.generation_overrides.take()));
         self
     }
 
@@ -1353,7 +1367,17 @@ struct EmbedValues {
 // LlmProvider impl
 // ---------------------------------------------------------------------------
 
+impl GeminiProvider {
+    pub(crate) fn take_superseded_usage(&self) -> Vec<crate::provider::ResponseUsage> {
+        self.usage.take_superseded()
+    }
+}
+
 impl LlmProvider for GeminiProvider {
+    fn supersede_response_usage(&self) {
+        self.usage.supersede();
+    }
+
     fn name(&self) -> &str {
         &self.provider_name
     }

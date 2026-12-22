@@ -517,6 +517,10 @@ impl<C: Channel> Agent<C> {
                         self.reload_config();
                         continue;
                     }
+                    Some(LoopEvent::McpOutcomes(outcomes)) => {
+                        self.apply_mcp_outcomes(outcomes);
+                        continue;
+                    }
                     Some(LoopEvent::UpdateNotification(msg)) => {
                         self.send_between_turns(&msg, "update notification").await;
                         continue;
@@ -886,6 +890,9 @@ impl<C: Channel> Agent<C> {
             }
             Some(_) = recv_optional(&mut self.runtime.lifecycle.config_reload_rx) => {
                 LoopEvent::ConfigReload
+            }
+            outcomes = recv_latest(&mut self.services.mcp.deferred_outcomes_rx) => {
+                LoopEvent::McpOutcomes(outcomes)
             }
             Some(msg) = recv_optional(&mut self.runtime.lifecycle.update_notify_rx) => {
                 LoopEvent::UpdateNotification(msg)
@@ -2210,6 +2217,17 @@ pub(crate) async fn recv_optional<T>(rx: &mut Option<mpsc::Receiver<T>>) -> Opti
         }
         None => std::future::pending().await,
     }
+}
+
+/// Next value published on `rx`. A closed channel disables the event source.
+async fn recv_latest<T: Clone>(rx: &mut Option<tokio::sync::watch::Receiver<T>>) -> T {
+    if let Some(inner) = rx {
+        if inner.changed().await.is_ok() {
+            return inner.borrow_and_update().clone();
+        }
+        *rx = None;
+    }
+    std::future::pending().await
 }
 
 /// Truncate a background run command to at most 80 characters for TUI display.

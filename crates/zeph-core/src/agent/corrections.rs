@@ -203,6 +203,7 @@ impl<C: crate::channel::Channel> Agent<C> {
                 .judge_provider
                 .clone()
                 .unwrap_or_else(|| self.provider.clone());
+            let judge_provider = self.metered(judge_provider, zeph_memory::UsageSource::Background);
             self.runtime.lifecycle.supervisor.spawn(
                 super::agent_supervisor::TaskClass::Enrichment,
                 "judge_correction",

@@ -74,23 +74,40 @@ fn format_shadowed_tools(
     out
 }
 
-/// Render the `/mcp list` reply: per-server tool counts, total, and the shadowed-tools section.
+/// Render the `/mcp list` reply: per-server tool counts, total, failed servers with their
+/// reason, and the shadowed-tools section.
 fn format_mcp_list(
     server_ids: &[zeph_common::types::McpServerId],
     tools: &[zeph_mcp::McpTool],
+    outcomes: &[zeph_mcp::ServerConnectOutcome],
     collisions: &[zeph_mcp::tool::ToolCollision],
     native_shadows: &[zeph_mcp::tool::NativeToolShadow],
 ) -> String {
     use std::fmt::Write;
 
-    let mut output = String::from("Connected MCP servers:\n");
-    let mut total = 0usize;
-    for id in server_ids {
-        let count = tools.iter().filter(|t| t.server_id == id.as_str()).count();
-        total += count;
-        let _ = writeln!(output, "- {id} ({count} tools)");
+    let mut output;
+    if server_ids.is_empty() {
+        output = String::from("No MCP servers connected.");
+    } else {
+        output = String::from("Connected MCP servers:\n");
+        let mut total = 0usize;
+        for id in server_ids {
+            let count = tools.iter().filter(|t| t.server_id == id.as_str()).count();
+            total += count;
+            let _ = writeln!(output, "- {id} ({count} tools)");
+        }
+        let _ = write!(output, "Total: {total} tool(s)");
     }
-    let _ = write!(output, "Total: {total} tool(s)");
+    let mut failed = outcomes
+        .iter()
+        .filter(|o| !o.connected && !server_ids.contains(&o.id))
+        .peekable();
+    if failed.peek().is_some() {
+        output.push_str("\n\nFailed MCP servers:");
+        for o in failed {
+            let _ = write!(output, "\n- {}: {}", o.id, o.error);
+        }
+    }
     output.push_str(&format_shadowed_tools(collisions, native_shadows));
     output
 }
@@ -180,8 +197,7 @@ impl<C: Channel> Agent<C> {
                 self.services.mcp.tool_scope.admit(entry.id.clone());
                 self.services
                     .mcp
-                    .server_outcomes
-                    .push(zeph_mcp::ServerConnectOutcome {
+                    .record_outcome(zeph_mcp::ServerConnectOutcome {
                         id: entry.id.clone(),
                         connected: true,
                         tool_count: count,
@@ -217,13 +233,11 @@ impl<C: Channel> Agent<C> {
         };
 
         let server_ids = manager.list_servers().await;
-        if server_ids.is_empty() {
-            return Ok("No MCP servers connected.".to_owned());
-        }
 
         Ok(format_mcp_list(
             &server_ids,
             self.services.mcp.tools(),
+            &self.services.mcp.server_outcomes,
             &manager.tool_collisions(),
             &self.services.mcp.native_shadows,
         ))
@@ -297,6 +311,14 @@ impl<C: Channel> Agent<C> {
                     "Disconnected MCP server '{server_id}' (removed {removed} tools)"
                 ))
             }
+            // A server that never connected is unknown to the manager; only its outcome is left.
+            Err(zeph_mcp::McpError::ServerNotFound { .. })
+                if self.services.mcp.forget_failed(server_id) =>
+            {
+                self.services.mcp.tool_scope.release(server_id);
+                self.update_mcp_metrics();
+                Ok(format!("Removed failed MCP server '{server_id}'"))
+            }
             Err(e) => {
                 tracing::warn!(server_id, "MCP remove failed: {e:#}");
                 Ok(format!("Failed to remove server '{server_id}': {e}"))
@@ -318,28 +340,7 @@ impl<C: Channel> Agent<C> {
             .map(zeph_mcp::McpTool::qualified_name)
             .collect();
         let mcp_tools = self.services.mcp.tool_names();
-        let (mcp_server_count, mcp_connected_count) =
-            if self.services.mcp.server_outcomes.is_empty() {
-                let connected = self
-                    .services
-                    .mcp
-                    .tools()
-                    .iter()
-                    .map(|t| &t.server_id)
-                    .collect::<std::collections::HashSet<_>>()
-                    .len();
-                (connected, connected)
-            } else {
-                let total = self.services.mcp.server_outcomes.len();
-                let connected = self
-                    .services
-                    .mcp
-                    .server_outcomes
-                    .iter()
-                    .filter(|o| o.connected)
-                    .count();
-                (total, connected)
-            };
+        let (mcp_server_count, mcp_connected_count) = self.services.mcp.server_counts();
         self.update_metrics(|m| {
             m.active_mcp_tools = active_mcp;
             m.mcp_tools = mcp_tools;
@@ -438,17 +439,11 @@ impl<C: Channel> Agent<C> {
             self.rebuild_semantic_index().await;
             self.sync_mcp_registry().await;
             let mcp_tools = self.services.mcp.tool_names();
-            let mcp_servers = self
-                .services
-                .mcp
-                .tools()
-                .iter()
-                .map(|t| &t.server_id)
-                .collect::<std::collections::HashSet<_>>()
-                .len();
+            let (total, connected) = self.services.mcp.server_counts();
             self.update_metrics(|m| {
                 m.mcp_tools = mcp_tools;
-                m.mcp_server_count = mcp_servers;
+                m.mcp_server_count = total;
+                m.mcp_connected_count = connected;
             });
         }
 
@@ -480,17 +475,11 @@ impl<C: Channel> Agent<C> {
         self.rebuild_semantic_index().await;
         self.sync_mcp_registry().await;
         let mcp_tools = self.services.mcp.tool_names();
-        let mcp_servers = self
-            .services
-            .mcp
-            .tools()
-            .iter()
-            .map(|t| &t.server_id)
-            .collect::<std::collections::HashSet<_>>()
-            .len();
+        let (total, connected) = self.services.mcp.server_counts();
         self.update_metrics(|m| {
             m.mcp_tools = mcp_tools;
-            m.mcp_server_count = mcp_servers;
+            m.mcp_server_count = total;
+            m.mcp_connected_count = connected;
         });
     }
 
@@ -660,16 +649,17 @@ impl<C: Channel> Agent<C> {
         }
     }
 
+    /// Record the outcomes of servers that finished connecting after the agent was built.
+    pub(super) fn apply_mcp_outcomes(&mut self, outcomes: Vec<zeph_mcp::ServerConnectOutcome>) {
+        for outcome in outcomes {
+            self.services.mcp.record_outcome(outcome);
+        }
+        self.update_mcp_metrics();
+    }
+
     fn update_mcp_metrics(&mut self) {
         let mcp_tools = self.services.mcp.tool_names();
-        let mcp_server_count = self.services.mcp.server_outcomes.len();
-        let mcp_connected_count = self
-            .services
-            .mcp
-            .server_outcomes
-            .iter()
-            .filter(|o| o.connected)
-            .count();
+        let (mcp_server_count, mcp_connected_count) = self.services.mcp.server_counts();
         let mcp_servers = self.services.mcp.server_statuses();
         self.update_metrics(|m| {
             m.mcp_tools = mcp_tools;
@@ -955,10 +945,10 @@ mod tests {
             qualified_b: "a:b_c".into(),
             trust_b: McpTrustLevel::Untrusted,
         };
-        let out = format_mcp_list(&["a".into(), "a.b".into()], &[], &[col], &[]);
+        let out = format_mcp_list(&["a".into(), "a.b".into()], &[], &[], &[col], &[]);
         assert!(out.starts_with("Connected MCP servers:\n- a (0 tools)"));
         assert!(out.contains("Shadowed tools"));
-        assert!(format_mcp_list(&["a".into()], &[], &[], &[]).ends_with("Total: 0 tool(s)"));
+        assert!(format_mcp_list(&["a".into()], &[], &[], &[], &[]).ends_with("Total: 0 tool(s)"));
     }
 
     #[tokio::test]
@@ -1010,7 +1000,7 @@ mod tests {
             server_id: "memory".into(),
             qualified: "memory:search".into(),
         };
-        let out = format_mcp_list(&["memory".into()], &[], &[], &[native]);
+        let out = format_mcp_list(&["memory".into()], &[], &[], &[], &[native]);
         assert!(!out.contains("Shadowed tools (same sanitized id"), "{out}");
         assert!(
             out.ends_with(
@@ -1350,6 +1340,129 @@ mod tests {
         assert!(
             prompt.contains("\"query\""),
             "expected real schema fields in prompt: {prompt}"
+        );
+    }
+
+    /// Regression for #7304: an OAuth server that fails after the agent is built must reach the
+    /// server status, `/mcp list` and the metrics, even when it failed before `with_mcp`.
+    #[tokio::test]
+    async fn failed_oauth_server_reaches_status_and_mcp_list() {
+        let entry = zeph_mcp::ServerEntry {
+            transport: zeph_mcp::McpTransport::OAuth {
+                url: "https://mcp.example.com".into(),
+                scopes: Vec::new(),
+                callback_port: 0,
+                client_name: "Zeph".into(),
+                identity: zeph_mcp::OAuthIdentity::PreRegistered {
+                    client_id: zeph_config::OAuthClientId::parse("zeph").unwrap(),
+                    auth: zeph_mcp::OAuthClientAuth::MissingVaultKey("ZEPH_MCP_MISSING".into()),
+                },
+            },
+            ..build_server_entry("linear", "https://mcp.example.com", &[])
+        };
+        let manager = std::sync::Arc::new(
+            zeph_mcp::McpManager::new(vec![entry], vec![], zeph_mcp::PolicyEnforcer::new(vec![]))
+                .with_oauth_credential_store(
+                    "linear",
+                    std::sync::Arc::new(rmcp::transport::auth::InMemoryCredentialStore::new()),
+                ),
+        );
+        manager.connect_oauth_deferred().await;
+
+        let (metrics_tx, metrics_rx) =
+            tokio::sync::watch::channel(crate::metrics::MetricsSnapshot::default());
+        let mut agent = Agent::new(
+            mock_provider(vec![]),
+            MockChannel::new(vec![]),
+            create_test_registry(),
+            None,
+            5,
+            MockToolExecutor::no_tools(),
+        )
+        .with_mcp(
+            Vec::new(),
+            None,
+            Some(manager),
+            &crate::config::McpConfig::default(),
+        )
+        .with_metrics(metrics_tx);
+
+        let mut applied = false;
+        for _ in 0..100 {
+            if let Some(crate::agent::loop_event::LoopEvent::McpOutcomes(outcomes)) =
+                agent.next_event().await.unwrap()
+            {
+                agent.apply_mcp_outcomes(outcomes);
+                applied = true;
+                break;
+            }
+        }
+        assert!(applied, "OAuth outcomes never reached the agent loop");
+
+        {
+            let metrics = metrics_rx.borrow();
+            assert_eq!(metrics.mcp_server_count, 1);
+            assert_eq!(metrics.mcp_connected_count, 0);
+            assert_eq!(
+                metrics.mcp_servers[0].status,
+                crate::metrics::McpServerConnectionStatus::Failed
+            );
+            assert!(metrics.mcp_servers[0].error.contains("ZEPH_MCP_MISSING"));
+        }
+        let list = agent.handle_mcp_command("list").await.unwrap();
+        assert!(list.contains("Failed MCP servers:\n- linear: "), "{list}");
+        assert!(list.contains("ZEPH_MCP_MISSING"), "{list}");
+
+        // A tool refresh must not drop the failed server from the counts.
+        agent.services.mcp.pending_semantic_rebuild = true;
+        agent.check_tool_refresh().await;
+        assert_eq!(metrics_rx.borrow().mcp_server_count, 1);
+    }
+
+    #[tokio::test]
+    async fn mcp_remove_forgets_a_failed_server() {
+        let manager = std::sync::Arc::new(zeph_mcp::McpManager::new(
+            vec![],
+            vec![],
+            zeph_mcp::PolicyEnforcer::new(vec![]),
+        ));
+        let (metrics_tx, metrics_rx) =
+            tokio::sync::watch::channel(crate::metrics::MetricsSnapshot::default());
+        let mut agent = Agent::new(
+            mock_provider(vec![]),
+            MockChannel::new(vec![]),
+            create_test_registry(),
+            None,
+            5,
+            MockToolExecutor::no_tools(),
+        )
+        .with_mcp(
+            Vec::new(),
+            None,
+            Some(manager),
+            &crate::config::McpConfig::default(),
+        )
+        .with_metrics(metrics_tx);
+        agent.apply_mcp_outcomes(vec![zeph_mcp::ServerConnectOutcome {
+            id: "linear".into(),
+            connected: false,
+            tool_count: 0,
+            error: "refused".into(),
+            input_schemas_dropped: 0,
+            output_schemas_dropped: 0,
+        }]);
+
+        let reply = agent.handle_mcp_command("remove linear").await.unwrap();
+
+        assert_eq!(reply, "Removed failed MCP server 'linear'");
+        assert_eq!(metrics_rx.borrow().mcp_server_count, 0);
+        assert!(metrics_rx.borrow().mcp_servers.is_empty());
+        let list = agent.handle_mcp_command("list").await.unwrap();
+        assert!(!list.contains("linear"), "{list}");
+        let again = agent.handle_mcp_command("remove linear").await.unwrap();
+        assert!(
+            again.starts_with("Failed to remove server 'linear'"),
+            "{again}"
         );
     }
 

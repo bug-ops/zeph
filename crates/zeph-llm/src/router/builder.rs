@@ -30,6 +30,17 @@ use crate::provider::LlmProvider;
 use crate::status::StatusSender;
 
 impl RouterProvider {
+    /// Apply `overrides` to every candidate. The `CoE` escalation secondary is not affected.
+    pub(crate) fn override_candidates(&mut self, overrides: &crate::provider::GenerationOverrides) {
+        self.state.providers = self
+            .state
+            .providers
+            .iter()
+            .cloned()
+            .map(|p| p.with_generation_overrides(overrides.clone()))
+            .collect();
+    }
+
     /// Create a new router over `providers`.
     ///
     /// Use the builder methods (e.g., [`with_thompson`][Self::with_thompson],
@@ -425,6 +436,13 @@ impl RouterProvider {
         tracker.record_quality(&provider_name, success);
     }
 
+    /// Name of the provider that served the latest response, or else of the last tool call.
+    pub(crate) fn serving_provider_name(&self) -> Option<String> {
+        self.state
+            .served_provider_name()
+            .or_else(|| self.state.last_active_provider.lock().clone())
+    }
+
     /// Returns the `provider_kind_str` of the last provider selected by the router.
     ///
     /// Used by [`crate::any::AnyProvider::provider_kind_str`] to attribute cost to the
@@ -432,8 +450,7 @@ impl RouterProvider {
     /// router-dispatched calls. Falls back to `"local"` when no call has been made yet.
     #[must_use]
     pub fn last_selected_provider_kind(&self) -> &'static str {
-        let name = self.state.last_active_provider.lock().clone();
-        let Some(name) = name else {
+        let Some(name) = self.serving_provider_name() else {
             return "local";
         };
         self.state

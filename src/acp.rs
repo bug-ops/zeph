@@ -642,6 +642,8 @@ pub(crate) struct SharedAgentDeps {
     /// Broadcast sender for custom task notifications.
     #[cfg(feature = "scheduler")]
     scheduler_custom_tx: Option<tokio::sync::broadcast::Sender<String>>,
+    /// Queue of the calls made by providers shared across sessions.
+    usage_queue: zeph_core::UsageQueue,
 }
 
 /// Forward events from a `broadcast::Receiver` to an `mpsc::Receiver`.
@@ -973,7 +975,8 @@ async fn build_acp_deps(
     // session's full composite (skill_loader/memory/overflow/base/MCP/search/ACP-native
     // fs/shell) — not just this connection-scoped `tool_executor` — matching runner.rs's
     // full-stack coverage instead of gating only a subset of the tool surface.
-    let policy_gate_pieces = agent_setup::build_policy_gate_pieces(config, &provider).await;
+    let policy_gate_pieces =
+        agent_setup::build_policy_gate_pieces(config, &provider, &app.usage_queue()).await;
 
     // Spec 050 F2/Phase 2 (#5913): pre-resolve capability_scopes/shadow_sentinel config and the
     // shadow sentinel probe provider once per connection — provider resolution + secret masking
@@ -1108,8 +1111,8 @@ async fn build_acp_deps(
                 // self-judged by the subject model — see #5947.
                 let eval_provider = app.build_eval_provider().unwrap_or_else(|| p.clone());
                 Some((
-                    Arc::new(p),
-                    Arc::new(eval_provider),
+                    Arc::new(app.background_metered(p)),
+                    Arc::new(app.background_metered(eval_provider)),
                     Some(Arc::clone(&memory)),
                 ))
             } else {
@@ -1188,7 +1191,7 @@ async fn build_acp_deps(
     // D-13 (spec-068 §8.1, N3): built once here, where the full `Config` is still in scope —
     // see the `resume_condenser` field's doc comment on `SharedAgentDeps`.
     let (resume_condenser_built, resume_token_counter_built) =
-        zeph_core::provider_factory::build_resume_condenser(config, &provider);
+        zeph_core::provider_factory::build_resume_condenser(config, &provider, &app.usage_queue());
     let feedback_classifier = app.build_feedback_classifier(&provider);
     // #5450: built once here, where the full `Config` is still in scope — mirrors
     // `src/runner.rs`'s CLI-path snapshot construction, so ACP sessions get a populated
@@ -1274,48 +1277,11 @@ async fn build_acp_deps(
         #[cfg(feature = "classifiers")]
         pii_filter_enabled: config.security.pii_filter.enabled,
         causal_ipi_config: config.security.causal_ipi.clone(),
-        causal_provider: config
-            .security
-            .causal_ipi
-            .provider
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .and_then(|name| match crate::bootstrap::create_named_provider(name, config) {
-                Ok(p) => {
-                    tracing::info!(provider = %name, "causal IPI dedicated provider configured (acp)");
-                    Some(p)
-                }
-                Err(e) => {
-                    tracing::warn!(
-                        provider = %name,
-                        error = %e,
-                        "causal IPI provider resolution failed, falling back to primary (acp)"
-                    );
-                    None
-                }
-            }),
+        causal_provider: app.build_causal_ipi_provider()?,
         nli_config: config.security.content_isolation.nli.clone(),
-        nli_provider: config
-            .security
-            .content_isolation
-            .nli
-            .provider
-            .as_non_empty()
-            .and_then(|name| match crate::bootstrap::create_named_provider(name, config) {
-                Ok(p) => {
-                    tracing::info!(provider = %name, "NLI dedicated provider configured (acp)");
-                    Some(p)
-                }
-                Err(e) => {
-                    tracing::warn!(
-                        provider = %name,
-                        error = %e,
-                        "NLI provider resolution failed, falling back to primary (acp)"
-                    );
-                    None
-                }
-            }),
+        nli_provider: app.build_nli_provider()?,
         secret_registry: app.secret_registry(),
+        usage_queue: app.usage_queue(),
         vigil_config: config.security.vigil.clone(),
         probe_provider: app.build_probe_provider(),
         planner_provider: app.build_planner_provider(),
@@ -1802,6 +1768,8 @@ async fn spawn_acp_agent(
     let orchestrator_provider = d.orchestrator_provider.clone();
     let predicate_provider = d.predicate_provider.clone();
     let quarantine_provider = d.quarantine_provider.clone();
+    let usage_queue = d.usage_queue.clone();
+    let session_usage_queue = session_ctx.usage_queue.clone();
     let guardrail_provider = d.guardrail_provider.clone();
     let session_config = d.session_config.clone();
     let session_persistence_config = d.session_persistence_config.clone();
@@ -2103,7 +2071,10 @@ async fn spawn_acp_agent(
         if sentinel_cfg.enabled {
             let pool = memory.sqlite().pool().clone();
             let llm_probe = zeph_core::agent::shadow_sentinel::LlmSafetyProbe::new(
-                Arc::new(d.shadow_sentinel_probe_provider.clone()),
+                Arc::new(session_ctx.usage_queue.meter(
+                    d.shadow_sentinel_probe_provider.clone(),
+                    zeph_memory::UsageSource::Background,
+                )),
                 sentinel_cfg.probe_timeout_ms,
                 sentinel_cfg.deny_on_timeout,
             );
@@ -2187,7 +2158,11 @@ async fn spawn_acp_agent(
                 cid,
                 &memory,
                 None,
-                &d.resume_condenser,
+                &d.resume_condenser.with_usage_sink(
+                    session_ctx
+                        .usage_queue
+                        .sink(zeph_memory::UsageSource::Compaction),
+                ),
                 d.resume_token_counter.as_ref(),
                 d.session_config.budget_tokens,
             )
@@ -2301,7 +2276,10 @@ async fn spawn_acp_agent(
     };
     let mut agent = Box::pin(build_acp_agent(build_params, channel)).await;
 
-    agent = agent.with_acp_session(true);
+    agent = agent
+        .with_acp_session(true)
+        .with_session_usage_queue(session_usage_queue)
+        .with_usage_queue(usage_queue);
     if let Some(block) = client_instruction {
         agent = agent.with_instruction_blocks(vec![block]);
     }
@@ -2507,47 +2485,59 @@ async fn spawn_acp_agent(
 
 /// Collect model keys from config when `acp.available_models` is not set.
 ///
-/// For each configured provider the disk cache is consulted first (24 h TTL).
-/// When the cache is warm the full remote model list is returned; otherwise the
-/// single model from config is used as the fallback so startup is never blocked
-/// on network I/O.  Call `/model refresh` at runtime to populate the caches.
+/// Keys are `"{provider_name}:{model_id}"`, where `provider_name` is the entry's effective name, so
+/// every listed model resolves to its own entry in [`build_acp_provider_factory`]. The primary
+/// entry comes first and each entry starts with its configured model, because a new session
+/// starts on the first key.
 ///
-/// Each key uses `"{provider_name}:{model_id}"` format matching the provider factory.
+/// The disk cache of the entry's provider type is consulted (24 h TTL). When it is cold only the
+/// configured model is listed, so startup is never blocked on network I/O; `/model refresh`
+/// populates the caches at runtime.
 #[cfg(feature = "acp")]
 async fn discover_models_from_config(config: &zeph_core::config::Config) -> Vec<String> {
     use zeph_llm::model_cache::ModelCache;
 
-    /// Expand a provider slug using its on-disk cache, or fall back to `fallback`.
-    async fn expand_from_cache(slug: &str, fallback: &str) -> Vec<String> {
-        let cache = ModelCache::for_slug(slug);
-        if !cache.is_stale_async().await
-            && let Ok(Some(entries)) = cache.load_async().await
-            && !entries.is_empty()
-        {
-            return entries
-                .into_iter()
-                .map(|m| format!("{slug}:{}", m.id))
-                .collect();
-        }
-        vec![format!("{slug}:{fallback}")]
-    }
+    let primary = config.llm.primary_provider();
+    let ordered = primary.into_iter().chain(
+        config
+            .llm
+            .providers
+            .iter()
+            .filter(|&entry| primary.is_none_or(|primary| !std::ptr::eq(entry, primary))),
+    );
 
     let mut models: Vec<String> = Vec::new();
-
-    for entry in &config.llm.providers {
-        let slug = entry.provider_type.as_str();
-        let fallback = entry.model.as_deref().unwrap_or("unknown");
-        models.extend(expand_from_cache(slug, fallback).await);
+    for entry in ordered {
+        let name = entry.effective_name();
+        let configured = Some(entry.effective_model())
+            .filter(|model| !model.is_empty())
+            .unwrap_or_else(|| "unknown".to_owned());
+        let mut block = vec![format!("{name}:{configured}")];
+        let cache = ModelCache::for_slug(entry.provider_type.as_str());
+        if !cache.is_stale_async().await
+            && let Ok(Some(cached)) = cache.load_async().await
+        {
+            block.extend(
+                cached
+                    .into_iter()
+                    .filter(|model| model.id != configured)
+                    .map(|model| format!("{name}:{}", model.id)),
+            );
+        }
+        for key in block {
+            if !models.contains(&key) {
+                models.push(key);
+            }
+        }
     }
-
-    models.dedup();
     models
 }
 
-/// Build a `ProviderFactory` from the known named providers in config.
+/// Build a `ProviderFactory` from the `[[llm.providers]]` entries in config.
 ///
-/// Each available model key is `"{provider_name}:{model}"`.
-/// The factory creates a provider by parsing that key and overriding the model in a clone.
+/// Each model key is `"{provider_name}:{model}"`. The factory builds the named entry, with its
+/// model replaced by the key's model, through the same
+/// [`zeph_core::provider_factory::build_provider_for_switch`] path as `/provider`.
 ///
 /// `secret_registry`, when `Some`, wraps every provider this factory produces via
 /// [`zeph_llm::any::AnyProvider::masked`] (#5437) — this is the single construction point for
@@ -2556,190 +2546,35 @@ async fn discover_models_from_config(config: &zeph_core::config::Config) -> Vec<
 /// background task that dispatches directly on the factory's output and never touches the
 /// `provider_override` slot that `Agent::apply_provider_override`/`set_provider` guard.
 #[cfg(feature = "acp")]
-#[expect(
-    clippy::too_many_lines,
-    reason = "build_acp_provider_factory keeps ordered steps together because they share state and control flow"
-)]
 fn build_acp_provider_factory(
     config: &zeph_core::config::Config,
     secret_registry: Option<std::sync::Arc<zeph_sanitizer::secret_mask::SecretMaskRegistry>>,
 ) -> zeph_acp::ProviderFactory {
-    // Collect snapshots for providers that have secrets already resolved.
-    #[derive(Clone)]
-    enum ProviderSnapshot {
-        Ollama {
-            base_url: String,
-            embed: String,
-        },
-        Claude {
-            api_key: String,
-            max_tokens: u32,
-        },
-        OpenAi {
-            api_key: String,
-            base_url: String,
-            max_tokens: u32,
-            embed: Option<String>,
-            reasoning_effort: Option<String>,
-        },
-        Compatible {
-            api_key: String,
-            base_url: String,
-            max_tokens: u32,
-            embed: Option<String>,
-            name: String,
-        },
-    }
-
-    let mut snapshots: Vec<ProviderSnapshot> = Vec::new();
-
-    for entry in &config.llm.providers {
-        let name = entry.effective_name();
-        match entry.provider_type {
-            zeph_core::config::ProviderKind::Ollama => {
-                snapshots.push(ProviderSnapshot::Ollama {
-                    base_url: entry
-                        .base_url
-                        .clone()
-                        .unwrap_or_else(|| "http://localhost:11434".to_owned()),
-                    embed: config.llm.embedding_model.clone(),
-                });
-            }
-            zeph_core::config::ProviderKind::Claude => {
-                if let Some(ref secret) = config.secrets.claude_api_key {
-                    snapshots.push(ProviderSnapshot::Claude {
-                        api_key: secret.expose().to_owned(),
-                        max_tokens: entry.max_tokens.unwrap_or(4096),
-                    });
-                }
-            }
-            zeph_core::config::ProviderKind::OpenAi => {
-                if let Some(ref secret) = config.secrets.openai_api_key {
-                    snapshots.push(ProviderSnapshot::OpenAi {
-                        api_key: secret.expose().to_owned(),
-                        base_url: entry
-                            .base_url
-                            .clone()
-                            .unwrap_or_else(|| "https://api.openai.com/v1".to_owned()),
-                        max_tokens: entry.max_tokens.unwrap_or(4096),
-                        embed: entry.embedding_model.clone(),
-                        reasoning_effort: entry.reasoning_effort.clone(),
-                    });
-                }
-            }
-            zeph_core::config::ProviderKind::Compatible => {
-                let secret = entry
-                    .api_key
-                    .as_deref()
-                    .map(std::borrow::ToOwned::to_owned)
-                    .or_else(|| {
-                        config
-                            .secrets
-                            .compatible_api_keys
-                            .get(&name)
-                            .map(|s| s.expose().to_owned())
-                    });
-                if let Some(api_key) = secret {
-                    snapshots.push(ProviderSnapshot::Compatible {
-                        api_key,
-                        base_url: entry.base_url.clone().unwrap_or_default(),
-                        max_tokens: entry.max_tokens.unwrap_or(4096),
-                        embed: entry.embedding_model.clone(),
-                        name,
-                    });
-                }
-            }
-            _ => {}
-        }
-    }
-
-    let masker: Option<std::sync::Arc<dyn zeph_llm::masking::OutboundMasker>> =
-        secret_registry.map(|r| r as std::sync::Arc<dyn zeph_llm::masking::OutboundMasker>);
-    let snapshots = std::sync::Arc::new(snapshots);
+    let pool = config.llm.providers.clone();
+    let snapshot = agent_setup::build_provider_config_snapshot(config);
     std::sync::Arc::new(move |key: &str| {
-        // #5437: wrap every provider this factory produces so it's masked regardless of which
-        // consumer dispatches on it (`provider_override` slot or the session-title generation
-        // task, which calls `.chat()` directly on the factory's output).
-        let wrap = |p: zeph_llm::any::AnyProvider| -> zeph_llm::any::AnyProvider {
-            match &masker {
-                Some(m) => p.masked(std::sync::Arc::clone(m)),
-                None => p,
-            }
+        let resolved = key.split_once(':').and_then(|(name, model)| {
+            zeph_config::find_provider(&pool, name).map(|entry| (name, model, entry))
+        });
+        let Some((name, model, entry)) = resolved else {
+            tracing::warn!(
+                key,
+                "ACP model key names no [[llm.providers]] entry; keys are \"<entry name>:<model>\" \
+                 — update [acp] available_models or run `zeph --migrate-config --in-place`"
+            );
+            return None;
         };
-        let (provider_name, model) = key.split_once(':')?;
-        let model = model.to_owned();
-        for snapshot in snapshots.as_ref() {
-            match snapshot {
-                ProviderSnapshot::Ollama {
-                    base_url, embed, ..
-                } if provider_name == "ollama" => {
-                    let mut p = zeph_llm::ollama::OllamaProvider::new(
-                        base_url,
-                        model.clone(),
-                        embed.clone(),
-                    );
-                    p.set_context_window(0);
-                    return Some(wrap(zeph_llm::any::AnyProvider::Ollama(p)));
-                }
-                ProviderSnapshot::Claude {
-                    api_key,
-                    max_tokens,
-                } if provider_name == "claude" => {
-                    return Some(wrap(zeph_llm::any::AnyProvider::Claude(
-                        zeph_llm::claude::ClaudeProvider::new(
-                            api_key.clone(),
-                            model.clone(),
-                            *max_tokens,
-                        ),
-                    )));
-                }
-                ProviderSnapshot::OpenAi {
-                    api_key,
-                    base_url,
-                    max_tokens,
-                    embed,
-                    reasoning_effort,
-                } if provider_name == "openai" => {
-                    return Some(wrap(zeph_llm::any::AnyProvider::OpenAi(
-                        zeph_llm::openai::OpenAiProvider::new(zeph_llm::openai::OpenAiConfig {
-                            api_key: api_key.clone(),
-                            base_url: base_url.clone(),
-                            model: model.clone(),
-                            max_tokens: *max_tokens,
-                            embedding_model: embed.clone(),
-                            reasoning_effort: reasoning_effort.clone(),
-                            context_window: None,
-                            completion_tokens_param: None,
-                            vision: None,
-                        }),
-                    )));
-                }
-                ProviderSnapshot::Compatible {
-                    api_key,
-                    base_url,
-                    max_tokens,
-                    embed,
-                    name,
-                } if provider_name == name => {
-                    return Some(wrap(zeph_llm::any::AnyProvider::Compatible(
-                        zeph_llm::compatible::CompatibleProvider::new(
-                            zeph_llm::compatible::CompatibleConfig {
-                                provider_name: name.clone(),
-                                api_key: api_key.clone(),
-                                base_url: base_url.clone(),
-                                model: model.clone(),
-                                max_tokens: *max_tokens,
-                                embedding_model: embed.clone(),
-                                completion_tokens_param: None,
-                                vision: None,
-                            },
-                        ),
-                    )));
-                }
-                _ => {}
-            }
-        }
-        None
+        let mut entry = entry.clone();
+        entry.model = Some(model.to_owned());
+        zeph_core::provider_factory::build_provider_for_switch(
+            &entry,
+            &snapshot,
+            secret_registry.as_ref(),
+        )
+        .inspect_err(|e| {
+            tracing::warn!(provider = %name, error = %e, "ACP model switch: cannot build provider");
+        })
+        .ok()
     })
 }
 
@@ -4875,11 +4710,70 @@ mod tests {
         }
     }
 
-    /// #5437 (S1, third recurrence): `build_acp_provider_factory` constructs raw `AnyProvider`
-    /// variants directly (not via `provider_factory::build_provider_from_entry`), and its output
-    /// is consumed both via the `provider_override` slot (already guarded by
-    /// `Agent::set_provider`) and directly by the ACP session-title generation background task,
-    /// which never touches that slot. Wrapping here is the single point that covers both.
+    fn entry(
+        kind: zeph_core::config::ProviderKind,
+        name: &str,
+        model: &str,
+    ) -> zeph_core::config::ProviderEntry {
+        zeph_core::config::ProviderEntry {
+            provider_type: kind,
+            name: Some(name.into()),
+            model: Some(model.into()),
+            base_url: Some("http://127.0.0.1:1".into()),
+            ..zeph_core::config::ProviderEntry::default()
+        }
+    }
+
+    /// #7309: keys are entry names, so a `compatible` entry and a second entry of one type are
+    /// selectable and use their own settings.
+    #[tokio::test]
+    async fn acp_model_keys_resolve_every_entry_by_name() {
+        use zeph_core::config::ProviderKind;
+        use zeph_llm::provider::LlmProvider as _;
+
+        let mut config = zeph_core::config::Config::default();
+        config.llm.providers = vec![
+            entry(ProviderKind::Ollama, "local-a", "model-a"),
+            entry(ProviderKind::Ollama, "local-b", "model-b"),
+            entry(ProviderKind::Compatible, "groq", "model-c"),
+        ];
+        let factory = build_acp_provider_factory(&config, None);
+        let discovered = discover_models_from_config(&config).await;
+
+        for (name, model) in [
+            ("local-a", "model-a"),
+            ("local-b", "model-b"),
+            ("groq", "model-c"),
+        ] {
+            let key = format!("{name}:{model}");
+            assert!(discovered.contains(&key), "{key} not in {discovered:?}");
+            let provider = factory(&key).expect("listed key must resolve");
+            assert_eq!(provider.name(), name);
+            assert_eq!(provider.effective_model_identifier(), model);
+        }
+        assert!(factory("unknown:model-a").is_none());
+    }
+
+    /// #7308: a new session starts on the first key, which must be the default entry's model.
+    #[tokio::test]
+    async fn acp_discovery_lists_the_default_entry_first() {
+        use zeph_core::config::ProviderKind;
+
+        let mut config = zeph_core::config::Config::default();
+        config.llm.providers = vec![
+            entry(ProviderKind::OpenAi, "first", "model-a"),
+            zeph_core::config::ProviderEntry {
+                default: true,
+                ..entry(ProviderKind::Claude, "preferred", "model-b")
+            },
+        ];
+        let discovered = discover_models_from_config(&config).await;
+        assert_eq!(discovered[0], "preferred:model-b", "{discovered:?}");
+    }
+
+    /// #5437: factory output is consumed both via the `provider_override` slot (already guarded
+    /// by `Agent::set_provider`) and directly by the ACP session-title generation background
+    /// task, which never touches that slot. Wrapping in the factory covers both.
     #[test]
     fn build_acp_provider_factory_masks_when_registry_present() {
         let mut config = zeph_core::config::Config::default();

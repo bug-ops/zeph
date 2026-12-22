@@ -482,6 +482,7 @@ fn cocoon_provider_with_generation_overrides() {
         top_k: None,
         frequency_penalty: None,
         presence_penalty: None,
+        max_tokens: None,
     };
     let patched = provider.with_generation_overrides(overrides);
     assert_eq!(patched.model_identifier(), model_before);

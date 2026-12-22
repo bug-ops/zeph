@@ -34,12 +34,16 @@ use crate::telegram_api_ext::{BotAccessSettings, GuestMessage, TelegramApiClient
 use axum::Router;
 use axum::body::Body;
 use axum::extract::State;
-use axum::http::{Request, StatusCode};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Request, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::any;
+use teloxide::dispatching::DefaultKey;
 use teloxide::prelude::*;
 use teloxide::types::{BotCommand, ChatAction, MessageId, ParseMode};
-use tokio::sync::mpsc;
+use teloxide::update_listeners::polling_default;
+use teloxide::{ApiError, RequestError};
+use tokio::sync::{SetOnce, mpsc};
+use tracing::Instrument as _;
 use zeph_common::TaskSupervisor;
 use zeph_common::http::{BodyLimit, BodyReadError, read_capped};
 use zeph_core::channel::{
@@ -54,6 +58,11 @@ const MAX_TRACKED_CHATS: usize = 1000;
 /// Cap on one upstream response body buffered by the guest proxy; matches the Bot API 20 MB
 /// file download limit, since the proxy also carries `bot.download_file` traffic.
 const MAX_GUEST_UPSTREAM_BODY: BodyLimit = BodyLimit::from_const(20 * 1024 * 1024);
+
+const LISTENER_RETRY_BASE: Duration = Duration::from_secs(2);
+const LISTENER_RETRY_MAX: Duration = Duration::from_mins(1);
+const TOKEN_REJECTED: &str = "the Bot API rejected the bot token: check the token configured for \
+                              [telegram] (ZEPH_TELEGRAM_TOKEN in the vault)";
 
 type BotReplyCounters = Arc<Mutex<HashMap<ChatId, u32>>>;
 
@@ -289,6 +298,8 @@ pub struct TelegramChannel {
     /// Optional supervisor used to register the Telegram listener task in the
     /// workspace-wide task registry with automatic restart on panic.
     supervisor: Option<TaskSupervisor>,
+    /// Set by the listener when the Bot API rejects the token; [`Channel::recv`] then fails.
+    token_rejected: Arc<SetOnce<()>>,
     /// Handle to the guest-mode axum proxy task. Kept alive for the lifetime
     /// of the channel; dropped when `TelegramChannel` is dropped.
     guest_proxy_handle: Option<tokio::task::JoinHandle<()>>,
@@ -372,6 +383,7 @@ impl TelegramChannel {
                 crate::markdown::DEFAULT_EXPANDABLE_BLOCKQUOTE_MIN_LINES,
             bot_reply_counters: Arc::new(Mutex::new(HashMap::new())),
             supervisor: None,
+            token_rejected: Arc::new(SetOnce::new()),
             guest_proxy_handle: None,
         }
     }
@@ -489,9 +501,12 @@ impl TelegramChannel {
 
     /// Spawn the teloxide update listener and return `self` ready for use.
     ///
+    /// The listener checks the bot token before dispatching. A rejected token does not fail this
+    /// call: the listener stops and the next [`Channel::recv`] returns the error.
+    ///
     /// # Errors
     ///
-    /// Returns an error if the bot cannot be initialized.
+    /// Returns an error when the allowlist is invalid or guest mode cannot be set up.
     #[expect(
         clippy::too_many_lines,
         reason = "This function keeps one cohesive protocol flow together; splitting it would obscure the control flow."
@@ -549,8 +564,12 @@ impl TelegramChannel {
         // connection — no 409 Conflict risk (C3 fix).
         if self.guest_mode {
             let token = self.bot.token().to_owned();
-            let (proxy_url, proxy_handle) =
-                spawn_guest_proxy(&token, tx.clone(), self.allowlist.clone())?;
+            let (proxy_url, proxy_handle) = spawn_guest_proxy(
+                self.bot.api_url().as_str().trim_end_matches('/'),
+                &token,
+                tx.clone(),
+                self.allowlist.clone(),
+            )?;
             let proxy_url = reqwest::Url::parse(&proxy_url)
                 .map_err(|e| ChannelError::Other(format!("guest proxy URL parse error: {e}")))?;
             self.bot = self.bot.clone().set_api_url(proxy_url);
@@ -570,6 +589,7 @@ impl TelegramChannel {
         let allowed_for_factory = allowed.clone();
         let tx_for_factory = tx.clone();
         let bot_to_bot_active_for_factory = bot_to_bot_active.clone();
+        let token_rejected = self.token_rejected.clone();
         let listener_factory = move || {
             let bot = bot_for_factory.clone();
             let allowed = allowed_for_factory.clone();
@@ -578,6 +598,7 @@ impl TelegramChannel {
             let bot_to_bot_active = bot_to_bot_active_for_factory.clone();
             let max_bot_chain_depth = max_bot_chain_depth;
             let bot_reply_counters = bot_reply_counters.clone();
+            let token_rejected = token_rejected.clone();
             async move {
                 let handler = Update::filter_message().endpoint(move |msg: Message, bot: Bot| {
                     let tx = tx.clone();
@@ -599,11 +620,10 @@ impl TelegramChannel {
                     }
                 });
 
-                Dispatcher::builder(bot, handler)
+                let dispatcher = Dispatcher::builder(bot.clone(), handler)
                     .enable_ctrlc_handler()
-                    .build()
-                    .dispatch()
-                    .await;
+                    .build();
+                run_listener(dispatcher, bot, token_rejected).await;
             }
         };
 
@@ -680,6 +700,7 @@ impl TelegramChannel {
                 crate::markdown::DEFAULT_EXPANDABLE_BLOCKQUOTE_MIN_LINES,
             bot_reply_counters: Arc::new(Mutex::new(HashMap::new())),
             supervisor: None,
+            token_rejected: Arc::new(SetOnce::new()),
             guest_proxy_handle: None,
         };
         (channel, tx)
@@ -891,10 +912,50 @@ fn route_upstream<'a>(path: &'a str, bot_segment: &str) -> Option<UpstreamRoute<
     })
 }
 
+/// Runs `dispatcher` until shutdown, retrying while the Bot API cannot be reached.
+///
+/// `Dispatcher::dispatch` panics when its initial `getMe` fails, so the token is checked first. A
+/// rejected token is permanent: it is recorded in `token_rejected` and the listener ends.
+async fn run_listener(
+    mut dispatcher: Dispatcher<Bot, RequestError, DefaultKey>,
+    bot: Bot,
+    token_rejected: Arc<SetOnce<()>>,
+) {
+    let mut delay = LISTENER_RETRY_BASE;
+    loop {
+        let check = tracing::info_span!("channels.telegram.verify_token");
+        let started = match bot.get_me().into_future().instrument(check).await {
+            Ok(_) => {
+                let listener = polling_default(bot.clone()).await;
+                let errors =
+                    LoggingErrorHandler::with_custom_text("An error from the update listener");
+                dispatcher
+                    .try_dispatch_with_listener(listener, errors)
+                    .await
+            }
+            Err(e) => Err(e),
+        };
+        match started {
+            Ok(()) => return,
+            Err(RequestError::Api(ApiError::InvalidToken)) => {
+                tracing::error!("telegram listener stopped: {TOKEN_REJECTED}");
+                // Only this task sets it, once: it returns right after.
+                let _ = token_rejected.set(());
+                return;
+            }
+            Err(e) => {
+                tracing::warn!("telegram listener could not start, retrying: {e}");
+                tokio::time::sleep(delay).await;
+                delay = (delay * 2).min(LISTENER_RETRY_MAX);
+            }
+        }
+    }
+}
+
 /// Guest Mode transparent HTTP proxy.
 ///
 /// Binds an ephemeral TCP port on `127.0.0.1`, proxies all requests from the
-/// teloxide `Bot` to `https://api.telegram.org`. For `getUpdates` requests the
+/// teloxide `Bot` to `upstream_origin` (the Bot API URL the bot was built with). For `getUpdates` requests the
 /// proxy injects `"guest_message"` into `allowed_updates` so Telegram delivers
 /// these updates, extracts copies of `guest_message` entries from the response
 /// to forward them to the agent, and returns the **original unmodified** response
@@ -904,6 +965,7 @@ fn route_upstream<'a>(path: &'a str, bot_segment: &str) -> Option<UpstreamRoute<
 /// Returns the local URL (`http://127.0.0.1:<port>`) to pass to
 /// `Bot::set_api_url()`, and a [`tokio::task::JoinHandle`] for the proxy task.
 fn spawn_guest_proxy(
+    upstream_origin: &str,
     token: &str,
     tx: mpsc::Sender<IncomingMessage>,
     allowlist: Arc<TelegramAllowlist>,
@@ -914,7 +976,7 @@ fn spawn_guest_proxy(
         .map_err(|e| ChannelError::Other(format!("guest proxy client init failed: {e}")))?;
 
     let state = GuestProxyState {
-        upstream_origin: "https://api.telegram.org".to_owned(),
+        upstream_origin: upstream_origin.to_owned(),
         bot_segment: format!("bot{token}"),
         client,
         tx,
@@ -962,6 +1024,28 @@ fn spawn_guest_proxy(
     });
 
     Ok((local_url, handle))
+}
+
+/// The headers the guest proxy forwards: those that do not describe the connection it arrived on.
+///
+/// `Host` names the proxy itself (`api.telegram.org` answers a loopback `Host` with a redirect) and
+/// `Content-Length` the request body from before `allowed_updates` was rewritten.
+fn end_to_end_headers(headers: &HeaderMap) -> impl Iterator<Item = (&HeaderName, &HeaderValue)> {
+    headers.iter().filter(|(name, _)| {
+        !matches!(
+            name.as_str(),
+            "connection"
+                | "content-length"
+                | "host"
+                | "keep-alive"
+                | "proxy-authenticate"
+                | "proxy-authorization"
+                | "te"
+                | "trailer"
+                | "transfer-encoding"
+                | "upgrade"
+        )
+    })
 }
 
 /// Axum handler: proxies one request upstream and, on `getUpdates`, extracts
@@ -1034,7 +1118,7 @@ async fn proxy_handler(State(state): State<GuestProxyState>, req: Request<Body>)
     }
 
     let mut upstream_req = state.client.request(method, &upstream_url);
-    for (name, value) in &headers {
+    for (name, value) in end_to_end_headers(&headers) {
         upstream_req = upstream_req.header(name, value);
     }
     upstream_req = upstream_req.body(body_bytes);
@@ -1084,7 +1168,7 @@ async fn proxy_handler(State(state): State<GuestProxyState>, req: Request<Body>)
 
     let mut response = Response::new(Body::from(resp_bytes));
     *response.status_mut() = status;
-    for (name, value) in &resp_headers {
+    for (name, value) in end_to_end_headers(&resp_headers) {
         response.headers_mut().insert(name, value.clone());
     }
     response
@@ -1421,8 +1505,16 @@ impl Channel for TelegramChannel {
     #[tracing::instrument(name = "channels.telegram.recv", skip_all, fields(msg_len = tracing::field::Empty))]
     async fn recv(&mut self) -> Result<Option<ChannelMessage>, ChannelError> {
         loop {
-            let Some(incoming) = self.rx.recv().await else {
-                return Ok(None);
+            // The guest proxy keeps the inbox open, so a rejected token is awaited as well.
+            let incoming = tokio::select! {
+                incoming = self.rx.recv() => incoming,
+                () = async { self.token_rejected.wait().await; } => None,
+            };
+            let Some(incoming) = incoming else {
+                return match self.token_rejected.get() {
+                    Some(()) => Err(ChannelError::Telegram(TOKEN_REJECTED.to_owned())),
+                    None => Ok(None),
+                };
             };
 
             self.chat_id = Some(incoming.chat_id);
@@ -1955,6 +2047,7 @@ mod tests {
                 crate::markdown::DEFAULT_EXPANDABLE_BLOCKQUOTE_MIN_LINES,
             bot_reply_counters: Arc::new(Mutex::new(HashMap::new())),
             supervisor: None,
+            token_rejected: Arc::new(SetOnce::new()),
             guest_proxy_handle: None,
         };
         (channel, tx)
@@ -2157,6 +2250,168 @@ mod tests {
         let result = TelegramChannel::test_channel(TelegramAllowlist::default()).start();
         assert!(result.is_err());
         assert_matches!(result.unwrap_err(), ChannelError::Other(_));
+    }
+
+    /// Points the channel's bot at a Bot API stub that answers every request with `response`.
+    async fn stub_bot_api(channel: &mut TelegramChannel, response: ResponseTemplate) -> MockServer {
+        let server = MockServer::start().await;
+        Mock::given(any())
+            .respond_with(response)
+            .mount(&server)
+            .await;
+        let url = reqwest::Url::parse(&server.uri()).expect("mock server URI");
+        channel.bot = channel.bot.clone().set_api_url(url);
+        server
+    }
+
+    #[tokio::test]
+    async fn a_rejected_token_fails_recv_without_restarting_the_listener() {
+        let sup = zeph_common::TaskSupervisor::new(tokio_util::sync::CancellationToken::new());
+        let mut channel = TelegramChannel::test_channel(allow_user(1)).with_supervisor(sup.clone());
+        let _server = stub_bot_api(
+            &mut channel,
+            ResponseTemplate::new(401).set_body_json(serde_json::json!({
+                "ok": false, "error_code": 401, "description": "Unauthorized"
+            })),
+        )
+        .await;
+
+        let mut channel = channel
+            .start()
+            .expect("the token is checked by the listener");
+
+        let error = tokio::time::timeout(Duration::from_secs(10), channel.recv())
+            .await
+            .expect("recv must not hang")
+            .unwrap_err();
+        assert_matches!(error, ChannelError::Telegram(ref reason) if reason == TOKEN_REJECTED);
+        while sup
+            .snapshot()
+            .iter()
+            .any(|task| task.name.as_ref() == "telegram_listener")
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn listener_retries_an_unreachable_bot_api_without_panicking() {
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let sup = zeph_common::TaskSupervisor::new(cancel.clone());
+        let mut channel = TelegramChannel::test_channel(allow_user(1)).with_supervisor(sup.clone());
+        // Not a 5xx: teloxide sleeps 10 s on those before returning.
+        let garbled = ResponseTemplate::new(200).set_body_string("unreachable");
+        let server = stub_bot_api(&mut channel, garbled).await;
+
+        let _channel = channel.start().expect("start() does not call the Bot API");
+        while get_me_requests(&server).await < 2 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        let listener = sup
+            .snapshot()
+            .into_iter()
+            .find(|task| task.name.as_ref() == "telegram_listener")
+            .expect("listener is still registered");
+        assert_eq!(
+            listener.status,
+            zeph_common::task_supervisor::TaskStatus::Running
+        );
+        assert_eq!(listener.restart_count, 0);
+        cancel.cancel();
+    }
+
+    /// Like `api.telegram.org`, the stub redirects a request whose `Host` names another server.
+    #[tokio::test]
+    async fn a_rejected_token_is_reported_in_guest_mode() {
+        let server = MockServer::start().await;
+        let host = server.address().to_string();
+        Mock::given(any())
+            .respond_with(move |request: &wiremock::Request| {
+                if request
+                    .headers
+                    .get("host")
+                    .is_some_and(|h| h == host.as_str())
+                {
+                    ResponseTemplate::new(401).set_body_json(serde_json::json!({
+                        "ok": false, "error_code": 401, "description": "Unauthorized"
+                    }))
+                } else {
+                    ResponseTemplate::new(302).set_body_string("<html></html>")
+                }
+            })
+            .mount(&server)
+            .await;
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let sup = zeph_common::TaskSupervisor::new(cancel.clone());
+        let mut channel = TelegramChannel::test_channel(allow_user(1))
+            .with_supervisor(sup)
+            .with_guest_mode(true);
+        channel.bot = channel
+            .bot
+            .clone()
+            .set_api_url(reqwest::Url::parse(&server.uri()).expect("mock server URI"));
+        let mut channel = channel.start().expect("guest proxy starts");
+
+        let error = tokio::time::timeout(Duration::from_secs(10), channel.recv())
+            .await
+            .expect("recv must not hang")
+            .unwrap_err();
+        assert_matches!(error, ChannelError::Telegram(ref reason) if reason == TOKEN_REJECTED);
+        cancel.cancel();
+    }
+
+    #[tokio::test]
+    async fn guest_proxy_forwards_only_end_to_end_headers() {
+        let server = MockServer::start().await;
+        Mock::given(any())
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
+        let (tx, _rx) = mpsc::channel(1);
+        let state = GuestProxyState {
+            upstream_origin: server.uri(),
+            bot_segment: "bottoken".to_owned(),
+            client: reqwest::Client::new(),
+            tx,
+            allowlist: Arc::new(TelegramAllowlist::default()),
+            body_limit: BodyLimit::from_const(1024),
+        };
+        let req = Request::builder()
+            .uri("/bottoken/bottoken/getUpdates")
+            .header("host", "127.0.0.1:1")
+            .header("content-length", "2")
+            .header("connection", "keep-alive")
+            .header("content-type", "application/json")
+            .body(Body::from("{}"))
+            .expect("valid request");
+
+        proxy_handler(State(state), req).await;
+
+        let requests = server.received_requests().await.expect("recording is on");
+        let [upstream] = requests.as_slice() else {
+            panic!("one upstream request, got {}", requests.len());
+        };
+        let header = |name: &str| upstream.headers.get(name).and_then(|v| v.to_str().ok());
+        assert_eq!(header("host"), Some(server.address().to_string().as_str()));
+        assert_eq!(header("content-type"), Some("application/json"));
+        assert_eq!(header("connection"), None);
+        let body: serde_json::Value =
+            serde_json::from_slice(&upstream.body).expect("the rewritten body arrives whole");
+        assert_eq!(
+            body["allowed_updates"],
+            serde_json::json!(["message", "guest_message"])
+        );
+    }
+
+    async fn get_me_requests(server: &MockServer) -> usize {
+        server
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .iter()
+            .filter(|request| request.url.path().ends_with("GetMe"))
+            .count()
     }
 
     // ---------------------------------------------------------------------------
@@ -3131,7 +3386,17 @@ mod tests {
         // The bot won't be called because we immediately check the registry
         // before the spawned dispatcher has time to make a request.
         let (channel, _tx) = TelegramChannel::new_test(allow_user(1));
-        let channel = channel.with_supervisor(sup.clone());
+        let mut channel = channel.with_supervisor(sup.clone());
+        let _server = stub_bot_api(
+            &mut channel,
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({"ok": true, "result": {
+                "id": 1, "is_bot": true, "first_name": "t", "username": "t_bot",
+                "can_join_groups": false, "can_read_all_group_messages": false,
+                "supports_inline_queries": false, "can_connect_to_business": false,
+                "has_main_web_app": false
+            }})),
+        )
+        .await;
 
         // start() spawns the telegram_listener task via supervisor.
         channel

@@ -10,8 +10,8 @@ use std::assert_matches;
 fn migrations_registry_has_all_steps() {
     assert_eq!(
         MIGRATIONS.len(),
-        122,
-        "MIGRATIONS registry must contain all 122 sequential steps"
+        124,
+        "MIGRATIONS registry must contain all 124 sequential steps"
     );
     for m in MIGRATIONS.iter() {
         assert!(
@@ -2205,7 +2205,7 @@ fn migrate_focus_auto_consolidate_noop_when_only_commented_section() {
 
 #[test]
 fn registry_has_fifty_entries() {
-    assert_eq!(MIGRATIONS.len(), 122);
+    assert_eq!(MIGRATIONS.len(), 124);
 }
 
 /// Mirrors the SC-003 wire-X-into-registry check below for `MigrateTuiPanelSizing` (#6675):
@@ -2442,6 +2442,8 @@ fn registry_preserves_order_matches_dispatch() {
         "migrate_agents_instructions",
         "migrate_security_provider_refs",
         "migrate_mcp_oauth_client_config",
+        "migrate_acp_model_keys",
+        "migrate_planner_max_tokens_default",
     ];
     let actual: Vec<&str> = MIGRATIONS.iter().map(|m| m.name()).collect();
     assert_eq!(actual, expected);
@@ -5835,4 +5837,94 @@ fn migrate_claude_speed_skips_entries_with_speed_and_missing_providers() {
             .changed_count,
         0
     );
+}
+
+fn run_full_migration(src: &str) -> String {
+    let mut current = src.to_owned();
+    for migration in MIGRATIONS.iter() {
+        current = migration.apply(&current).expect("migration step").output;
+    }
+    ConfigMigrator::new()
+        .migrate(&current)
+        .expect("catch-all migrate")
+        .output
+}
+
+/// Regression for #7313: a config declaring only subtables must not grow on every run.
+#[test]
+fn migrate_subtable_only_config_is_stable_across_runs() {
+    let src = "[security.guardrail]\nenabled = true\n\n\
+               [security.content_isolation.quarantine]\nenabled = false\n";
+    let first = run_full_migration(src);
+    let second = run_full_migration(&first);
+    let third = run_full_migration(&second);
+    assert_eq!(first, second, "second run must be a no-op");
+    assert_eq!(second, third);
+    assert_eq!(first.matches("# redact_secrets = ").count(), 1);
+    assert_eq!(first.matches("# spotlight_untrusted = ").count(), 1);
+}
+
+/// Regression for #7313: advisory keys must sit under their own section header.
+#[test]
+fn migrate_subtable_only_config_places_keys_under_their_header() {
+    let src = "[security.guardrail]\nenabled = true\n\n\
+               [security.content_isolation.quarantine]\nenabled = false\n";
+    let out = run_full_migration(src);
+    let doc: DocumentMut = out.parse().expect("output must stay valid TOML");
+    assert!(doc["security"].is_table());
+    assert!(section_body(&out, "security").contains("# redact_secrets = "));
+    assert!(section_body(&out, "security").contains("# autonomy_level = "));
+    let isolation = section_body(&out, "security.content_isolation");
+    assert!(isolation.contains("# max_content_size = "), "{out}");
+    assert!(isolation.contains("# spotlight_untrusted = "), "{out}");
+}
+
+#[test]
+fn migrate_array_of_tables_only_llm_is_stable_and_valid() {
+    let src = "[[llm.providers]]\nname = \"a\"\ntype = \"ollama\"\nmodel = \"m\"\n";
+    let first = run_full_migration(src);
+    first.parse::<DocumentMut>().expect("valid TOML");
+    assert_eq!(first, run_full_migration(&first));
+}
+
+/// A table defined with dotted keys cannot take a header without redefining it.
+#[test]
+fn migrate_dotted_key_table_gets_no_header_and_stays_valid() {
+    let src = "security.redact_secrets = false\n\n[agent]\nname = \"z\"\n";
+    let first = run_full_migration(src);
+    first.parse::<DocumentMut>().expect("valid TOML");
+    assert!(!section_header_present(&first, "security"), "{first}");
+    assert!(!first.contains("# autonomy_level = "), "{first}");
+    assert_eq!(first, run_full_migration(&first));
+}
+
+#[test]
+fn planner_max_tokens_former_default_is_commented_out_once() {
+    for (src, expected) in [
+        (
+            "[orchestration]\nenabled = true\nplanner_max_tokens = 4096 # cap\n\n[llm]\n",
+            "[orchestration]\nenabled = true\n# planner_max_tokens = 4096 # cap\n\n[llm]\n",
+        ),
+        (
+            "orchestration.planner_max_tokens = 4_096\n",
+            "# orchestration.planner_max_tokens = 4_096\n",
+        ),
+    ] {
+        let first = migrate_planner_max_tokens_default(src).unwrap();
+        assert_eq!((first.output.as_str(), first.changed_count), (expected, 1));
+        let second = migrate_planner_max_tokens_default(&first.output).unwrap();
+        assert_eq!((second.output, second.changed_count), (first.output, 0));
+    }
+}
+
+#[test]
+fn planner_max_tokens_other_values_are_kept() {
+    for src in [
+        "[orchestration]\nplanner_max_tokens = 8192\n",
+        "[orchestration]\nenabled = true\n",
+        "[other]\nplanner_max_tokens = 4096\n",
+    ] {
+        let result = migrate_planner_max_tokens_default(src).unwrap();
+        assert_eq!((result.output.as_str(), result.changed_count), (src, 0));
+    }
 }

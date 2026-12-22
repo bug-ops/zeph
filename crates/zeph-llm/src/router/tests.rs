@@ -3099,3 +3099,106 @@ async fn router_coe_chat_with_tools_identical_embeddings_keep_primary() {
         }
     );
 }
+
+/// #7294: a failed attempt that reported usage is billed, not just the fallback that served.
+#[tokio::test]
+async fn router_keeps_the_usage_of_a_failed_attempt_for_billing() {
+    let router = RouterProvider::new(vec![
+        AnyProvider::Mock(
+            crate::mock::MockProvider::failing()
+                .with_name("first")
+                .with_response_usage(usage_of(7, 1)),
+        ),
+        AnyProvider::Mock(
+            crate::mock::MockProvider::with_responses(vec!["ok".into()])
+                .with_name("second")
+                .with_response_usage(usage_of(5, 6)),
+        ),
+    ]);
+    let provider = AnyProvider::Router(Box::new(router));
+    let msgs = vec![Message::from_legacy(Role::User, "q")];
+
+    provider.chat(&msgs).await.unwrap();
+
+    assert_eq!(provider.last_response_usage(), Some(usage_of(5, 6)));
+    let discarded = provider.take_discarded_usage();
+    assert_eq!(discarded.len(), 1);
+    assert_eq!(discarded[0].provider_name, "first");
+    assert_eq!(discarded[0].usage, usage_of(7, 1));
+    assert!(provider.take_discarded_usage().is_empty(), "billed once");
+}
+
+/// The last failing provider of an exhausted router is the served usage, not a discarded one.
+#[tokio::test]
+async fn router_exhausted_call_bills_each_attempt_once() {
+    let failing = |name: &str, input| {
+        AnyProvider::Mock(
+            crate::mock::MockProvider::failing()
+                .with_name(name)
+                .with_response_usage(usage_of(input, 0)),
+        )
+    };
+    let provider = AnyProvider::Router(Box::new(RouterProvider::new(vec![
+        failing("first", 1),
+        failing("second", 2),
+    ])));
+    let msgs = vec![Message::from_legacy(Role::User, "q")];
+
+    provider.chat(&msgs).await.unwrap_err();
+
+    assert_eq!(provider.last_response_usage(), Some(usage_of(2, 0)));
+    assert_eq!(provider.take_discarded_usage().len(), 1);
+}
+
+/// #7296: a router-served call is named after the model that answered, without a tool call.
+#[tokio::test]
+async fn router_names_the_serving_model_before_any_tool_call() {
+    let mut mock = crate::mock::MockProvider::with_responses(vec!["ok".into()]).with_name("alpha");
+    mock.model_identifier_override = Some("alpha-model".into());
+    let provider =
+        AnyProvider::Router(Box::new(RouterProvider::new(vec![AnyProvider::Mock(mock)])));
+    assert_eq!(provider.effective_model_identifier(), "router");
+
+    provider
+        .chat(&[Message::from_legacy(Role::User, "q")])
+        .await
+        .unwrap();
+
+    assert_eq!(provider.effective_model_identifier(), "alpha-model");
+}
+
+/// A metered provider reports each call once, and an explicit biller sees nothing to add.
+#[tokio::test]
+async fn metered_router_reports_discarded_and_served_calls_once() {
+    let calls = std::sync::Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let sink_calls = std::sync::Arc::clone(&calls);
+    let sink: crate::UsageSink = std::sync::Arc::new(move |call| sink_calls.lock().push(call));
+    let provider = AnyProvider::Router(Box::new(RouterProvider::new(vec![
+        AnyProvider::Mock(
+            crate::mock::MockProvider::failing()
+                .with_name("first")
+                .with_response_usage(usage_of(7, 1)),
+        ),
+        AnyProvider::Mock(
+            crate::mock::MockProvider::with_responses(vec!["ok".into()])
+                .with_name("second")
+                .with_response_usage(usage_of(5, 6)),
+        ),
+    ])))
+    .metered(sink.clone());
+
+    provider
+        .chat(&[Message::from_legacy(Role::User, "q")])
+        .await
+        .unwrap();
+
+    let names: Vec<_> = calls
+        .lock()
+        .iter()
+        .map(|c| c.provider_name.clone())
+        .collect();
+    assert_eq!(names, ["first", "second"]);
+    assert_eq!(crate::CallUsage::from_provider(&provider, 0), None);
+    crate::report_call_usage(Some(&sink), &provider, std::time::Instant::now());
+    assert_eq!(calls.lock().len(), 2);
+}

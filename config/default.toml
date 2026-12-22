@@ -986,7 +986,7 @@ autonomy_level = "supervised"
 enabled = false
 # Name of the [[llm.providers]] entry for guardrail calls; unset = primary entry
 # provider = "fast"
-# Model to use for classification (e.g. "llama-guard-3:1b")
+# Overrides the model of the provider entry; unset = the entry's model
 # model = "llama-guard-3:1b"
 # Timeout per call in milliseconds; unset = 3000 for cloud providers, 45000 for local ones
 # timeout_ms = 3000
@@ -1191,7 +1191,8 @@ session_idle_timeout_secs = 1800
 broadcast_capacity = 256
 # Whether to serve the /.well-known/acp.json agent discovery manifest (HTTP/both only)
 discovery_enabled = true
-# LLM models advertised to the IDE for model switching: ["claude:claude-sonnet-5-6", "ollama:llama3"]
+# Models advertised to the IDE, as "<[[llm.providers]] name>:<model>"; the first one starts a session.
+# Empty = one per provider entry, default entry first. Example: ["claude:claude-sonnet-5-6", "ollama:llama3"]
 available_models = []
 # Allowlist of workspace directories ACP clients may reference beyond session cwd.
 # Paths with `..`, /proc, /sys, ~/.ssh, ~/.gnupg, ~/.aws are rejected at config load.
@@ -1307,8 +1308,11 @@ default_failure_strategy = "abort"
 default_max_retries = 3
 # Task execution timeout in seconds (0 = no timeout)
 task_timeout_secs = 300
-# Maximum tokens budget for planner LLM responses
-planner_max_tokens = 4096
+# Opt-in output token cap for planner LLM responses (must be > 0). Unset: the planner provider's own
+# max_tokens applies. A set value only lowers it. Warning: reasoning models (OpenAI o-series/gpt-5,
+# thinking Gemini or Ollama models) spend the cap on reasoning too, so a low value can truncate or
+# empty plans.
+# planner_max_tokens = 4096
 # Total character budget for cross-task dependency context injection
 dependency_context_budget = 16384
 # Show a confirmation prompt before executing a plan

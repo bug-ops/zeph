@@ -353,6 +353,10 @@ impl LlmProvider for MaskedProvider {
         LlmProvider::last_response_usage(self.inner.as_ref())
     }
 
+    fn supersede_response_usage(&self) {
+        LlmProvider::supersede_response_usage(self.inner.as_ref());
+    }
+
     fn thinking_binding(&self) -> crate::provider::ThinkingBinding {
         LlmProvider::thinking_binding(self.inner.as_ref())
     }

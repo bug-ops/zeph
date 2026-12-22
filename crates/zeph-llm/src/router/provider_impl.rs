@@ -53,7 +53,12 @@ impl RouterProvider {
                 primary: outcome.primary_name.clone(),
                 secondary: coe.secondary.name().to_owned(),
             });
-            self.state.record_escalated_usage(outcome.shadow_usage);
+            self.state.record_escalated_usage(
+                coe.secondary.name(),
+                coe.secondary_kind,
+                &coe.secondary_model,
+                outcome.shadow_usage,
+            );
             self.record_quality_outcome(QualityTarget::Provider(&outcome.primary_name), false);
             self.record_quality_outcome(QualityTarget::Provider(coe.secondary.name()), true);
         } else {
@@ -162,6 +167,8 @@ impl LlmProvider for RouterProvider {
             let mut last_err: Option<LlmError> = None;
 
             for (idx, p) in providers.iter().enumerate() {
+                let attempt = p.attempt_instance();
+                let p = attempt.as_ref();
                 let start = std::time::Instant::now();
                 let result = if router.coe.is_some() {
                     p.chat_with_extras(&messages).await
@@ -274,7 +281,7 @@ impl LlmProvider for RouterProvider {
             // All providers exhausted by quality gate: return best response seen (M2).
             if let Some((_, response)) = best_response {
                 if let Some(i) = best_idx {
-                    router.state.record_served(&providers[i]);
+                    router.state.promote_served(&providers[i]);
                 }
                 return Ok(response);
             }
@@ -322,6 +329,7 @@ impl LlmProvider for RouterProvider {
                     .await
                     .ok_or(LlmError::NoProviders)
                     .inspect_err(|_| router.state.clear_served())?;
+                let p = p.attempt_instance();
                 let stream = p
                     .chat_stream(&messages)
                     .await
@@ -335,6 +343,8 @@ impl LlmProvider for RouterProvider {
             // loop surfaces the actionable diagnostic instead of a generic `NoProviders`.
             let mut last_err: Option<LlmError> = None;
             for p in &providers {
+                let attempt = p.attempt_instance();
+                let p = attempt.as_ref();
                 let start = std::time::Instant::now();
                 match p.chat_stream(&messages).await {
                     Ok(r) => {
@@ -669,15 +679,11 @@ impl LlmProvider for RouterProvider {
         "router"
     }
 
-    // Mirrors the `last_active_provider` read pattern already used by reputation
-    // attribution (`last_selected_provider_kind`, `record_quality_outcome`): correct
-    // as long as the tool loop stays sequential per turn (no interleaving dispatch
-    // between the call that sets `last_active_provider` and this read). Concurrent
-    // dispatch on a shared Router `Arc` across subagents can race (last-writer-wins);
-    // pre-existing and inherited from the same attribution state, not a new class.
+    // Names the provider that served the latest response, falling back to the tool path's
+    // `last_active_provider` while no response is recorded. Concurrent dispatch on a shared
+    // slot is last-writer-wins.
     fn effective_model_identifier(&self) -> &str {
-        let name = self.state.last_active_provider.lock().clone();
-        let Some(name) = name else {
+        let Some(name) = self.serving_provider_name() else {
             return "router";
         };
         self.state
@@ -773,6 +779,7 @@ impl LlmProvider for RouterProvider {
                          image part(s) (text placeholder remains)"
                     );
                 }
+                let p = p.attempt_instance();
                 let result = p.chat_with_tools(dispatch_messages_for(&p), &tools).await;
                 router.state.record_served(&p);
                 if result.is_ok() {
@@ -794,6 +801,8 @@ impl LlmProvider for RouterProvider {
                 if !p.supports_tool_use() {
                     continue;
                 }
+                let attempt = p.attempt_instance();
+                let p = attempt.as_ref();
                 if has_image && !p.supports_vision() {
                     tracing::warn!(
                         provider = p.name(),
@@ -928,6 +937,10 @@ impl LlmProvider for RouterProvider {
 
     fn last_response_usage(&self) -> Option<crate::provider::ResponseUsage> {
         self.state.served_usage()
+    }
+
+    fn supersede_response_usage(&self) {
+        self.state.supersede_served();
     }
 
     fn thinking_binding(&self) -> crate::provider::ThinkingBinding {

@@ -321,7 +321,10 @@ impl<C: Channel> Agent<C> {
             .providers
             .compress_provider
             .as_ref()
-            .unwrap_or(&self.provider);
+            .unwrap_or(&self.provider)
+            .clone();
+        let compress_provider =
+            self.metered(compress_provider, zeph_memory::UsageSource::Compaction);
         let summary = match tokio::time::timeout(
             std::time::Duration::from_secs(30),
             compress_provider.chat(&summary_messages),

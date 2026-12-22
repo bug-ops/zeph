@@ -455,7 +455,7 @@ impl LlmProvider for GonkaProvider {
             return Err(crate::http::map_error_response(status, &text, "gonka"));
         }
 
-        Ok(openai_sse_to_stream(response))
+        Ok(openai_sse_to_stream(response, "gonka"))
     }
 
     async fn embed(&self, text: &str) -> Result<Vec<f32>, LlmError> {

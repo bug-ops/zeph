@@ -14,7 +14,7 @@ use zeph_llm::router::coe::{CoeConfig as RouterCoeConfig, shadow_budget_for};
 use zeph_llm::router::triage::{ComplexityTier, TriageRouter};
 use zeph_llm::router::{AsiRouterConfig, BanditRouterConfig, CascadeRouterConfig, RouterProvider};
 
-use zeph_core::config::{Config, LlmRoutingStrategy, ProviderEntry};
+use zeph_core::config::{Config, LlmConfig, LlmRoutingStrategy, ProviderEntry, ProviderKind};
 
 /// Build the primary `AnyProvider` from the resolved config.
 ///
@@ -270,15 +270,63 @@ pub(crate) fn create_security_control_provider(
     name: &ProviderName,
     config: &Config,
 ) -> Result<AnyProvider, BootstrapError> {
-    let pool = &config.llm.providers;
-    let built = match name.as_non_empty() {
-        Some(name) => create_named_provider(name, config),
+    security_control_entry(name, &config.llm.providers)
+        .and_then(|entry| build_provider_from_entry(entry, config, None))
+        .map_err(|e| BootstrapError::Provider(format!("{field} = {:?}: {e}", name.as_str())))
+}
+
+/// Build the guardrail's provider, running `[security.guardrail] model` on the resolved entry.
+///
+/// An unset or blank `model` keeps the model of the entry named by `provider` (or of the primary
+/// entry).
+///
+/// # Errors
+///
+/// Returns `BootstrapError::Provider` when the entry is unknown or cannot be built, or when
+/// `model` is set for a `candle` entry, which takes its model from `[llm.providers.candle]`.
+pub(crate) fn create_guardrail_provider(config: &Config) -> Result<AnyProvider, BootstrapError> {
+    let guardrail = &config.security.guardrail;
+    let Some(model) = guardrail.model.as_deref().filter(|m| !m.trim().is_empty()) else {
+        return create_security_control_provider(
+            "security.guardrail.provider",
+            &guardrail.provider,
+            config,
+        );
+    };
+    let field_error =
+        |e: String| BootstrapError::Provider(format!("security.guardrail.model = {model:?}: {e}"));
+    let mut entry = security_control_entry(&guardrail.provider, &config.llm.providers)
+        .map_err(|e| {
+            BootstrapError::Provider(format!(
+                "security.guardrail.provider = {:?}: {e}",
+                guardrail.provider.as_str()
+            ))
+        })?
+        .clone();
+    if entry.provider_type == ProviderKind::Candle {
+        return Err(field_error(
+            "a candle entry takes its model from [llm.providers.candle]; remove the key or \
+             name another provider"
+                .into(),
+        ));
+    }
+    entry.model = Some(model.to_owned());
+    build_provider_from_entry(&entry, config, None).map_err(|e| field_error(e.to_string()))
+}
+
+/// The entry a security control runs on: the one named `name`, or the primary entry when empty.
+fn security_control_entry<'a>(
+    name: &ProviderName,
+    pool: &'a [ProviderEntry],
+) -> Result<&'a ProviderEntry, BootstrapError> {
+    match name.as_non_empty() {
+        Some(name) => find_provider(pool, name).ok_or_else(|| {
+            BootstrapError::Provider(format!("provider '{name}' not found in [[llm.providers]]"))
+        }),
         None => pool
             .get(primary_provider_index(pool))
-            .ok_or_else(|| BootstrapError::Provider("[[llm.providers]] is empty".into()))
-            .and_then(|entry| build_provider_from_entry(entry, config, None)),
-    };
-    built.map_err(|e| BootstrapError::Provider(format!("{field} = {:?}: {e}", name.as_str())))
+            .ok_or_else(|| BootstrapError::Provider("[[llm.providers]] is empty".into())),
+    }
 }
 
 /// Resolve the embedding provider for the code indexer and retriever.
@@ -644,12 +692,9 @@ fn build_triage_provider(
     Ok(AnyProvider::Triage(Box::new(router)))
 }
 
-/// Index of the primary entry: `default = true`, else the first entry that is not embed-only.
+/// Index of the entry the main provider is built from, see [`LlmConfig::primary_index`].
 fn primary_provider_index(pool: &[ProviderEntry]) -> usize {
-    pool.iter()
-        .position(|e| e.default)
-        .or_else(|| pool.iter().position(|e| !e.embed))
-        .unwrap_or(0)
+    LlmConfig::primary_index(pool).unwrap_or(0)
 }
 
 /// Pick the default (or first) provider from the pool with fallback on failure.
@@ -754,31 +799,6 @@ mod tests {
         }];
         let result = build_all_pool_providers(&config.llm.providers, &config);
         assert!(result.is_err());
-    }
-
-    #[test]
-    fn active_provider_name_skips_embed_only_first_entry() {
-        let providers = [
-            ProviderEntry {
-                provider_type: ProviderKind::Ollama,
-                name: Some("embedder".into()),
-                model: Some("nomic-embed-text".into()),
-                embed: true,
-                ..ProviderEntry::default()
-            },
-            ProviderEntry {
-                provider_type: ProviderKind::Ollama,
-                name: Some("chat".into()),
-                model: Some("qwen3:8b".into()),
-                embed: false,
-                ..ProviderEntry::default()
-            },
-        ];
-        let active = providers
-            .iter()
-            .find(|e| !e.embed)
-            .map_or_else(String::new, ProviderEntry::effective_name);
-        assert_eq!(active, "chat");
     }
 
     #[test]
@@ -927,6 +947,49 @@ mod tests {
         .unwrap_err();
         assert!(
             err.to_string().contains("security.guardrail.provider"),
+            "{err}"
+        );
+    }
+
+    /// #7291: `[security.guardrail] model` must reach the provider that classifies.
+    #[test]
+    fn guardrail_model_overrides_the_resolved_entry_model() {
+        use zeph_llm::provider::LlmProvider as _;
+
+        let mut config = config_with(vec![
+            ollama_entry("main", "main-model"),
+            ollama_entry("guard", "guard-model"),
+        ]);
+        config.security.guardrail.model = Some("llama-guard-3:1b".into());
+        for (provider, expected_name) in [("", "main"), ("guard", "guard")] {
+            config.security.guardrail.provider = provider.into();
+            let built = super::create_guardrail_provider(&config).unwrap();
+            assert_eq!(built.effective_model_identifier(), "llama-guard-3:1b");
+            assert_eq!(built.name(), expected_name);
+        }
+    }
+
+    #[test]
+    fn blank_guardrail_model_keeps_the_entry_model() {
+        use zeph_llm::provider::LlmProvider as _;
+
+        let mut config = config_with(vec![ollama_entry("main", "main-model")]);
+        config.security.guardrail.model = Some("  ".into());
+        let built = super::create_guardrail_provider(&config).unwrap();
+        assert_eq!(built.effective_model_identifier(), "main-model");
+    }
+
+    #[test]
+    fn guardrail_model_on_a_candle_entry_is_rejected() {
+        let mut config = config_with(vec![ProviderEntry {
+            provider_type: ProviderKind::Candle,
+            name: Some("local".into()),
+            ..ProviderEntry::default()
+        }]);
+        config.security.guardrail.model = Some("llama-guard-3:1b".into());
+        let err = super::create_guardrail_provider(&config).unwrap_err();
+        assert!(
+            err.to_string().contains("security.guardrail.model"),
             "{err}"
         );
     }

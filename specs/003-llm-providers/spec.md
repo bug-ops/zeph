@@ -196,7 +196,8 @@ Live verification against the Claude API passed on 2026-12-22 (HEAD `9fe35592`):
 
 - Gemini builds its own `NoRedirectClient`, as Claude does: the key never follows a redirect and a `3xx` is an API error
 - Every OpenAI chat-completions request, `chat_typed` included, goes through one helper under `send_with_retry`, which also clears the stale usage of an earlier call
-- A non-streaming OpenAI, Cocoon or Gonka reply with `content: null` (refusal) is billed (usage stored first) and `chat`/`chat_typed` return `LlmError::EmptyResponse`, not `Refused`, so router fallback continues; `content: ""` still returns an empty string
+- A non-streaming OpenAI, Cocoon or Gonka reply with `content: null` and no `refusal` field is billed (usage stored first) and `chat`/`chat_typed` return `LlmError::EmptyResponse`, not `Refused`, so router fallback continues; `content: ""` still returns an empty string
+- An OpenAI-compatible reply with a `refusal` field (tool, chat and streaming paths, `delta.refusal` accumulated up to a cap) is `LlmError::Refused` with the configured provider name, raised after usage is recorded; routers do not fall back on it (#7305)
 - Claude structured output sends a `oneOf` schema as `anyOf`; a union beside `type`/`properties` falls back to the tool path
 
 ## Shared Retry Policy (#7275, #6531, #6491)

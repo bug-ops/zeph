@@ -114,6 +114,7 @@ impl ServeTestHarness {
 
         let (resume_condenser, resume_token_counter) = make_test_condenser();
         let deps = ServeAgentDeps {
+            usage_queue: zeph_core::UsageQueue::default(),
             provider: AnyProvider::Mock(zeph_llm::mock::MockProvider::default()),
             embedding_provider: AnyProvider::Mock(zeph_llm::mock::MockProvider::default()),
             registry: Arc::new(RwLock::new(zeph_skills::registry::SkillRegistry::empty())),

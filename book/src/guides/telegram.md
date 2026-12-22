@@ -27,6 +27,7 @@ Deploy Zeph as a Telegram bot with streaming responses, MarkdownV2 formatting, u
    ```
 
    The bot refuses to start without at least one allowed user. Messages from unauthorized users are silently rejected. Usernames in `allowed_users` still work as a legacy fallback but are mutable and transferable, so a match logs a warning; run `zeph --migrate-config` to add the id keys.
+   If Telegram rejects the bot token, the channel stops with a single error instead of retrying. Network failures are retried with a growing delay.
 
 ## Bot Commands
 

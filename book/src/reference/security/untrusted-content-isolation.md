@@ -264,6 +264,21 @@ fail_strategy = "closed" # on timeout or error: "closed" blocks, "open" allows
 
 `provider` follows the same rules as the quarantine `model` above: an entry name, not a type, and a startup failure if it cannot be built. Older configs carry `timeout_ms = 500`, which stays in force until you run `zeph migrate-config --in-place`.
 
+`model` replaces the model of the chosen entry:
+
+```toml
+[security.guardrail]
+enabled = true
+provider = "local"           # an Ollama entry
+model = "llama-guard-3:1b"   # unset or blank = the entry's model
+```
+
+The provider must serve that model. If it does not, every check fails, and `fail_strategy = "closed"` then blocks all input. A `candle` entry cannot take a `model` override: startup fails.
+
+### Providers for NLI and causal IPI checks
+
+The NLI check (`[security.content_isolation.nli]`) and causal IPI detection (`[security.causal_ipi]`) each take a `provider` field with an entry name. Unset means the primary entry. When the check is enabled and the named entry does not exist or cannot be built, Zeph fails at startup instead of using the primary provider.
+
 ## Exfiltration Guards
 
 Even with spotlighting and quarantine in place, an LLM that partially follows injected instructions can attempt to exfiltrate data through outbound channels. Exfiltration guards add three output-side checks that run **after** the LLM generates a response:

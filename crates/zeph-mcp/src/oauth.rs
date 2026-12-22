@@ -23,7 +23,9 @@ use url::Url;
 
 use zeph_common::http::{BodyLimit, BodyReadError, EnvProxyOnly as _, read_capped};
 use zeph_common::net::{is_loopback_host, resolve_and_validate};
+use zeph_common::sanitize::strip_control_chars;
 use zeph_common::secret::Secret;
+use zeph_common::secret_redact::sanitize_upstream_text;
 use zeph_common::text::truncate_to_chars;
 use zeph_config::{
     ClientMetadataUrl, McpOAuthClient, OAuthClientId, OAuthIssuer, PreRegisteredAuth,
@@ -138,6 +140,26 @@ impl OAuthIdentity {
             },
             Self::Dynamic | Self::MetadataDocument { .. } => None,
         }
+    }
+
+    /// Make a failure message safe to log and display; it may echo a server response.
+    ///
+    /// Control and invisible characters go first, so a secret split by them is still found, then
+    /// the client secret, then known secret shapes.
+    pub(crate) fn safe_reason(&self, raw: &str) -> String {
+        let strip = |text: &str| strip_control_chars(&text.replace(['\u{2028}', '\u{2029}'], ""));
+        let mut text = strip(raw);
+        if let Self::PreRegistered {
+            auth: OAuthClientAuth::Confidential { secret, .. },
+            ..
+        } = self
+        {
+            let secret = Secret::new(strip(secret.expose()));
+            if !secret.expose().is_empty() {
+                text = text.replace(secret.expose(), "[REDACTED]");
+            }
+        }
+        sanitize_upstream_text(&text, usize::MAX)
     }
 
     /// Fail before the server is contacted when the configured secret is unavailable.
@@ -1348,6 +1370,21 @@ mod tests {
         let err = identity.require_secret("srv").unwrap_err();
         assert_matches!(&err, McpError::OAuthClientSecretMissing { key, .. } if key == "MY_SECRET_KEY");
         assert!(err.to_string().contains("MY_SECRET_KEY"));
+    }
+
+    #[test]
+    fn safe_reason_redacts_the_client_secret_split_by_invisible_characters() {
+        let identity = OAuthIdentity::resolve(&confidential(), |_| Some(Secret::new("hunter2")));
+        for split in ["", "\u{0}", "\n", "\u{200B}", "\u{2028}", "\u{1b}"] {
+            let raw = format!("invalid_client: hun{split}ter2 rejected");
+            assert_eq!(
+                identity.safe_reason(&raw),
+                "invalid_client: [REDACTED] rejected",
+                "split by {split:?}"
+            );
+        }
+        assert_eq!(identity.safe_reason("timed out"), "timed out");
+        assert_eq!(OAuthIdentity::Dynamic.safe_reason("hunter2"), "hunter2");
     }
 
     #[test]

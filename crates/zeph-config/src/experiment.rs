@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 use std::fmt;
+use std::num::NonZeroU32;
 use std::str::FromStr;
 
 use crate::fraction::{UnitClosed, UnitClosed64, UnitUpperClosed};
@@ -95,10 +96,6 @@ impl FromStr for FailureStrategy {
             )),
         }
     }
-}
-
-fn default_planner_max_tokens() -> u32 {
-    4096
 }
 
 fn default_aggregator_max_tokens() -> u32 {
@@ -391,10 +388,12 @@ pub struct OrchestrationConfig {
     /// Empty string = use the agent's primary provider.
     #[serde(default)]
     pub planner_provider: ProviderName,
-    /// Maximum tokens budget hint for planner responses. Reserved for future use when
-    /// per-call token limits are added to the `LlmProvider::chat` API.
-    #[serde(default = "default_planner_max_tokens")]
-    pub planner_max_tokens: u32,
+    /// Opt-in cap on the output tokens of a planner response. Unset (the default) keeps the
+    /// planner provider's own `max_tokens`. A set value only lowers that limit, for every
+    /// provider; reasoning models spend it on thinking too (a Claude or Gemini thinking budget is
+    /// added on top), so a low value can truncate or empty plans. Must be positive.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub planner_max_tokens: Option<NonZeroU32>,
     /// Total character budget for cross-task dependency context injection.
     pub dependency_context_budget: usize,
     /// Whether to show a confirmation prompt before executing a plan.
@@ -619,7 +618,7 @@ impl Default for OrchestrationConfig {
             default_max_retries: 3,
             task_timeout_secs: 300,
             planner_provider: ProviderName::default(),
-            planner_max_tokens: default_planner_max_tokens(),
+            planner_max_tokens: None,
             dependency_context_budget: 16384,
             confirm_before_execute: true,
             aggregator_max_tokens: default_aggregator_max_tokens(),
@@ -1050,5 +1049,20 @@ mod tests {
         let serialized = toml::to_string(&cfg).expect("serialize");
         let cfg2: OrchestrationConfig = toml::from_str(&serialized).expect("re-deserialize");
         assert_eq!(cfg2.whole_plan_verifier_timeout_secs, 300);
+    }
+
+    #[test]
+    fn orchestration_config_planner_max_tokens_is_opt_in() {
+        let cfg = OrchestrationConfig::default();
+        assert_eq!(cfg.planner_max_tokens, None);
+        assert!(
+            !toml::to_string(&cfg)
+                .expect("serialize")
+                .contains("planner_max_tokens")
+        );
+        let set: OrchestrationConfig =
+            toml::from_str("planner_max_tokens = 4096\n").expect("deserialize");
+        assert_eq!(set.planner_max_tokens, NonZeroU32::new(4096));
+        assert!(toml::from_str::<OrchestrationConfig>("planner_max_tokens = 0\n").is_err());
     }
 }

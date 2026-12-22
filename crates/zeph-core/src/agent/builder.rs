@@ -1096,6 +1096,15 @@ impl<C: Channel> Agent<C> {
         self.services.mcp.set_tools(tools);
         self.refresh_native_tool_shadows();
         self.services.mcp.registry = registry;
+        self.services.mcp.deferred_outcomes_rx = manager.as_ref().map(|m| {
+            let mut rx = m.subscribe_deferred_outcomes();
+            // The OAuth connections may have finished before this agent was built.
+            let published = !rx.borrow().is_empty();
+            if published {
+                rx.mark_changed();
+            }
+            rx
+        });
         self.services.mcp.manager = manager;
         self.services
             .mcp
@@ -2470,28 +2479,7 @@ impl<C: Channel> Agent<C> {
             .first()
             .map_or(0, |m| u64::try_from(m.content.len()).unwrap_or(0) / 4);
         let mcp_tools = self.services.mcp.tool_names();
-        let mcp_server_count = if self.services.mcp.server_outcomes.is_empty() {
-            // Fallback: count unique server IDs from connected tools
-            self.services
-                .mcp
-                .tools()
-                .iter()
-                .map(|t| &t.server_id)
-                .collect::<std::collections::HashSet<_>>()
-                .len()
-        } else {
-            self.services.mcp.server_outcomes.len()
-        };
-        let mcp_connected_count = if self.services.mcp.server_outcomes.is_empty() {
-            mcp_server_count
-        } else {
-            self.services
-                .mcp
-                .server_outcomes
-                .iter()
-                .filter(|o| o.connected)
-                .count()
-        };
+        let (mcp_server_count, mcp_connected_count) = self.services.mcp.server_counts();
         let mcp_servers = self.services.mcp.server_statuses();
         let extended_context = self.runtime.metrics.extended_context;
         tx.send_modify(|m| {
@@ -2566,6 +2554,46 @@ impl<C: Channel> Agent<C> {
                 m.model_name = name;
             }
         });
+        self
+    }
+
+    /// Charge the calls that providers built outside the agent report into `queue` for this
+    /// agent's session: their ledger rows carry its conversation id.
+    ///
+    /// Without it, those calls are not billed. A process that runs one agent attaches the
+    /// queue of all its background providers here.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// # fn attach<C: zeph_core::channel::Channel>(agent: zeph_core::agent::Agent<C>) {
+    /// let queue = zeph_core::UsageQueue::default();
+    /// let agent = agent.with_session_usage_queue(queue.clone());
+    /// // Providers metered into `queue` are now charged to `agent`.
+    /// # }
+    /// ```
+    #[must_use]
+    pub fn with_session_usage_queue(mut self, queue: crate::UsageQueue) -> Self {
+        self.runtime.metrics.session_usage_queue = Some(queue);
+        self
+    }
+
+    /// Charge the calls that providers shared between agents report into `queue`.
+    ///
+    /// Each call is charged once, by the agent that drains it first. No agent can tell which
+    /// session such a call served, so its ledger row carries no conversation id.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// # fn attach<C: zeph_core::channel::Channel>(agent: zeph_core::agent::Agent<C>) {
+    /// let shared = zeph_core::UsageQueue::default();
+    /// let agent = agent.with_usage_queue(shared.clone());
+    /// # }
+    /// ```
+    #[must_use]
+    pub fn with_usage_queue(mut self, queue: crate::UsageQueue) -> Self {
+        self.runtime.metrics.shared_usage_queue = Some(queue);
         self
     }
 
@@ -3142,7 +3170,12 @@ impl<C: Channel> Agent<C> {
         mut self,
         pipeline: Option<std::sync::Arc<crate::quality::SelfCheckPipeline>>,
     ) -> Self {
-        self.services.quality = pipeline;
+        let sink = self
+            .runtime
+            .metrics
+            .usage_queue
+            .sink(zeph_memory::UsageSource::Background);
+        self.services.quality = pipeline.map(|p| std::sync::Arc::new(p.metered(&sink)));
         self
     }
 

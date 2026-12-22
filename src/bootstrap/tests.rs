@@ -301,6 +301,7 @@ async fn build_provider_ollama_sets_vision_capable_from_api_show() {
         qdrant_ops: None,
         resolved_overlay: zeph_plugins::ResolvedOverlay::default(),
         secret_registry: None,
+        usage_queue: zeph_core::UsageQueue::default(),
     };
 
     let (provider, _tx, _rx) = builder
@@ -336,6 +337,7 @@ async fn build_provider_ollama_vision_capable_false_when_api_show_unreachable() 
         qdrant_ops: None,
         resolved_overlay: zeph_plugins::ResolvedOverlay::default(),
         secret_registry: None,
+        usage_queue: zeph_core::UsageQueue::default(),
     };
 
     let (provider, _tx, _rx) = builder
@@ -625,6 +627,7 @@ fn skill_paths_includes_managed_dir() {
         qdrant_ops: None,
         resolved_overlay: zeph_plugins::ResolvedOverlay::default(),
         secret_registry: None,
+        usage_queue: zeph_core::UsageQueue::default(),
     };
     let paths = builder.skill_paths_for_registry();
     let managed = managed_skills_dir();
@@ -647,6 +650,7 @@ fn skill_paths_does_not_duplicate_managed_dir() {
         qdrant_ops: None,
         resolved_overlay: zeph_plugins::ResolvedOverlay::default(),
         secret_registry: None,
+        usage_queue: zeph_core::UsageQueue::default(),
     };
     let paths = builder.skill_paths_for_registry();
     let count = paths.iter().filter(|p| p == &&managed).count();
@@ -667,6 +671,7 @@ fn skill_paths_for_watcher_includes_plugins_root() {
         qdrant_ops: None,
         resolved_overlay: zeph_plugins::ResolvedOverlay::default(),
         secret_registry: None,
+        usage_queue: zeph_core::UsageQueue::default(),
     };
     let paths = builder.skill_paths_for_watcher();
     let plugins_root = plugins_dir();
@@ -757,6 +762,7 @@ async fn seed_skill_trust_db_applies_configured_local_level() {
         qdrant_ops: None,
         resolved_overlay: zeph_plugins::ResolvedOverlay::default(),
         secret_registry: None,
+        usage_queue: zeph_core::UsageQueue::default(),
     };
 
     let provider = AnyProvider::Ollama(OllamaProvider::new(
@@ -892,6 +898,7 @@ fn make_builder_with_detector_mode(mode: zeph_core::config::DetectorMode) -> App
         qdrant_ops: None,
         resolved_overlay: zeph_plugins::ResolvedOverlay::default(),
         secret_registry: None,
+        usage_queue: zeph_core::UsageQueue::default(),
     }
 }
 
@@ -1205,4 +1212,78 @@ fn enabled_security_control_with_unknown_provider_fails_the_build() {
     let builder = super::AppBuilder::for_test(config);
     assert!(builder.build_guardrail_provider().is_err());
     assert!(builder.build_quarantine_provider().is_err());
+}
+
+/// #7301: a declared entry that cannot be built (Claude without a key) passes config validation,
+/// so the builder must fail instead of moving the control to the main provider.
+#[test]
+fn enabled_security_control_with_unbuildable_provider_fails_the_build() {
+    let mut config = Config::load(Path::new("/nonexistent")).unwrap();
+    config.llm.providers = vec![ProviderEntry {
+        provider_type: ProviderKind::Claude,
+        name: Some("cloud".into()),
+        ..ProviderEntry::default()
+    }];
+    config.security.causal_ipi.enabled = true;
+    config.security.causal_ipi.provider = Some("cloud".into());
+    config.security.content_isolation.nli.enabled = true;
+    config.security.content_isolation.nli.provider = "cloud".into();
+    let builder = super::AppBuilder::for_test(config);
+
+    for (field, built) in [
+        (
+            "security.causal_ipi.provider",
+            builder.build_causal_ipi_provider(),
+        ),
+        (
+            "security.content_isolation.nli.provider",
+            builder.build_nli_provider(),
+        ),
+    ] {
+        let err = built.expect_err(field);
+        assert!(err.to_string().contains(field), "{err}");
+    }
+}
+
+/// #7292: the providers of background memory subsystems report their usage.
+#[test]
+fn background_subsystem_providers_are_metered() {
+    let mut config = Config::load(Path::new("/nonexistent")).unwrap();
+    config.llm.providers = vec![ProviderEntry {
+        provider_type: ProviderKind::Ollama,
+        name: Some("local".into()),
+        ..ProviderEntry::default()
+    }];
+    let memory = &mut config.memory;
+    memory.compression_guidelines.guidelines_provider = Some("local".into());
+    memory.consolidation.consolidation_provider = "local".into();
+    memory.hebbian.consolidate_provider = Some("local".into());
+    memory.tree.consolidation_provider = "local".into();
+    memory.episodic_consolidation.consolidation_provider = "local".into();
+    memory.optical_forgetting.compress_provider = "local".into();
+    memory.tiered_retrieval.classifier_provider = "local".into();
+    memory.tiered_retrieval.validator_provider = "local".into();
+    memory.tiers.scene_provider = "local".into();
+    let builder = super::AppBuilder::for_test(config);
+
+    for (subsystem, provider) in [
+        ("guidelines", builder.build_guidelines_provider()),
+        ("consolidation", builder.build_consolidation_provider()),
+        ("hebbian", builder.build_hebbian_consolidation_provider()),
+        ("tree", builder.build_tree_consolidation_provider()),
+        ("episodic", builder.build_episodic_consolidation_provider()),
+        ("optical", builder.build_optical_forgetting_provider()),
+        (
+            "classifier",
+            builder.build_tiered_retrieval_classifier_provider(),
+        ),
+        (
+            "validator",
+            builder.build_tiered_retrieval_validator_provider(),
+        ),
+        ("scene", builder.build_scene_provider()),
+    ] {
+        let provider = provider.unwrap_or_else(|| panic!("{subsystem} provider is configured"));
+        assert!(provider.is_metered(), "{subsystem}");
+    }
 }

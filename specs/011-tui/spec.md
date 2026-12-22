@@ -481,6 +481,12 @@ accepted tradeoff, consistent with all other TUI animation timing.
   bar repaints while idle and drops the hint once the window lapses. `pending_quit_tick` is
   not reset on expiry — the delta check is self-correcting (like `ToastQueue`).
 
+### Startup Error and Shutdown Interrupt (#7310, #7311)
+
+- A startup error with `--tui` stops the early TUI and restores the terminal before the error is printed
+- A cancel during agent shutdown skips the remaining LLM work (trace extraction, session summary, digest); a stale cancel permit from before shutdown is consumed first
+- In CLI mode the second Ctrl+C requests shutdown and every later press cancels; the handler runs under its own `TaskSupervisor`, so session cancellation does not drop it
+
 ### Key Invariants (Ctrl+C)
 
 - The global `Ctrl+C` branch MUST remain the first check in `decode_key` — modals NEVER swallow `Ctrl+C`; only single-vs-double semantics changed

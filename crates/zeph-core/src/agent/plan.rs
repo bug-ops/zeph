@@ -598,6 +598,8 @@ impl<C: crate::channel::Channel> Agent<C> {
             .or(self.services.orchestration.orchestrator_provider.as_ref())
             .unwrap_or(&self.provider)
             .clone();
+        let verify_provider =
+            self.metered(verify_provider, zeph_memory::UsageSource::Orchestration);
         let verifier_sanitizer: std::sync::Arc<dyn zeph_common::OutputSanitizer> =
             std::sync::Arc::new(self.services.security.sanitizer.clone());
         let mut verifier = PlanVerifier::new(
@@ -1192,14 +1194,25 @@ impl<C: crate::channel::Channel> Agent<C> {
         use zeph_orchestration::{LlmPlanner, Planner as _, plan_with_cache};
 
         let cfg = &self.services.orchestration.orchestration_config;
+        let capped = |provider: zeph_llm::any::AnyProvider| match cfg.planner_max_tokens {
+            Some(max_tokens) => {
+                provider.with_generation_overrides(zeph_llm::provider::GenerationOverrides {
+                    max_tokens: Some(max_tokens),
+                    ..Default::default()
+                })
+            }
+            None => provider,
+        };
         let planner = LlmPlanner::new(
-            self.services
-                .orchestration
-                .planner_provider
-                .as_ref()
-                .unwrap_or(&self.provider)
-                .clone()
-                .with_own_usage_slot(),
+            capped(
+                self.services
+                    .orchestration
+                    .planner_provider
+                    .as_ref()
+                    .unwrap_or(&self.provider)
+                    .clone(),
+            )
+            .with_own_usage_slot(),
             cfg,
         );
         let use_cache = topology_hint
@@ -1207,7 +1220,7 @@ impl<C: crate::channel::Channel> Agent<C> {
             .is_none_or(|h| h.prompt_sentence().is_none());
         // Its own usage slot: a billed adaptation that turns out unusable is still seen after the
         // fallback to the planner.
-        let adapter = self.provider.clone().with_own_usage_slot();
+        let adapter = capped(self.provider.clone()).with_own_usage_slot();
         let started = std::time::Instant::now();
         let outcome = if use_cache {
             plan_with_cache(
@@ -1232,7 +1245,12 @@ impl<C: crate::channel::Channel> Agent<C> {
         // A plan-cache adaptation, the planner, both or neither may have been called.
         let calls: Vec<CallUsage> = [&adapter, planner.provider()]
             .into_iter()
-            .filter_map(|provider| CallUsage::from_provider(provider, latency_ms))
+            .flat_map(|provider| {
+                provider
+                    .take_discarded_usage()
+                    .into_iter()
+                    .chain(CallUsage::from_provider(provider, latency_ms))
+            })
             .collect();
         match outcome {
             Ok((graph, _)) => {
@@ -2277,8 +2295,13 @@ mod tests {
     }
 
     /// Plan with a cached template whose adaptation the main provider answers with unusable text,
-    /// then the planner answers `planner_reply`; return the spend and the price of both calls.
-    async fn spend_after_unusable_adaptation(planner_reply: &str) -> (f64, f64, bool) {
+    /// then the planner answers `planner_reply`; return the spend and the price of the two requests
+    /// of the adaptation (its structured parse fails, so it resends) and `planner_requests` of the
+    /// planner.
+    async fn spend_after_unusable_adaptation(
+        planner_reply: &str,
+        planner_requests: u64,
+    ) -> (f64, f64, bool) {
         use crate::agent::agent_tests::*;
         use zeph_llm::mock::MockProvider;
         use zeph_llm::provider::{ResponseUsage, TokenUsage};
@@ -2340,7 +2363,7 @@ mod tests {
         let both = tracker.price_of(
             "gpt-4o",
             TokenUsage {
-                input: ADAPTATION_INPUT + PLANNER_INPUT,
+                input: 2 * ADAPTATION_INPUT + planner_requests * PLANNER_INPUT,
                 ..TokenUsage::default()
             },
             zeph_config::ServiceSpeed::Standard,
@@ -2356,6 +2379,7 @@ mod tests {
     async fn unusable_plan_cache_adaptation_is_billed_with_the_planner_call() {
         let (spend, both, planned) = Box::pin(spend_after_unusable_adaptation(
             r#"{"tasks": [{"task_id": "a", "title": "A", "description": "d", "depends_on": []}]}"#,
+            1,
         ))
         .await;
 
@@ -2366,10 +2390,50 @@ mod tests {
     #[tokio::test]
     async fn unusable_plan_cache_adaptation_is_billed_when_the_planner_fails_too() {
         let (spend, both, planned) =
-            Box::pin(spend_after_unusable_adaptation("still not a plan")).await;
+            Box::pin(spend_after_unusable_adaptation("still not a plan", 2)).await;
 
         assert!(!planned);
         assert!((spend - both).abs() < 1e-9, "{spend} vs {both}");
+    }
+
+    /// Regression for #7306: a set `planner_max_tokens` caps the planner and the plan-cache
+    /// adapter; unset, neither is touched.
+    #[tokio::test]
+    async fn planner_max_tokens_caps_planner_requests_only_when_set() {
+        use crate::agent::agent_tests::*;
+        use std::sync::{Arc, Mutex};
+        use zeph_llm::any::AnyProvider;
+        use zeph_llm::mock::MockProvider;
+        use zeph_llm::provider::GenerationOverrides;
+
+        for cap in [None, std::num::NonZeroU32::new(16)] {
+            let primary = Arc::new(Mutex::new(None::<GenerationOverrides>));
+            let planner = Arc::new(Mutex::new(None::<GenerationOverrides>));
+            let provider = |slot: &Arc<Mutex<Option<GenerationOverrides>>>| {
+                AnyProvider::Mock(MockProvider::default().with_overrides_capture(Arc::clone(slot)))
+            };
+            let mut agent = crate::agent::Agent::new(
+                provider(&primary),
+                MockChannel::new(vec![]),
+                create_test_registry(),
+                None,
+                5,
+                MockToolExecutor::no_tools(),
+            );
+            agent.services.orchestration.planner_provider = Some(provider(&planner));
+            agent
+                .services
+                .orchestration
+                .orchestration_config
+                .planner_max_tokens = cap;
+
+            let _ = agent.plan_and_bill("deploy service", None, &[], None).await;
+
+            for slot in [primary, planner] {
+                let applied = slot.lock().unwrap().clone().and_then(|o| o.max_tokens);
+                assert_eq!(applied, cap);
+            }
+        }
     }
 
     /// A plan-cache hit makes no LLM call, so `record_plan_metrics(.., &[])` must not bill

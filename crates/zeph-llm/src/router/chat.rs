@@ -38,6 +38,7 @@ impl RouterProvider {
             .await
             .ok_or(LlmError::NoProviders)
             .inspect_err(|_| self.state.clear_served())?;
+        let p = p.attempt_instance();
 
         status.show(format!("bandit: routing to {}", p.name()));
 
@@ -163,6 +164,8 @@ impl RouterProvider {
         let mut last_err: Option<LlmError> = None;
 
         for (idx, p) in providers.iter().enumerate() {
+            let attempt = p.attempt_instance();
+            let p = attempt.as_ref();
             tracing::debug!(
                 provider = %p.name(),
                 attempt = idx + 1,
@@ -236,7 +239,7 @@ impl RouterProvider {
                         {
                             let best_response = best.take().map_or(response, |(r, _)| r);
                             if let Some(i) = best_idx {
-                                self.state.record_served(&providers[i]);
+                                self.state.promote_served(&providers[i]);
                             }
                             tracing::info!(
                                 tokens_used,
@@ -274,7 +277,7 @@ impl RouterProvider {
         // All providers tried — return best-seen response, or NoProviders if none worked.
         if let Some((_, score)) = &best {
             if let Some(i) = best_idx {
-                self.state.record_served(&providers[i]);
+                self.state.promote_served(&providers[i]);
             }
             tracing::info!(
                 score,
@@ -335,6 +338,8 @@ impl RouterProvider {
             .inspect_err(|_| self.state.clear_served())?;
 
         for (idx, p) in early.iter().enumerate() {
+            let attempt = p.attempt_instance();
+            let p = attempt.as_ref();
             tracing::debug!(
                 provider = %p.name(),
                 attempt = idx + 1,
@@ -427,7 +432,7 @@ impl RouterProvider {
                                 "cascade stream: escalation blocked, returning best response"
                             );
                             if let Some(i) = best_idx {
-                                self.state.record_served(&early[i]);
+                                self.state.promote_served(&early[i]);
                             }
                             best_seen.take().map_or(collected, |(r, _)| r)
                         } else {
@@ -468,6 +473,8 @@ impl RouterProvider {
             total = providers.len(),
             "cascade stream: trying last provider (streaming, no classification)"
         );
+        let attempt = last.attempt_instance();
+        let last = attempt.as_ref();
         let start = std::time::Instant::now();
         match last.chat_stream(messages).await {
             Ok(stream) => {
@@ -495,7 +502,7 @@ impl RouterProvider {
                 // instead of propagating the last provider's error.
                 if let Some((best_collected, _)) = best_seen {
                     if let Some(i) = best_idx {
-                        self.state.record_served(&early[i]);
+                        self.state.promote_served(&early[i]);
                     }
                     tracing::info!(
                         "cascade stream: last provider failed, returning best-seen response"

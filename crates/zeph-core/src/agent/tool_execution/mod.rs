@@ -285,11 +285,11 @@ impl<C: Channel> Agent<C> {
         // provider `summary_or_primary_provider()` resolves to masks registered secrets from
         // `messages` transparently, whether that's the primary or a dedicated summary provider.
         let llm_timeout = std::time::Duration::from_secs(self.runtime.config.timeouts.llm_seconds);
-        let result = tokio::time::timeout(
-            llm_timeout,
-            self.summary_or_primary_provider().chat(&messages),
-        )
-        .await;
+        let provider = self.metered(
+            self.summary_or_primary_provider().clone(),
+            zeph_memory::UsageSource::Compaction,
+        );
+        let result = tokio::time::timeout(llm_timeout, provider.chat(&messages)).await;
         match result {
             Ok(Ok(summary)) => format!("[tool output summary]\n```\n{summary}\n```"),
             Ok(Err(e)) => {

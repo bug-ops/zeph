@@ -28,6 +28,7 @@ use zeph_common::task_supervisor::TaskSupervisor;
 use zeph_core::channel::{ChannelMessage, LoopbackChannel};
 use zeph_core::{ContentSanitizer, LoopbackEvent, StopHint};
 use zeph_llm::any::AnyProvider;
+use zeph_llm::provider::LlmProvider as _;
 use zeph_mcp::McpManager;
 use zeph_memory::ConversationId;
 use zeph_memory::store::SqliteStore;
@@ -73,6 +74,10 @@ pub struct SessionContext {
     pub conversation_id: Option<ConversationId>,
     /// Working directory reported by the IDE for this session.
     pub working_dir: PathBuf,
+    /// Receives the usage of the LLM calls made for this session outside its agent, such as
+    /// title generation. The spawner attaches it with `Agent::with_session_usage_queue`, or
+    /// those calls are not billed.
+    pub usage_queue: zeph_core::UsageQueue,
 }
 
 /// IDE-proxied capabilities passed to the agent loop per session.
@@ -333,6 +338,8 @@ pub(crate) struct SessionEntry {
     current_mode: Mutex<acp::v1::schema::SessionModeId>,
     /// Set after the first successful prompt so title generation fires only once.
     first_prompt_done: AtomicBool,
+    /// Shared with this session's agent through [`SessionContext::usage_queue`].
+    pub(crate) usage_queue: zeph_core::UsageQueue,
     /// Auto-generated session title; populated after first prompt via `SessionTitle` event.
     title: Mutex<Option<String>>,
     /// Whether extended thinking is enabled for this session.
@@ -918,92 +925,65 @@ fn is_acp_native_slash_command(trimmed_text: &str) -> bool {
         || trimmed_text.starts_with("/model ")
 }
 
-/// Populate model caches for a single provider, then expand every other unique provider slug
-/// present in `available_models` from its on-disk cache only (no extra network calls).
+/// Fetch `provider`'s remote model list and put it in place of that provider's keys in
+/// `available_models`.
 ///
-/// Used both at ACP startup (`src/acp.rs`, to warm every configured provider's cache before the
-/// server starts accepting connections — one call per provider there) and by `/model refresh`
-/// (`ZephAcpAgentState::model_refresh_as_string`, #5986) for the session's single currently
-/// active provider — mirroring `Agent::model_refresh_as_string`
-/// (`crates/zeph-core/src/agent/model_commands.rs`), which likewise refreshes only the active
-/// provider rather than looping over every configured one.
+/// Keys are `"{provider_name}:{model}"`. Only the block of `provider.name()` changes: its first key
+/// (the configured model) stays first and the other providers keep their position, so the key a new
+/// session starts on does not move. A provider with no key in the list leaves it unchanged.
+///
+/// Used both at ACP startup (`src/acp.rs`, for the main provider before the server accepts
+/// connections) and by `/model refresh` (`ZephAcpAgentState::model_refresh_as_string`, #5986) for
+/// the session's currently active provider — mirroring `Agent::model_refresh_as_string`
+/// (`crates/zeph-core/src/agent/model_commands.rs`), which likewise refreshes only that provider.
 ///
 /// Uses a 5-second timeout so that a slow or unavailable provider does not block the caller.
-/// Returns the number of models fetched from the live network call (`0` on error or timeout);
-/// the on-disk cache expansion for other slugs always runs regardless of that outcome.
+/// Returns the number of models fetched from the live network call (`0` on error or timeout).
+#[tracing::instrument(name = "acp.model.warm_cache", skip_all, fields(provider = %provider.name()))]
 pub async fn warm_model_caches(
     provider: zeph_llm::any::AnyProvider,
     available_models: SharedAvailableModels,
 ) -> usize {
-    use zeph_llm::model_cache::ModelCache;
-
-    let provider_count = {
-        let models = available_models.read();
-        models
-            .iter()
-            .filter_map(|k| k.split_once(':').map(|(slug, _)| slug))
-            .collect::<std::collections::HashSet<_>>()
-            .len()
-    };
-    tracing::info!(
-        providers = provider_count,
-        "warming model caches in background"
-    );
-
-    let fetch = async move {
-        match provider.list_models_remote().await {
-            Ok(models) => {
-                let count = models.len();
-                tracing::info!(models = count, "model cache fetch completed");
-                count
-            }
-            Err(e) => {
-                tracing::info!(error = %e, "model cache warm-up failed; keeping fallback list");
-                0
-            }
+    let timeout = std::time::Duration::from_secs(5);
+    let models = match tokio::time::timeout(timeout, provider.list_models_remote()).await {
+        Ok(Ok(models)) => models,
+        Ok(Err(e)) => {
+            tracing::info!(error = %e, "model cache warm-up failed; keeping fallback list");
+            return 0;
+        }
+        Err(_) => {
+            tracing::info!("model cache warm-up timed out; keeping fallback list");
+            return 0;
         }
     };
+    replace_provider_models(&mut available_models.write(), provider.name(), &models);
+    tracing::info!(models = models.len(), "model cache warming finished");
+    models.len()
+}
 
-    let Ok(fetched) = tokio::time::timeout(std::time::Duration::from_secs(5), fetch).await else {
-        tracing::info!("model cache warm-up timed out; keeping fallback list");
-        return 0;
-    };
-
-    // Collect unique provider slugs from the current available_models list.
-    let slugs: Vec<String> = {
-        let models = available_models.read();
-        models
-            .iter()
-            .filter_map(|k| k.split_once(':').map(|(s, _)| s.to_owned()))
-            .collect::<std::collections::HashSet<_>>()
-            .into_iter()
-            .collect()
-    };
-
-    for slug in slugs {
-        let cache = ModelCache::for_slug(&slug);
-        if cache.is_stale_async().await {
-            tracing::info!(provider = %slug, "model cache still stale after warm-up");
-            continue;
-        }
-        if let Ok(Some(entries)) = cache.load_async().await
-            && !entries.is_empty()
-        {
-            let new_keys: Vec<String> = entries
-                .into_iter()
-                .map(|m| format!("{slug}:{}", m.id))
-                .collect();
-            let count = new_keys.len();
-            let mut models = available_models.write();
-            models.retain(|k| !k.starts_with(&format!("{slug}:")));
-            models.extend(new_keys);
-            models.dedup();
-            tracing::info!(provider = %slug, models = count, "model cache ready");
-        }
+/// Replace the `"{name}:*"` keys with `models`, keeping the first of them and the block position.
+fn replace_provider_models(
+    keys: &mut Vec<String>,
+    name: &str,
+    models: &[zeph_llm::model_cache::RemoteModelInfo],
+) {
+    let prefix = format!("{name}:");
+    if models.is_empty() {
+        return;
     }
-    let total_models = available_models.read().len();
-    tracing::info!(models = total_models, "model cache warming finished");
-    fetched
+    let Some(start) = keys.iter().position(|k| k.starts_with(&prefix)) else {
+        return;
+    };
+    let head = keys[start].clone();
+    let mut block = vec![head.clone()];
+    block.extend(
+        models
+            .iter()
+            .map(|m| format!("{prefix}{}", m.id))
+            .filter(|k| *k != head),
+    );
+    keys.retain(|k| !k.starts_with(&prefix));
+    keys.splice(start..start, block);
 }
 
 /// Map `(cancelled, stop_hint)` to the ACP `StopReason` wire value.
@@ -1247,6 +1227,40 @@ impl NegotiatedCaps {
             ide_supports_lsp: lsp_enabled
                 && caps.meta.as_ref().is_some_and(|m| m.contains_key("lsp")),
         }
+    }
+}
+
+#[cfg(test)]
+mod model_cache_tests {
+    use super::*;
+
+    fn remote(id: &str) -> zeph_llm::model_cache::RemoteModelInfo {
+        zeph_llm::model_cache::RemoteModelInfo {
+            id: id.to_owned(),
+            display_name: id.to_owned(),
+            context_window: None,
+            created_at: None,
+        }
+    }
+
+    /// #7308: refreshing the default entry must not move another provider to the first key, and
+    /// its configured model stays first.
+    #[test]
+    fn refresh_replaces_only_that_providers_block_in_place() {
+        let mut keys = ["claude:configured", "claude:stale", "openai:gpt"]
+            .map(str::to_owned)
+            .to_vec();
+        replace_provider_models(&mut keys, "claude", &[remote("new"), remote("configured")]);
+        assert_eq!(keys, ["claude:configured", "claude:new", "openai:gpt"]);
+    }
+
+    #[test]
+    fn refresh_without_a_matching_block_or_models_changes_nothing() {
+        let before = vec!["openai:gpt".to_owned()];
+        let mut keys = before.clone();
+        replace_provider_models(&mut keys, "router", &[remote("gpt")]);
+        replace_provider_models(&mut keys, "openai", &[]);
+        assert_eq!(keys, before);
     }
 }
 

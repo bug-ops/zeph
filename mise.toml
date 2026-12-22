@@ -54,7 +54,10 @@ run = "mdbook build book"
 
 [tasks.deny]
 description = "cargo-deny advisories, licenses and bans"
-run = "cargo deny --config .github/deny.toml check"
+run = [
+  "cargo deny --features full --config .github/deny.toml check",
+  "cargo deny --manifest-path fuzz/Cargo.toml --all-features --config .github/deny.toml check advisories bans sources",
+]
 
 [tasks.ast-lint]
 description = "Structural invariant rules and their fixtures (lint-ast CI job)"

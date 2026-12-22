@@ -868,6 +868,32 @@ pub struct GenerationOverrides {
     pub frequency_penalty: Option<f64>,
     /// Penalty for topics the model has already covered (OpenAI-compatible providers).
     pub presence_penalty: Option<f64>,
+    /// Cap on the response tokens, for call sites with their own output limit. It only lowers
+    /// the provider's configured limit. Reasoning tokens count against it, so a low cap can
+    /// truncate a reasoning model's answer; a Claude or Gemini thinking budget is added on top.
+    /// A router applies it to every candidate except the `CoE` escalation secondary.
+    pub max_tokens: Option<std::num::NonZeroU32>,
+}
+
+impl GenerationOverrides {
+    /// Combine with the overrides already on a provider: set fields win, unset ones are kept,
+    /// and the lower token cap applies.
+    pub(crate) fn merged_over(self, previous: Option<Self>) -> Self {
+        let Some(previous) = previous else {
+            return self;
+        };
+        Self {
+            temperature: self.temperature.or(previous.temperature),
+            top_p: self.top_p.or(previous.top_p),
+            top_k: self.top_k.or(previous.top_k),
+            frequency_penalty: self.frequency_penalty.or(previous.frequency_penalty),
+            presence_penalty: self.presence_penalty.or(previous.presence_penalty),
+            max_tokens: match (self.max_tokens, previous.max_tokens) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            },
+        }
+    }
 }
 
 /// Message role in a conversation.
@@ -2435,6 +2461,15 @@ pub trait LlmProvider: Send + Sync {
     /// snapshot of a later one. Wrappers delegate to the provider that served the call.
     fn last_response_usage(&self) -> Option<ResponseUsage>;
 
+    /// Set the last response's usage aside before a resend of the same logical call replaces it.
+    ///
+    /// [`chat_typed`](Self::chat_typed) calls this between its two requests, so both are billed.
+    /// Implementors that publish usage keep the set-aside snapshot where
+    /// [`AnyProvider::take_discarded_usage`](crate::any::AnyProvider::take_discarded_usage) finds
+    /// it, and wrappers delegate. The default suits providers that report no usage or never
+    /// resend.
+    fn supersede_response_usage(&self) {}
+
     /// Whether this provider's thinking blocks are bound to the conversation prefix.
     ///
     /// Gates [`strip_thinking_after_edit`]. Routers report [`ThinkingBinding::PrefixBound`] when
@@ -2610,6 +2645,7 @@ pub trait LlmProvider: Send + Sync {
                              Please output ONLY valid JSON matching the schema."
                         ),
                     ));
+                    self.supersede_response_usage();
                     let retry_raw = self.chat(&augmented).await?;
                     let retry_cleaned = zeph_common::llm_response::strip_code_fence(&retry_raw);
                     serde_json::from_str::<T>(retry_cleaned).map_err(|e| {

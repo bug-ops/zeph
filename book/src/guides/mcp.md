@@ -153,6 +153,8 @@ type = "metadata_document"
 url = "https://example.com/zeph/client.json"
 ```
 
+If an OAuth connection fails, `/mcp list` shows the server under "Failed MCP servers" with the reason, and the TUI server status marks it too. Secrets are removed from the reason. OAuth servers connect in the CLI and TUI only; the daemon and ACP modes do not start them.
+
 `zeph init` also asks for these settings. See [MCP Security](../reference/security/mcp.md) for how Zeph treats remote servers.
 
 ## Dynamic Management
@@ -165,6 +167,8 @@ Add and remove MCP servers at runtime via chat commands:
 /mcp list
 /mcp remove filesystem
 ```
+
+`/mcp remove` also removes a server that failed to connect.
 
 `/mcp list` also prints a "Shadowed tools" section when two servers expose tools with the same sanitized id; the first server wins dispatch and the TUI shows a `shadowed:N` badge for the affected server.
 

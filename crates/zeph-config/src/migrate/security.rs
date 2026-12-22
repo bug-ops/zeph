@@ -6,8 +6,9 @@
 //! `[security.guardrail] provider` and `[security.content_isolation.quarantine] model` used to
 //! accept a provider type string and to default to one (`ollama`, `claude`). They now name a
 //! `[[llm.providers]]` entry and default to the primary entry, so this step rewrites what an
-//! existing config relied on. `[security.content_isolation.nli] provider` could hold a type string
-//! too; NLI only warns and falls back, which would move its traffic to the primary provider.
+//! existing config relied on. `[security.content_isolation.nli] provider` and
+//! `[security.causal_ipi] provider` could hold a type string too; an unknown name there is rejected
+//! at startup (#7301), so it is rewritten to the entry name as well.
 
 use toml_edit::{DocumentMut, Item, TableLike, Value};
 
@@ -42,9 +43,15 @@ const NLI: ControlKey = ControlKey {
     old_default: None,
 };
 
-struct PoolEntry {
-    name: String,
-    kind: String,
+const CAUSAL_IPI: ControlKey = ControlKey {
+    table: &["security", "causal_ipi"],
+    key: "provider",
+    old_default: None,
+};
+
+pub(super) struct PoolEntry {
+    pub(super) name: String,
+    pub(super) kind: String,
 }
 
 impl PoolEntry {
@@ -57,7 +64,7 @@ impl PoolEntry {
         Some(Self { name, kind })
     }
 
-    fn is_named(&self, name: &str) -> bool {
+    pub(super) fn is_named(&self, name: &str) -> bool {
         self.name.eq_ignore_ascii_case(name)
     }
 }
@@ -68,7 +75,7 @@ enum KeyChange {
     Remove,
 }
 
-fn pool(doc: &DocumentMut) -> Vec<PoolEntry> {
+pub(super) fn pool(doc: &DocumentMut) -> Vec<PoolEntry> {
     let Some(providers) = doc
         .get("llm")
         .and_then(Item::as_table_like)
@@ -91,7 +98,10 @@ fn pool(doc: &DocumentMut) -> Vec<PoolEntry> {
     })
 }
 
-fn table_mut<'a>(doc: &'a mut DocumentMut, path: &[&str]) -> Option<&'a mut dyn TableLike> {
+pub(super) fn table_mut<'a>(
+    doc: &'a mut DocumentMut,
+    path: &[&str],
+) -> Option<&'a mut dyn TableLike> {
     let mut table: &mut dyn TableLike = doc.as_table_mut();
     for segment in path {
         table = table.get_mut(segment)?.as_table_like_mut()?;
@@ -146,11 +156,11 @@ fn drop_old_guardrail_timeout(table: &mut dyn TableLike) -> bool {
         && table.remove("timeout_ms").is_some()
 }
 
-/// Rewrite the guardrail, quarantine and NLI provider keys to `[[llm.providers]]` entry names
-/// (#7270).
+/// Rewrite the guardrail, quarantine, NLI and causal IPI provider keys to `[[llm.providers]]`
+/// entry names (#7270, #7301).
 ///
 /// For each key, the value is the explicit one, or the old default when the control is enabled
-/// and the key is absent (NLI has none). A value naming an entry is kept; the type of an entry is replaced with
+/// and the key is absent (NLI and causal IPI have none). A value naming an entry is kept; the type of an entry is replaced with
 /// that entry's name; an unmatched old default is removed, so the primary entry is used; anything
 /// else is left for startup validation to report. Afterwards a `guardrail.timeout_ms` of exactly
 /// 500 is removed when no guardrail provider remains. Running the step twice changes nothing.
@@ -176,7 +186,7 @@ pub fn migrate_security_provider_refs(toml_src: &str) -> Result<MigrationResult,
     let mut changed_count = 0;
     let mut sections_changed = Vec::new();
 
-    for control in [GUARDRAIL, QUARANTINE, NLI] {
+    for control in [GUARDRAIL, QUARANTINE, NLI, CAUSAL_IPI] {
         let Some(table) = table_mut(&mut doc, control.table) else {
             continue;
         };
@@ -246,6 +256,16 @@ mod tests {
         let result = migrate_security_provider_refs(src).unwrap();
         assert_eq!(result.changed_count, 1);
         assert!(result.output.contains("model = \"claude\""));
+    }
+
+    #[test]
+    fn causal_ipi_type_string_is_rewritten_and_stable() {
+        let first = migrate("[security.causal_ipi]\nenabled = true\nprovider = \"ollama\"\n");
+        assert_eq!(first.changed_count, 1);
+        assert!(first.output.contains("provider = \"local\""));
+        let second = migrate_security_provider_refs(&first.output).unwrap();
+        assert_eq!(second.changed_count, 0);
+        assert_eq!(second.output, first.output);
     }
 
     #[test]

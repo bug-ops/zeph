@@ -62,7 +62,7 @@ task_timeout_secs = 300            # per-task fallback when a node sets no Timeo
 default_failure_strategy = "abort" # "abort" | "retry" | "skip" | "ask"
 default_max_retries = 3            # retry budget for the "retry" strategy
 # planner_provider = "quality"     # provider name from [[llm.providers]] for planning; empty = primary provider
-planner_max_tokens = 4096          # LLM token budget for goal decomposition
+# planner_max_tokens = 4096        # optional output token cap for goal decomposition; unset by default
 dependency_context_budget = 16384  # chars of cross-task context injected per task
 confirm_before_execute = true      # require /plan confirm before starting
 aggregator_max_tokens = 4096       # token budget for LlmAggregator synthesis call

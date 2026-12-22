@@ -32,7 +32,10 @@ impl<C: Channel> Agent<C> {
                 .map_err(|e| format!("Benchmark load task panicked: {e}"))?
                 .map_err(|e| format!("Failed to load benchmark: {e}"))?;
 
-        let provider_arc = Arc::new(self.provider.clone());
+        let billed = |provider: &zeph_llm::any::AnyProvider| {
+            Arc::new(self.metered(provider.clone(), zeph_memory::UsageSource::Background))
+        };
+        let provider_arc = billed(&self.provider);
         // Use a dedicated eval provider when `eval_provider` is configured, so the judge is
         // independent from the agent under test. Fall back to the primary provider otherwise.
         let judge_arc = self
@@ -40,7 +43,7 @@ impl<C: Channel> Agent<C> {
             .experiments
             .eval_provider
             .as_ref()
-            .map_or_else(|| Arc::clone(&provider_arc), |p| Arc::new(p.clone()));
+            .map_or_else(|| Arc::clone(&provider_arc), billed);
         let evaluator = Evaluator::new(judge_arc, benchmark, config.eval_budget_tokens)
             .map_err(|e| format!("Failed to create evaluator: {e}"))?
             .with_tolerate_subject_errors(config.tolerate_subject_errors);

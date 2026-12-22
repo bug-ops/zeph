@@ -81,6 +81,22 @@ pub(crate) struct EarlyTuiHandle {
     pub(crate) agent_tx: tokio::sync::mpsc::Sender<zeph_tui::AgentEvent>,
 }
 
+/// Run `session`, then stop the early TUI it left in the slot.
+///
+/// A session that hands the TUI over to [`run_tui_agent`] empties the slot. A session that fails
+/// during startup leaves it filled, and the terminal is restored before the error is returned.
+#[cfg(feature = "tui")]
+pub(crate) async fn run_with_early_tui(
+    session: impl AsyncFnOnce(&mut Option<EarlyTuiHandle>) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    let mut early_tui = None;
+    let result = session(&mut early_tui).await;
+    if let Some(early) = early_tui {
+        stop_tui(early.agent_tx, early.tui_done).await;
+    }
+    result
+}
+
 /// Resolve the TUI [`Theme`](zeph_tui::theme::Theme) from the config section `[tui.theme]`.
 ///
 /// Returns the resolved theme, the palette name (for cycle tracking), and the effective colour
@@ -728,6 +744,30 @@ mod tests {
         stop_tui(agent_tx, done_rx).await;
 
         assert!(start.elapsed() >= TUI_EXIT_TIMEOUT);
+    }
+
+    #[tokio::test]
+    async fn startup_error_stops_the_early_tui_before_it_is_returned() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let (agent_tx, mut agent_rx) = tokio::sync::mpsc::channel(4);
+        let (done_tx, tui_done) = tokio::sync::oneshot::channel();
+        let restored = std::sync::Arc::new(AtomicBool::new(false));
+        let flag = std::sync::Arc::clone(&restored);
+        let tui = async move {
+            assert_matches!(agent_rx.recv().await, Some(AgentEvent::Shutdown));
+            flag.store(true, Ordering::SeqCst);
+            done_tx.send(Ok(())).unwrap();
+        };
+
+        let session = run_with_early_tui(async move |early_tui| {
+            *early_tui = Some(EarlyTuiHandle { tui_done, agent_tx });
+            anyhow::bail!("another zeph session is already active")
+        });
+        let (result, ()) = tokio::join!(session, tui);
+
+        assert!(restored.load(Ordering::SeqCst), "terminal not restored");
+        assert!(result.unwrap_err().to_string().contains("already active"));
     }
 
     #[tokio::test]

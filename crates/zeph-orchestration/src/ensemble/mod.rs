@@ -17,4 +17,4 @@ pub mod verifier;
 
 pub use merge::{Ballot, MergeOutcome, merge};
 pub use tracker::EnsembleTracker;
-pub use verifier::{EnsembleAttempt, EnsembleVerifier, MemberUsage};
+pub use verifier::{EnsembleAttempt, EnsembleVerifier};

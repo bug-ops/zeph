@@ -250,6 +250,8 @@ pub(crate) struct ServeAgentDeps {
     /// `Agent::with_routing` so `[memory.store_routing]` takes effect for `/sessions*` agents,
     /// matching `runner.rs`/`daemon.rs`/`acp.rs`.
     pub(crate) store_routing: zeph_core::config::StoreRoutingConfig,
+    /// Queue of the calls made by providers shared across sessions.
+    pub(crate) usage_queue: zeph_core::UsageQueue,
 }
 
 /// Assemble [`ServeAgentDeps`] once at `zeph serve-sessions` startup, plus the resolved bearer
@@ -341,7 +343,8 @@ pub(crate) async fn assemble_serve_deps(
     // state, so sharing one already-gated instance across concurrent sessions would let one
     // session's trust level clobber another's).
     let policy_gate_pieces =
-        crate::agent_setup::build_policy_gate_pieces(config, &core.provider).await;
+        crate::agent_setup::build_policy_gate_pieces(config, &core.provider, &app.usage_queue())
+            .await;
     // #6008: `PolicyEnforcer::compile` failure is intentionally fail-open at all four
     // `Agent`-construction entry points (`build_policy_gate_pieces` leaves `policy_enforcer:
     // None` and logs `tracing::error!`, per #5973/#5977/#5886) — CLI/TUI/ACP/daemon operators
@@ -455,7 +458,11 @@ pub(crate) async fn assemble_serve_deps(
     // D-13 (spec-068 §8.1, N3): built once here, where the full `Config` is still in scope —
     // see `ServeAgentDeps::resume_condenser`'s doc comment.
     let (resume_condenser, resume_token_counter) =
-        zeph_core::provider_factory::build_resume_condenser(config, &core.provider);
+        zeph_core::provider_factory::build_resume_condenser(
+            config,
+            &core.provider,
+            &app.usage_queue(),
+        );
     // #5450: built once here, where the full `Config` is still in scope — mirrors
     // `src/runner.rs`'s CLI-path snapshot construction, so `/sessions`-created agents get a
     // populated `provider_pool` too (previously left empty, breaking `resolve_background_provider`).
@@ -548,50 +555,6 @@ pub(crate) async fn assemble_serve_deps(
         app.secret_registry().as_ref(),
     );
 
-    // #6580/#6582: resolve the causal-IPI/NLI dedicated providers once here — provider
-    // resolution is static config work, mirroring `src/acp.rs`'s `SharedAgentDeps` build. The
-    // remaining sanitizer/classifier fields below (`quarantine_provider`, `guardrail_provider`,
-    // `classifiers_config`, `secret_registry`, `vigil_config`, `feedback_classifier`) need no
-    // extra resolution and are built inline in the `Ok(ServeAgentDeps { ... })` literal.
-    let causal_ipi_config = config.security.causal_ipi.clone();
-    let causal_provider = causal_ipi_config
-        .provider
-        .as_deref()
-        .filter(|s| !s.is_empty())
-        .and_then(
-            |name| match crate::bootstrap::create_named_provider(name, config) {
-                Ok(p) => {
-                    tracing::info!(provider = %name, "causal IPI dedicated provider configured (serve)");
-                    Some(p)
-                }
-                Err(e) => {
-                    tracing::warn!(
-                        provider = %name,
-                        error = %e,
-                        "causal IPI provider resolution failed, falling back to primary (serve)"
-                    );
-                    None
-                }
-            },
-        );
-    let nli_config = config.security.content_isolation.nli.clone();
-    let nli_provider = nli_config.provider.as_non_empty().and_then(|name| {
-        match crate::bootstrap::create_named_provider(name, config) {
-            Ok(p) => {
-                tracing::info!(provider = %name, "NLI dedicated provider configured (serve)");
-                Some(p)
-            }
-            Err(e) => {
-                tracing::warn!(
-                    provider = %name,
-                    error = %e,
-                    "NLI provider resolution failed, falling back to primary (serve)"
-                );
-                None
-            }
-        }
-    });
-
     Ok(ServeAgentDeps {
         provider: core.provider.clone(),
         embedding_provider: core.embedding_provider.clone(),
@@ -629,11 +592,12 @@ pub(crate) async fn assemble_serve_deps(
         classifiers_config: config.classifiers.clone(),
         #[cfg(feature = "classifiers")]
         pii_filter_enabled: config.security.pii_filter.enabled,
-        causal_ipi_config,
-        causal_provider,
-        nli_config,
-        nli_provider,
+        causal_ipi_config: config.security.causal_ipi.clone(),
+        causal_provider: app.build_causal_ipi_provider()?,
+        nli_config: config.security.content_isolation.nli.clone(),
+        nli_provider: app.build_nli_provider()?,
         secret_registry: app.secret_registry(),
+        usage_queue: app.usage_queue(),
         vigil_config: config.security.vigil.clone(),
         feedback_classifier: app.build_feedback_classifier(&core.provider),
         memory: Arc::clone(&core.memory),

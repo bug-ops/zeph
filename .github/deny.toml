@@ -7,14 +7,10 @@ targets = [
     "aarch64-pc-windows-msvc",
 ]
 all-features = false
-# Scan the "full" bundle rather than hand-picked leaf features: it is the most
-# feature-complete build shipped by CI (blocking `bundle-check` job) and release
-# artifacts, transitively covering pdf, candle (via classifiers), tui (via desktop),
-# acp, gateway, a2a, discord, slack, scheduler, profiling, sandbox, gonka, cocoon,
-# registry, and session. Keeping this as a single bundle reference (instead of an
-# enumerated feature list) avoids silent scan-scope drift whenever `full` gains a
-# new leaf feature (see #5994: `pdf` shipped in production but was invisible here).
-features = ["full"]
+# No `features` here: the config is shared with `fuzz/`, which has no `full` feature. Without
+# the flags below the scan silently covers default features only (#5994). Full commands:
+#   cargo deny --features full --config .github/deny.toml check
+#   cargo deny --manifest-path fuzz/Cargo.toml --all-features --config .github/deny.toml check advisories bans sources
 
 [advisories]
 db-path = "~/.cargo/advisory-db"

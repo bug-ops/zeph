@@ -76,6 +76,12 @@ Config migration step 50 adds these fields. Both live under `[[mcp.servers]]`.
 
 An OAuth server's client identity is Dynamic (DCR, default), pre-registered, or a client metadata document URL. See [[104-mcp-oauth-preregistered-client-cimd/spec]].
 
+### OAuth Connection Failure Status (#7304)
+
+- OAuth connections run deferred; `McpManager` publishes each outcome on a watch channel and the agent applies it while idle
+- A failed server is listed with its reason under "Failed MCP servers" in `/mcp list` and in the TUI server status, and stays counted across tool refreshes; `/mcp remove` drops the stored outcome
+- The reason is scrubbed once, for both log and display: control and invisible characters first, then the configured client secret, then known secret shapes and URL credentials, capped at 512 characters
+
 ### Tool Management
 - Tools merged from all MCP servers into single catalog each turn
 - Semantic discovery: Qdrant-backed search by description

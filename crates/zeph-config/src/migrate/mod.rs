@@ -11,6 +11,7 @@ use regex::Regex;
 use toml_edit::{Array, DocumentMut, Item, Table, Value};
 
 // ── Submodules: migration steps grouped by subsystem (#4874) ─────────────────────────────────────
+mod acp_models;
 mod features;
 mod infra;
 mod integrity;
@@ -24,6 +25,7 @@ mod session;
 mod subagent;
 mod tools;
 
+pub use acp_models::migrate_acp_model_keys;
 pub use features::{
     migrate_autodream_config, migrate_caveman_config, migrate_compression_predictor_config,
     migrate_correction_confidence_calibration, migrate_deep_link_config,
@@ -58,8 +60,9 @@ pub use llm::{
     migrate_claude_compaction_trigger, migrate_claude_speed, migrate_cocoon_provider_notice,
     migrate_cocoon_show_balance, migrate_embed_provider_rename, migrate_eval_model_to_provider,
     migrate_llm_stream_limits, migrate_llm_to_providers,
-    migrate_orchestration_orchestrator_provider, migrate_planner_model_to_provider,
-    migrate_provider_max_concurrent, migrate_retired_claude_sonnet_model, migrate_stt_to_provider,
+    migrate_orchestration_orchestrator_provider, migrate_planner_max_tokens_default,
+    migrate_planner_model_to_provider, migrate_provider_max_concurrent,
+    migrate_retired_claude_sonnet_model, migrate_stt_to_provider,
 };
 pub use mcp::{
     migrate_mcp_elicitation_config, migrate_mcp_max_connect_attempts, migrate_mcp_media_config,
@@ -323,6 +326,10 @@ impl ConfigMigrator {
 /// Returns `(count, comment_lines)` where `comment_lines` is a list of
 /// `(section_key, comment_line)` pairs to be inserted into the rendered output.
 /// Using raw-string insertion avoids `toml_edit` decor roundtrip loss.
+///
+/// A table that exists only through its subtables gets its `[section]` header when it receives
+/// scalar comments, so they sit in the right table and are recognised on the next run. A table
+/// defined by dotted keys cannot take a header, so it receives no scalar comments.
 fn merge_table_commented(
     user_table: &mut Table,
     ref_table: &Table,
@@ -331,6 +338,7 @@ fn merge_table_commented(
 ) -> (usize, Vec<(String, String)>) {
     let mut count = 0usize;
     let mut comments: Vec<(String, String)> = Vec::new();
+    let mut needs_header = false;
     for (key, ref_item) in ref_table {
         if ref_item.is_table() {
             if user_table.contains_key(key) {
@@ -361,7 +369,7 @@ fn merge_table_commented(
             // Never inject array-of-tables entries — they are user-defined.
         } else {
             // Scalar/array value — check if already present (as value or as comment).
-            if !user_table.contains_key(key) {
+            if !user_table.contains_key(key) && !user_table.is_dotted() {
                 let raw_value = ref_item.as_value().map_or_default(value_to_toml_string);
                 if !raw_value.is_empty() {
                     let comment_line = format!("# {key} = {raw_value}\n");
@@ -370,10 +378,14 @@ fn merge_table_commented(
                     if !section_body(user_toml, section_key).contains(comment_line.trim()) {
                         comments.push((section_key.to_owned(), comment_line));
                         count += 1;
+                        needs_header = true;
                     }
                 }
             }
         }
+    }
+    if needs_header {
+        user_table.set_implicit(false);
     }
     (count, comments)
 }
@@ -788,7 +800,7 @@ pub trait Migration: Send + Sync {
 mod steps;
 use steps::{
     MigrateA2aCardTrustConfig, MigrateA2aServerRemoveInertFields, MigrateAcpAuthClientsConfig,
-    MigrateAcpIdeMcpConfig, MigrateAcpSubagentsConfig, MigrateAgentBudgetHint,
+    MigrateAcpIdeMcpConfig, MigrateAcpModelKeys, MigrateAcpSubagentsConfig, MigrateAgentBudgetHint,
     MigrateAgentRetryToToolsRetry, MigrateAgentTimeReminder, MigrateAgentsDelegationMode,
     MigrateAgentsInstructions, MigrateAgentsMaxSpawnsPerSession, MigrateAgentsPeerMessagingConfig,
     MigrateAutodreamConfig, MigrateCavemanConfig, MigrateClaudeCompactionTrigger,
@@ -812,22 +824,23 @@ use steps::{
     MigrateOrchestrationAssetSensitivity, MigrateOrchestrationCommandConfig,
     MigrateOrchestrationEnsemble, MigrateOrchestrationIdleTimeout, MigrateOrchestrationPersistence,
     MigrateOrchestrationWholePlanVerifierTimeout, MigrateOrchestratorProvider, MigrateOtelFilter,
-    MigrateOverflowMaxPerCallOverride, MigratePiiFilterNames, MigratePlannerModelToProvider,
-    MigratePluginsReputationConfig, MigratePolicyProviderAndUtilityWindow,
-    MigrateProviderMaxConcurrent, MigrateQdrantApiKey, MigrateQdrantTimeoutSecs,
-    MigrateQualityConfig, MigrateRateLimitAdvisory, MigrateRetiredClaudeSonnetModel,
-    MigrateSandboxConfig, MigrateSandboxEgressFilter, MigrateSchedulerDaemon, MigrateSearchConfig,
-    MigrateSecretMaskingConfig, MigrateSecurityProviderRefs, MigrateServeConfig,
-    MigrateSessionPersistProviderOverrides, MigrateSessionPersistenceConfig,
-    MigrateSessionProviderPersistence, MigrateSessionRecapConfig, MigrateSessionResumeConfig,
-    MigrateShadowSentinelConfig, MigrateShellCheckpointsConfig, MigrateShellRiskChainWindowTurns,
-    MigrateShellTransactional, MigrateSkillStateConfig, MigrateSkillTrustRequireCheck,
-    MigrateSkillsRegistry, MigrateSttToProvider, MigrateSupervisorConfig,
-    MigrateTelegramAllowedUserIds, MigrateTelegramExpandableBlockquoteConfig,
-    MigrateTelemetryConfig, MigrateToolsCompressionConfig, MigrateTraceMetadata,
-    MigrateTuiDelights, MigrateTuiMouse, MigrateTuiPanelSizing, MigrateTuiThemeConfig,
-    MigrateTuiThemeDefaults, MigrateUtilityHighGainTools, MigrateVigilConfig,
-    MigrateWorktreeConfig, MigrateWorktreeGitTimeout, MigrateWorktreeQuotaFields,
+    MigrateOverflowMaxPerCallOverride, MigratePiiFilterNames, MigratePlannerMaxTokensDefault,
+    MigratePlannerModelToProvider, MigratePluginsReputationConfig,
+    MigratePolicyProviderAndUtilityWindow, MigrateProviderMaxConcurrent, MigrateQdrantApiKey,
+    MigrateQdrantTimeoutSecs, MigrateQualityConfig, MigrateRateLimitAdvisory,
+    MigrateRetiredClaudeSonnetModel, MigrateSandboxConfig, MigrateSandboxEgressFilter,
+    MigrateSchedulerDaemon, MigrateSearchConfig, MigrateSecretMaskingConfig,
+    MigrateSecurityProviderRefs, MigrateServeConfig, MigrateSessionPersistProviderOverrides,
+    MigrateSessionPersistenceConfig, MigrateSessionProviderPersistence, MigrateSessionRecapConfig,
+    MigrateSessionResumeConfig, MigrateShadowSentinelConfig, MigrateShellCheckpointsConfig,
+    MigrateShellRiskChainWindowTurns, MigrateShellTransactional, MigrateSkillStateConfig,
+    MigrateSkillTrustRequireCheck, MigrateSkillsRegistry, MigrateSttToProvider,
+    MigrateSupervisorConfig, MigrateTelegramAllowedUserIds,
+    MigrateTelegramExpandableBlockquoteConfig, MigrateTelemetryConfig,
+    MigrateToolsCompressionConfig, MigrateTraceMetadata, MigrateTuiDelights, MigrateTuiMouse,
+    MigrateTuiPanelSizing, MigrateTuiThemeConfig, MigrateTuiThemeDefaults,
+    MigrateUtilityHighGainTools, MigrateVigilConfig, MigrateWorktreeConfig,
+    MigrateWorktreeGitTimeout, MigrateWorktreeQuotaFields,
 };
 
 /// Ordered registry of all sequential migration steps.
@@ -1088,9 +1101,14 @@ pub static MIGRATIONS: std::sync::LazyLock<Vec<Box<dyn Migration + Send + Sync>>
             // Step 120 — add an advisory [agents] instructions line (#7157)
             Box::new(MigrateAgentsInstructions),
             // Step 121 — rewrite the guardrail, quarantine and NLI provider keys to entry names
-            // (#7270)
+            // (#7270); causal IPI added by #7301
             Box::new(MigrateSecurityProviderRefs),
+            // Step 122 — advertise [mcp.servers.oauth.client] (#6914)
             Box::new(MigrateMcpOauthClientConfig),
+            // Step 123 — rewrite [acp] available_models prefixes to entry names (#7309)
+            Box::new(MigrateAcpModelKeys),
+            // Step 124 — comment out the former planner_max_tokens default (#7306)
+            Box::new(MigratePlannerMaxTokensDefault),
         ]
     });
 

@@ -139,7 +139,7 @@ max_sessions = 4
 session_idle_timeout_secs = 1800
 terminal_timeout_secs = 120
 # permission_file = "~/.config/zeph/acp-permissions.toml"
-# available_models = ["claude:claude-sonnet-5", "ollama:llama3"]
+# available_models = ["quality:claude-sonnet-5-6", "local:qwen3:8b"]
 # transport = "stdio"             # "stdio", "http", or "both"
 # http_bind = "127.0.0.1:8080"
 ```
@@ -154,7 +154,7 @@ terminal_timeout_secs = 120
 | `terminal_timeout_secs` | `120` | Terminal command execution timeout; `kill_terminal` is sent on expiry |
 | `permission_file` | none | Path to persisted tool permission decisions |
 | `terminal_timeout_secs` | `120` | Wall-clock timeout for IDE-proxied shell commands; `0` disables the timeout |
-| `available_models` | `[]` | Models advertised to the IDE for runtime switching (format: `provider:model`) |
+| `available_models` | `[]` | Models advertised to the IDE for runtime switching (format: `{[[llm.providers]] name}:{model}`; see [Model switching](#model-switching)) |
 | `transport` | `"stdio"` | Transport mode: `"stdio"`, `"http"`, or `"both"` |
 | `http_bind` | `"127.0.0.1:8080"` | Bind address for the HTTP transport |
 
@@ -637,7 +637,7 @@ When a config option is changed via `set_session_config_option`, Zeph emits a `C
     "update": {
       "type": "config_option_update",
       "options": [
-        { "id": "model", "value": "claude:claude-opus-4-8", "category": "model" }
+        { "id": "model", "value": "quality:claude-opus-5-6", "category": "model" }
       ]
     }
   }
@@ -652,7 +652,7 @@ Each config option is assigned a category for IDE grouping:
 
 | Option | Category | Values |
 |--------|----------|--------|
-| `model` | `Model` | Model identifiers (e.g., `claude:claude-sonnet-5`, `ollama:llama2`) |
+| `model` | `Model` | Model identifiers (e.g., `quality:claude-sonnet-5-6`, `local:llama3`) |
 | `temperature` | `Model` | Presets: `precise` (0.2), `balanced` (0.7), `creative` (1.0) |
 | `thinking` | `ThoughtLevel` | Extended thinking mode (if supported by the model) |
 | `auto_approve` | `Other` | Boolean approval for automated actions |
@@ -723,13 +723,17 @@ If you configure `available_models`, the IDE can switch between LLM providers at
 ```toml
 [acp]
 available_models = [
-  "claude:claude-sonnet-5",
-  "openai:gpt-4o",
-  "ollama:qwen3:14b",
+  "quality:claude-sonnet-5-6",   # entry name "quality", not the type "claude"
+  "fast:gpt-4o-mini",
+  "local:qwen3:14b",
 ]
 ```
 
-The IDE presents these as selectable options. Zeph routes each prompt to the chosen provider without restarting the server.
+The part before the first `:` is the `name` of a `[[llm.providers]]` entry. The rest is the model that entry runs. Any provider kind that `/provider` can switch to works here.
+
+The IDE presents these as selectable options, and a new session starts on the first one. With an empty list, Zeph builds one key per provider entry, the default entry (`default = true`) first, with its configured model; cached model lists add further keys (refresh them with `/model refresh`).
+
+Keys from older releases used the provider type (`claude:...`). `zeph migrate-config --in-place` rewrites them to the name of the first entry of that type.
 
 ## Advertised capabilities
 
@@ -1099,14 +1103,14 @@ When `unstable-session-model` is compiled in, the IDE can request a model change
 
 ```jsonc
 // IDE → Zeph
-{ "method": "set_session_model", "params": { "session_id": "...", "model": "claude:claude-opus-4-8" } }
+{ "method": "set_session_model", "params": { "session_id": "...", "model": "quality:claude-opus-5-6" } }
 
 // Zeph emits a SetSessionModel notification
 {
   "method": "notifications/session",
   "params": {
     "session_id": "...",
-    "update": { "type": "set_session_model", "model": "claude:claude-opus-4-8" }
+    "update": { "type": "set_session_model", "model": "quality:claude-opus-5-6" }
   }
 }
 ```

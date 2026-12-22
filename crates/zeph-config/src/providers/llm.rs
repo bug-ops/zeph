@@ -326,11 +326,68 @@ fn is_routing_none(s: &LlmRoutingStrategy) -> bool {
 }
 
 impl LlmConfig {
-    /// Effective provider kind for the primary (first/default) provider in the pool.
+    /// Index of the primary entry of `entries`: the one marked `default = true`, else the first
+    /// one that is not embed-only. `None` when no entry qualifies.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use zeph_config::{LlmConfig, ProviderEntry};
+    ///
+    /// let entries = [
+    ///     ProviderEntry::default(),
+    ///     ProviderEntry {
+    ///         default: true,
+    ///         ..ProviderEntry::default()
+    ///     },
+    /// ];
+    /// assert_eq!(LlmConfig::primary_index(&entries), Some(1));
+    /// ```
+    #[must_use]
+    pub fn primary_index(entries: &[ProviderEntry]) -> Option<usize> {
+        entries
+            .iter()
+            .position(|e| e.default)
+            .or_else(|| entries.iter().position(|e| !e.embed))
+    }
+
+    /// The entry the main agent runs on, see [`Self::primary_index`].
+    ///
+    /// Every consumer of "the default provider" must go through here, so that bootstrap, cost
+    /// attribution and display agree on it.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use zeph_config::{LlmConfig, ProviderEntry};
+    ///
+    /// let config = LlmConfig {
+    ///     providers: vec![
+    ///         ProviderEntry {
+    ///             name: Some("embedder".into()),
+    ///             embed: true,
+    ///             ..ProviderEntry::default()
+    ///         },
+    ///         ProviderEntry {
+    ///             name: Some("chat".into()),
+    ///             ..ProviderEntry::default()
+    ///         },
+    ///     ],
+    ///     ..LlmConfig::default()
+    /// };
+    /// let primary = config.primary_provider().expect("one chat entry");
+    /// assert_eq!(primary.effective_name(), "chat");
+    /// ```
+    #[must_use]
+    pub fn primary_provider(&self) -> Option<&ProviderEntry> {
+        Self::primary_index(&self.providers).and_then(|index| self.providers.get(index))
+    }
+
+    /// Effective provider kind for the primary provider in the pool.
     #[must_use]
     pub fn effective_provider(&self) -> ProviderKind {
-        self.providers
-            .first()
+        self.primary_provider()
+            .or_else(|| self.providers.first())
             .map_or(ProviderKind::Ollama, |e| e.provider_type)
     }
 
@@ -343,16 +400,12 @@ impl LlmConfig {
             .unwrap_or("http://localhost:11434")
     }
 
-    /// Effective model for the primary chat-capable provider.
+    /// Configured model of the primary provider, see [`Self::primary_index`].
     ///
-    /// Skips embed-only entries (those with `embed = true`) and returns the model of the
-    /// first provider that can handle chat requests. Falls back to `"qwen3:8b"` when no
-    /// chat-capable provider is configured.
+    /// Falls back to `"qwen3:8b"` when there is no primary entry or it sets no model.
     #[must_use]
     pub fn effective_model(&self) -> &str {
-        self.providers
-            .iter()
-            .find(|e| !e.embed)
+        self.primary_provider()
             .and_then(|e| e.model.as_deref())
             .unwrap_or("qwen3:8b")
     }

@@ -153,6 +153,11 @@ impl Clone for CandleProvider {
 }
 
 impl CandleProvider {
+    pub(crate) fn cap_max_tokens(&mut self, cap: std::num::NonZeroU32) {
+        let cap = usize::try_from(cap.get()).unwrap_or(usize::MAX);
+        self.generation_config.max_tokens = self.generation_config.max_tokens.min(cap);
+    }
+
     /// Create a new `CandleProvider` from a model source.
     ///
     /// # Errors

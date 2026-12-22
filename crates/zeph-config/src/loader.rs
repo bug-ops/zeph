@@ -607,6 +607,22 @@ impl Config {
                 &quarantine.model,
             )])?;
         }
+        let nli = &self.security.content_isolation.nli;
+        if nli.enabled {
+            self.check_provider_refs(&[(
+                "security.content_isolation.nli.provider",
+                &nli.provider,
+            )])?;
+        }
+        let causal_ipi = &self.security.causal_ipi;
+        if causal_ipi.enabled
+            && let Some(name) = causal_ipi.provider.as_deref()
+        {
+            self.check_provider_refs(&[(
+                "security.causal_ipi.provider",
+                &crate::providers::ProviderName::new(name),
+            )])?;
+        }
         Ok(())
     }
 

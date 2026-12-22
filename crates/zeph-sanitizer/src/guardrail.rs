@@ -205,7 +205,7 @@ impl GuardrailFilter {
     /// `router`, which are composite providers incompatible with binary classification.
     pub fn new(provider: AnyProvider, config: &GuardrailConfig) -> Result<Self, String> {
         // MEDIUM-01: reject non-leaf providers at construction time.
-        if let AnyProvider::Router(_) = &provider {
+        if provider.is_router() {
             return Err(format!(
                 "guardrail provider must be a leaf provider \
                  (ollama/claude/openai/compatible/gemini), got: {}",

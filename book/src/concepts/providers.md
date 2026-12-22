@@ -211,6 +211,8 @@ The `--reasoning-effort <low|medium|high>` CLI flag sets the same effort level a
 
 When a provider declines a request (for example a Claude safety refusal), Zeph shows "The model declined this request (category: ...)" and does not retry it or send it to a fallback provider; nothing from the refused turn is saved to history.
 
+OpenAI and OpenAI-compatible providers report a refusal in the reply's `refusal` field. Zeph treats it the same way, for streamed replies too, instead of showing an empty turn.
+
 ## Response Caching
 
 Enable SQLite-backed response caching to avoid redundant LLM calls for identical requests. The cache key is a blake3 hash of the full message history and model name. Streaming responses bypass the cache.

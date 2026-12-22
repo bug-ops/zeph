@@ -314,7 +314,10 @@ impl OpenAiProvider {
     /// Override generation parameters (temperature, top-p, frequency/presence penalty).
     #[must_use]
     pub fn with_generation_overrides(mut self, overrides: GenerationOverrides) -> Self {
-        self.generation_overrides = Some(overrides);
+        if let Some(cap) = overrides.max_tokens {
+            self.max_tokens = self.max_tokens.min(cap.get());
+        }
+        self.generation_overrides = Some(overrides.merged_over(self.generation_overrides.take()));
         self
     }
 
@@ -670,6 +673,7 @@ impl OpenAiProvider {
         };
         let choice = resp.choices.into_iter().next().ok_or_else(empty)?;
         let entropy = choice.logprobs.as_ref().and_then(ChatLogprobs::mean_nll);
+        check_refusal_field(&self.provider_name, choice.message.refusal.as_deref())?;
         Ok((choice.message.content.ok_or_else(empty)?, entropy))
     }
 
@@ -813,7 +817,7 @@ impl LlmProvider for OpenAiProvider {
     )]
     async fn chat_stream(&self, messages: &[Message]) -> Result<ChatStream, LlmError> {
         let response = self.send_stream_request(messages).await?;
-        Ok(openai_sse_to_stream(response))
+        Ok(openai_sse_to_stream(response, &self.provider_name))
     }
 
     fn supports_streaming(&self) -> bool {
@@ -1076,13 +1080,17 @@ impl LlmProvider for OpenAiProvider {
             self.store_cache_usage(usage);
         }
 
-        let content = resp
-            .choices
-            .first()
-            .and_then(|c| c.message.content.as_deref())
-            .ok_or(LlmError::EmptyResponse {
-                provider: "openai".into(),
-            })?;
+        let message = resp.choices.first().map(|c| &c.message);
+        check_refusal_field(
+            &self.provider_name,
+            message.and_then(|m| m.refusal.as_deref()),
+        )?;
+        let content =
+            message
+                .and_then(|m| m.content.as_deref())
+                .ok_or(LlmError::EmptyResponse {
+                    provider: "openai".into(),
+                })?;
 
         serde_json::from_str::<T>(content).map_err(|e| LlmError::StructuredParse(e.to_string()))
     }
@@ -1249,7 +1257,7 @@ impl OpenAiProvider {
             return Err(LlmError::api_error("openai", status.as_u16(), &text));
         }
 
-        self.decode_tool_chat_response_with_entropy(&text, "openai")
+        self.decode_tool_chat_response_with_entropy(&text, &self.provider_name)
     }
 
     /// Decode a raw tool-chat JSON response body into a [`ChatResponse`].
@@ -1287,6 +1295,7 @@ impl OpenAiProvider {
                 provider: provider_name.into(),
             })?;
         let entropy = choice.logprobs.as_ref().and_then(ChatLogprobs::mean_nll);
+        check_refusal_field(provider_name, choice.message.refusal.as_deref())?;
 
         if let Some(tool_calls) = choice.message.tool_calls
             && !tool_calls.is_empty()
@@ -1570,6 +1579,8 @@ impl ChatLogprobs {
 struct ChatMessage {
     // `None` for a refusal (`content: null`): the reply is billed but is not an answer.
     content: Option<String>,
+    #[serde(default)]
+    refusal: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -1652,6 +1663,8 @@ struct ToolChatMessage {
     #[serde(default, deserialize_with = "deserialize_null_string_as_default")]
     content: String,
     #[serde(default)]
+    refusal: Option<String>,
+    #[serde(default)]
     tool_calls: Option<Vec<OpenAiToolCall>>,
 }
 
@@ -1665,6 +1678,22 @@ struct OpenAiToolCall {
 struct OpenAiToolCallFunction {
     name: String,
     arguments: String,
+}
+
+/// Turn a non-empty `refusal` field into [`LlmError::Refused`], so a declined reply is not read
+/// as an empty or partial answer. Call it after recording usage: a refused reply is billed.
+pub(crate) fn check_refusal_field(provider: &str, refusal: Option<&str>) -> Result<(), LlmError> {
+    let Some(text) = refusal.filter(|t| !t.is_empty()) else {
+        return Ok(());
+    };
+    Err(LlmError::Refused {
+        provider: provider.to_owned(),
+        category: None,
+        explanation: Some(crate::error::sanitize_provider_text(
+            text,
+            crate::error::ApiErrorDetail::MAX_MESSAGE_CHARS,
+        )),
+    })
 }
 
 fn deserialize_null_string_as_default<'de, D>(deserializer: D) -> Result<String, D::Error>

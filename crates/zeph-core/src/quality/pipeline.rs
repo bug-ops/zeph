@@ -31,6 +31,15 @@ impl SelfCheckPipeline {
     pub(crate) fn cfg_ref(&self) -> &QualityConfig {
         &self.cfg
     }
+
+    /// The same pipeline with both stages reporting their calls to `sink`.
+    pub(crate) fn metered(&self, sink: &zeph_llm::UsageSink) -> Self {
+        Self {
+            cfg: self.cfg.clone(),
+            proposer: self.proposer.clone().metered(Arc::clone(sink)),
+            checker: self.checker.clone().metered(Arc::clone(sink)),
+        }
+    }
 }
 
 impl SelfCheckPipeline {

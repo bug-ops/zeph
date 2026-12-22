@@ -274,6 +274,14 @@ is a thin `reqwest`-based raw HTTP client that covers these gap methods.
 
 ---
 
+## Telegram Listener Startup (#7312)
+
+- The listener calls `getMe` before polling; a rejected token stops it with one ERROR and `recv()` returns `ChannelError::Telegram`. Other failures retry with 2 s to 60 s backoff. `start()` stays synchronous and performs no network call
+- The Guest Mode proxy forwards only end-to-end headers in both directions (no `Host`, `Content-Length`, `Connection` or other hop-by-hop headers), to the bot's configured API URL
+- NEVER restart the listener after `InvalidToken`
+
+---
+
 ## Telegram Reaction Moderation Tools (#3770)
 
 Issue #3731. `crates/zeph-channels/src/telegram_moderation.rs`, `crates/zeph-tools/src/moderation.rs`.

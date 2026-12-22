@@ -12,6 +12,8 @@ use dashmap::DashMap;
 use tokio::sync::RwLock;
 use tokio::sync::{mpsc, watch};
 
+use zeph_common::secret_redact::{sanitize_upstream_text, scrub_secrets};
+use zeph_common::text::truncate_to_chars;
 use zeph_common::types::McpServerId;
 use zeph_llm::status::StatusSender;
 /// Per-server trust config: (`trust_level`, `tool_allowlist`, `expected_tools`,
@@ -48,6 +50,9 @@ pub(crate) use zeph_config::McpTrustLevel;
 /// a single registration with many flagged descriptions (e.g. from false positives)
 /// from permanently destroying server trust.
 const MAX_INJECTION_PENALTIES_PER_REGISTRATION: usize = 3;
+
+/// Upper bound on a published connect-failure reason, in characters.
+const MAX_FAILURE_REASON_CHARS: usize = 512;
 
 /// Transport type for MCP server connections.
 ///
@@ -281,10 +286,11 @@ struct ConnectOutput {
     )>,
 }
 
-/// Outcome of a single server connection attempt from [`McpManager::connect_all`].
+/// Outcome of a single server connection attempt.
 ///
-/// One `ServerConnectOutcome` is returned per configured server. Inspect `connected`
-/// to distinguish success from failure; `error` is empty when `connected` is `true`.
+/// [`McpManager::connect_all`] returns one per non-OAuth server; OAuth servers report theirs
+/// through [`McpManager::subscribe_deferred_outcomes`]. Inspect `connected` to distinguish
+/// success from failure; `error` is empty when `connected` is `true`.
 #[derive(Debug, Clone)]
 pub struct ServerConnectOutcome {
     /// Server ID from [`ServerEntry::id`].
@@ -293,7 +299,8 @@ pub struct ServerConnectOutcome {
     pub connected: bool,
     /// Number of tools registered after sanitization and trust filtering.
     pub tool_count: usize,
-    /// Human-readable failure reason. Empty when `connected` is `true`.
+    /// Human-readable failure reason, safe to display: secret shapes and control characters
+    /// are removed and its length is bounded. Empty when `connected` is `true`.
     pub error: String,
     /// Number of `input_schema`s dropped for exceeding `MAX_SCHEMA_DEPTH` (`0` on failure).
     /// See [`crate::sanitize::SanitizeResult::input_schemas_dropped`].
@@ -301,6 +308,22 @@ pub struct ServerConnectOutcome {
     /// Number of `output_schema`s dropped for injection or exceeding `MAX_SCHEMA_DEPTH`
     /// (`0` on failure). See [`crate::sanitize::SanitizeResult::output_schemas_dropped`].
     pub output_schemas_dropped: usize,
+}
+
+impl ServerConnectOutcome {
+    /// A failed attempt. `reason` can carry server-controlled text and ends up on screen, so it
+    /// is scrubbed here.
+    fn failed(id: McpServerId, reason: &str) -> Self {
+        let clean = sanitize_upstream_text(reason, usize::MAX);
+        Self {
+            id,
+            connected: false,
+            tool_count: 0,
+            error: truncate_to_chars(&scrub_secrets(&clean), MAX_FAILURE_REASON_CHARS),
+            input_schemas_dropped: 0,
+            output_schemas_dropped: 0,
+        }
+    }
 }
 
 /// Order the server ids in `present` deterministically: configured servers first (in config
@@ -379,6 +402,9 @@ pub struct McpManager {
     refresh_rx: SyncMutex<Option<mpsc::Receiver<ToolRefreshEvent>>>,
     /// Broadcasts the full flattened tool list after any server refresh.
     tools_watch_tx: watch::Sender<Vec<McpTool>>,
+    /// Publishes the per-server outcomes of [`McpManager::connect_oauth_deferred`], which runs
+    /// after the agent has been built and so cannot return them to it.
+    deferred_outcomes_tx: watch::Sender<Vec<ServerConnectOutcome>>,
     /// Shared rate-limit state across all `ToolListChangedHandler` instances.
     last_refresh: Arc<DashMap<McpServerId, Instant>>,
     /// Per-server OAuth credential stores. Keyed by server ID.

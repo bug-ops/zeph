@@ -86,7 +86,7 @@ SO THAT I can pinpoint the expensive or slow turn instead of only seeing a daily
 ## One Recording Path, Compaction and Error-Path Billing (#7288, #7283)
 
 - One path, `Agent::record_call(&CallUsage, UsageSource)`, charges `CostTracker` and builds the ledger row from the same `CallUsage`, `auxiliary` included, so charge and row cost are equal. It is a no-op when cost tracking is off
-- `EnsembleMember` rows are the exception: they stay on the inline path in `scheduler_loop.rs`, one row per member (member token counts can exist without provider usage), with `auxiliary` counted in both the charge and the row
+- `EnsembleMember` calls are metered under the member's configured name and drained after verification, on the success and failure arms (quorum miss and timeout included), so every member request is charged from real provider usage (#7297). `MemberUsage` and `EnsembleVerifier::last_usage` (chars/4 estimates) are removed
 - `CallUsage` is snapshotted from the provider instance that served the call, before its next request (`CallUsage::from_provider`, `None` when no usage was reported). Crates without a `CostTracker` report it through `UsageSink`; the agent buffers it and drains after compaction, at turn end, and at shutdown before metrics are finalized
 - Covered: calls through `SummarizationDeps`, deferred tool-pair summaries, task-goal and subgoal extraction, the compaction probe, the shutdown summary (each attempt billed) and the session digest stored at shutdown. New `UsageSource::{Compaction, ShutdownSummary}`, no DB migration
 - A background or chunk call on a cloned provider uses `AnyProvider::with_own_usage_slot()`, so concurrent calls never read each other's usage
@@ -95,7 +95,23 @@ SO THAT I can pinpoint the expensive or slow turn instead of only seeing a daily
 - A billed plan-cache adaptation that falls back to the planner is recorded too, also when planning then fails; both rows carry the whole planning latency
 - Cocoon and Gonka copy usage before returning a response decode error
 - The shutdown session digest is recorded as `shutdown_summary`
-- Known limits (unbilled): a provider failure followed by a successful fallback inside the router; a structured schema resend cancelled by an outer timeout; the inline sub-task tool loop (`run_inline_tool_loop`); the plan verifier; the `/new` and `/recap` session digests; condensation on session resume; other background calls outside the list above (memory, skills, learning, quality)
+- Known limits (unbilled): standalone CLI commands without an agent (`knowledge`, `bench`, `--experiment-run`, #7335); paid embedding calls (#7327); OpenAI streaming requests, which never ask for usage (#7333). The daily cap is enforced only in the main tool loop, not during plan orchestration (#7325)
+
+## Metering Boundary and Usage Queue (#7292-#7297)
+
+- `AnyProvider::metered(sink)` wraps a provider in `MeteredProvider`, the accounting point for calls of subsystems that keep no books (memory, skills, learning, quality, security checks, session resume, shadow probes, scheduled experiments, ACP session titles). Every `chat*` call, streams included, reports the usage of its own request; a cancelled call is reported too, because it may already be billed. Embedding calls pass through
+- A metered provider accounts for itself: `CallUsage::from_provider` returns `None` for it, so an explicit billing site never charges the same call twice
+- `UsageQueue` (bounded at 4096 calls, overflow logs a WARN and drops) holds reported calls until an agent drains them through `record_call` at turn end and at shutdown
+- New sources: `UsageSource::{Orchestration, Background}`. The inline sub-task tool loop records each request; the per-task and whole-plan verifier, predicate evaluation and goal supervisor are `Orchestration`; resume condensation is `Compaction`
+- Attribution rule: a per-session queue (`Agent::with_session_usage_queue`; resume condenser, ACP title, shadow probe) writes rows with that session's conversation id. A process-shared queue (`Agent::with_usage_queue`; providers built once per process) charges each call once, to whichever attached agent drains it first, and the row carries no conversation id. A process that runs one agent (CLI, daemon) attaches the application queue as its session queue
+- A provider with no queue attached is not billed: every agent construction site MUST attach the shared queue
+
+## Router, Resend and Served-Model Billing (#7294-#7297, #7307)
+
+- The router bills every attempt that returned usage, discarded ones (failed, rejected, fallback, triage classification) included, and names and prices each call by the provider and model that answered, falling back to the configured values. Triage routing reads usage from the tier instance that made the call, and routed Claude streams report usage
+- A call that resends (structured retry, Claude typed-tool nudge, Claude `schema_enforcement_failed`) is billed once per request: `LlmProvider::supersede_response_usage` keeps the earlier attempt's usage before the resend
+- Known limit (`cascade` strategy only, #7343): a Claude router candidate is borrowed, so concurrent calls on one router share its usage tracker and a failed or late call can read another call's usage; `ema`, `thompson` and `bandit` clone their candidates
+- The ledger and model label follow the `default = true` provider (else the first non-embedding entry), and the CLI row names the entry actually built
 
 ## Keepalive Ping Usage (#6911, spec 091)
 

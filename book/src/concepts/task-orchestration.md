@@ -117,7 +117,7 @@ The planner receives the list of available `SubAgentDef` entries and includes ea
 Two config fields control planner behavior:
 
 - `planner_provider` — provider name from `[[llm.providers]]` for planning LLM calls. When empty, the agent's primary provider is used. Set this to a provider name (e.g. `"quality"`) to dedicate a specific model for planning.
-- `planner_max_tokens` — maximum tokens for the planner LLM response (default: 4096). Currently reserved for future use: the underlying `chat_typed` API does not yet support per-call token limits.
+- `planner_max_tokens` — optional output token cap for planner responses. Unset by default, so the planner provider's own `max_tokens` applies. A set value (greater than 0) lowers that limit for every provider and never raises it. Reasoning models spend the cap on reasoning too, so a low value can truncate or empty a plan (a Claude or Gemini thinking budget is added on top). `zeph migrate-config --in-place` comments out the former default of `4096`.
 
 See [Configuration](../reference/configuration.md) for the full `[orchestration]` section reference.
 
@@ -505,7 +505,7 @@ default_failure_strategy = "abort"  # abort, retry, skip, or ask (default: "abor
 default_max_retries = 3             # Retries for the "retry" strategy (default: 3)
 task_timeout_secs = 300             # Per-task timeout in seconds, 0 = fallback to 600s (default: 300)
 # planner_provider = "quality"      # Provider name from [[llm.providers]] for planning; empty = primary provider
-planner_max_tokens = 4096           # Max tokens for planner response (default: 4096; reserved)
+# planner_max_tokens = 4096         # Optional output token cap for planner responses (default: unset)
 dependency_context_budget = 16384   # Character budget for cross-task context (default: 16384)
 confirm_before_execute = true       # Show confirmation before executing a plan (default: true)
 aggregator_max_tokens = 4096        # Token budget for the aggregation LLM call (default: 4096)
@@ -550,7 +550,6 @@ During hard compaction, the summarizer preserves messages associated with active
 - **Task count cap:** The `max_tasks` limit (default 20) is enforced at planning time. Graphs exceeding this limit are rejected by `dag::validate` and must be decomposed into smaller sub-goals.
 - **Dynamic re-planning via verification:** When `verify_provider` is set and a task completes with gaps, `PlanVerifier` can inject new tasks into the live graph. This is the only supported form of dynamic graph modification — the original task structure is otherwise fixed once confirmed.
 - **No hot-reload of orchestration config:** Changes to the `[orchestration]` section of `config.toml` require a restart to take effect.
-- **`planner_max_tokens` is reserved:** This config field is parsed and stored but not yet applied at runtime. The underlying `chat_typed` API does not yet support per-call token limits.
 - **Residual prompt injection risk:** Task descriptions and cross-task context are wrapped in `ContentSanitizer` spotlight tags to mitigate prompt injection, but the risk is not fully eliminated — treat orchestrated task outputs with appropriate caution.
 - **Single-agent inline execution:** When no sub-agents are defined, tasks run inline on the main provider in sequence (no parallelism). Configure `[agents]` entries and `max_parallel > 1` for concurrent execution.
 

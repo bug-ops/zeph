@@ -782,8 +782,8 @@ default_failure_strategy = "abort"
 default_max_retries = 3
 # Task execution timeout in seconds (0 = no timeout)
 task_timeout_secs = 300
-# Maximum tokens budget for planner LLM responses
-planner_max_tokens = 4096
+# Opt-in output token cap for planner LLM responses
+# planner_max_tokens = 4096
 # Total character budget for cross-task dependency context injection
 dependency_context_budget = 16384
 # Show a confirmation prompt before executing a plan

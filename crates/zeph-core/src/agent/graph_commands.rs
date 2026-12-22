@@ -415,11 +415,7 @@ impl<C: Channel + Send + 'static> GraphAccess for Agent<C> {
             .memory
             .as_ref()
             .map_or(5, |m| m.embed_timeout().as_secs());
-        let provider = if graph_cfg.extract_provider.as_str().is_empty() {
-            self.provider.clone()
-        } else {
-            self.resolve_background_provider(graph_cfg.extract_provider.as_str())
-        };
+        let provider = self.resolve_background_provider(graph_cfg.extract_provider.as_str());
         Box::pin(
             async move {
                 let total = store.unprocessed_message_count().await.unwrap_or(0);

@@ -360,7 +360,7 @@ impl LlmProvider for CocoonProvider {
                 let text = crate::http::read_body(response).await?;
                 return Err(crate::http::api_failure("cocoon", status, &text));
             }
-            Ok(openai_sse_to_stream(response))
+            Ok(openai_sse_to_stream(response, "cocoon"))
         }
         .instrument(span)
         .await

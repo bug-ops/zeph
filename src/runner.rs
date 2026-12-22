@@ -204,6 +204,31 @@ where
     safe_mode: bool,
 }
 
+/// Name and model of the provider that was built as the main one, for cost attribution.
+///
+/// The built provider answers to its `[[llm.providers]]` entry name, also after bootstrap fell
+/// back to another entry. A router has its own name, so it is attributed to the primary entry.
+fn main_provider_identity(
+    llm: &zeph_core::config::LlmConfig,
+    provider: &LlmAnyProvider,
+) -> (String, String) {
+    let built = llm
+        .providers
+        .iter()
+        .find(|e| e.effective_name() == provider.name());
+    if let Some(entry) = built {
+        let model = Some(provider.model_identifier())
+            .filter(|model| !model.is_empty())
+            .map_or_else(|| entry.effective_model(), str::to_owned);
+        return (entry.effective_name(), model);
+    }
+    let name = llm.primary_provider().map_or_else(
+        || provider.name().to_owned(),
+        zeph_core::config::ProviderEntry::effective_name,
+    );
+    (name, llm.effective_model().to_owned())
+}
+
 /// Build the `Agent` from the `AgentBuilder` construction chain used by the CLI bootstrap path
 /// (`run()`), extracted verbatim so it is unit-testable without running the whole CLI bootstrap
 /// (#5819). Mirrors `crate::serve::agent_factory::build_agent_factory`'s `Deps`-taking shape.
@@ -526,36 +551,6 @@ fn resolve_stt_api_key(config: &Config, entry: &zeph_core::config::ProviderEntry
     }
 }
 
-/// RAII guard that aborts the early TUI rendering task if setup fails between
-/// `start_tui_early` and the final `run_tui_agent` call.
-///
-/// Ensures the terminal is not left in raw mode when any `?` operator between
-/// those two points returns `Err`.
-#[cfg(feature = "tui")]
-struct EarlyTuiGuard(Option<crate::tui_bridge::EarlyTuiHandle>);
-
-#[cfg(feature = "tui")]
-impl EarlyTuiGuard {
-    fn new(handle: Option<crate::tui_bridge::EarlyTuiHandle>) -> Self {
-        Self(handle)
-    }
-
-    /// Consume the guard without aborting — called when setup succeeds and
-    /// the TUI task is handed off to `run_tui_agent`.
-    fn defuse(mut self) -> Option<crate::tui_bridge::EarlyTuiHandle> {
-        self.0.take()
-    }
-}
-
-#[cfg(feature = "tui")]
-impl Drop for EarlyTuiGuard {
-    fn drop(&mut self) {
-        // TODO(#7310): reached only when setup fails before `defuse`; dropping the handle neither
-        // stops the TUI thread nor restores the terminal. The normal exit path is `stop_tui`.
-        let _ = self.0.take();
-    }
-}
-
 /// Mint, resume, or hydrate this conversation's durable session event log (spec-068, #5343;
 /// #5451).
 ///
@@ -585,6 +580,7 @@ async fn init_session_sink(
     config: &Config,
     provider: &LlmAnyProvider,
     budget_tokens: usize,
+    usage_queue: &zeph_core::UsageQueue,
 ) -> anyhow::Result<(
     Option<std::sync::Arc<zeph_agent_persistence::SessionSink>>,
     Vec<zeph_llm::provider::Message>,
@@ -667,7 +663,7 @@ async fn init_session_sink(
     let data_dir = std::path::PathBuf::from(&session_config.data_dir);
     let session_path = zeph_session::session_dir(&data_dir, &session_id);
     let (condenser, token_counter_adapter) =
-        zeph_core::provider_factory::build_resume_condenser(config, provider);
+        zeph_core::provider_factory::build_resume_condenser(config, provider, usage_queue);
     match zeph_agent_persistence::hydrate_and_condense(
         &session_path,
         &store,
@@ -808,12 +804,31 @@ fn configure_history_integrity(key_path: &std::path::Path, vault_path: &std::pat
     }
 }
 
+/// Run the agent session selected by `cli`.
+///
+/// # Errors
+///
+/// Returns the startup or runtime error of the session. With `--tui`, the terminal has been
+/// restored by then, so the error can be printed on the normal screen.
+pub(crate) async fn run(cli: Cli) -> anyhow::Result<()> {
+    #[cfg(feature = "tui")]
+    return crate::tui_bridge::run_with_early_tui(async move |early_tui| {
+        Box::pin(run_session(cli, early_tui)).await
+    })
+    .await;
+    #[cfg(not(feature = "tui"))]
+    Box::pin(run_session(cli)).await
+}
+
 #[expect(
     clippy::too_many_lines,
     clippy::large_futures,
-    reason = "run keeps ordered steps together because they share state and control flow; keeps the composed async path concrete to preserve static dispatch without adding boxing"
+    reason = "run_session keeps ordered steps together because they share state and control flow; keeps the composed async path concrete to preserve static dispatch without adding boxing"
 )]
-pub(crate) async fn run(mut cli: Cli) -> anyhow::Result<()> {
+async fn run_session(
+    mut cli: Cli,
+    #[cfg(feature = "tui")] early_tui_slot: &mut Option<crate::tui_bridge::EarlyTuiHandle>,
+) -> anyhow::Result<()> {
     // Early-exit flags that do not require config loading.
     if cli.dump_config_defaults {
         let toml = zeph_core::config::Config::dump_defaults()
@@ -1608,8 +1623,6 @@ pub(crate) async fn run(mut cli: Cli) -> anyhow::Result<()> {
     let mut channel_opt: Option<AppChannel> = None;
     #[cfg(feature = "tui")]
     let mut tui_handle: Option<crate::channel::TuiHandle> = None;
-    #[cfg(feature = "tui")]
-    let early_tui_guard: EarlyTuiGuard;
 
     #[cfg(feature = "tui")]
     let mut json_sink: Option<std::sync::Arc<zeph_core::json_event_sink::JsonEventSink>> = None;
@@ -1617,11 +1630,9 @@ pub(crate) async fn run(mut cli: Cli) -> anyhow::Result<()> {
     if tui_active {
         let (ch, mut th, _sink) =
             create_channel_with_tui(app.config(), true, None, exec_mode, None).await?;
-        early_tui_guard = EarlyTuiGuard::new(th.as_mut().map(|h| start_tui_early(h, app.config())));
+        *early_tui_slot = th.as_mut().map(|h| start_tui_early(h, app.config()));
         channel_opt = Some(ch);
         tui_handle = th;
-    } else {
-        early_tui_guard = EarlyTuiGuard::new(None);
     }
 
     // Drain status messages that arrive during init into the already-running TUI.
@@ -1634,7 +1645,7 @@ pub(crate) async fn run(mut cli: Cli) -> anyhow::Result<()> {
     let tui_status_rx_for_params: Option<zeph_llm::status::StatusReceiver>;
     #[cfg(feature = "tui")]
     {
-        if let Some(ref early) = early_tui_guard.0 {
+        if let Some(early) = early_tui_slot.as_ref() {
             // The forwarder task terminates naturally when all `agent_status_tx` senders are
             // dropped at the end of bootstrap. The TUI thread observes the channel close and
             // shuts down independently, so explicit abort is not needed. Dropping the handle
@@ -1654,7 +1665,7 @@ pub(crate) async fn run(mut cli: Cli) -> anyhow::Result<()> {
     #[cfg(feature = "tui")]
     macro_rules! tui_status {
         ($msg:expr) => {
-            if let Some(ref early) = early_tui_guard.0 {
+            if let Some(early) = early_tui_slot.as_ref() {
                 let _ = early
                     .agent_tx
                     .send(crate::tui_bridge::lane_set(
@@ -1670,7 +1681,7 @@ pub(crate) async fn run(mut cli: Cli) -> anyhow::Result<()> {
     #[cfg(feature = "tui")]
     macro_rules! tui_status_clear {
         () => {
-            if let Some(ref early) = early_tui_guard.0 {
+            if let Some(early) = early_tui_slot.as_ref() {
                 let _ = early
                     .agent_tx
                     .send(crate::tui_bridge::lane_clear(
@@ -2125,7 +2136,11 @@ pub(crate) async fn run(mut cli: Cli) -> anyhow::Result<()> {
             let data_dir = std::path::PathBuf::from(&app.config().session.data_dir);
             let session_path = zeph_session::session_dir(&data_dir, &resume_id);
             let (condenser, token_counter_adapter) =
-                zeph_core::provider_factory::build_resume_condenser(app.config(), &provider);
+                zeph_core::provider_factory::build_resume_condenser(
+                    app.config(),
+                    &provider,
+                    &app.usage_queue(),
+                );
             match zeph_agent_persistence::hydrate_and_condense(
                 &session_path,
                 &session_store,
@@ -2209,8 +2224,15 @@ pub(crate) async fn run(mut cli: Cli) -> anyhow::Result<()> {
     let session_sink = if let Some(sink) = resumed_session_sink {
         Some(sink)
     } else {
-        let (sink, hydrated_messages, last_active) =
-            init_session_sink(&memory, conversation_id, config, &provider, budget_tokens).await?;
+        let (sink, hydrated_messages, last_active) = init_session_sink(
+            &memory,
+            conversation_id,
+            config,
+            &provider,
+            budget_tokens,
+            &app.usage_queue(),
+        )
+        .await?;
         if !hydrated_messages.is_empty() {
             resumed_messages = hydrated_messages;
             resume_last_active = last_active;
@@ -2479,7 +2501,8 @@ pub(crate) async fn run(mut cli: Cli) -> anyhow::Result<()> {
         turn_trust_floor.clone(),
         mcp_ids_handle.clone(),
     );
-    let policy_gate_pieces = crate::agent_setup::build_policy_gate_pieces(config, &provider).await;
+    let policy_gate_pieces =
+        crate::agent_setup::build_policy_gate_pieces(config, &provider, &app.usage_queue()).await;
     let tool_executor = crate::agent_setup::apply_policy_gate_chain(
         trust_gated,
         &policy_gate_pieces,
@@ -2559,7 +2582,7 @@ pub(crate) async fn run(mut cli: Cli) -> anyhow::Result<()> {
                 None => probe_provider,
             };
             let llm_probe = zeph_core::agent::shadow_sentinel::LlmSafetyProbe::new(
-                std::sync::Arc::new(probe_provider),
+                std::sync::Arc::new(app.background_metered(probe_provider)),
                 sentinel_cfg.probe_timeout_ms,
                 sentinel_cfg.deny_on_timeout,
             );
@@ -2672,14 +2695,14 @@ pub(crate) async fn run(mut cli: Cli) -> anyhow::Result<()> {
                 .build_eval_provider()
                 .unwrap_or_else(|| provider.clone());
             Some((
-                std::sync::Arc::new(provider.clone()),
-                std::sync::Arc::new(eval_provider),
+                std::sync::Arc::new(app.background_metered(provider.clone())),
+                std::sync::Arc::new(app.background_metered(eval_provider)),
             ))
         } else {
             None
         };
 
-    let session_config = zeph_core::AgentSessionConfig::from_config(config, budget_tokens);
+    let mut session_config = zeph_core::AgentSessionConfig::from_config(config, budget_tokens);
 
     // Pre-resolve RL embed dim before embedding_provider is moved into the agent builder.
     let rl_embed_dim_resolved = if config.skills.rl_routing_enabled {
@@ -2713,10 +2736,8 @@ pub(crate) async fn run(mut cli: Cli) -> anyhow::Result<()> {
 
     // Precompute before moving into `BuildAgentDeps` — mirrors the inline chain's prior
     // expression-argument evaluation order exactly.
-    let active_provider_name = config.llm.providers.iter().find(|e| !e.embed).map_or_else(
-        || provider.name().to_owned(),
-        zeph_core::config::ProviderEntry::effective_name,
-    );
+    let (active_provider_name, active_model_name) = main_provider_identity(&config.llm, &provider);
+    session_config.model_name.clone_from(&active_model_name);
     let tiered_retrieval_classifier_provider = app
         .build_tiered_retrieval_classifier_provider()
         .map(std::sync::Arc::new);
@@ -2758,7 +2779,8 @@ pub(crate) async fn run(mut cli: Cli) -> anyhow::Result<()> {
         },
         channel,
     )
-    .await;
+    .await
+    .with_session_usage_queue(app.usage_queue());
 
     // D-10 (spec-068 §12.3): seed replayed history from `sessions resume`'s hydration above —
     // mirrors ACP's own `with_preloaded_messages` usage. Sets `history_preloaded`, so the
@@ -3038,16 +3060,18 @@ pub(crate) async fn run(mut cli: Cli) -> anyhow::Result<()> {
     let agent = agent_setup::apply_pii_classifier(agent, config);
     #[cfg(feature = "classifiers")]
     let agent = agent_setup::apply_pii_ner_classifier(agent, config);
-    let agent = agent_setup::apply_causal_analyzer(
+    let agent = agent_setup::apply_causal_analyzer_with_cfg(
         agent,
         provider.clone(),
-        config,
+        app.build_causal_ipi_provider()?,
+        &config.security.causal_ipi,
         app.secret_registry().as_ref(),
     );
-    let agent = agent_setup::apply_nli_sanitizer(
+    let agent = agent_setup::apply_nli_sanitizer_with_cfg(
         agent,
         provider.clone(),
-        config,
+        app.build_nli_provider()?,
+        &config.security.content_isolation.nli,
         app.secret_registry().as_ref(),
     );
 
@@ -3071,7 +3095,7 @@ pub(crate) async fn run(mut cli: Cli) -> anyhow::Result<()> {
     };
     // Wire index progress to TUI immediately after the indexer is created.
     #[cfg(feature = "tui")]
-    if let (Some(early), Some(rx)) = (&early_tui_guard.0, index_progress_rx.clone()) {
+    if let (Some(early), Some(rx)) = (early_tui_slot.as_ref(), index_progress_rx.clone()) {
         let fut = forward_index_progress_to_tui(rx, early.agent_tx.clone());
         let cell = std::sync::Arc::new(parking_lot::Mutex::new(Some(fut)));
         supervisor.spawn(TaskDescriptor {
@@ -3135,7 +3159,10 @@ pub(crate) async fn run(mut cli: Cli) -> anyhow::Result<()> {
     let agent = agent.with_learning(config.skills.learning.clone());
 
     // Wire SkillEvaluator — enabled in both normal and bare mode (quality gate only).
-    let skill_evaluator = crate::bootstrap::skills::build_skill_evaluator(config, &provider);
+    let skill_evaluator =
+        crate::bootstrap::skills::build_skill_evaluator(config, &provider, |critic| {
+            app.background_metered(critic)
+        });
     let (eval_weights, eval_threshold) = if let Some(ref _eval) = skill_evaluator {
         let eval_cfg = &config.skills.evaluation;
         (
@@ -3739,7 +3766,7 @@ pub(crate) async fn run(mut cli: Cli) -> anyhow::Result<()> {
             compaction_threshold,
             vault_backend: config.vault.backend.to_string(),
             autosave_enabled: config.memory.autosave_assistant,
-            model_name_override: Some(config.llm.effective_model().to_owned()),
+            model_name_override: Some(active_model_name),
         }
     };
     // Spawn egress telemetry drain now that metrics_tx is available.
@@ -4078,12 +4105,10 @@ pub(crate) async fn run(mut cli: Cli) -> anyhow::Result<()> {
     agent.sync_graph_counts().await;
     agent.init_semantic_index().await;
 
-    agent_setup::spawn_ctrl_c_handler(agent.cancel_signal(), shutdown_tx, Some(&*supervisor));
+    let _ctrl_c_supervisor = agent_setup::spawn_ctrl_c_handler(agent.cancel_signal(), shutdown_tx);
     early_ctrlc.abort();
     #[cfg(feature = "tui")]
     tui_status!("Loading conversation history...");
-    // load_history is the last fallible call before run_tui_agent.
-    // EarlyTuiGuard handles cleanup for all prior ? operators automatically.
     agent.load_history().await?;
     #[cfg(feature = "tui")]
     tui_status_clear!();
@@ -4105,8 +4130,8 @@ pub(crate) async fn run(mut cli: Cli) -> anyhow::Result<()> {
 
     #[cfg(feature = "tui")]
     if let Some(tui_handle) = tui_handle {
-        // Defuse the guard — TUI task is handed off to run_tui_agent, which owns cleanup.
-        let early_tui = early_tui_guard.defuse();
+        // The TUI is handed off to run_tui_agent, which owns its cleanup from here.
+        let early_tui = early_tui_slot.take();
         // index_progress_rx was already forwarded to TUI after apply_code_indexer;
         // pass None here to avoid spawning a duplicate forwarder.
         let progress_for_params = if early_tui.is_some() {
@@ -4146,7 +4171,7 @@ pub(crate) async fn run(mut cli: Cli) -> anyhow::Result<()> {
     }
     // When the tui feature is compiled in but running in CLI mode, status_rx was moved
     // into tui_status_rx_for_params above. Recover it here; it is always Some in CLI mode
-    // because the early forwarder is only spawned when early_tui_guard.0 is Some (TUI path).
+    // because the early forwarder is only spawned when the early TUI is running (TUI path).
     #[cfg(feature = "tui")]
     let status_rx = tui_status_rx_for_params
         .expect("status_rx must be Some in CLI mode: early forwarder only runs on TUI path");
@@ -5037,6 +5062,51 @@ mod tests {
     /// `build_agent_factory_wires_skill_matching_config` (`src/serve/agent_factory.rs`): asserts
     /// the *exact* threshold value echoed by `ConfusabilityReport`'s `Display` output, not just
     /// "non-default", so a swapped argument in `with_skill_matching_config` would also be caught.
+    fn ollama_entry(name: &str, model: &str, default: bool) -> zeph_core::config::ProviderEntry {
+        zeph_core::config::ProviderEntry {
+            provider_type: zeph_core::config::ProviderKind::Ollama,
+            name: Some(name.into()),
+            model: Some(model.into()),
+            default,
+            ..zeph_core::config::ProviderEntry::default()
+        }
+    }
+
+    #[test]
+    fn main_provider_identity_follows_the_default_entry() {
+        let mut config = Config::default();
+        config.llm.providers = vec![
+            ollama_entry("fast", "small-model", false),
+            ollama_entry("quality", "large-model", true),
+        ];
+        let provider = crate::bootstrap::provider::create_provider(&config).unwrap();
+
+        assert_eq!(
+            super::main_provider_identity(&config.llm, &provider),
+            ("quality".to_owned(), "large-model".to_owned())
+        );
+    }
+
+    #[test]
+    fn main_provider_identity_names_the_fallback_that_was_built() {
+        let mut config = Config::default();
+        config.llm.providers = vec![
+            zeph_core::config::ProviderEntry {
+                provider_type: zeph_core::config::ProviderKind::Claude,
+                name: Some("keyless".into()),
+                default: true,
+                ..zeph_core::config::ProviderEntry::default()
+            },
+            ollama_entry("local", "local-model", false),
+        ];
+        let provider = crate::bootstrap::provider::create_provider(&config).unwrap();
+
+        assert_eq!(
+            super::main_provider_identity(&config.llm, &provider),
+            ("local".to_owned(), "local-model".to_owned())
+        );
+    }
+
     #[tokio::test]
     async fn build_agent_wires_skill_matching_config() {
         use zeph_commands::SkillAccess as _;
@@ -6063,9 +6133,16 @@ mod tests {
         let config = runner_test_session_config(dir.path());
         let provider = LlmAnyProvider::Mock(zeph_llm::mock::MockProvider::default());
 
-        let (sink, messages, _last_active) = init_session_sink(&memory, cid, &config, &provider, 0)
-            .await
-            .unwrap();
+        let (sink, messages, _last_active) = init_session_sink(
+            &memory,
+            cid,
+            &config,
+            &provider,
+            0,
+            &zeph_core::UsageQueue::default(),
+        )
+        .await
+        .unwrap();
         assert!(
             sink.is_some(),
             "session persistence enabled must produce a SessionSink"
@@ -6097,10 +6174,16 @@ mod tests {
         let provider = LlmAnyProvider::Mock(zeph_llm::mock::MockProvider::default());
 
         // First launch: mints the session, nothing to replay yet.
-        let (sink, initial_messages, _last_active) =
-            init_session_sink(&memory, cid, &config, &provider, 0)
-                .await
-                .unwrap();
+        let (sink, initial_messages, _last_active) = init_session_sink(
+            &memory,
+            cid,
+            &config,
+            &provider,
+            0,
+            &zeph_core::UsageQueue::default(),
+        )
+        .await
+        .unwrap();
         let sink = sink.expect("session persistence enabled must produce a SessionSink");
         assert!(initial_messages.is_empty());
         sink.record_message(zeph_llm::provider::Role::User, "hello", &[])
@@ -6110,9 +6193,16 @@ mod tests {
 
         // Second launch (plain `zeph`, no --resume): must hydrate the message recorded above
         // from the durable event log, not silently return an empty history.
-        let (sink, messages, _last_active) = init_session_sink(&memory, cid, &config, &provider, 0)
-            .await
-            .unwrap();
+        let (sink, messages, _last_active) = init_session_sink(
+            &memory,
+            cid,
+            &config,
+            &provider,
+            0,
+            &zeph_core::UsageQueue::default(),
+        )
+        .await
+        .unwrap();
         assert!(sink.is_some());
         assert_eq!(
             messages.len(),
@@ -6150,9 +6240,16 @@ mod tests {
             .await
             .expect("sqlite must support DROP COLUMN to set up this test's failure mode");
 
-        let (sink, messages, _last_active) = init_session_sink(&memory, cid, &config, &provider, 0)
-            .await
-            .unwrap();
+        let (sink, messages, _last_active) = init_session_sink(
+            &memory,
+            cid,
+            &config,
+            &provider,
+            0,
+            &zeph_core::UsageQueue::default(),
+        )
+        .await
+        .unwrap();
         assert!(
             sink.is_none(),
             "a store query error must not produce a SessionSink"
@@ -6236,9 +6333,16 @@ mod tests {
         let provider = LlmAnyProvider::Mock(zeph_llm::mock::MockProvider::default());
 
         // First call mints and links the session, then releases its lock.
-        let (sink, _, _last_active) = init_session_sink(&memory, cid, &config, &provider, 0)
-            .await
-            .unwrap();
+        let (sink, _, _last_active) = init_session_sink(
+            &memory,
+            cid,
+            &config,
+            &provider,
+            0,
+            &zeph_core::UsageQueue::default(),
+        )
+        .await
+        .unwrap();
         let sink = sink.expect("session persistence enabled must produce a SessionSink");
         let session_id = sink.session_id().clone();
         drop(sink);
@@ -6252,7 +6356,15 @@ mod tests {
             .await
             .unwrap();
 
-        let result = init_session_sink(&memory, cid, &config, &provider, 0).await;
+        let result = init_session_sink(
+            &memory,
+            cid,
+            &config,
+            &provider,
+            0,
+            &zeph_core::UsageQueue::default(),
+        )
+        .await;
         let Err(err) = result else {
             panic!("AlreadyLocked must fail fast, not silently degrade to no persistence")
         };

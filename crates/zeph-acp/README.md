@@ -272,7 +272,7 @@ ACP prompts can carry multi-modal content blocks beyond plain text:
 
 ## Model switching
 
-The IDE can switch the active LLM model at runtime via `session/configure` with `config_id = "model"`. `ZephAcpAgent` uses a `ProviderFactory` closure that resolves a `"provider:model"` key to an `AnyProvider`, and an `available_models` allowlist that populates the IDE dropdown. The resolved provider is stored in a shared `Arc<RwLock<Option<AnyProvider>>>` (`provider_override`) that the agent loop checks on each turn.
+The IDE can switch the active LLM model at runtime via `session/configure` with `config_id = "model"`. `ZephAcpAgent` uses a `ProviderFactory` closure that resolves a `"{entry name}:{model}"` key (the name of a `[[llm.providers]]` entry, not its type) to an `AnyProvider`, and an `available_models` allowlist that populates the IDE dropdown. The resolved provider is stored in a shared `Arc<RwLock<Option<AnyProvider>>>` (`provider_override`) that the agent loop checks on each turn.
 
 ## ConfigOptionUpdate notifications
 
@@ -320,6 +320,8 @@ Requires a shared `McpManager` reference set via `AcpServerConfig::mcp_manager`.
 | `acp.permission_file` | PathBuf | `~/.config/zeph/acp-permissions.toml` | `ZEPH_ACP_PERMISSION_FILE` |
 | `acp.terminal_timeout_secs` | u64 | `120` | `ZEPH_ACP_TERMINAL_TIMEOUT_SECS` |
 | `acp.available_models` | `Vec<String>` | `[]` | — |
+
+`available_models` items are `{[[llm.providers]] name}:{model}`. A new session starts on the first one. When the list is empty, Zeph lists one key per provider entry, default entry first.
 
 ## Permission persistence
 

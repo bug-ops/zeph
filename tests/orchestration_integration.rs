@@ -48,7 +48,7 @@ mod orchestration_integration {
             default_failure_strategy: FailureStrategy::Abort,
             default_max_retries: 3,
             planner_provider: ProviderName::default(),
-            planner_max_tokens: 4096,
+            planner_max_tokens: None,
             dependency_context_budget: 16384,
             confirm_before_execute: false,
             aggregator_max_tokens: 1024,
