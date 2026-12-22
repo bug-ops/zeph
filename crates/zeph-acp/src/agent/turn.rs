@@ -131,6 +131,8 @@ async fn resolve_resource_link(
         // No-redirect policy prevents redirect-based SSRF bypass.
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
+            // A proxy would make `remote_addr()` the proxy's address and defeat the SSRF check.
+            .no_proxy()
             .timeout(RESOURCE_FETCH_TIMEOUT)
             .build()
             .map_err(|e| crate::error::AcpError::ResourceLink(format!("HTTP client error: {e}")))?;

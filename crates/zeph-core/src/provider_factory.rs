@@ -289,7 +289,7 @@ fn build_claude_provider(
     let max_tokens = entry.max_tokens.unwrap_or(4096);
     let provider = ClaudeProvider::new(api_key, model, max_tokens)
         .with_provider_name(entry.effective_name())
-        .with_client(llm_client(config.timeouts.llm_request_timeout_secs))
+        .with_client(&llm_client(config.timeouts.llm_request_timeout_secs))
         .with_extended_context(entry.enable_extended_context)
         .with_thinking_opt(entry.thinking.clone())
         .map_err(|e| BootstrapError::Provider(format!("invalid thinking config: {e}")))?

@@ -239,8 +239,10 @@ pub(crate) fn init_tracing(
     // Stderr layer — omitted in TUI mode (corrupts raw-mode rendering) and in JSON mode
     // (keeps stderr clean so `--json | jq` works without non-JSON lines).
     if !runtime_ctx.tui_mode && !json_mode {
-        let stderr_filter = tracing_subscriber::EnvFilter::try_from_default_env()
-            .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+        let stderr_filter = silence_sdk_bodies(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        );
         layers.push(Box::new(
             tracing_subscriber::fmt::layer()
                 .with_writer(std::io::stderr)
@@ -273,8 +275,10 @@ pub(crate) fn init_tracing(
             precreate_private_log_file(&log_dir.join(&filename), true);
             let file_appender = tracing_appender::rolling::never(&log_dir, &filename);
             let (non_blocking, guard) = tracing_appender::non_blocking(file_appender);
-            let fallback_filter = tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+            let fallback_filter = silence_sdk_bodies(
+                tracing_subscriber::EnvFilter::try_from_default_env()
+                    .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+            );
             layers.push(Box::new(
                 tracing_subscriber::fmt::layer()
                     .with_writer(non_blocking)
@@ -354,8 +358,10 @@ pub(crate) fn init_tracing(
                             ),
                             None => tracing_appender::non_blocking(appender),
                         };
-                    let file_filter = tracing_subscriber::EnvFilter::try_new(&logging.level)
-                        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+                    let file_filter = silence_sdk_bodies(
+                        tracing_subscriber::EnvFilter::try_new(&logging.level)
+                            .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+                    );
                     layers.push(Box::new(
                         tracing_subscriber::fmt::layer()
                             .with_writer(non_blocking)
@@ -705,8 +711,22 @@ fn build_chrome_layer(
 
     let guard_cell: ChromeGuardCell = std::sync::Arc::new(parking_lot::Mutex::new(Some(guard)));
 
-    layers.push(Box::new(chrome_layer));
+    layers.push(Box::new(chrome_layer.with_filter(
+        tracing_subscriber::filter::filter_fn(|meta| meta.target() != SDK_BODY_TARGET),
+    )));
     Some(guard_cell)
+}
+
+/// Target on which the Anthropic SDK logs whole request and response bodies at TRACE.
+const SDK_BODY_TARGET: &str = "anthropic::http::body";
+
+/// Never log SDK request and response bodies: they carry prompts and tool output that the SDK
+/// masks only by secret-named JSON keys.
+fn silence_sdk_bodies(filter: tracing_subscriber::EnvFilter) -> tracing_subscriber::EnvFilter {
+    match format!("{SDK_BODY_TARGET}=off").parse() {
+        Ok(directive) => filter.add_directive(directive),
+        Err(_) => filter,
+    }
 }
 
 /// Decides whether `init_tracing` should call [`spawn_sigterm_flush_task`].
@@ -970,7 +990,7 @@ fn build_otlp_layer(
     let base = telemetry.otel_filter.as_deref().unwrap_or("info");
     let filter_str = format!(
         "{base},tonic=warn,tower=warn,hyper=warn,h2=warn,\
-         opentelemetry=warn,rmcp=warn,sqlx=warn,want=warn"
+         opentelemetry=warn,rmcp=warn,sqlx=warn,want=warn,{SDK_BODY_TARGET}=off"
     );
     let otel_filter = EnvFilter::builder()
         .with_default_directive(tracing::Level::INFO.into())
@@ -1315,6 +1335,15 @@ mod tests {
     /// Background: the absence of this filter was the root cause of the 100% CPU / 20 GB RAM
     /// regression in TUI mode (issue #2996). The feedback loop occurred because tonic/tower/hyper
     /// spans emitted during export were themselves captured by the OTLP layer.
+    #[test]
+    fn sdk_body_target_is_silenced_even_at_trace() {
+        let filter = silence_sdk_bodies(tracing_subscriber::EnvFilter::new("trace"));
+        assert!(
+            filter.to_string().contains("anthropic::http::body=off"),
+            "{filter}"
+        );
+    }
+
     #[test]
     fn otlp_filter_suppresses_transport_crates() {
         use tracing_subscriber::EnvFilter;

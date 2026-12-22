@@ -6,8 +6,8 @@ use std::sync::Arc;
 use anthropic::error::StreamError;
 use anthropic::streaming::EventStream;
 use anthropic::types::beta::messages::{
-    BetaContentBlockDelta, BetaContentBlockStartEventContentBlock, BetaMessageDeltaEvent,
-    BetaMessageStreamEvent, BetaStopReason,
+    BetaContentBlockDelta, BetaContentBlockStartEventContentBlock, BetaInputTransformation,
+    BetaMessageDeltaEvent, BetaMessageStreamEvent, BetaStopReason,
 };
 use eventsource_stream::Eventsource;
 use serde::Deserialize;
@@ -16,7 +16,7 @@ use zeph_common::ToolCallId;
 use zeph_config::{ServiceSpeed, StreamLimits};
 
 use crate::claude::StreamUsage;
-use crate::claude::reply::{refusal_details, transformation};
+use crate::claude::reply::{lenient_transformation, refusal_details, refusal_from_json};
 use crate::error::{LlmError, check_refusal};
 use crate::provider::{ChatStream, StreamChunk, ThinkingBlock, ToolUseRequest};
 use crate::thinking_replay::ThinkingReplay;
@@ -83,8 +83,10 @@ struct ClaudeSseState {
     poisoned_tools: std::collections::HashSet<i64>,
     /// A `tool_use` block was lost; with a `tool_use` stop reason the response is invalid.
     dropped_tool_use: bool,
-    /// `true` when the current block is a thinking block.
-    in_thinking_block: bool,
+    /// `message_stop` arrived: the response ended on the provider's terminal event.
+    completed: bool,
+    /// `input_transformations` of a `message_start` that failed validation, read leniently.
+    recovered_transformations: Vec<BetaInputTransformation>,
     /// Payload of the in-flight `redacted_thinking` block, emitted at `content_block_stop`.
     redacted_thinking: Option<String>,
     /// Set once a thinking block exceeded `max_thinking_bytes`. A truncated block fails its
@@ -120,11 +122,19 @@ pub(crate) fn claude_events_to_stream(
                     }
                 }
                 Err(e) => {
-                    if let Some(err) = stream_error(&mut state, &e, &limits) {
-                        yield Err(err);
+                    match stream_error(&mut state, &e) {
+                        Recovery::Stop(err) => {
+                            yield Err(err);
+                            return;
+                        }
+                        Recovery::Text(text) if !text.is_empty() => yield Ok(StreamChunk::Content(text)),
+                        Recovery::Text(_) | Recovery::Continue => {}
                     }
                 }
             }
+        }
+        if !state.completed {
+            yield Err(truncated_stream());
         }
     };
     Box::pin(s)
@@ -155,69 +165,176 @@ pub(crate) fn claude_events_to_tool_stream(
                     }
                 }
                 Err(e) => {
-                    if let Some(err) = stream_error(&mut state, &e, &limits) {
-                        yield ToolSseEvent::Error(err);
+                    match stream_error(&mut state, &e) {
+                        Recovery::Stop(err) => {
+                            yield ToolSseEvent::Error(err);
+                            return;
+                        }
+                        Recovery::Text(text) if !text.is_empty() => yield ToolSseEvent::ContentChunk(text),
+                        Recovery::Text(_) | Recovery::Continue => {}
+                    }
+                    if let Some(replay) = take_recovered_replay(&mut state) {
+                        yield replay;
                     }
                 }
             }
+        }
+        if !state.completed {
+            yield ToolSseEvent::Error(truncated_stream());
         }
     };
     Box::pin(s)
 }
 
-/// Handle a stream failure: an event that failed validation is skipped (and poisons what it
-/// belonged to), anything else is surfaced.
-fn stream_error(
-    state: &mut ClaudeSseState,
-    error: &StreamError,
-    limits: &StreamLimits,
-) -> Option<LlmError> {
+/// What to do after a stream failure.
+enum Recovery {
+    /// The failure lost nothing the turn depends on; keep reading.
+    Continue,
+    /// The event failed validation but carried this text: forward it.
+    Text(String),
+    /// End the turn with this error.
+    Stop(LlmError),
+}
+
+fn truncated_stream() -> LlmError {
+    LlmError::SseParse("Claude stream ended before message_stop".to_owned())
+}
+
+/// Handle a stream failure. Only what is provably harmless is skipped (unknown event or block
+/// kinds, lost thinking); a lost text or tool-input fragment, an undecodable terminal event or
+/// anything without a recoverable value ends the turn with an error.
+fn stream_error(state: &mut ClaudeSseState, error: &StreamError) -> Recovery {
     match error {
         StreamError::Decode(decode) => {
+            if decode.is_too_large() {
+                return Recovery::Stop(LlmError::SseParse(format!(
+                    "Claude stream event exceeds the size limit: {error}"
+                )));
+            }
             let raw = decode
                 .unvalidated::<BetaMessageStreamEvent>()
                 .and_then(|event| serde_json::to_value(&event).ok());
-            tracing::warn!(%error, "claude stream event skipped: it failed validation");
-            if let Some(raw) = raw {
-                skip_undecodable(state, &raw, limits);
-            }
-            None
+            let Some(raw) = raw else {
+                return Recovery::Stop(LlmError::SseParse(format!(
+                    "Claude stream event could not be read: {error}"
+                )));
+            };
+            tracing::warn!(%error, "claude stream event failed validation; recovering it");
+            recover_undecodable(state, &raw)
         }
-        StreamError::Event(event) => Some(LlmError::SseParse(format!(
+        StreamError::Event(event) => Recovery::Stop(LlmError::SseParse(format!(
             "Claude stream error ({}): {}",
             event.error_type().map_or("unknown", |t| t.as_str()),
             event.message().unwrap_or_default()
         ))),
-        other => Some(LlmError::SseParse(other.to_string())),
+        other => Recovery::Stop(LlmError::SseParse(other.to_string())),
     }
 }
 
-/// Account for an event that could not be decoded: a lost `tool_use` fragment makes the call
-/// unusable, a lost thinking fragment breaks the signature of the block and of those after it.
-fn skip_undecodable(state: &mut ClaudeSseState, raw: &serde_json::Value, limits: &StreamLimits) {
+fn json_str<'a>(value: &'a serde_json::Value, path: &[&str]) -> Option<&'a str> {
+    path.iter()
+        .try_fold(value, |v, key| v.get(key))
+        .and_then(serde_json::Value::as_str)
+}
+
+fn lost(what: &str) -> Recovery {
+    Recovery::Stop(LlmError::SseParse(format!(
+        "Claude stream lost {what}; the reply would be incomplete"
+    )))
+}
+
+/// Decide the fate of an event that failed SDK validation, from its raw JSON.
+fn recover_undecodable(state: &mut ClaudeSseState, raw: &serde_json::Value) -> Recovery {
     let index = raw.get("index").and_then(serde_json::Value::as_i64);
-    let kind = |value: &serde_json::Value| {
-        value
-            .get("type")
-            .and_then(|t| t.as_str())
-            .map(str::to_owned)
-    };
-    let inner = raw
-        .get("content_block")
-        .or_else(|| raw.get("delta"))
-        .and_then(kind);
-    match inner.as_deref() {
-        Some("tool_use" | "input_json_delta") => {
-            if let Some(index) = index {
-                state.poisoned_tools.insert(index);
+    match json_str(raw, &["type"]) {
+        Some("message_start") => recover_message_start(state, raw),
+        Some("message_delta") => recover_message_delta(state, raw),
+        Some("message_stop") => {
+            state.completed = true;
+            Recovery::Continue
+        }
+        Some("content_block_stop") => lost("a content_block_stop"),
+        Some("content_block_start") => match json_str(raw, &["content_block", "type"]) {
+            Some("tool_use") => poison_tool(state, index),
+            Some("compaction") => lost("a compaction block"),
+            Some("thinking" | "redacted_thinking") => {
+                drop_thinking(state);
+                Recovery::Continue
             }
-            state.tool_block = None;
-            state.dropped_tool_use = true;
-        }
-        Some("thinking" | "redacted_thinking" | "thinking_delta" | "signature_delta") => {
-            drop_thinking(state, limits.max_thinking_bytes);
-        }
-        _ => {}
+            _ => Recovery::Continue,
+        },
+        Some("content_block_delta") => match json_str(raw, &["delta", "type"]) {
+            Some("text_delta") => match raw.pointer("/delta/text") {
+                None | Some(serde_json::Value::Null) => Recovery::Continue,
+                Some(serde_json::Value::String(text)) => Recovery::Text(text.clone()),
+                Some(_) => lost("a text delta"),
+            },
+            Some("input_json_delta") => poison_tool(state, index),
+            Some("compaction_delta") => lost("a compaction delta"),
+            Some("thinking_delta" | "signature_delta") => {
+                drop_thinking(state);
+                Recovery::Continue
+            }
+            _ => Recovery::Continue,
+        },
+        Some(_) => Recovery::Continue,
+        None => lost("an event of unknown type"),
+    }
+}
+
+/// A lost `tool_use` fragment makes the call unusable: no further deltas of its index are
+/// forwarded and the turn ends with an error.
+fn poison_tool(state: &mut ClaudeSseState, index: Option<i64>) -> Recovery {
+    if let Some(index) = index {
+        state.poisoned_tools.insert(index);
+    }
+    state.tool_block = None;
+    state.dropped_tool_use = true;
+    Recovery::Stop(LlmError::InvalidResponse {
+        provider: state.provider.clone(),
+        message: "a tool_use block of the stream could not be decoded".to_owned(),
+    })
+}
+
+fn recover_message_start(state: &mut ClaudeSseState, raw: &serde_json::Value) -> Recovery {
+    let Some(message) = raw.get("message") else {
+        return lost("message_start");
+    };
+    record_reported_usage(state, message.get("usage").map(StreamUsage::from_json));
+    state.recovered_transformations = message
+        .get("input_transformations")
+        .and_then(serde_json::Value::as_array)
+        .map_or_default(|items| items.iter().filter_map(lenient_transformation).collect());
+    Recovery::Continue
+}
+
+/// Recover what `message_delta` carries (stop reason, refusal details, usage) field by field.
+fn recover_message_delta(state: &mut ClaudeSseState, raw: &serde_json::Value) -> Recovery {
+    let Some(stop_reason) = json_str(raw, &["delta", "stop_reason"]) else {
+        return lost("the stop reason of message_delta");
+    };
+    record_reported_usage(state, raw.get("usage").map(StreamUsage::from_json));
+    let details = raw
+        .pointer("/delta/stop_details")
+        .and_then(refusal_from_json);
+    if let Err(refused) = check_refusal(&state.provider, Some(stop_reason), details.as_ref()) {
+        return Recovery::Stop(refused);
+    }
+    if state.dropped_tool_use && stop_reason == "tool_use" {
+        return Recovery::Stop(LlmError::InvalidResponse {
+            provider: state.provider.clone(),
+            message: "a tool_use block of the stream could not be decoded".to_owned(),
+        });
+    }
+    Recovery::Continue
+}
+
+/// The thinking-replay report of a recovered `message_start`, once.
+fn take_recovered_replay(state: &mut ClaudeSseState) -> Option<ToolSseEvent> {
+    let transformations = std::mem::take(&mut state.recovered_transformations);
+    match ThinkingReplay::from_transformations(&transformations) {
+        ThinkingReplay::Intact => None,
+        dropped @ ThinkingReplay::Dropped { .. } => Some(ToolSseEvent::ThinkingReplay(dropped)),
     }
 }
 
@@ -279,6 +396,10 @@ fn handle_claude_event(
         BetaMessageStreamEvent::MessageDelta(e) => {
             on_message_delta(state, e).map(Err).into_iter().collect()
         }
+        BetaMessageStreamEvent::MessageStop(_) => {
+            state.completed = true;
+            vec![]
+        }
         BetaMessageStreamEvent::ContentBlockDelta(e) => match &e.delta {
             BetaContentBlockDelta::Text(d) if !d.text.is_empty() => {
                 vec![Ok(StreamChunk::Content(d.text.clone()))]
@@ -317,57 +438,51 @@ fn handle_claude_tool_event(
     match event {
         BetaMessageStreamEvent::MessageStart(e) => {
             record_reported_usage(state, Some(StreamUsage::from_start(&e.message.usage)));
-            let transformations: Vec<_> = e
+            let transformations = e
                 .message
                 .input_transformations
-                .iter()
-                .flatten()
-                .map(transformation)
-                .collect();
-            match ThinkingReplay::from_transformations(&transformations) {
+                .as_deref()
+                .unwrap_or_default();
+            match ThinkingReplay::from_transformations(transformations) {
                 ThinkingReplay::Intact => vec![],
                 dropped @ ThinkingReplay::Dropped { .. } => {
                     vec![ToolSseEvent::ThinkingReplay(dropped)]
                 }
             }
         }
-        BetaMessageStreamEvent::ContentBlockStart(e) => {
-            state.in_thinking_block = false;
-            match &e.content_block {
-                BetaContentBlockStartEventContentBlock::Text(_) => {
-                    vec![ToolSseEvent::TextBlockStart]
-                }
-                BetaContentBlockStartEventContentBlock::RedactedThinking(b) => {
-                    if !state.thinking_dropped {
-                        if b.data.len() > limits.max_thinking_bytes {
-                            drop_thinking(state, limits.max_thinking_bytes);
-                        } else {
-                            state.redacted_thinking = Some(b.data.clone());
-                        }
-                    }
-                    vec![]
-                }
-                BetaContentBlockStartEventContentBlock::Compaction(_) => {
-                    state.compaction_buf = Some(String::new());
-                    vec![]
-                }
-                BetaContentBlockStartEventContentBlock::ToolUse(b) => {
-                    let index = usize::try_from(e.index).unwrap_or_default();
-                    state.tool_block = Some((index, b.id.clone(), b.name.clone(), String::new()));
-                    vec![ToolSseEvent::ToolBlockStart {
-                        index,
-                        id: b.id.clone().into(),
-                        name: b.name.clone(),
-                    }]
-                }
-                BetaContentBlockStartEventContentBlock::Thinking(_) => {
-                    state.in_thinking_block = true;
-                    state.thinking_block = Some((String::new(), String::new()));
-                    vec![]
-                }
-                _ => vec![],
+        BetaMessageStreamEvent::ContentBlockStart(e) => match &e.content_block {
+            BetaContentBlockStartEventContentBlock::Text(_) => {
+                vec![ToolSseEvent::TextBlockStart]
             }
-        }
+            BetaContentBlockStartEventContentBlock::RedactedThinking(b) => {
+                if !state.thinking_dropped {
+                    if b.data.len() > limits.max_thinking_bytes {
+                        drop_thinking_over_cap(state, limits.max_thinking_bytes);
+                    } else {
+                        state.redacted_thinking = Some(b.data.clone());
+                    }
+                }
+                vec![]
+            }
+            BetaContentBlockStartEventContentBlock::Compaction(_) => {
+                state.compaction_buf = Some(String::new());
+                vec![]
+            }
+            BetaContentBlockStartEventContentBlock::ToolUse(b) => {
+                let index = usize::try_from(e.index).unwrap_or_default();
+                state.tool_block = Some((index, b.id.clone(), b.name.clone(), String::new()));
+                vec![ToolSseEvent::ToolBlockStart {
+                    index,
+                    id: b.id.clone().into(),
+                    name: b.name.clone(),
+                }]
+            }
+            BetaContentBlockStartEventContentBlock::Thinking(_) => {
+                state.thinking_block = Some((String::new(), String::new()));
+                vec![]
+            }
+            _ => vec![],
+        },
         BetaMessageStreamEvent::ContentBlockStop(e) => finish_tool_block(state, e.index),
         BetaMessageStreamEvent::ContentBlockDelta(e) => {
             handle_tool_delta(state, e.index, &e.delta, limits)
@@ -376,6 +491,10 @@ fn handle_claude_tool_event(
             .map(ToolSseEvent::Error)
             .into_iter()
             .collect(),
+        BetaMessageStreamEvent::MessageStop(_) => {
+            state.completed = true;
+            vec![]
+        }
         _ => vec![],
     }
 }
@@ -383,7 +502,6 @@ fn handle_claude_tool_event(
 /// Close the block at `index` and emit what it completed.
 fn finish_tool_block(state: &mut ClaudeSseState, index: i64) -> Vec<ToolSseEvent> {
     if state.poisoned_tools.remove(&index) {
-        state.in_thinking_block = false;
         return vec![];
     }
     let mut events = vec![];
@@ -419,7 +537,6 @@ fn finish_tool_block(state: &mut ClaudeSseState, index: i64) -> Vec<ToolSseEvent
             }));
         }
     }
-    state.in_thinking_block = false;
     events
 }
 
@@ -429,6 +546,9 @@ fn handle_tool_delta(
     delta: &BetaContentBlockDelta,
     limits: &StreamLimits,
 ) -> Vec<ToolSseEvent> {
+    if state.poisoned_tools.contains(&block_index) {
+        return vec![];
+    }
     match delta {
         BetaContentBlockDelta::Text(d) if !d.text.is_empty() => {
             vec![ToolSseEvent::ContentChunk(d.text.clone())]
@@ -462,7 +582,7 @@ fn handle_tool_delta(
                 && !state.thinking_dropped
             {
                 if t.len() + s.len() + d.thinking.len() > limits.max_thinking_bytes {
-                    drop_thinking(state, limits.max_thinking_bytes);
+                    drop_thinking_over_cap(state, limits.max_thinking_bytes);
                 } else if let Some((ref mut t, _)) = state.thinking_block {
                     t.push_str(&d.thinking);
                 }
@@ -474,7 +594,7 @@ fn handle_tool_delta(
                 && !state.thinking_dropped
             {
                 if t.len() + s.len() + d.signature.len() > limits.max_thinking_bytes {
-                    drop_thinking(state, limits.max_thinking_bytes);
+                    drop_thinking_over_cap(state, limits.max_thinking_bytes);
                 } else if let Some((_, ref mut s)) = state.thinking_block {
                     s.push_str(&d.signature);
                 }
@@ -487,16 +607,20 @@ fn handle_tool_delta(
 
 /// Drop the in-flight thinking block and every later one in this response.
 ///
-/// A truncated block fails its signature check and later blocks are bound to it, so the whole
-/// remaining thinking is discarded rather than cut.
-fn drop_thinking(state: &mut ClaudeSseState, cap: usize) {
+/// A truncated or lost block fails its signature check and later blocks are bound to it, so the
+/// whole remaining thinking is discarded rather than cut.
+fn drop_thinking(state: &mut ClaudeSseState) {
+    state.thinking_dropped = true;
+    state.thinking_block = None;
+    state.redacted_thinking = None;
+}
+
+fn drop_thinking_over_cap(state: &mut ClaudeSseState, cap: usize) {
     tracing::warn!(
         cap,
         "thinking block exceeded cap; dropping it and all later thinking in this response"
     );
-    state.thinking_dropped = true;
-    state.thinking_block = None;
-    state.redacted_thinking = None;
+    drop_thinking(state);
 }
 
 /// Merge the usage an event reports into the stream's running total and record it.
@@ -1063,7 +1187,6 @@ mod tests {
     fn claude_tool_sse_thinking_block_done_on_stop() {
         let mut state = ClaudeSseState {
             thinking_block: Some(("think".into(), "sig".into())),
-            in_thinking_block: true,
             ..Default::default()
         };
         let events = parse_claude_tool_sse_events(
@@ -1432,7 +1555,6 @@ mod tests {
     fn thinking_buf_accepts_data_below_cap() {
         let mut state = ClaudeSseState {
             thinking_block: Some((String::new(), String::new())),
-            in_thinking_block: true,
             ..Default::default()
         };
         let data = r#"{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"step one"}}"#;

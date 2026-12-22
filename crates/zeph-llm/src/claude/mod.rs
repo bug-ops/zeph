@@ -105,8 +105,6 @@ use zeph_config::{CacheTtl, CompactionTrigger, ServiceSpeed, ThinkingConfig, Thi
 /// Resends of a structured request whose output failed schema enforcement.
 const STRUCTURED_SCHEMA_RETRIES: u8 = 1;
 
-const API_URL: &str = "https://api.anthropic.com/v1/messages";
-const ANTHROPIC_VERSION: &str = self::transport::API_VERSION;
 const ANTHROPIC_BETA_INTERLEAVED_THINKING: &str = "interleaved-thinking-2025-05-14";
 const ANTHROPIC_BETA_EXTENDED_CONTEXT: &str = "context-1m-2025-08-07";
 const ANTHROPIC_BETA_EXTENDED_CACHE_TTL: &str = "extended-cache-ttl-2025-04-25";
@@ -129,7 +127,6 @@ use crate::sse::claude_events_to_tool_stream;
     reason = "These independent flags belong to the same configuration or state object and are set or read together"
 )] // independent boolean flags; bitflags or enum would obscure semantics without reducing complexity
 pub struct ClaudeProvider {
-    client: crate::http::LlmHttp,
     sdk_http: crate::http::NoRedirectClient,
     transport: ClaudeTransport,
     /// Host base the SDK sends to; `None` is the production API.
@@ -178,9 +175,6 @@ pub struct ClaudeProvider {
     /// tracking and provider selection can distinguish between multiple configured Claude
     /// instances (#5892).
     provider_name: String,
-    /// Messages API base URL. Always [`API_URL`] in production; overridable only under
-    /// `#[cfg(test)]` via `with_api_url` so tests can point requests at a mock HTTP server.
-    api_url: String,
     /// Wire-prefix fingerprints of the last successful tool-path request per conversation.
     /// Clones start empty, so a provider shared by several conversations keeps them apart by
     /// [`crate::provider::ConversationKey`] while a subagent clone never inherits the parent's.
@@ -190,7 +184,6 @@ pub struct ClaudeProvider {
 impl fmt::Debug for ClaudeProvider {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ClaudeProvider")
-            .field("client", &"<reqwest::Client>")
             .field("sdk_http", &self.sdk_http)
             .field("transport", &"<anthropic::Client>")
             .field("base_url", &self.base_url)
@@ -223,7 +216,6 @@ impl fmt::Debug for ClaudeProvider {
                 &self.max_tool_description_bytes,
             )
             .field("provider_name", &self.provider_name)
-            .field("api_url", &self.api_url)
             .field("prefix_guard", &self.prefix_guard)
             .finish()
     }
@@ -232,7 +224,6 @@ impl fmt::Debug for ClaudeProvider {
 impl Clone for ClaudeProvider {
     fn clone(&self) -> Self {
         Self {
-            client: self.client.clone(),
             sdk_http: self.sdk_http.clone(),
             transport: self.transport.clone(),
             base_url: self.base_url.clone(),
@@ -259,7 +250,6 @@ impl Clone for ClaudeProvider {
             max_tool_description_bytes: self.max_tool_description_bytes,
             stream_limits: self.stream_limits.clone(),
             provider_name: self.provider_name.clone(),
-            api_url: self.api_url.clone(),
             prefix_guard: PrefixGuard::default(),
         }
     }
@@ -525,7 +515,6 @@ impl ClaudeProvider {
         let sdk_http = crate::http::no_redirect_llm_client(600);
         let transport = ClaudeTransport::new(&sdk_http, &api_key, None, MAX_RETRIES);
         Self {
-            client: crate::http::llm_client(600),
             sdk_http,
             transport,
             base_url: None,
@@ -552,7 +541,6 @@ impl ClaudeProvider {
             speed: ServiceSpeed::Standard,
             stream_limits: zeph_config::StreamLimits::default(),
             provider_name: "claude".to_owned(),
-            api_url: API_URL.to_owned(),
             prefix_guard: PrefixGuard::default(),
         }
     }
@@ -588,7 +576,6 @@ impl ClaudeProvider {
     #[must_use]
     pub fn with_base_url(mut self, base_url: impl Into<String>) -> Self {
         let base = base_url.into().trim_end_matches('/').to_owned();
-        self.api_url = format!("{base}/v1/messages");
         self.base_url = Some(base);
         self.rebuild_transport();
         self
@@ -638,9 +625,8 @@ impl ClaudeProvider {
 
     /// Replace the underlying HTTP client. Mainly used in tests to inject a mock transport.
     #[must_use]
-    pub fn with_client(mut self, client: crate::http::LlmHttp) -> Self {
+    pub fn with_client(mut self, client: &crate::http::LlmHttp) -> Self {
         self.sdk_http = crate::http::no_redirect_llm_client(client.request_timeout().as_secs());
-        self.client = client;
         self.rebuild_transport();
         self
     }
@@ -1006,93 +992,17 @@ impl ClaudeProvider {
 
     /// Fetch all available Claude models from the Anthropic API and cache them.
     ///
-    /// Paginates until `has_more` is false.
-    /// Non-success HTTP responses are returned as [`LlmError::ApiError`] without touching the cache.
+    /// Paginates through the SDK transport until the last page. Non-success HTTP responses are
+    /// returned as [`LlmError::ApiError`] without touching the cache.
     ///
     /// # Errors
     ///
     /// Returns an error if the API request fails or returns an auth error.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the hardcoded Anthropic API URL cannot be parsed (impossible in practice).
     #[tracing::instrument(name = "llm.claude.list_models_remote", skip_all)]
     pub async fn list_models_remote(
         &self,
     ) -> Result<Vec<crate::model_cache::RemoteModelInfo>, LlmError> {
-        let mut models: Vec<crate::model_cache::RemoteModelInfo> = Vec::new();
-        let mut after_id: Option<String> = None;
-
-        loop {
-            // Build URL with cursor as a proper query parameter to avoid injection.
-            let url = {
-                let mut u = reqwest::Url::parse("https://api.anthropic.com/v1/models")
-                    .expect("static URL is valid");
-                if let Some(ref cursor) = after_id {
-                    u.query_pairs_mut().append_pair("after_id", cursor);
-                }
-                u
-            };
-
-            let resp = self
-                .client
-                .get(url)
-                .header("x-api-key", &self.api_key)
-                .header("anthropic-version", ANTHROPIC_VERSION)
-                .send()
-                .await?;
-
-            let status = resp.status();
-            if !status.is_success() {
-                let body = crate::http::read_body(resp).await.unwrap_or_default();
-                return Err(crate::http::api_failure("claude", status, &body));
-            }
-
-            let page: serde_json::Value = crate::http::read_json(resp).await?;
-            if let Some(data) = page.get("data").and_then(|v| v.as_array()) {
-                for item in data {
-                    let type_field = item
-                        .get("type")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or_default();
-                    if type_field != "model" {
-                        continue;
-                    }
-                    let id = item
-                        .get("id")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or_default()
-                        .to_string();
-                    let display_name = item
-                        .get("display_name")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or(&id)
-                        .to_string();
-                    let created_at = item.get("created_at").and_then(serde_json::Value::as_i64);
-                    models.push(crate::model_cache::RemoteModelInfo {
-                        id,
-                        display_name,
-                        context_window: None,
-                        created_at,
-                    });
-                }
-            }
-
-            let has_more = page
-                .get("has_more")
-                .and_then(serde_json::Value::as_bool)
-                .unwrap_or(false);
-            if !has_more {
-                break;
-            }
-            after_id = page
-                .get("last_id")
-                .and_then(|v| v.as_str())
-                .map(str::to_owned);
-            if after_id.is_none() {
-                break;
-            }
-        }
+        let models = self.transport.list_models().await?;
 
         let cache = crate::model_cache::ModelCache::for_slug("claude");
         cache.save(&models).await?;
@@ -1524,6 +1434,36 @@ impl ClaudeProvider {
         (system_blocks, GatedPlainHistory::new(chat_messages))
     }
 
+    /// Body and `anthropic-beta` value of a tool request, as `chat_with_tools[_stream]` sends it.
+    fn tool_request_parts(
+        &self,
+        messages: &[Message],
+        tools: &[ToolDefinition],
+        stream: bool,
+    ) -> Result<(serde_json::Value, Option<String>), serde_json::Error> {
+        let ThinkingRequest {
+            thinking: thinking_param,
+            output_config,
+        } = self.thinking_request();
+        let GuardedHistory {
+            system, history, ..
+        } = self.guarded_history(messages, thinking_param.as_ref(), tools);
+        let api_tools = self.get_or_build_api_tools(tools);
+        let body = ToolRequestBody {
+            model: &self.model,
+            max_tokens: self.max_tokens,
+            system,
+            messages: &history,
+            tools: &api_tools,
+            stream,
+            thinking: thinking_param,
+            output_config,
+            context_management: self.context_management(),
+            speed: self.speed_wire(),
+        };
+        Ok((serde_json::to_value(&body)?, self.beta_header(true)))
+    }
+
     fn request_parts(
         &self,
         messages: &[Message],
@@ -1583,11 +1523,7 @@ impl ClaudeProvider {
         let (body, beta) = self
             .request_parts(messages, stream)
             .expect("claude request serializes");
-        let mut req = self
-            .client
-            .post(&self.api_url)
-            .header("x-api-key", &self.api_key)
-            .header("anthropic-version", ANTHROPIC_VERSION);
+        let mut req = reqwest::Client::new().post("http://claude.invalid/v1/messages");
         if let Some(b) = beta {
             req = req.header("anthropic-beta", b);
         }
@@ -1646,12 +1582,9 @@ impl ClaudeProvider {
                 resp.stop_reason.as_deref(),
                 resp.stop_details.as_ref(),
             )?;
-            return resp
-                .first_text()
-                .map(str::to_owned)
-                .ok_or(LlmError::EmptyResponse {
-                    provider: "claude".into(),
-                });
+            return resp.text().ok_or(LlmError::EmptyResponse {
+                provider: "claude".into(),
+            });
         }
     }
 
@@ -2096,71 +2029,20 @@ impl LlmProvider for ClaudeProvider {
         tools: &[ToolDefinition],
         stream: bool,
     ) -> serde_json::Value {
-        let ThinkingRequest {
-            thinking: thinking_param,
-            output_config,
-        } = self.thinking_request();
-
-        if !tools.is_empty() {
-            let (system_blocks, chat_messages) = self.structured_history(
-                messages,
-                thinking_param.as_ref(),
-                1,
-                self.directive_rendering(),
-            );
-            let api_tools = self.get_or_build_api_tools(tools);
-            let body = ToolRequestBody {
-                model: &self.model,
-                max_tokens: self.max_tokens,
-                system: system_blocks,
-                messages: &chat_messages,
-                tools: &api_tools,
-                stream: false,
-                thinking: thinking_param,
-                output_config,
-                context_management: self.context_management(),
-                speed: self.speed_wire(),
-            };
-            return serde_json::to_value(&body)
-                .unwrap_or_else(|e| serde_json::json!({ "serialization_error": e.to_string() }));
-        }
-
-        if Self::has_image_parts(messages) {
-            let (system_blocks, chat_messages) = self.structured_history(
-                messages,
-                thinking_param.as_ref(),
-                0,
-                DirectiveRendering::UserText,
-            );
-            let body = VisionRequestBody {
-                model: &self.model,
-                max_tokens: self.max_tokens,
-                system: system_blocks,
-                messages: &chat_messages,
-                stream,
-                thinking: thinking_param,
-                output_config,
-                context_management: None,
-                speed: self.speed_wire(),
-            };
-            return serde_json::to_value(&body)
-                .unwrap_or_else(|e| serde_json::json!({ "serialization_error": e.to_string() }));
-        }
-
-        let (system_blocks, chat_messages) = self.plain_history(messages, thinking_param.as_ref());
-        let body = RequestBody {
-            model: &self.model,
-            max_tokens: self.max_tokens,
-            system: system_blocks,
-            messages: &chat_messages,
-            stream,
-            thinking: thinking_param,
-            output_config,
-            context_management: None,
-            speed: self.speed_wire(),
+        let parts = if tools.is_empty() {
+            self.request_parts(messages, stream)
+        } else {
+            self.tool_request_parts(messages, tools, stream)
         };
-        serde_json::to_value(&body)
-            .unwrap_or_else(|e| serde_json::json!({ "serialization_error": e.to_string() }))
+        match parts {
+            Ok((mut body, beta)) => {
+                if let (Some(beta), Some(object)) = (beta, body.as_object_mut()) {
+                    object.insert("anthropic-beta".to_owned(), beta.into());
+                }
+                body
+            }
+            Err(e) => serde_json::json!({ "serialization_error": e.to_string() }),
+        }
     }
 
     #[tracing::instrument(

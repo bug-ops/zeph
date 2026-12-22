@@ -3,6 +3,7 @@
 
 #[cfg(all(feature = "tui", feature = "a2a"))]
 use zeph_common::http::EnvProxyOnly as _;
+#[cfg(all(feature = "tui", feature = "a2a"))]
 use zeph_tui::{App, EventReader};
 
 /// Resolves the client-side [`SecurityPolicy`](zeph_a2a::SecurityPolicy) for a `--connect`

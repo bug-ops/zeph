@@ -551,7 +551,7 @@ pub(crate) struct ApiUsage {
 
 /// Speed tier reported in `usage.speed` of a response.
 ///
-/// Deserialize-only and lenient: a value this build does not know becomes
+/// Lenient: a value this build does not know becomes
 /// [`ResponseSpeed::Unknown`] instead of failing the whole response. It is kept apart from the
 /// request-only [`SpeedWire`], which can only express fast mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -629,6 +629,55 @@ pub(crate) struct StreamUsage {
 }
 
 impl StreamUsage {
+    /// Usage read leniently from raw JSON, one counter at a time: a counter that is missing or
+    /// not a non-negative integer stays unreported instead of discarding the rest.
+    pub(crate) fn from_json(usage: &serde_json::Value) -> Self {
+        let counter = |key: &str| {
+            let value = usage.get(key).and_then(serde_json::Value::as_u64);
+            if value.is_none() && usage.get(key).is_some_and(|v| !v.is_null()) {
+                tracing::warn!(
+                    counter = key,
+                    "claude usage counter is not a non-negative integer; dropped"
+                );
+            }
+            value
+        };
+        Self {
+            input_tokens: counter("input_tokens"),
+            output_tokens: counter("output_tokens"),
+            cache_creation_input_tokens: counter("cache_creation_input_tokens"),
+            cache_read_input_tokens: counter("cache_read_input_tokens"),
+            iterations: usage
+                .get("iterations")
+                .and_then(serde_json::Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|item| {
+                    let kind = match item.get("type").and_then(serde_json::Value::as_str)? {
+                        "message" => IterationKind::Message,
+                        "compaction" => IterationKind::Compaction,
+                        _ => return None,
+                    };
+                    let field = |key: &str| item.get(key).and_then(serde_json::Value::as_u64);
+                    Some(UsageIteration {
+                        kind,
+                        input: field("input_tokens").unwrap_or_default(),
+                        output: field("output_tokens").unwrap_or_default(),
+                        cache_creation: field("cache_creation_input_tokens").unwrap_or_default(),
+                        cache_read: field("cache_read_input_tokens").unwrap_or_default(),
+                    })
+                })
+                .collect(),
+            speed: usage.get("speed").and_then(serde_json::Value::as_str).map(
+                |speed| match speed {
+                    "standard" => ResponseSpeed::Standard,
+                    "fast" => ResponseSpeed::Fast,
+                    _ => ResponseSpeed::Unknown,
+                },
+            ),
+        }
+    }
+
     /// Usage of a `message_start` event.
     pub(crate) fn from_start(usage: &anthropic::types::beta::messages::BetaUsage) -> Self {
         use super::reply::{iteration, response_speed, tokens};

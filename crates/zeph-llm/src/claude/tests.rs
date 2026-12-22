@@ -185,7 +185,7 @@ fn debug_includes_model_and_max_tokens() {
     let debug = format!("{provider:?}");
     assert!(debug.contains("ClaudeProvider"));
     assert!(debug.contains("512"));
-    assert!(debug.contains("<reqwest::Client>"));
+    assert!(debug.contains("<anthropic::Client>"));
 }
 
 #[test]
@@ -279,7 +279,7 @@ fn reply_keeps_text_blocks_in_order() {
     let resp =
         reply(r#"{"content":[{"type":"text","text":"first"},{"type":"text","text":"second"}]}"#);
     assert_eq!(resp.content.len(), 2);
-    assert_eq!(resp.first_text(), Some("first"));
+    assert_eq!(resp.text().as_deref(), Some("firstsecond"));
 }
 
 #[tokio::test]
@@ -1180,7 +1180,7 @@ fn messages_response_deserialization() {
         }
     });
     let resp = reply(&raw.to_string());
-    assert_eq!(resp.first_text(), Some("hello claude"));
+    assert_eq!(resp.text().as_deref(), Some("hello claude"));
 }
 
 #[tokio::test]
@@ -1858,8 +1858,6 @@ fn build_request_does_not_include_anthropic_beta_header() {
         req.headers().get("anthropic-beta").is_none(),
         "anthropic-beta header must not be present"
     );
-    assert!(req.headers().get("anthropic-version").is_some());
-    assert!(req.headers().get("x-api-key").is_some());
 }
 
 #[test]
@@ -4729,7 +4727,7 @@ fn reply_drops_invalid_blocks_and_keeps_the_rest() {
     let json = r#"{"content":[{"type":"thinking","thinking":"t"},{"type":"text"},{"type":"text","text":"kept"}],"stop_reason":"end_turn"}"#;
     let resp = reply(json);
     assert_eq!(resp.content.len(), 1);
-    assert_eq!(resp.first_text(), Some("kept"));
+    assert_eq!(resp.text().as_deref(), Some("kept"));
 }
 
 #[test]
@@ -4738,7 +4736,62 @@ fn degraded_thinking_block_is_dropped_and_text_kept() {
         r#"{"content":[{"type":"thinking","thinking":"t"},{"type":"text","text":"answer"}],"stop_reason":"end_turn"}"#,
     );
     assert_eq!(resp.content.len(), 1);
-    assert_eq!(resp.first_text(), Some("answer"));
+    assert_eq!(resp.text().as_deref(), Some("answer"));
+}
+
+#[test]
+fn one_degraded_thinking_block_drops_every_thinking_block() {
+    let resp = reply(
+        r#"{"content":[{"type":"thinking","thinking":"a","signature":"s1"},{"type":"thinking","thinking":"b"},{"type":"redacted_thinking","data":"d"},{"type":"thinking","thinking":"c","signature":"s2"},{"type":"text","text":"answer"}],"stop_reason":"end_turn"}"#,
+    );
+    assert_eq!(resp.content.len(), 1, "{:?}", resp.content);
+    assert_eq!(resp.text().as_deref(), Some("answer"));
+}
+
+#[test]
+fn chat_text_concatenates_all_text_blocks() {
+    let resp = reply(
+        r#"{"content":[{"type":"text","text":"Checking. "},{"type":"thinking","thinking":"t","signature":"s"},{"type":"text","text":""},{"type":"text","text":"The answer is 42"}],"stop_reason":"end_turn"}"#,
+    );
+    assert_eq!(resp.text().as_deref(), Some("Checking. The answer is 42"));
+    let empty = reply(r#"{"content":[{"type":"text","text":""}],"stop_reason":"end_turn"}"#);
+    assert_eq!(empty.text(), None);
+}
+
+#[test]
+fn one_bad_usage_field_keeps_the_other_counters() {
+    let resp = reply(
+        r#"{"content":[],"usage":{"input_tokens":7,"cache_read_input_tokens":3,"service_tier":3,"iterations":[{"type":"compaction","input_tokens":5}]}}"#,
+    );
+    let usage = resp.usage.expect("usage survives one bad field");
+    assert_eq!(usage.input_tokens, 7);
+    assert_eq!(usage.cache_read_input_tokens, 3);
+    assert_eq!(usage.output_tokens, 0);
+    assert!(usage.auxiliary().is_some());
+}
+
+#[test]
+fn undecodable_refusal_details_survive() {
+    let resp = reply(
+        r#"{"content":[],"stop_reason":"refusal","stop_details":{"type":"refusal","category":"cyber","explanation":7}}"#,
+    );
+    let details = resp
+        .stop_details
+        .expect("refusal details are read leniently");
+    assert_eq!(details.category.as_deref(), Some("cyber"));
+}
+
+#[test]
+fn undecodable_input_transformation_is_read_leniently() {
+    let resp = reply(
+        r#"{"content":[],"input_transformations":[{"type":"thinking_dropped","path":"messages.4.content.0"}]}"#,
+    );
+    assert_matches!(
+        resp.thinking_replay(),
+        crate::ThinkingReplay::Dropped {
+            first_message_index: 4
+        }
+    );
 }
 
 #[test]
@@ -4757,7 +4810,7 @@ fn undecodable_tool_use_without_tool_use_stop_is_dropped() {
     let resp = reply(
         r#"{"content":[{"type":"tool_use","id":"toolu_1","name":"bash"},{"type":"text","text":"cut off"}],"stop_reason":"max_tokens"}"#,
     );
-    assert_eq!(resp.first_text(), Some("cut off"));
+    assert_eq!(resp.text().as_deref(), Some("cut off"));
 }
 
 #[tokio::test]
@@ -4859,4 +4912,145 @@ async fn sdk_request_carries_the_beta_header_list() {
         .to_str()
         .unwrap();
     assert!(beta.contains("context-1m"), "{beta}");
+}
+
+#[test]
+fn sampling_warning_is_logged_once_across_clones() {
+    let logs = crate::testing::LogCapture::start();
+    let provider = ClaudeProvider::new("key".into(), "claude-opus-5-5".into(), 1024)
+        .with_generation_overrides(GenerationOverrides {
+            temperature: Some(0.2),
+            ..GenerationOverrides::default()
+        });
+    let clone = provider.clone();
+    let messages = [Message::from_legacy(Role::User, "hi")];
+    for p in [&provider, &clone, &provider, &clone] {
+        let _ = p.debug_request_json(&messages, &[], false);
+    }
+    assert_eq!(
+        logs.contents().matches("sampling overrides").count(),
+        1,
+        "{}",
+        logs.contents()
+    );
+}
+
+#[test]
+fn degraded_thinking_blocks_and_invalid_usage_in_one_reply() {
+    let resp = reply(
+        r#"{"content":[{"type":"thinking","thinking":"a","signature":"s1"},{"type":"thinking","thinking":"b"},{"type":"text","text":"answer"}],"stop_reason":"end_turn","usage":{"input_tokens":"many","output_tokens":4}}"#,
+    );
+    assert_eq!(resp.content.len(), 1, "{:?}", resp.content);
+    assert_eq!(resp.text().as_deref(), Some("answer"));
+    let usage = resp.usage.expect("usage survives an invalid counter");
+    assert_eq!(usage.output_tokens, 4);
+    assert_eq!(usage.input_tokens, 0);
+}
+
+#[test]
+fn message_iteration_is_kept_but_not_billed_as_auxiliary() {
+    let usage = reply(
+        r#"{"content":[],"usage":{"input_tokens":10,"output_tokens":5,"iterations":[{"type":"message","input_tokens":10,"output_tokens":5}]}}"#,
+    )
+    .usage
+    .unwrap();
+    assert_eq!(usage.iterations.len(), 1);
+    assert_eq!(
+        usage.iterations[0].kind,
+        super::types::IterationKind::Message
+    );
+    assert_eq!(
+        (usage.iterations[0].input, usage.iterations[0].output),
+        (10, 5)
+    );
+    assert!(usage.auxiliary().is_none());
+}
+
+fn model_json(id: &str) -> serde_json::Value {
+    serde_json::json!({
+        "type": "model", "id": id, "display_name": id, "created_at": "2026-01-02T00:00:00Z",
+        "capabilities": null, "deprecated_at": null
+    })
+}
+
+#[tokio::test]
+async fn list_models_pages_through_the_sdk_with_auth_and_version() {
+    use wiremock::matchers::{header, method, path, query_param};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/models"))
+        .and(query_param("after_id", "claude-a"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "data": [model_json("claude-b")], "has_more": false, "first_id": "claude-b", "last_id": "claude-b"
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v1/models"))
+        .and(header("x-api-key", "key"))
+        .and(header("anthropic-version", "2026-10-21"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "data": [model_json("claude-a")], "has_more": true, "first_id": "claude-a", "last_id": "claude-a"
+        })))
+        .mount(&server)
+        .await;
+    let provider = ClaudeProvider::new("key".into(), TEST_CLAUDE_MODEL.into(), 256)
+        .with_base_url(server.uri());
+    let models = provider.transport.list_models().await.unwrap();
+    let ids: Vec<_> = models.iter().map(|m| m.id.as_str()).collect();
+    assert_eq!(ids, ["claude-a", "claude-b"]);
+    assert_eq!(models[0].created_at, Some(1_767_312_000));
+}
+
+#[tokio::test]
+async fn list_models_does_not_follow_redirects() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    let elsewhere = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/models"))
+        .respond_with(
+            ResponseTemplate::new(302)
+                .insert_header("location", format!("{}/leak", elsewhere.uri())),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&elsewhere)
+        .await;
+    let provider = ClaudeProvider::new("key".into(), TEST_CLAUDE_MODEL.into(), 256)
+        .with_base_url(server.uri());
+    assert!(provider.transport.list_models().await.is_err());
+    assert!(elsewhere.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn messages_call_does_not_follow_redirects_or_leak_the_key() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    let elsewhere = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(
+            ResponseTemplate::new(307)
+                .insert_header("location", format!("{}/leak", elsewhere.uri())),
+        )
+        .mount(&server)
+        .await;
+    let provider = ClaudeProvider::new("key".into(), TEST_CLAUDE_MODEL.into(), 256)
+        .with_base_url(server.uri());
+    assert!(
+        provider
+            .chat(&[Message::from_legacy(Role::User, "hi")])
+            .await
+            .is_err()
+    );
+    assert!(elsewhere.received_requests().await.unwrap().is_empty());
 }

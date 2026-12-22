@@ -3,6 +3,10 @@
 
 //! Outcome of the provider's thinking-block prefix check for one request.
 
+use anthropic::types::beta::messages::{
+    BetaInputTransformation, BetaThinkingDroppedInputTransformationReason as Reason,
+};
+
 /// Whether the thinking blocks sent in a request survived the provider's prefix check.
 ///
 /// Claude models with preserved thinking bind each thinking block to the conversation prefix it
@@ -86,55 +90,25 @@ impl ThinkingReplay {
     }
 }
 
-/// Why the provider dropped a thinking block.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub(crate) enum DropReason {
-    /// The block was signed over a different conversation prefix: the caller's history changed.
-    PrefixBindingMismatch,
-    /// The block was produced by another model; the provider omits what the current model
-    /// cannot read and the history stays valid for the model that wrote it.
-    ModelBindingMismatch,
-    /// The block belongs to another organization; same treatment as a model mismatch.
-    OrganizationBindingMismatch,
-    /// A reason this client does not know. Treated like a prefix mismatch, the safe side.
-    #[default]
-    Unknown,
-}
-
-impl DropReason {
-    /// Whether the caller's history must be stripped to match the provider's view.
-    fn invalidates_history(self) -> bool {
-        matches!(self, Self::PrefixBindingMismatch | Self::Unknown)
-    }
-}
-
-/// One entry of a Claude response's `input_transformations` array.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum InputTransformation {
-    /// A thinking block failed the prefix check and was removed before the model saw it.
-    ThinkingDropped { path: String, reason: DropReason },
-    /// A thinking block failed the check but enforcement was off, so it was kept (and billed).
-    ThinkingMismatchAllowed,
-    /// A transformation type this client does not know; ignored.
-    Unknown,
-}
-
 impl ThinkingReplay {
     /// Fold `input_transformations` into the lowest dropped message index.
     ///
     /// A dropped entry whose path cannot be parsed counts as index 0, which strips a superset.
-    pub(crate) fn from_transformations(transformations: &[InputTransformation]) -> Self {
+    /// Model and organization mismatches leave the caller's history valid; any other reason
+    /// (prefix mismatch, an unknown one) invalidates it.
+    pub(crate) fn from_transformations(transformations: &[BetaInputTransformation]) -> Self {
         transformations
             .iter()
             .filter_map(|t| match t {
-                InputTransformation::ThinkingDropped { path, reason }
-                    if reason.invalidates_history() =>
+                BetaInputTransformation::ThinkingDropped(d)
+                    if !matches!(
+                        d.reason,
+                        Reason::ModelBindingMismatch | Reason::OrganizationBindingMismatch
+                    ) =>
                 {
-                    Some(message_index_from_path(path).unwrap_or(0))
+                    Some(message_index_from_path(&d.path).unwrap_or(0))
                 }
-                InputTransformation::ThinkingDropped { .. }
-                | InputTransformation::ThinkingMismatchAllowed
-                | InputTransformation::Unknown => None,
+                _ => None,
             })
             .min()
             .map_or(Self::Intact, |first_message_index| Self::Dropped {
@@ -155,12 +129,20 @@ fn message_index_from_path(path: &str) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::claude::reply::lenient_transformation;
 
-    fn dropped(path: &str, reason: DropReason) -> InputTransformation {
-        InputTransformation::ThinkingDropped {
-            path: path.to_owned(),
-            reason,
-        }
+    fn dropped(path: &str, reason: &str) -> BetaInputTransformation {
+        lenient_transformation(&serde_json::json!({
+            "type": "thinking_dropped", "path": path, "reason": reason
+        }))
+        .expect("builds")
+    }
+
+    fn other(kind: &str) -> BetaInputTransformation {
+        let json = serde_json::json!({ "type": kind, "path": "messages.1.content.0", "reason": "prefix_binding_mismatch" });
+        let parsed: anthropic::Unvalidated<BetaInputTransformation> =
+            json.to_string().parse().expect("parses");
+        BetaInputTransformation::try_from(parsed).expect("valid")
     }
 
     #[test]
@@ -174,8 +156,8 @@ mod tests {
     #[test]
     fn lowest_dropped_index_wins() {
         let t = [
-            dropped("messages.7.content.0", DropReason::PrefixBindingMismatch),
-            dropped("messages.3.content.0", DropReason::PrefixBindingMismatch),
+            dropped("messages.7.content.0", "prefix_binding_mismatch"),
+            dropped("messages.3.content.0", "prefix_binding_mismatch"),
         ];
         assert_eq!(
             ThinkingReplay::from_transformations(&t),
@@ -187,10 +169,7 @@ mod tests {
 
     #[test]
     fn allowed_and_unknown_entries_are_ignored() {
-        let t = [
-            InputTransformation::ThinkingMismatchAllowed,
-            InputTransformation::Unknown,
-        ];
+        let t = [other("thinking_mismatch_allowed"), other("something_new")];
         assert_eq!(
             ThinkingReplay::from_transformations(&t),
             ThinkingReplay::Intact
@@ -200,24 +179,24 @@ mod tests {
     #[test]
     fn only_prefix_mismatch_and_unknown_reasons_invalidate_history() {
         for (reason, expected) in [
-            (DropReason::PrefixBindingMismatch, true),
-            (DropReason::Unknown, true),
-            (DropReason::ModelBindingMismatch, false),
-            (DropReason::OrganizationBindingMismatch, false),
+            ("prefix_binding_mismatch", true),
+            ("brand_new_reason", true),
+            ("model_binding_mismatch", false),
+            ("organization_binding_mismatch", false),
         ] {
             let t = [dropped("messages.2.content.0", reason)];
             let replay = ThinkingReplay::from_transformations(&t);
             assert_eq!(
                 matches!(replay, ThinkingReplay::Dropped { .. }),
                 expected,
-                "{reason:?}"
+                "{reason}"
             );
         }
     }
 
     #[test]
     fn unparseable_path_strips_everything() {
-        let t = [dropped("weird", DropReason::default())];
+        let t = [dropped("weird", "prefix_binding_mismatch")];
         assert_eq!(
             ThinkingReplay::from_transformations(&t),
             ThinkingReplay::Dropped {

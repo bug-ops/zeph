@@ -1044,6 +1044,49 @@ async fn add_remote_rejects_oversized_content_length() {
     );
 }
 
+#[tokio::test]
+async fn add_remote_caps_decoded_bytes_of_a_gzip_encoded_response() {
+    use std::io::Write as _;
+    use wiremock::matchers::method;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let mock_server = MockServer::start().await;
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+    encoder
+        .write_all(&vec![
+            0u8;
+            usize::try_from(MAX_ARCHIVE_BYTES).unwrap()
+                + 1024 * 1024
+        ])
+        .unwrap();
+    let bomb = encoder.finish().unwrap();
+    assert!(
+        u64::try_from(bomb.len()).unwrap() < MAX_ARCHIVE_BYTES,
+        "the wire size alone must pass the cap"
+    );
+    Mock::given(method("GET"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-encoding", "gzip")
+                .set_body_bytes(bomb),
+        )
+        .mount(&mock_server)
+        .await;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let mgr = PluginManager::new(
+        tmp.path().join("plugins"),
+        tmp.path().join("managed"),
+        vec![],
+        vec![],
+    );
+    let url = format!("{}/bomb.tar.gz", mock_server.uri());
+    let err = mgr.add_remote(&url, None).await.unwrap_err();
+    assert_matches!(err, PluginError::DownloadFailed { ref reason, .. } if reason.contains("archive too large"),
+        "decoded size must be capped, got {err:?}"
+    );
+}
+
 // --- auto_update and PluginSource tests ---
 
 #[tokio::test]

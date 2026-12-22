@@ -20,7 +20,13 @@ use super::{
 /// compromised host cannot downgrade a redirect chain from `https://` to plaintext `http://`
 /// mid-download (an MITM-enabling protocol downgrade).
 fn https_safe_client() -> reqwest::Result<reqwest::Client> {
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert(
+        reqwest::header::ACCEPT_ENCODING,
+        reqwest::header::HeaderValue::from_static("identity"),
+    );
     reqwest::Client::builder()
+        .default_headers(headers)
         .redirect(reqwest::redirect::Policy::custom(|attempt| {
             if attempt.url().scheme() == "https" {
                 attempt.follow()
@@ -76,9 +82,15 @@ async fn get_https_safe(
 
 /// Maximum archive size accepted by `fetch_archive_bytes`: 50 MiB.
 ///
-/// Checked against `Content-Length` before reading the body. Prevents memory exhaustion
+/// Checked against `Content-Length` and, for bodies without one or with a transfer encoding,
+/// against the bytes actually read. Prevents memory exhaustion
 /// from oversized or gzip-bombed archives served by a malicious host.
 pub const MAX_ARCHIVE_BYTES: u64 = 52 * 1024 * 1024;
+
+/// [`MAX_ARCHIVE_BYTES`] as a read limit; applied to the bytes after any transfer decoding.
+const ARCHIVE_READ_LIMIT: zeph_common::http::BodyLimit =
+    zeph_common::http::BodyLimit::from_const(52 * 1024 * 1024);
+const _: () = assert!(MAX_ARCHIVE_BYTES == 52 * 1024 * 1024);
 
 /// Fetch the archive body at `url` through [`get_https_safe`], rejecting responses whose
 /// declared `Content-Length` exceeds [`MAX_ARCHIVE_BYTES`] before the body is read.
@@ -115,18 +127,26 @@ async fn fetch_archive_bytes(
         });
     }
 
-    let bytes = tokio::time::timeout(timeout, response.bytes())
-        .await
-        .map_err(|_| PluginError::DownloadFailed {
-            url: url.to_owned(),
-            reason: format!("download timed out after {}s", timeout.as_secs()),
-        })?
-        .map_err(|e| PluginError::DownloadFailed {
-            url: url.to_owned(),
-            reason: format!("failed to read response body: {e}"),
-        })?;
-
-    Ok(bytes.to_vec())
+    tokio::time::timeout(
+        timeout,
+        zeph_common::http::read_capped(response, ARCHIVE_READ_LIMIT),
+    )
+    .await
+    .map_err(|_| PluginError::DownloadFailed {
+        url: url.to_owned(),
+        reason: format!("download timed out after {}s", timeout.as_secs()),
+    })?
+    .map_err(|e| PluginError::DownloadFailed {
+        url: url.to_owned(),
+        reason: match e {
+            zeph_common::http::BodyReadError::TooLarge { .. } => {
+                format!("archive too large (max {MAX_ARCHIVE_BYTES} bytes)")
+            }
+            other @ zeph_common::http::BodyReadError::Transport(_) => {
+                format!("failed to read response body: {other}")
+            }
+        },
+    })
 }
 
 impl PluginManager {

@@ -8,6 +8,7 @@ use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use super::*;
+use crate::StreamChunk;
 use crate::sse::ToolSseEvent;
 
 fn sse(events: &[(&str, &str)]) -> ResponseTemplate {
@@ -176,7 +177,19 @@ async fn wire_body_equals_ir_json_for_a_request_with_every_feature() {
 
     let request = &server.received_requests().await.unwrap()[0];
     let wire: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
-    assert_eq!(wire, expected);
+    let mut dump = expected;
+    let dumped_beta = dump
+        .as_object_mut()
+        .and_then(|object| object.remove("anthropic-beta"))
+        .expect("the dump carries the anthropic-beta value");
+    assert_eq!(wire, dump);
+    let sent_beta = request
+        .headers
+        .get("anthropic-beta")
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert_eq!(dumped_beta, sent_beta);
     for key in [
         "thinking",
         "output_config",
@@ -219,4 +232,127 @@ async fn rejected_api_version_is_invalid_input_on_every_path() {
             .err()
             .unwrap()
     ));
+}
+
+async fn text_stream_results(template: ResponseTemplate) -> Vec<Result<StreamChunk, LlmError>> {
+    let server = server_with(template).await;
+    let mut stream = provider(&server).chat_stream(&user_turn()).await.unwrap();
+    let mut items = vec![];
+    while let Some(item) = stream.next().await {
+        items.push(item);
+    }
+    items
+}
+
+const MESSAGE_STOP: (&str, &str) = ("message_stop", r#"{"type":"message_stop"}"#);
+const TEXT_START: (&str, &str) = (
+    "content_block_start",
+    r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#,
+);
+
+#[tokio::test]
+async fn undecodable_refusal_message_delta_still_refuses() {
+    let items = text_stream_results(sse(&[
+        ("message_start", START),
+        TEXT_START,
+        ("content_block_delta", r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"partial"}}"#),
+        ("message_delta", r#"{"type":"message_delta","delta":{"stop_reason":"refusal","stop_sequence":null,"stop_details":{"type":"refusal","category":"cyber","explanation":"no"}},"usage":{}}"#),
+        MESSAGE_STOP,
+    ]))
+    .await;
+    assert!(
+        items
+            .iter()
+            .any(|i| matches!(i, Err(LlmError::Refused { .. }))),
+        "{items:?}"
+    );
+}
+
+#[tokio::test]
+async fn undecodable_message_delta_without_stop_reason_is_an_error() {
+    let items = text_stream_results(sse(&[
+        ("message_start", START),
+        TEXT_START,
+        (
+            "message_delta",
+            r#"{"type":"message_delta","delta":{"stop_sequence":null},"usage":{}}"#,
+        ),
+        MESSAGE_STOP,
+    ]))
+    .await;
+    assert!(items.iter().any(Result::is_err), "{items:?}");
+}
+
+#[tokio::test]
+async fn undecodable_message_delta_keeps_recoverable_usage() {
+    let server = server_with(sse(&[
+        ("message_start", START),
+        TEXT_START,
+        ("message_delta", r#"{"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":null,"input_tokens":4}}"#),
+        MESSAGE_STOP,
+    ]))
+    .await;
+    let p = provider(&server);
+    let mut stream = p.chat_stream(&user_turn()).await.unwrap();
+    while let Some(item) = stream.next().await {
+        item.unwrap();
+    }
+    assert_eq!(p.last_response_usage().map(|u| u.input), Some(4));
+}
+
+#[tokio::test]
+async fn lost_text_delta_with_unreadable_text_is_an_error() {
+    let items = text_stream_results(sse(&[
+        ("message_start", START),
+        TEXT_START,
+        ("content_block_delta", r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":["x"]}}"#),
+        MESSAGE_STOP,
+    ]))
+    .await;
+    assert!(items.iter().any(Result::is_err), "{items:?}");
+}
+
+#[tokio::test]
+async fn non_sse_success_body_is_an_error() {
+    let items = text_stream_results(
+        ResponseTemplate::new(200)
+            .insert_header("content-type", "text/html")
+            .set_body_string("<html>proxy portal</html>"),
+    )
+    .await;
+    assert!(items.iter().any(Result::is_err), "{items:?}");
+}
+
+#[tokio::test]
+async fn stream_ending_before_message_stop_is_an_error() {
+    let items = text_stream_results(sse(&[
+        ("message_start", START),
+        TEXT_START,
+        ("content_block_delta", r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"cut"}}"#),
+    ]))
+    .await;
+    assert!(items.iter().any(Result::is_err), "{items:?}");
+}
+
+#[tokio::test]
+async fn undecodable_message_start_still_reports_dropped_thinking() {
+    let server = server_with(sse(&[
+        ("message_start", r#"{"type":"message_start","message":{"id":"m","type":"message","role":"assistant","content":[],"model":"claude-sonnet-5-6","usage":{"input_tokens":1},"input_transformations":[{"type":"thinking_dropped","path":"messages.2.content.0","reason":"prefix_binding_mismatch"}]}}"#),
+        TEXT_START,
+        ("content_block_delta", r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"ok"}}"#),
+        ("message_delta", r#"{"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":3}}"#),
+        MESSAGE_STOP,
+    ]))
+    .await;
+    let events = tool_events(&server).await;
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, ToolSseEvent::ThinkingReplay(_))),
+        "{events:?}"
+    );
+    assert!(
+        !events.iter().any(|e| matches!(e, ToolSseEvent::Error(_))),
+        "{events:?}"
+    );
 }

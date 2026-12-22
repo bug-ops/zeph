@@ -7,8 +7,10 @@
 //! sleeping). Zeph keeps the retry decision in [`RetryPolicy`] through a per-call middleware, so
 //! every provider backs off the same way, and it reports the first-byte time and a retry spinner.
 
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
+
+use parking_lot::Mutex;
 use std::time::Instant;
 
 use anthropic::Unvalidated;
@@ -17,6 +19,7 @@ use anthropic::middleware::{Middleware, Next, Request, Response};
 use anthropic::streaming::EventStream;
 use anthropic::types::beta::AnthropicBeta;
 use anthropic::types::beta::messages::{BetaMessage, BetaMessageStreamEvent, MessageCreateParams};
+use anthropic::types::models::ModelListParams;
 use reqwest::StatusCode;
 
 use crate::error::LlmError;
@@ -69,6 +72,7 @@ fn build_client(
         .default_header("x-api-key", api_key)
         .http_client(http.client().clone())
         .max_retries(max_retries)
+        .max_redirects(0)
         .timeout(timeout)
         .total_timeout(timeout)
         .max_response_bytes(LLM_BODY_LIMIT.get())
@@ -138,6 +142,41 @@ impl ClaudeTransport {
         let result = call.await;
         slot.clear();
         into_reply(result)
+    }
+
+    /// List every model the account can use, following the pagination cursor.
+    ///
+    /// Goes through the same no-redirect client, proxies, auth and response cap as the Messages
+    /// calls. A rate-limited or unavailable API maps like a Messages call; any other API error
+    /// status is returned as [`LlmError::ApiError`].
+    pub(super) async fn list_models(
+        &self,
+    ) -> Result<Vec<crate::model_cache::RemoteModelInfo>, LlmError> {
+        let models: Vec<anthropic::types::models::ModelInfo> = self
+            .clients()?
+            .main
+            .models()
+            .list(ModelListParams::new())
+            .auto_pager()
+            .try_collect()
+            .await
+            .map_err(|error| match api_failure(error) {
+                Ok((status, body)) => crate::http::api_failure("claude", status, &body),
+                Err(error) => error,
+            })?;
+        Ok(models
+            .into_iter()
+            .map(|model| crate::model_cache::RemoteModelInfo {
+                created_at: model
+                    .created_at
+                    .to_system_time()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .and_then(|d| i64::try_from(d.as_secs()).ok()),
+                id: model.id,
+                display_name: model.display_name,
+                context_window: None,
+            })
+            .collect())
     }
 
     /// One non-retried request without usage or status reporting (cache keep-alive).
@@ -242,17 +281,11 @@ struct SpinnerSlot(Arc<Mutex<Option<StatusScope>>>);
 
 impl SpinnerSlot {
     fn set(&self, scope: StatusScope) {
-        *self
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(scope);
+        *self.0.lock() = Some(scope);
     }
 
     fn clear(&self) {
-        self.0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
+        self.0.lock().take();
     }
 }
 
@@ -297,16 +330,136 @@ impl AttemptMiddleware {
     }
 }
 
+impl AttemptMiddleware {
+    /// Log a transport failure the SDK may retry and show it in the status line.
+    fn on_transport_error(&self, label: &str, attempt: u32) {
+        if attempt >= self.max_retries {
+            return;
+        }
+        let msg = format!(
+            "Claude {label}, retrying ({}/{})",
+            attempt + 1,
+            self.max_retries
+        );
+        tracing::warn!("{msg}");
+        if let Some(tx) = &self.status {
+            self.slot.set(tx.scope(msg));
+        }
+    }
+}
+
 impl Middleware for AttemptMiddleware {
     async fn handle(&self, request: Request, next: Next) -> Result<Response, CallError> {
         let attempt = self.attempts.fetch_add(1, Ordering::SeqCst);
         self.slot.clear();
         let started = Instant::now();
-        let mut response = next.run(request).await?;
+        let mut response = match next.run(request).await {
+            Ok(response) => response,
+            Err(error) => {
+                match &error {
+                    CallError::Connection(_) => {
+                        self.on_transport_error("connection failed", attempt);
+                    }
+                    CallError::Timeout(_) => self.on_transport_error("request timed out", attempt),
+                    _ => {}
+                }
+                return Err(error);
+            }
+        };
         if let Some(usage) = &self.usage {
             usage.record_ttft(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
         }
         self.on_response(&mut response, attempt);
         Ok(response)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::status::{StatusSource, StatusUpdate, status_channel};
+
+    #[tokio::test]
+    async fn transport_error_retry_is_logged_and_shown() {
+        let (tx, mut rx) = status_channel(StatusSource::Memory);
+        let middleware = AttemptMiddleware {
+            usage: None,
+            status: Some(tx),
+            slot: SpinnerSlot::default(),
+            attempts: Arc::new(AtomicU32::new(0)),
+            max_retries: 3,
+        };
+        middleware.on_transport_error("connection failed", 0);
+        let update = rx.next().await.unwrap();
+        assert!(
+            matches!(&update, StatusUpdate::Set(text) if text.as_str().contains("connection failed") && text.as_str().contains("1/3")),
+            "{update:?}"
+        );
+    }
+
+    #[test]
+    fn no_status_after_the_last_retry() {
+        let (tx, _rx) = status_channel(StatusSource::Memory);
+        let middleware = AttemptMiddleware {
+            usage: None,
+            status: Some(tx),
+            slot: SpinnerSlot::default(),
+            attempts: Arc::new(AtomicU32::new(0)),
+            max_retries: 3,
+        };
+        middleware.on_transport_error("connection failed", 3);
+        assert!(middleware.slot.0.lock().is_none());
+    }
+
+    fn middleware(status: Option<StatusSender>) -> AttemptMiddleware {
+        AttemptMiddleware {
+            usage: None,
+            status,
+            slot: SpinnerSlot::default(),
+            attempts: Arc::new(AtomicU32::new(0)),
+            max_retries: 3,
+        }
+    }
+
+    fn rate_limited(retry_after: &str) -> Response {
+        let mut response = Response::default();
+        *response.status_mut() = StatusCode::TOO_MANY_REQUESTS;
+        response
+            .headers_mut()
+            .insert("retry-after", retry_after.parse().unwrap());
+        response
+    }
+
+    #[tokio::test]
+    async fn long_retry_after_is_capped_and_shown_then_cleared_on_next_attempt() {
+        let (tx, mut rx) = status_channel(StatusSource::Memory);
+        let middleware = middleware(Some(tx));
+        let mut response = rate_limited("3600");
+        middleware.on_response(&mut response, 0);
+
+        assert_eq!(response.headers().get("retry-after-ms").unwrap(), "60000");
+        assert!(response.headers().get("retry-after").is_none());
+        let update = rx.next().await.unwrap();
+        assert!(
+            matches!(&update, StatusUpdate::Set(text) if text.as_str().contains("retrying in 60s") && text.as_str().contains("1/3")),
+            "{update:?}"
+        );
+        assert!(middleware.slot.0.lock().is_some());
+
+        middleware.slot.clear();
+        assert!(middleware.slot.0.lock().is_none());
+        assert_eq!(rx.next().await.unwrap(), StatusUpdate::Clear);
+    }
+
+    #[test]
+    fn last_attempt_leaves_the_response_and_status_untouched() {
+        let (tx, _rx) = status_channel(StatusSource::Memory);
+        let middleware = middleware(Some(tx));
+        let mut response = rate_limited("3600");
+        middleware.on_response(&mut response, 3);
+
+        assert_eq!(response.headers().get("retry-after").unwrap(), "3600");
+        assert!(response.headers().get("retry-after-ms").is_none());
+        assert!(middleware.slot.0.lock().is_none());
     }
 }

@@ -11,13 +11,15 @@
 use anthropic::Unvalidated;
 use anthropic::types::beta::messages::{
     BetaContentBlock, BetaInputTransformation, BetaIterationsUsageItem, BetaMessage, BetaSpeed,
-    BetaStopDetails, BetaThinkingDroppedInputTransformationReason as Reason, BetaUsage,
+    BetaStopDetails, BetaUsage,
 };
 use zeph_common::ToolCallId;
 
-use super::types::{AnthropicContentBlock, ApiUsage, IterationKind, ResponseSpeed, UsageIteration};
+use super::types::{
+    AnthropicContentBlock, ApiUsage, IterationKind, ResponseSpeed, StreamUsage, UsageIteration,
+};
 use crate::error::{LlmError, StopDetails};
-use crate::thinking_replay::{DropReason, InputTransformation, ThinkingReplay};
+use crate::thinking_replay::ThinkingReplay;
 
 const STOP_REASON_TOOL_USE: &str = "tool_use";
 
@@ -28,7 +30,7 @@ pub(super) struct ClaudeReply {
     pub stop_reason: Option<String>,
     pub stop_details: Option<StopDetails>,
     pub usage: Option<ApiUsage>,
-    pub input_transformations: Vec<InputTransformation>,
+    pub input_transformations: Vec<BetaInputTransformation>,
 }
 
 impl ClaudeReply {
@@ -40,11 +42,13 @@ impl ClaudeReply {
     /// block was among the dropped ones, and [`LlmError::Json`] when the reply has no readable
     /// `content` array.
     pub(super) fn decode(raw: &Unvalidated<BetaMessage>, provider: &str) -> Result<Self, LlmError> {
-        let stop_reason = raw
-            .stop_reason()
-            .ok()
-            .flatten()
-            .map(|reason| reason.as_str().to_owned());
+        let stop_reason = match raw.stop_reason() {
+            Ok(reason) => reason.map(|reason| reason.as_str().to_owned()),
+            Err(error) => {
+                tracing::warn!(%error, "claude reply stop_reason unreadable; treated as absent");
+                None
+            }
+        };
         let (content, dropped_tool_use) = decode_blocks(raw, provider)?;
         if dropped_tool_use && stop_reason.as_deref() == Some(STOP_REASON_TOOL_USE) {
             return Err(LlmError::InvalidResponse {
@@ -55,20 +59,9 @@ impl ClaudeReply {
         Ok(Self {
             content,
             stop_reason,
-            stop_details: raw.stop_details().ok().flatten().and_then(stop_details),
-            usage: raw
-                .usage()
-                .ok()
-                .and_then(|usage| BetaUsage::try_from(usage).ok())
-                .map(|usage| api_usage(&usage)),
-            input_transformations: raw.input_transformations().ok().flatten().map_or_default(
-                |all| {
-                    all.into_iter()
-                        .filter_map(|t| BetaInputTransformation::try_from(t).ok())
-                        .map(|t| transformation(&t))
-                        .collect()
-                },
-            ),
+            stop_details: decode_stop_details(raw),
+            usage: decode_usage(raw),
+            input_transformations: decode_transformations(raw),
         })
     }
 
@@ -77,12 +70,17 @@ impl ClaudeReply {
         ThinkingReplay::from_transformations(&self.input_transformations)
     }
 
-    /// Text of the first block that has any.
-    pub(super) fn first_text(&self) -> Option<&str> {
-        self.content.iter().find_map(|block| match block {
-            AnthropicContentBlock::Text { text, .. } => Some(text.as_str()),
-            _ => None,
-        })
+    /// All text blocks concatenated in order; `None` when the reply carries no text.
+    pub(super) fn text(&self) -> Option<String> {
+        let text: String = self
+            .content
+            .iter()
+            .filter_map(|block| match block {
+                AnthropicContentBlock::Text { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        (!text.is_empty()).then_some(text)
     }
 }
 
@@ -96,6 +94,7 @@ fn decode_blocks(
     })?;
     let mut content = Vec::with_capacity(blocks.len());
     let mut dropped_tool_use = false;
+    let mut dropped_thinking = false;
     for block in blocks {
         let json = serde_json::to_value(&block).unwrap_or_default();
         let kind = json
@@ -108,8 +107,19 @@ fn decode_blocks(
             Err(error) => {
                 tracing::warn!(kind, %error, "claude reply block dropped: it failed validation");
                 dropped_tool_use |= kind == "tool_use";
+                dropped_thinking |= matches!(kind.as_str(), "thinking" | "redacted_thinking");
             }
         }
+    }
+    if dropped_thinking {
+        tracing::warn!("claude reply had an undecodable thinking block; dropping all its thinking");
+        content.retain(|block| {
+            !matches!(
+                block,
+                AnthropicContentBlock::Thinking { .. }
+                    | AnthropicContentBlock::RedactedThinking { .. }
+            )
+        });
     }
     Ok((content, dropped_tool_use))
 }
@@ -142,8 +152,92 @@ fn convert_block(block: BetaContentBlock) -> Option<AnthropicContentBlock> {
     }
 }
 
-fn stop_details(details: Unvalidated<BetaStopDetails>) -> Option<StopDetails> {
-    refusal_details(&BetaStopDetails::try_from(details).ok()?)
+fn decode_stop_details(raw: &Unvalidated<BetaMessage>) -> Option<StopDetails> {
+    let details = match raw.stop_details() {
+        Ok(details) => details?,
+        Err(error) => {
+            tracing::warn!(%error, "claude reply stop_details unreadable; dropped");
+            return None;
+        }
+    };
+    if let Ok(typed) = BetaStopDetails::try_from(details.clone()) {
+        return refusal_details(&typed);
+    }
+    tracing::warn!("claude reply stop_details failed validation; reading it leniently");
+    serde_json::to_value(&details)
+        .ok()
+        .and_then(|json| refusal_from_json(&json))
+}
+
+/// The refusal category and explanation of a raw `stop_details` object; `None` for other kinds.
+pub(crate) fn refusal_from_json(details: &serde_json::Value) -> Option<StopDetails> {
+    (details.get("type").and_then(serde_json::Value::as_str) == Some("refusal")).then(|| {
+        let text = |key: &str| {
+            details
+                .get(key)
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
+        };
+        StopDetails {
+            category: text("category"),
+            explanation: text("explanation"),
+        }
+    })
+}
+
+fn decode_usage(raw: &Unvalidated<BetaMessage>) -> Option<ApiUsage> {
+    let usage = match raw.usage() {
+        Ok(usage) => usage,
+        Err(error) => {
+            tracing::warn!(%error, "claude reply usage unreadable; the call is not billed");
+            return None;
+        }
+    };
+    if let Ok(typed) = BetaUsage::try_from(usage.clone()) {
+        return Some(api_usage(&typed));
+    }
+    tracing::warn!("claude reply usage failed validation; reading its counters one by one");
+    let json = serde_json::to_value(&usage).ok()?;
+    Some(StreamUsage::from_json(&json).to_api_usage())
+}
+
+fn decode_transformations(raw: &Unvalidated<BetaMessage>) -> Vec<BetaInputTransformation> {
+    let all = match raw.input_transformations() {
+        Ok(all) => all.unwrap_or_default(),
+        Err(error) => {
+            tracing::warn!(%error, "claude reply input_transformations unreadable; dropped");
+            return Vec::new();
+        }
+    };
+    all.into_iter()
+        .filter_map(|item| match BetaInputTransformation::try_from(item.clone()) {
+            Ok(typed) => Some(typed),
+            Err(error) => {
+                tracing::warn!(%error, "claude input transformation failed validation; reading it leniently");
+                serde_json::to_value(&item)
+                    .ok()
+                    .and_then(|json| lenient_transformation(&json))
+            }
+        })
+        .collect()
+}
+
+/// An `input_transformations` entry read from raw JSON, tolerating missing fields.
+///
+/// A `thinking_dropped` entry keeps its path and reason, with a missing path or reason replaced
+/// by one that errs on the side of stripping history; every other type is rebuilt by type only.
+pub(crate) fn lenient_transformation(item: &serde_json::Value) -> Option<BetaInputTransformation> {
+    let text = |key: &str| item.get(key).and_then(serde_json::Value::as_str);
+    let rebuilt = match text("type") {
+        Some("thinking_dropped") => serde_json::json!({
+            "type": "thinking_dropped",
+            "path": text("path").unwrap_or_default(),
+            "reason": text("reason").unwrap_or("unknown"),
+        }),
+        other => serde_json::json!({ "type": other.unwrap_or_default() }),
+    };
+    let parsed: Unvalidated<BetaInputTransformation> = rebuilt.to_string().parse().ok()?;
+    BetaInputTransformation::try_from(parsed).ok()
 }
 
 /// The refusal category and explanation of `details`; `None` for any other kind.
@@ -210,22 +304,4 @@ pub(super) fn iteration(item: &BetaIterationsUsageItem) -> Option<UsageIteration
         cache_creation: tokens(creation),
         cache_read: tokens(read),
     })
-}
-
-pub(crate) fn transformation(t: &BetaInputTransformation) -> InputTransformation {
-    match t {
-        BetaInputTransformation::ThinkingDropped(d) => InputTransformation::ThinkingDropped {
-            path: d.path.clone(),
-            reason: match &d.reason {
-                Reason::ModelBindingMismatch => DropReason::ModelBindingMismatch,
-                Reason::PrefixBindingMismatch => DropReason::PrefixBindingMismatch,
-                Reason::OrganizationBindingMismatch => DropReason::OrganizationBindingMismatch,
-                _ => DropReason::Unknown,
-            },
-        },
-        BetaInputTransformation::ThinkingMismatchAllowed(_) => {
-            InputTransformation::ThinkingMismatchAllowed
-        }
-        _ => InputTransformation::Unknown,
-    }
 }

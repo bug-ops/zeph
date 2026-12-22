@@ -143,7 +143,7 @@ pub async fn read_prefix(mut resp: reqwest::Response, limit: BodyLimit) -> Vec<u
 ///
 /// Holds only accepted values: a value that does not parse, lacks an authority or names an
 /// unsupported scheme is dropped, as hyper-util does.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Clone, PartialEq, Eq, Default)]
 pub struct EnvProxyPlan {
     /// Proxy URL for `http://` destinations.
     pub http: Option<String>,
@@ -151,6 +151,29 @@ pub struct EnvProxyPlan {
     pub https: Option<String>,
     /// Raw `NO_PROXY` list; `None` when unset or empty.
     pub no: Option<String>,
+}
+
+/// Replaces the `user:password@` part of a proxy URL with `***@`.
+fn redact_proxy_credentials(url: &str) -> String {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return url.to_owned();
+    };
+    let (authority, tail) = rest.split_at(rest.find(['/', '?', '#']).unwrap_or(rest.len()));
+    match authority.rsplit_once('@') {
+        Some((_, host)) => format!("{scheme}://***@{host}{tail}"),
+        None => url.to_owned(),
+    }
+}
+
+impl std::fmt::Debug for EnvProxyPlan {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let redact = |url: &Option<String>| url.as_deref().map(redact_proxy_credentials);
+        f.debug_struct("EnvProxyPlan")
+            .field("http", &redact(&self.http))
+            .field("https", &redact(&self.https))
+            .field("no", &self.no)
+            .finish()
+    }
 }
 
 /// First variable of `names` that is set wins, even when its value is empty (hyper-util
@@ -246,6 +269,22 @@ impl EnvProxyOnly for reqwest::ClientBuilder {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn env_proxy_plan_debug_redacts_credentials() {
+        let plan = super::EnvProxyPlan {
+            http: Some("http://alice:s3cret@proxy.example:8080".into()),
+            https: Some("https://proxy.example:8443/path".into()),
+            no: Some("localhost".into()),
+        };
+        let debug = format!("{plan:?}");
+        assert!(
+            !debug.contains("s3cret") && !debug.contains("alice"),
+            "{debug}"
+        );
+        assert!(debug.contains("***@proxy.example:8080"), "{debug}");
+        assert!(debug.contains("https://proxy.example:8443/path"), "{debug}");
+    }
+
     use std::assert_matches;
     use std::io::{Read, Write};
     use std::net::TcpListener;
