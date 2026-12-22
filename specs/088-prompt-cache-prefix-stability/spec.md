@@ -91,10 +91,10 @@ Before this spec every turn rewrote the head of the request: the system prompt w
 The Claude request body is now serialized from the Anthropic SDK types, built from the internal DTOs at the transport boundary (spec 003). The former byte-identity to the hand-written serialization no longer holds; the baseline is the SDK serialization of the same request:
 
 - Key order follows the SDK types, so one prompt-cache miss is expected after upgrading
-- Messages of the plain path carry `content` as a block array; other paths may still send a string for a text-only message
+- Messages of the plain path carry `content` as a block array; other paths may still send a string for a text-only message. On the tool path plain-text history messages are sent as strings, and a message changes form when the tail cache breakpoint leaves it
 - No `temperature`, `top_p` or `top_k`
 
-FR-006 is unchanged: in `append`, request N+1 extends request N (`cache_control` stripped). No live Claude verification of this baseline has been done.
+FR-006 is unchanged: in `append`, request N+1 extends request N (`cache_control` stripped). This baseline was verified against the live Claude API on 2026-12-22 (HEAD `9fe35592`): multi-turn tool use and thinking replay without `400`/`422`, and `cache_read_input_tokens` grew across turns and was still read after a message changed from block array to string. The default-flip live gate of section 9 was not evaluated by that run.
 
 ## 7. Sweeps, trim and scrub (#6563 slice)
 

@@ -187,7 +187,10 @@ The hand-written Claude client is replaced by the official `anthropic` SDK, pinn
 - **Errors**: `429` is `RateLimited`, `503` is `Unavailable`; other error statuses keep their body for classification; a `400` rejecting the API version is `LlmError::InvalidInput` naming the version
 - **Logging**: the SDK body target `anthropic::http::body` is switched off in the tracing filters
 
-Live verification against the Claude API is **not done** (the vault key was rejected with 401).
+Live verification against the Claude API passed on 2026-12-22 (HEAD `9fe35592`): streaming and non-streaming calls, multi-turn tool use, thinking replay, prompt cache reads and `404`/`400` mapping. Not exercised live: the `429`/`retry-after` path and a degraded (dropped-block) reply.
+
+- **Thinking summaries** are requested (`thinking.display = "summarized"`) but not shown to users in any channel: the stream drainer drops `ThinkingChunk` and `send_thinking_chunk` has no production caller (#7287)
+- **Message form**: on the tool path plain-text history messages are sent as strings, not block arrays (see [[088-prompt-cache-prefix-stability/spec]] section 6a)
 
 ## Shared Retry Policy (#7275, #6531, #6491)
 

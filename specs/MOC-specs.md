@@ -193,7 +193,7 @@ status: moc
 - [[089-per-turn-goal-self-evaluation/spec|Per-Turn Goal Self-Evaluation]] — `/goal check [condition]` advisory `GoalSupervisor::verify` call from any chat session, opt-in `[goals] auto_check` turn-end check
 - [[090-ask-user-model-callable-tool/spec|Model-callable ask_user Tool]] — opt-in `ask_user` built-in, `Channel::ask_user` default decline, fixed header, secret scrub, CLI/TUI/bot/ACP parity
 - [[091-prompt-cache-keepalive-pings/spec|Prompt-Cache Keepalive Pings]] — opt-in supervised idle service, `LlmProvider::keepalive_ping`, worst-case cost gate, `/keepalive`
-- [[114-claude-api-version-2026-10-21-migration/spec|Claude API Version 2026-10-21]] — Anthropic SDK client, no sampling parameters, single version source, live verification pending
+- [[114-claude-api-version-2026-10-21-migration/spec|Claude API Version 2026-10-21]] — Anthropic SDK client, no sampling parameters, single version source, live gate passed 2026-12-22
 
 ---
 

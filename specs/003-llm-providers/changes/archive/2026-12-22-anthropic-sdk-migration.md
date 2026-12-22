@@ -54,3 +54,5 @@ related:
 Cross-spec notes applied in the same change: 001 (debug dump key), 013, 034, 041 (Claude ignores sampling parameters).
 
 Not verified live: the vault key was rejected with 401.
+
+**Update 2026-12-22**: the vault key was later accepted and the live Claude gate passed on HEAD `9fe35592` (PR #7285). Observed there: thinking summaries are sent but not shown to users (#7287), and tool-path plain-text history is sent as strings.
