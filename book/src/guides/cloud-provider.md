@@ -64,7 +64,7 @@ Current Claude models have a 1M-token native context window, but Zeph caps the w
 
 ## Retries and Proxies
 
-Chat requests to Claude, OpenAI-compatible, Gemini and Ollama providers share one retry policy. Zeph retries HTTP 408, 409, 429 and 5xx responses up to 3 times, follows the server's `x-should-retry` header, and waits for `retry-after` (at most 60 seconds) or an exponential backoff. All attempts of one call share a single time budget (`[timeouts] llm_request_timeout_secs`; 10 minutes for Ollama), so retries never multiply the timeout.
+Chat requests to Claude, OpenAI, OpenAI-compatible, Gemini and Ollama providers share one retry policy, with exceptions: structured (typed JSON) output from OpenAI and OpenAI-compatible providers is not retried ([#7284](https://github.com/bug-ops/zeph/issues/7284)), and Claude model listing uses the SDK's default retry policy. Under the shared policy, Zeph retries HTTP 408, 409, 429 and 5xx responses up to 3 times, follows the server's `x-should-retry` header, and waits for `retry-after` (at most 60 seconds) or an exponential backoff. All attempts of one call share a single time budget (`[timeouts] llm_request_timeout_secs`; 10 minutes for Ollama), so retries never multiply the timeout.
 
 > **Breaking change:** LLM providers ignore the operating system proxy settings. Set `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` and `NO_PROXY` instead.
 
