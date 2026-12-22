@@ -2494,29 +2494,15 @@ pub(crate) async fn run(mut cli: Cli) -> anyhow::Result<()> {
         if scopes_cfg.scopes.is_empty() {
             tool_executor
         } else {
-            use std::collections::HashSet;
             use zeph_tools::DynExecutor;
-            use zeph_tools::executor::ToolExecutor as _;
             use zeph_tools::scope::build_scoped_executor;
-            // Collect registered tool ids for glob pattern resolution.
-            // Built-in tools register unqualified ids ("bash", "read", etc.); qualify them
-            // with the "builtin:" namespace so scope patterns like `builtin:*` resolve correctly.
-            let registry_ids: HashSet<String> = tool_executor
-                .tool_definitions()
-                .into_iter()
-                .map(|d| {
-                    let id = d.id.to_string();
-                    if id.contains(':') {
-                        id
-                    } else {
-                        format!("builtin:{id}")
-                    }
-                })
-                .collect();
-            match build_scoped_executor(tool_executor, &scopes_cfg, &registry_ids) {
+            match build_scoped_executor(tool_executor, &scopes_cfg) {
                 Ok(scoped) => {
-                    let scoped =
-                        scoped.with_signal_queue(std::sync::Arc::clone(&trajectory_signal_queue));
+                    let scoped = scoped
+                        .with_signal_queue(std::sync::Arc::clone(&trajectory_signal_queue))
+                        .with_status_tx(
+                            agent_status_tx.with_source(zeph_llm::status::StatusSource::Mcp),
+                        );
                     // F6: apply --scope CLI override to initial active scope.
                     if let Some(ref task_type) = cli.initial_scope
                         && !scoped.set_scope_for_task(task_type)

@@ -562,26 +562,10 @@ fn wrap_capability_scope(
     if scopes_cfg.scopes.is_empty() {
         return tool_executor;
     }
-    let registry_ids: std::collections::HashSet<String> = tool_executor
-        .tool_definitions_erased()
-        .into_iter()
-        .map(|def| {
-            let id = def.id.to_string();
-            if id.contains(':') {
-                id
-            } else {
-                format!("builtin:{id}")
-            }
-        })
-        .collect();
     // Retain a cheap Arc clone for the Err fallback below — `build_scoped_executor` takes
     // `tool_executor` by value.
     let fallback = Arc::clone(&tool_executor);
-    match build_scoped_executor(
-        zeph_tools::DynExecutor(tool_executor),
-        scopes_cfg,
-        &registry_ids,
-    ) {
+    match build_scoped_executor(zeph_tools::DynExecutor(tool_executor), scopes_cfg) {
         Ok(scoped) => {
             // #6045: OutOfScope denials feed the trajectory signal queue too, matching
             // src/runner.rs/src/acp.rs/src/daemon.rs — otherwise capability-scope violations

@@ -163,12 +163,22 @@ policy evaluation:
 ScopedToolExecutor → PolicyGateExecutor → TrustGateExecutor → CompositeExecutor → …
 ```
 
-Tool ids carry a namespace prefix before scope resolution: `builtin:`, `skill:<name>/`,
-`mcp:<server_id>/`, `acp:<peer>/`, `a2a:<peer>/`. Built-in executors register unqualified ids
-(`"bash"`, `"read"`) that are normalised to `builtin:<id>` at the scope boundary.
+Scope patterns are matched against namespaced tool ids. The namespace comes from the server
+that serves the tool, never from the shape of its id:
+
+| Source | Scope id | Example |
+|---|---|---|
+| Built-in executors | `builtin:<id>` | `builtin:bash` |
+| MCP tools | `mcp:<server_id>/<tool>` | `mcp:github/create_issue` |
+| Skill-defined tools | `skill:<name>/<tool>` | |
+| ACP / A2A proxied tools | `acp:<peer>/<tool>`, `a2a:<peer>/<tool>` | |
+
+`<tool>` is the tool name as the model sees it, so characters other than ASCII letters, digits,
+`_` and `-` appear as `_`. In `<server_id>`, `/` is written `%2F` and `%` is written `%25`.
 
 Named scopes are keyed by task type and configured under `[security.capability_scopes]`
-(`CapabilityScopesConfig`), then compiled by `build_scoped_executor`:
+(`CapabilityScopesConfig`), then compiled by `build_scoped_executor`, which reads the tool
+registry from the wrapped executor:
 
 ```toml
 [security.capability_scopes]
@@ -179,16 +189,48 @@ strict        = false
 patterns = ["*"]
 
 [security.capability_scopes.research]
-patterns = ["builtin:fetch", "builtin:web_scrape", "builtin:search_*", "builtin:read"]
+patterns = ["builtin:fetch", "builtin:web_scrape", "builtin:read", "mcp:github/*"]
 
 [security.capability_scopes.code_edit]
-patterns = ["builtin:read", "builtin:edit", "builtin:write", "builtin:shell", "builtin:glob"]
+patterns = ["builtin:read", "builtin:edit", "builtin:write", "builtin:bash", "builtin:grep"]
 ```
 
-Pattern strictness differs per namespace: a zero-match `builtin:`/`skill:` glob is a fatal
-`ScopeError::DeadPattern`, while `mcp:`/`acp:`/`a2a:` globs are provisional
-(`ScopeWarning::ProvisionalDeadPattern`) and re-resolved when tools register dynamically. A glob
-matching the entire registry without an explicit `general` opt-in is `ScopeError::AccidentallyFull`.
+### Upgrading MCP patterns (breaking)
+
+MCP tools were previously addressed as `builtin:<server>_<tool>`. Those patterns no longer match
+any MCP tool, and `builtin:` wildcards no longer include MCP tools. Rewrite them:
+
+| Before | After | Covers |
+|---|---|---|
+| `builtin:github_create_issue` | `mcp:github/create_issue` | one tool |
+| `builtin:github_*` | `mcp:github/*` | all tools of one server |
+| `builtin:*` | `builtin:*` and `mcp:*` | built-ins and all MCP tools |
+
+A leftover `builtin:github_*` matches nothing and is rejected as a dead pattern under the default
+strictness. A broader `builtin:*` still compiles but silently stops covering MCP tools, so check
+such scopes by hand.
+
+### Pattern strictness
+
+`pattern_strictness` controls what a pattern with zero matches at build time does:
+
+| Value | Zero-match `builtin:` / `skill:` glob | Zero-match `mcp:` / `acp:` / `a2a:` glob |
+|---|---|---|
+| `provisional_for_dynamic_namespaces` (default) | `ScopeError::DeadPattern` | warning |
+| `strict` | `ScopeError::DeadPattern` | `ScopeError::DeadPattern` |
+| `permissive` | warning | warning |
+
+In any scope other than `default_scope`, a glob that matches the whole registry, such as `*`, is
+`ScopeError::AccidentallyFull`. A namespace glob such as `builtin:*` or `mcp:*` is valid there even
+when it matches every registered tool, because it cannot reach another namespace.
+
+### Tools registered after startup
+
+`mcp:` patterns also apply to tools that appear after the scope is built, for example from a server
+that connects late. The first time such a tool is listed, the executor logs a warning naming the
+scope and the tool. With `with_status_tx`, it also sends a status notice. The `zeph` CLI and TUI
+show the notice; daemon, ACP and `serve` sessions only log it. Scopes containing `*` or `**`
+restrict nothing and report nothing.
 
 > [!NOTE]
 > The session-wide trajectory risk level computed outside this crate (spec-050) reaches the tool

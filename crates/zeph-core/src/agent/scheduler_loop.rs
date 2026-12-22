@@ -4688,6 +4688,64 @@ mod tests {
         assert!(!run.result_is_error);
     }
 
+    /// The inline loop classifies a registered MCP call, addressed by its real dispatch id, as
+    /// external content.
+    #[tokio::test]
+    async fn run_inline_tool_loop_classifies_mcp_output_as_external() {
+        use crate::agent::agent_tests::*;
+        use zeph_llm::any::AnyProvider;
+        use zeph_llm::mock::MockProvider;
+        use zeph_llm::provider::{ChatResponse, MessagePart, ToolUseRequest};
+        use zeph_sanitizer::ContentTrustLevel;
+
+        let (id, _) = github_mcp_tool_ids();
+        let request = ToolUseRequest {
+            id: "call_1".into(),
+            name: id.clone().into(),
+            input: serde_json::json!({}),
+        };
+        let (mock, recorded) = MockProvider::with_responses(vec![])
+            .with_tool_use(vec![
+                ChatResponse::tool_use(None, vec![request]),
+                ChatResponse::text("done"),
+            ])
+            .0
+            .with_recording();
+        let executor = MockToolExecutor::with_output(id.as_str(), "issue created")
+            .with_definitions(vec![mcp_tool_def(&id, "github")]);
+        let mut agent = crate::agent::Agent::new(
+            AnyProvider::Mock(mock),
+            MockChannel::new(vec![]),
+            create_test_registry(),
+            None,
+            5,
+            executor,
+        );
+
+        agent
+            .run_inline_tool_loop("run the tool", 3, None)
+            .await
+            .expect("inline loop must complete");
+
+        let content = recorded
+            .lock()
+            .unwrap()
+            .get(1)
+            .and_then(|msgs| msgs.last())
+            .and_then(|m| {
+                m.parts.iter().find_map(|p| match p {
+                    MessagePart::ToolResult { content, .. } => Some(content.clone()),
+                    _ => None,
+                })
+            })
+            .expect("second request must carry the ToolResult");
+        assert!(content.contains("<external-data"), "{content}");
+        assert_eq!(
+            *agent.services.security.memory_consent_trust.read(),
+            ContentTrustLevel::ExternalUntrusted as u8
+        );
+    }
+
     /// #6954: a call whose name collides with a built-in (e.g. an MCP `sanitized_id`) is answered
     /// with an error and never reaches the executor, so it cannot bypass `fail_closed` hooks.
     #[tokio::test]

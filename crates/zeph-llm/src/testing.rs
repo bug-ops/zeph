@@ -165,6 +165,20 @@ pub fn openai_server_error_response() -> ResponseTemplate {
     ResponseTemplate::new(500).set_body_string("Internal Server Error")
 }
 
+/// Start an `(origin, target)` pair: `origin` answers every request with `status` pointing at
+/// `target`, which records whatever reaches it.
+pub async fn redirecting_servers(status: u16) -> (wiremock::MockServer, wiremock::MockServer) {
+    let target = wiremock::MockServer::start().await;
+    let origin = wiremock::MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::any())
+        .respond_with(
+            ResponseTemplate::new(status).insert_header("location", target.uri().as_str()),
+        )
+        .mount(&origin)
+        .await;
+    (origin, target)
+}
+
 /// SSE streaming response for OpenAI-compatible endpoints.
 ///
 /// Encodes `chunks` as `data: {...}\n\n` events followed by `data: [DONE]\n\n`.

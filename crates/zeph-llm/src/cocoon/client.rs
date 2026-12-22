@@ -40,7 +40,8 @@ pub struct CocoonHealth {
 ///
 /// All methods communicate exclusively with the configured `base_url` (expected
 /// to be `localhost`); the sidecar handles RA-TLS attestation, proxy selection,
-/// and TON payments transparently.
+/// and TON payments transparently. Redirects are never followed: a `3xx` response
+/// is an error.
 ///
 /// The `access_hash` field is intentionally excluded from `Debug` output to
 /// prevent accidental secret exposure in logs and traces.
@@ -59,7 +60,7 @@ pub struct CocoonClient {
     ///
     /// Intentionally not in `Debug` output — never log or trace this value.
     access_hash: Option<String>,
-    client: crate::http::LlmHttp,
+    client: crate::http::NoRedirectClient,
     timeout: Duration,
 }
 
@@ -105,7 +106,7 @@ impl CocoonClient {
         }
         // Use exact timeout; reqwest's built-in timeout covers the full request lifecycle
         // (connect + send + body read), so no separate tokio::time::timeout wrapping is needed.
-        let client = crate::http::llm_client(timeout.as_secs());
+        let client = crate::http::no_redirect_llm_client(timeout.as_secs());
         Self {
             base_url: url,
             access_hash,
@@ -118,16 +119,17 @@ impl CocoonClient {
     ///
     /// # Errors
     ///
-    /// Returns [`LlmError::Unavailable`] if the sidecar is unreachable or the request times out.
+    /// Returns [`LlmError::Unavailable`] if the sidecar is unreachable or the request times out,
+    /// and [`LlmError::ApiError`] on a non-2xx status.
     pub async fn health_check(&self) -> Result<CocoonHealth, LlmError> {
         async {
             let url = format!("{}/stats", self.base_url);
-            let response = self.client.get(&url).send().await.map_err(|e| {
+            let response = self.client.client().get(&url).send().await.map_err(|e| {
                 tracing::warn!(error = %e, "cocoon sidecar unreachable");
                 LlmError::Unavailable
             })?;
 
-            let text = crate::http::read_body(response).await?;
+            let text = crate::http::check_response(response, "cocoon").await?;
             let health: CocoonHealth = serde_json::from_str(&text)?;
             tracing::debug!(
                 proxy_connected = health.proxy_connected,
@@ -146,18 +148,20 @@ impl CocoonClient {
     ///
     /// # Errors
     ///
-    /// Returns [`LlmError::Unavailable`] if the sidecar is unreachable or the request times out.
+    /// Returns [`LlmError::Unavailable`] if the sidecar is unreachable or the request times out,
+    /// and [`LlmError::ApiError`] on a non-2xx status.
     pub async fn list_models(&self) -> Result<Vec<String>, LlmError> {
         async {
             let url = format!("{}/v1/models", self.base_url);
             let response = self
                 .client
+                .client()
                 .get(&url)
                 .send()
                 .await
                 .map_err(|_| LlmError::Unavailable)?;
 
-            let text = crate::http::read_body(response).await?;
+            let text = crate::http::check_response(response, "cocoon").await?;
             let parsed: ModelsResponse = serde_json::from_str(&text)?;
             Ok(parsed.data.into_iter().map(|m| m.id).collect())
         }
@@ -204,7 +208,7 @@ impl CocoonClient {
                     let form_result = build_form();
                     async {
                         let form = form_result?;
-                        let mut req = self.client.post(&url).multipart(form);
+                        let mut req = self.client.client().post(&url).multipart(form);
                         if let Some(ref hash) = self.access_hash {
                             req = req.header("X-Access-Hash", hash.as_str());
                         }
@@ -255,6 +259,7 @@ impl CocoonClient {
                 || {
                     let mut req = self
                         .client
+                        .client()
                         .post(&url)
                         .header("Content-Type", "application/json")
                         .body(body.to_vec());

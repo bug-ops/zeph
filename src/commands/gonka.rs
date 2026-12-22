@@ -159,6 +159,15 @@ fn build_probe_body(model: &str) -> Vec<u8> {
     .expect("static JSON body serialization never fails")
 }
 
+/// Build the HTTP client shared by all node probes. Redirects are not followed, so a `3xx`
+/// from a node is reported as its HTTP status.
+fn build_probe_client(timeout_secs: u64) -> reqwest::Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(timeout_secs))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+}
+
 /// Probe a single Gonka node with a signed POST to `/chat/completions`.
 ///
 /// Returns a `CheckResult` with HTTP status and latency. On 401 responses,
@@ -511,10 +520,7 @@ pub(crate) async fn run_gonka_doctor(
     }
 
     // 5. Build shared HTTP client (once, not per probe)
-    let client = match reqwest::Client::builder()
-        .timeout(Duration::from_secs(timeout_secs))
-        .build()
-    {
+    let client = match build_probe_client(timeout_secs) {
         Ok(c) => Arc::new(c),
         Err(e) => {
             tracing::warn!(error = %e, "gonka: client build failed");
@@ -599,6 +605,37 @@ mod tests {
     #[test]
     fn gonka_detect_clock_skew_returns_none_for_invalid_date() {
         assert!(detect_clock_skew("not a date").is_none());
+    }
+
+    #[tokio::test]
+    async fn gonka_doctor_probe_does_not_follow_a_redirect() {
+        use wiremock::matchers::any;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let target = MockServer::start().await;
+        let origin = MockServer::start().await;
+        Mock::given(any())
+            .respond_with(
+                ResponseTemplate::new(307).insert_header("location", target.uri().as_str()),
+            )
+            .mount(&origin)
+            .await;
+        let signer = Arc::new(RequestSigner::from_hex(&"11".repeat(32), "gonka").unwrap());
+
+        let (_, result) = probe_node(
+            "gonka.node[0]".to_owned(),
+            origin.uri(),
+            "node".to_owned(),
+            "model".to_owned(),
+            signer,
+            Arc::new(build_probe_client(5).unwrap()),
+            5,
+        )
+        .await;
+
+        assert_eq!(result.status, CheckStatus::Warn);
+        assert!(result.detail.contains("HTTP 307"), "{}", result.detail);
+        assert!(target.received_requests().await.unwrap().is_empty());
     }
 
     #[tokio::test]

@@ -47,6 +47,31 @@ impl ToolDef {
     }
 }
 
+/// Replace every character outside `[a-zA-Z0-9_-]`, the set tool-calling APIs accept, with `_`.
+///
+/// MCP dispatch ids are built with this mapping, and capability scopes use it to separate the
+/// server part of such an id from the tool part.
+///
+/// # Examples
+///
+/// ```
+/// use zeph_tools::sanitize_tool_id;
+///
+/// assert_eq!(sanitize_tool_id("my.server:read"), "my_server_read");
+/// ```
+#[must_use]
+pub fn sanitize_tool_id(raw: &str) -> String {
+    raw.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
 /// Registry of MCP dispatch ids, the authority for classifying a tool call's provenance.
 ///
 /// Maps each sanitized MCP tool id (the id the model sees and the executor dispatches on) to the

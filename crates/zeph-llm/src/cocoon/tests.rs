@@ -10,7 +10,10 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use crate::cocoon::client::CocoonClient;
 use crate::cocoon::provider::CocoonProvider;
+use crate::cocoon::stt::CocoonSttProvider;
 use crate::provider::{LlmProvider, Message, MessageMetadata, Role, StreamChunk};
+use crate::stt::SpeechToText as _;
+use crate::testing::redirecting_servers;
 use std::assert_matches;
 
 fn make_client(base_url: &str, access_hash: Option<String>) -> Arc<CocoonClient> {
@@ -573,6 +576,76 @@ async fn cocoon_malformed_json_response() {
         crate::error::LlmError::Json(_),
         "expected Json parse error, got: {err:?}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Redirect handling
+// ---------------------------------------------------------------------------
+
+fn assert_redirect_status(error: &crate::error::LlmError) {
+    assert_matches!(
+        error,
+        crate::error::LlmError::ApiError { status: 307, .. },
+        "a 3xx is an API error"
+    );
+}
+
+/// Every provider path reports a `3xx` and sends nothing to the `Location` host.
+#[tokio::test]
+async fn cocoon_provider_does_not_follow_a_redirect() {
+    let (origin, target) = redirecting_servers(307).await;
+    let provider = CocoonProvider::new(
+        "Qwen/Qwen3-0.6B",
+        4096,
+        Some("embed-model".into()),
+        make_client(&origin.uri(), Some("access-hash".into())),
+    );
+    let messages = user_message("hi");
+
+    assert_redirect_status(&provider.chat(&messages).await.unwrap_err());
+    assert_redirect_status(&provider.chat_stream(&messages).await.err().unwrap());
+    assert_redirect_status(&provider.chat_with_tools(&messages, &[]).await.unwrap_err());
+    assert_redirect_status(
+        &provider
+            .chat_typed::<serde_json::Value>(&messages)
+            .await
+            .unwrap_err(),
+    );
+    assert_redirect_status(&provider.embed("text").await.unwrap_err());
+    assert_redirect_status(&provider.embed_batch(&["a", "b"]).await.unwrap_err());
+
+    assert!(target.received_requests().await.unwrap().is_empty());
+}
+
+/// The sidecar `GET` endpoints report a `3xx` instead of parsing its body.
+#[tokio::test]
+async fn cocoon_client_get_endpoints_do_not_follow_a_redirect() {
+    let (origin, target) = redirecting_servers(307).await;
+    let client = make_client(&origin.uri(), Some("access-hash".into()));
+
+    assert_redirect_status(&client.health_check().await.unwrap_err());
+    assert_redirect_status(&client.list_models().await.unwrap_err());
+
+    assert!(target.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn cocoon_stt_does_not_follow_a_redirect() {
+    // A multipart body cannot be replayed, so only a method-changing status is followable.
+    let (origin, target) = redirecting_servers(302).await;
+    let stt = CocoonSttProvider::new(
+        "whisper-1",
+        make_client(&origin.uri(), Some("access-hash".into())),
+    );
+
+    let error = stt.transcribe(b"audio", None).await.unwrap_err();
+
+    assert_matches!(
+        &error,
+        crate::error::LlmError::TranscriptionFailed(message) if message.starts_with("302"),
+        "got: {error:?}"
+    );
+    assert!(target.received_requests().await.unwrap().is_empty());
 }
 
 // ---------------------------------------------------------------------------

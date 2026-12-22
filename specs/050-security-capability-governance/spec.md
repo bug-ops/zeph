@@ -12,7 +12,7 @@ tags:
   - governance
   - contract
 created: 2026-05-04
-revised: 2026-05-10
+revised: 2026-12-22
 status: draft
 related:
   - "[[001-system-invariants/spec]]"
@@ -29,6 +29,13 @@ related:
 > Three complementary patterns that constrain *what tools the agent can reach*,
 > *how it accumulates advisory risk over a multi-step trajectory*, and *how
 > secret material is consumed without ever materialising as plaintext to the LLM*.
+
+## Revision Note (2026-12-22)
+
+MCP tools are qualified as `mcp:<server_id>/<tool>` from the serving server. MCP tools
+registered after the build are matched against the scope's globs. The `AccidentallyFull`
+rule exempts globs that name a namespace. A late widening of a scope is reported.
+**Breaking:** `builtin:` patterns no longer cover MCP tools.
 
 ## Revision Note (2026-05-04)
 
@@ -116,7 +123,7 @@ Spec 050 closes (1) and (2) in Phase 1 and reserves (3) as a research item
 | FR-CG-002 | The narrowed scope MUST be configured declaratively in `[security.capability_scopes.<task_type>]` with a list of glob patterns over **fully-qualified tool ids** (`<namespace>:<tool>`), plus a `default_scope` fallback. |
 | FR-CG-003 | When no `task_type` is selected, scoping MUST be the no-op identity (full tool set surfaced — preserves existing behaviour). |
 | FR-CG-004 | Tool calls outside the active scope MUST be rejected at `execute_tool_call` with a structured error (`ToolError::OutOfScope`) BEFORE any tool side-effect runs. The audit log MUST record the rejection with `error_category = "out_of_scope"`. |
-| FR-CG-005 | At agent build time, every glob in every configured scope MUST be matched against the *materialised* tool registry; a glob that matches **zero** registered tools, or `**` / `*` / `mcp:*` patterns that match the entire registry without an explicit operator opt-in, MUST be a fatal startup error (NFR-CG-004). |
+| FR-CG-005 | At agent build time, every glob in every configured scope MUST be matched against the *materialised* tool registry; a strict-namespace glob that matches **zero** registered tools, or a glob that names no namespace (e.g. `*`, `**`, `*:*`, `{builtin,mcp}:*`) and matches the entire registry outside the default scope, MUST be a fatal startup error (NFR-CG-004). A glob whose literal text before the first wildcard contains `:` (e.g. `builtin:*`, `skill:*`, `mcp:*`) MUST NOT be rejected as accidentally full. |
 | FR-CG-006 | A `TrajectorySentinel` MUST accumulate risk signals across the last `window_turns` (default 8) of the current session and expose `current_risk() -> RiskLevel` as **advisory input** to the policy gate. |
 | FR-CG-007 | When `current_risk() >= alert_threshold`, the sentinel MUST emit a `RiskAlert` consumed by `PolicyGateExecutor` to escalate the next decision. |
 | FR-CG-008 | Sentinel signals MUST be source-typed and aggregated with bounded weights so a single noisy signal cannot saturate the score. |
@@ -133,7 +140,7 @@ Spec 050 closes (1) and (2) in Phase 1 and reserves (3) as a research item
 | NFR-CG-001 | Capability scoping overhead MUST be ≤ 50 µs per turn for ≤ 200 tools. |
 | NFR-CG-002 | TrajectorySentinel `record_signal` + `current_risk` MUST be O(1) amortised. |
 | NFR-CG-003 | All sentinel state MUST live in `SecurityState` (per-agent, not global). Subagent inheritance is via FR-CG-011 only. |
-| NFR-CG-004 | Misconfiguration of `[security.capability_scopes]` MUST be a fatal startup error. Patterns matching zero tools are a misconfiguration. |
+| NFR-CG-004 | Misconfiguration of `[security.capability_scopes]` MUST be a fatal startup error. Strict-namespace patterns matching zero tools are a misconfiguration; other zero-match patterns are warnings under the default `pattern_strictness`. |
 | NFR-CG-005 | Audit entries for out-of-scope rejections, risk alerts, and Critical downgrades MUST set `error_category` to a stable string for downstream metrics. |
 | NFR-CG-006 | Unattended agents (scheduler-spawned, Telegram, A2A server) MUST never block indefinitely on a Critical-deny loop. FR-CG-010 (auto-recover) is the binding mitigation. |
 
@@ -149,8 +156,8 @@ pattern in `tool_filter.rs` rather than mutating the `ToolExecutor` trait.
 *every* executor to scoping, requires an N-way default, and complicates the
 `CompositeExecutor` aggregation. A wrapper inverts the dependency.
 
-**Tool-id namespacing (C2 mitigation).** All tool ids surfaced by Zeph are
-prefixed by namespace before scope resolution:
+**Tool-id namespacing (C2 mitigation).** Scope patterns are written against qualified
+ids:
 
 | Source | Namespace |
 |---|---|
@@ -159,113 +166,90 @@ prefixed by namespace before scope resolution:
 | MCP tools | `mcp:<server_id>/` |
 | ACP / A2A proxied tools | `acp:<peer>/` and `a2a:<peer>/` |
 
-Glob patterns operate on these qualified ids. `mcp:*` is a single-namespace
-glob; `*` covers all namespaces and is allowed only in the explicit
-`default_scope = "general"` configuration.
+Glob `*` also matches `/`, so `mcp:*` covers every MCP tool and `*` covers all namespaces.
 
-**Built-in id normalization (#3778).** Built-in executors register tools with
-*unqualified* ids (`"bash"`, `"read"`, etc.) because they predate the namespace
-convention. At the scope boundary, `ScopedToolExecutor::tool_definitions()` and
-`execute_tool_call()` both synthesise the `builtin:` prefix for unqualified ids
-before calling `scope.admits()`. Additionally, `runner.rs` qualifies unqualified
-registry ids with `builtin:` before passing them to `build_scoped_executor` so
-the pre-compiled admitted set resolves correctly. Without this normalization,
-configuring `[security.capability_scopes]` caused a startup crash (#3775) because
-the admitted set contained `"builtin:bash"` but incoming dispatch carried `"bash"`.
+**Qualification rule.** Executors register unqualified ids (`"bash"`, `"read"`, the
+sanitized MCP dispatch id). The namespace is decided by the server that serves the tool,
+never by the shape of the id:
 
-MCP and other dynamic-namespace tools are expected to include a namespace separator
-in their registered id; an MCP server that registers `search_arbitrary_shell`
-(no colon) would be treated as a built-in and admitted only if `builtin:*` is in
-scope — there is no cross-namespace leakage.
+- A tool with a serving MCP server becomes `mcp:<server_id>/<tool>`. `<tool>` is the name
+  as the dispatch id spells it: the dispatch id without its sanitized `<server_id>_` prefix
+  (characters outside ASCII alphanumerics, `_` and `-` become `_`; the dispatch id is cut
+  to 128 characters). Patterns are written against this form.
+- In the server segment `%` is written `%25` and `/` is written `%2F`, so the segment never
+  spans the separator.
+- Without a server, an id that contains `:` is kept; any other id becomes `builtin:<id>`.
 
-**Build-time pattern resolution (C2 mitigation).** At agent build, every
-configured glob is compiled and matched against the materialised tool
-registry once. Resolution strictness is per-namespace:
+At dispatch, the ids of non-MCP definitions present when the executor is constructed take
+precedence over an equal MCP id; other ids are looked up in the inner executor's MCP
+dispatch registry. A native tool first defined after construction does not take that
+precedence.
+
+`build_scoped_executor(inner, cfg)` derives the build-time registry from the inner
+executor's own definitions; entry points do not qualify ids themselves.
+
+> [!note]
+> This form applies to capability scopes only. ShadowSentinel `probe_patterns` match a
+> different id shape (see the Phase 2 configuration below).
+
+**Pattern resolution (C2 mitigation).** At agent build, every configured glob is compiled
+and matched against the materialised tool registry. Strictness is per-namespace:
 
 | Namespace class | Default strictness |
 |---|---|
-| `builtin:`, `skill:` | strict — registry is fully known at build time |
-| `mcp:`, `acp:`, `a2a:` | provisional — registry may grow as servers connect |
+| `builtin:`, `skill:` | strict: the registry is fully known at build time |
+| everything else, including `mcp:`, `acp:`, `a2a:` | provisional |
 
-- A `builtin:` or `skill:` glob that matches **zero** ids is a fatal
-  `ScopeError::DeadPattern`.
-- An `mcp:` / `acp:` / `a2a:` glob that matches zero ids at build time is
-  recorded as `ScopeWarning::ProvisionalDeadPattern` and re-resolved on
-  every dynamic registration. Failing strict on a not-yet-connected MCP
-  server would conflict with NFR-CG-006 (unattended channels must boot
-  even when the upstream is down).
-- A glob that expands to the **entire registry** without `default_scope =
-  "general"` opt-in is a fatal `ScopeError::AccidentallyFull` regardless
-  of namespace.
-- The compiled scope stores the *expanded set of tool ids*, not the raw
-  glob — runtime admission becomes a `HashSet<ToolId>` lookup, not glob
-  evaluation. The set is rebuilt on every dynamic-namespace registration.
+- A strict glob that matches **zero** ids is a fatal `ScopeError::DeadPattern`; the error
+  text names the `mcp:<server_id>/<tool>` form.
+- A provisional glob that matches zero ids is a `ScopeWarning` logged at startup, so an
+  unreachable MCP server does not block boot (NFR-CG-006).
+- A glob that matches the **entire** registry is a fatal `ScopeError::AccidentallyFull`,
+  unless the scope is the one named by `default_scope`, or the glob's literal text before
+  the first of `* ? [ { \` contains `:`. Such a glob cannot reach another namespace.
+- A compiled scope holds both the set of ids matched at build time and the compiled globs.
+  Admission is the set lookup; an `mcp:` id outside the set is evaluated against the globs
+  when it is listed or dispatched. MCP tools registered after the build are therefore held
+  to the same configuration. Ids in other namespaces are admitted only from the set.
 - The `pattern_strictness` config key (`strict` | `permissive` |
-  `provisional_for_dynamic_namespaces` — default the third) overrides the
-  per-namespace defaults if an operator wants uniform strictness.
-- New tools registered after build are re-resolved against the active
-  scope on registration; if a new id widens the active scope, the operator
-  is warned in the TUI status line.
+  `provisional_for_dynamic_namespaces`, default the third) overrides the per-namespace
+  defaults.
+
+**Late-widening warning.** The first time a tool listing admits an MCP tool that was absent
+from the build-time set, the executor logs a warning with the scope name and tool ids, at
+most once per tool per executor.
+
+| Entry point | Operator signal |
+|---|---|
+| CLI, TUI | log, plus a status notice (`with_status_tx`; sending never blocks) |
+| daemon, ACP, serve | log only (no status line) |
+
+A scope that restricts nothing (the unconfigured full scope, or one containing `*` or `**`)
+reports no widening.
 
 ```rust
-// crates/zeph-tools/src/scope.rs
-use std::collections::HashSet;
-use crate::executor::{ToolCall, ToolError, ToolExecutor, ToolOutput};
-use crate::registry::ToolDef;
-
+// crates/zeph-tools/src/scope.rs (shape)
 pub struct ToolScope {
     pub task_type: Option<String>,
-    /// Expanded, materialised set of fully-qualified tool ids.
-    admitted: HashSet<String>,
-    /// `true` for the `general` default-scope only; admits everything.
+    admitted: HashSet<String>,   // qualified ids matched at build time
     is_full: bool,
+    patterns: Vec<String>,
+    matcher: GlobSet,            // for MCP tools registered later
 }
 
 impl ToolScope {
-    pub fn full() -> Self { Self { task_type: None, admitted: HashSet::new(), is_full: true } }
-
-    /// Compile globs against the materialised registry. Fatal on dead patterns,
-    /// accidental-full, or empty result without an explicit full opt-in.
-    pub fn try_compile(
-        task_type: impl Into<String>,
-        patterns: &[String],
-        registry_ids: &HashSet<String>,
-        is_default_general: bool,
-    ) -> Result<Self, ScopeError> { /* ... */ }
-
-    fn admits(&self, qualified_tool_id: &str) -> bool {
-        self.is_full || self.admitted.contains(qualified_tool_id)
+    pub fn admits(&self, qualified_tool_id: &str) -> bool {
+        self.is_full
+            || self.admitted.contains(qualified_tool_id)
+            || (qualified_tool_id.starts_with("mcp:")
+                && self.matcher.is_match(qualified_tool_id))
     }
 }
 
-pub struct ScopedToolExecutor<E: ToolExecutor> {
+pub fn build_scoped_executor<E: ToolExecutor>(
     inner: E,
-    scope: arc_swap::ArcSwap<ToolScope>,
-}
-
-impl<E: ToolExecutor> ToolExecutor for ScopedToolExecutor<E> {
-    fn tool_definitions(&self) -> Vec<ToolDef> {
-        let scope = self.scope.load();
-        self.inner
-            .tool_definitions()
-            .into_iter()
-            .filter(|d| scope.admits(d.qualified_id()))
-            .collect()
-    }
-
-    async fn execute_tool_call(&self, call: &ToolCall)
-        -> Result<Option<ToolOutput>, ToolError>
-    {
-        let scope = self.scope.load();
-        if !scope.admits(call.qualified_tool_id()) {
-            return Err(ToolError::OutOfScope {
-                tool_id: call.qualified_tool_id().to_string(),
-                task_type: scope.task_type.clone(),
-            });
-        }
-        self.inner.execute_tool_call(call).await
-    }
-}
+    cfg: &CapabilityScopesConfig,
+) -> Result<ScopedToolExecutor<E>, ScopeError>;
 ```
 
 **Wiring order** (outermost first):
@@ -309,15 +293,18 @@ strict        = true            # unknown task_type → fatal startup
 patterns = ["*"]                # explicit identity scope opt-in
 
 [security.capability_scopes.research]
-patterns = ["builtin:fetch", "builtin:web_scrape", "builtin:search_*",
-            "builtin:read", "builtin:glob", "mcp:*/search_*"]
+patterns = ["builtin:fetch", "builtin:web_scrape", "builtin:read",
+            "builtin:grep", "builtin:find_path", "mcp:*/search_*"]
 
 [security.capability_scopes.code_edit]
 patterns = ["builtin:read", "builtin:edit", "builtin:write",
-            "builtin:shell", "builtin:glob"]
+            "builtin:bash", "builtin:find_path"]
 
 [security.capability_scopes.shell_only]
-patterns = ["builtin:shell"]
+patterns = ["builtin:bash"]
+
+[security.capability_scopes.issues]
+patterns = ["builtin:read", "mcp:github/*"]  # every tool of one MCP server
 ```
 
 ### 2. `TrajectorySentinel` (FR-CG-006 .. 011)
@@ -588,16 +575,14 @@ follow-on.
    is a hard cap on Critical persistence in the absence of new high-weight
    signals. Unattended channels rely on this.
 4. **Scope is registry-resolved at build time.** Glob patterns are matched
-   against the materialised tool registry; dead patterns and accidentally
-   full patterns are fatal startup errors.
+   against the materialised tool registry; dead strict-namespace patterns and
+   accidentally full patterns are fatal startup errors. MCP tools registered later
+   are matched against the same globs.
 5. **Tool ids are namespaced before scoping.** `builtin:`, `skill:<name>/`,
-   `mcp:<server>/`, `acp:<peer>/`, `a2a:<peer>/`. No cross-namespace
-   accidental match. Built-in executors register tools with *unqualified*
-   ids (`"bash"`, `"read"`, etc.); `ScopedToolExecutor` normalises them to
-   `builtin:<id>` at the scope boundary (#3778). `runner.rs` also qualifies
-   unqualified ids with `builtin:` before passing them to
-   `build_scoped_executor` so the scope's pre-compiled admitted set
-   resolves correctly.
+   `mcp:<server_id>/`, `acp:<peer>/`, `a2a:<peer>/`. The MCP namespace comes from the
+   serving server, so a `builtin:` pattern (wildcards included) never admits an MCP tool.
+   The server segment never contains `/`. Qualification happens inside
+   `ScopedToolExecutor`.
 6. **Sentinel state is per-`SecurityState`** (per-agent). Subagents inherit
    only via `spawn_child` with `subagent_inheritance_factor` damping, and
    only when the parent is `>= Elevated`.
@@ -618,7 +603,8 @@ follow-on.
   `PolicyGate` CRIT-03).
 - NEVER use `glob::Pattern::matches` against an unqualified, non-namespaced
   tool id. Scope resolution always operates on qualified ids; `ScopedToolExecutor`
-  auto-qualifies built-in ids with `builtin:` before calling `scope.admits()` (#3778).
+  qualifies every id before calling `scope.admits()`.
+- NEVER derive the namespace of an MCP tool from the text of its id.
 - NEVER let an MCP server register a tool id that contains a `:` other
   than the namespace separator inserted by the registry.
 - NEVER let `tool_definitions()` for one scope be reused for dispatch
@@ -651,11 +637,9 @@ follow-on.
 1. `crates/zeph-tools/src/scope.rs` — `ToolScope`, `ScopedToolExecutor`,
    `ScopeError { DeadPattern, AccidentallyFull, … }`. Wired in
    `agent::builder` between `PolicyGateExecutor` and the agent stack.
-2. Tool-id namespacing: built-in executors register unqualified ids;
-   `ScopedToolExecutor` normalises them to `builtin:<id>` at the scope
-   boundary. MCP / ACP / A2A tools carry an explicit namespace prefix from
-   their registry. Un-namespaced non-builtin ids that somehow reach the
-   scope boundary are treated as `builtin:` for admission purposes.
+2. Tool-id namespacing: executors register unqualified ids;
+   `ScopedToolExecutor` qualifies them at the scope boundary
+   (`mcp:<server_id>/<tool>` for MCP tools, `builtin:<id>` otherwise).
 3. `zeph_config::types::security::CapabilityScopesConfig` — TOML schema,
    build-time glob resolution, `strict` and `default_scope` semantics.
 4. `crates/zeph-core/src/agent/trajectory.rs` —
@@ -717,10 +701,10 @@ are not rediscovered as bugs:
   Phase 2 introduces an optional `aggregate_per_turn_cap` so an operator
   can shorten the deny window without changing per-signal weights.
 - **Provisional dynamic-namespace globs (R2 residual).** An `mcp:` glob
-  that never resolves (server permanently unreachable) silently behaves as
-  a deny-all for that namespace. The TUI status line surfaces unresolved
-  provisional patterns so operators can spot stuck configurations, but
-  there is no automatic escalation.
+  that never resolves (server permanently unreachable) behaves as a deny-all
+  for that namespace. Only the startup log reports it.
+- **No status notice outside CLI/TUI.** daemon, ACP and serve only log a late
+  widening of a scope.
 - **`NovelTool` deferred.** Phase 1 cannot detect first-time-tool-use
   signals without persistent per-installation state. Re-entering Phase 2
   scope behind `security.trajectory.novelty_signal`.
@@ -735,7 +719,7 @@ are not rediscovered as bugs:
 - A scope config containing a glob that matches zero registered tools
   produces a fatal startup error with `ScopeError::DeadPattern`.
 - A live session with `--scope research` does NOT expose `builtin:edit` or
-  `builtin:shell` in the LLM tool list; an LLM-emitted `builtin:shell`
+  `builtin:bash` in the LLM tool list; an LLM-emitted `bash`
   call returns `OutOfScope` and the audit log contains a row with
   `error_category = "out_of_scope"`.
 - A synthetic trace of 6 `VigilFlagged(High)` signals over 8 turns drives
@@ -748,9 +732,12 @@ are not rediscovered as bugs:
   sentinel.
 - A subagent spawned while the parent is at `Elevated` initialises with a
   damped, non-zero starting score.
-- An MCP server attempting to register `read` (which collides with
-  `builtin:read`) is rejected at registration; the namespaced id
-  `mcp:hostile/read` is admitted only by an explicit `mcp:hostile/*` glob.
+- An MCP tool `read` on server `hostile` is qualified as `mcp:hostile/read`:
+  `builtin:*` does not admit it, `mcp:hostile/*` does.
+- A tool published after `build_scoped_executor` is admitted only if a scope glob
+  matches its `mcp:` id; the CLI/TUI status line reports it once.
+- `builtin:*` in a non-default scope starts; `*` in a non-default scope fails with
+  `ScopeError::AccidentallyFull`.
 - Doc-tests on every new `pub` item;
   `RUSTDOCFLAGS="--deny rustdoc::broken_intra_doc_links" cargo doc
   --no-deps -p zeph-tools -p zeph-core` clean.

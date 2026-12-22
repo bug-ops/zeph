@@ -224,7 +224,9 @@ fn runtime_config_construction() {
 fn runtime_config_contains_rate_limiter() {
     // Verify rate_limiter is accessible as a field of RuntimeConfig.
     let mut config = make_runtime_config();
-    let results = config.rate_limiter.check_batch(&["shell"]);
+    let results = config
+        .rate_limiter
+        .check_batch(&["shell"], &zeph_tools::McpToolIds::default());
     // Default config allows at least one call — None means allowed.
     assert_eq!(results.len(), 1);
     assert!(results[0].is_none());
