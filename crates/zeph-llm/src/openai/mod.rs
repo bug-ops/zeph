@@ -177,7 +177,7 @@ const MAX_RETRIES: u32 = 3;
 /// - [`with_context_window`](Self::with_context_window)
 /// - [`with_vision`](Self::with_vision)
 pub struct OpenAiProvider {
-    client: reqwest::Client,
+    client: crate::http::LlmHttp,
     api_key: String,
     base_url: String,
     model: String,
@@ -336,7 +336,7 @@ impl OpenAiProvider {
 
     /// Replace the underlying HTTP client. Mainly used in tests to inject a mock transport.
     #[must_use]
-    pub fn with_client(mut self, client: reqwest::Client) -> Self {
+    pub fn with_client(mut self, client: crate::http::LlmHttp) -> Self {
         self.client = client;
         self
     }
@@ -642,6 +642,7 @@ impl OpenAiProvider {
             send_with_retry(
                 "OpenAI",
                 MAX_RETRIES,
+                self.client.request_timeout(),
                 self.status_tx.as_ref(),
                 Some(&self.usage),
                 || {
@@ -668,6 +669,7 @@ impl OpenAiProvider {
             send_with_retry(
                 "OpenAI",
                 MAX_RETRIES,
+                self.client.request_timeout(),
                 self.status_tx.as_ref(),
                 Some(&self.usage),
                 || {
@@ -745,6 +747,7 @@ impl OpenAiProvider {
         let response = send_with_retry(
             "OpenAI",
             MAX_RETRIES,
+            self.client.request_timeout(),
             self.status_tx.as_ref(),
             Some(&self.usage),
             || {
@@ -1160,6 +1163,7 @@ impl OpenAiProvider {
         let response = send_with_retry(
             "OpenAI",
             MAX_RETRIES,
+            self.client.request_timeout(),
             self.status_tx.as_ref(),
             Some(&self.usage),
             || {

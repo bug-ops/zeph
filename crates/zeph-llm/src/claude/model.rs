@@ -49,6 +49,10 @@ pub(super) enum ClaudeModel {
     Opus5,
     /// Claude Opus 5.5.
     Opus55,
+    /// Claude Sonnet 5.6.
+    Sonnet56,
+    /// Claude Opus 5.6.
+    Opus56,
     /// Claude Fable 5.
     Fable5,
     /// Claude Fable 5.1.
@@ -78,8 +82,6 @@ pub(super) struct ModelCapabilities {
     pub prefers_effort: bool,
     /// A trailing assistant message (prefill) is rejected regardless of thinking state.
     pub rejects_prefill: bool,
-    /// `temperature` (and other sampling parameters) are rejected.
-    pub rejects_sampling: bool,
     /// The model thinks even when `thinking` is not configured, so `max_tokens` needs headroom.
     pub thinking_always_on: bool,
     /// A forced `tool_choice` returns 400; only `auto` is accepted.
@@ -102,6 +104,9 @@ pub(super) struct ModelCapabilities {
     pub needs_1m_beta: bool,
     /// Accepts the top-level `speed: "fast"` request field (fast mode, GA without a beta header).
     pub supports_fast_mode: bool,
+    /// Returns empty thinking text by default; `thinking.display = "summarized"` keeps progress
+    /// text visible.
+    pub summarized_thinking_display: bool,
     /// Context window without any beta, `None` when unknown.
     pub native_window: Option<NonZeroU32>,
 }
@@ -126,7 +131,6 @@ impl ModelCapabilities {
     const NONE: Self = Self {
         prefers_effort: false,
         rejects_prefill: false,
-        rejects_sampling: false,
         thinking_always_on: false,
         forbids_forced_tool_choice: false,
         preserved_thinking: false,
@@ -137,6 +141,7 @@ impl ModelCapabilities {
         structured_outputs: false,
         mid_conversation_system: false,
         supports_fast_mode: false,
+        summarized_thinking_display: false,
         native_window: None,
     };
 
@@ -144,7 +149,6 @@ impl ModelCapabilities {
     const STRICT: Self = Self {
         prefers_effort: true,
         rejects_prefill: true,
-        rejects_sampling: true,
         server_compaction: true,
         native_window: Some(WINDOW_1M),
         ..Self::NONE
@@ -211,6 +215,8 @@ impl ClaudeModel {
             ("opus", (Some(4), Some(8))) => Self::Opus48,
             ("opus", (Some(5), None | Some(0))) => Self::Opus5,
             ("opus", (Some(5), Some(5))) => Self::Opus55,
+            ("sonnet", (Some(5), Some(6))) => Self::Sonnet56,
+            ("opus", (Some(5), Some(6))) => Self::Opus56,
             ("fable", (Some(5), None | Some(0))) => Self::Fable5,
             ("fable", (Some(5), Some(1))) => Self::Fable51,
             ("fable", (Some(5), Some(2))) => Self::Fable52,
@@ -259,6 +265,11 @@ impl ClaudeModel {
                 mid_conversation_system: true,
                 ..ModelCapabilities::GEN5
             },
+            Self::Sonnet56 | Self::Opus56 => ModelCapabilities {
+                mid_conversation_system: true,
+                summarized_thinking_display: true,
+                ..ModelCapabilities::GEN5_BOUND
+            },
             Self::Sonnet55 | Self::Fable51 => ModelCapabilities {
                 mid_conversation_system: true,
                 ..ModelCapabilities::GEN5_BOUND
@@ -281,7 +292,6 @@ impl ClaudeModel {
             Self::Unknown => ModelCapabilities {
                 prefers_effort: true,
                 rejects_prefill: true,
-                rejects_sampling: true,
                 forbids_forced_tool_choice: true,
                 ..none
             },
@@ -313,6 +323,8 @@ mod tests {
             ("claude-opus-4-1-20250805", ClaudeModel::Legacy),
             ("claude-opus-5", ClaudeModel::Opus5),
             ("claude-opus-5-5", ClaudeModel::Opus55),
+            ("claude-sonnet-5-6", ClaudeModel::Sonnet56),
+            ("claude-opus-5-6", ClaudeModel::Opus56),
             ("claude-haiku-4-5-20251001", ClaudeModel::Haiku45),
             ("claude-haiku-5-5", ClaudeModel::Haiku55),
             ("claude-fable-5", ClaudeModel::Fable5),
@@ -401,7 +413,7 @@ mod tests {
     fn unknown_is_conservative() {
         let cap = ClaudeModel::Unknown.capabilities();
         assert!(cap.forbids_forced_tool_choice);
-        assert!(cap.rejects_prefill && cap.rejects_sampling && cap.prefers_effort);
+        assert!(cap.rejects_prefill && cap.prefers_effort);
         assert!(!cap.server_compaction && !cap.needs_1m_beta && !cap.preserved_thinking);
         assert!(cap.native_window.is_none());
     }
@@ -491,6 +503,12 @@ mod tests {
         let legacy = ClaudeModel::Legacy.capabilities();
         assert_eq!(legacy.default_window(), Some(WINDOW_200K));
         assert_eq!(legacy.extended_window(), Some(WINDOW_1M));
+
+        for m in [ClaudeModel::Sonnet56, ClaudeModel::Opus56] {
+            let cap = m.capabilities();
+            assert_eq!(cap.default_window(), Some(WINDOW_200K), "{m:?}");
+            assert_eq!(cap.extended_window(), Some(WINDOW_1M), "{m:?}");
+        }
 
         let haiku = ClaudeModel::Haiku45.capabilities();
         assert_eq!(haiku.extended_window(), Some(WINDOW_200K));

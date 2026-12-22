@@ -409,7 +409,7 @@ subcommands are declared in the `zeph` binary crate and back onto `zeph-subagent
 
 `SpeculationEngine` pre-runs read-only tool calls while the LLM generates its response. Two activation paths are supported:
 
-- **SSE decoding path** — `claude_sse_to_tool_stream` emits `ToolBlockStart` at `content_block_start`; when confidence exceeds `confidence_threshold`, `try_dispatch(Trusted)` fires with a 2 s timeout.
+- **Streaming decoding path** (Claude) — `claude_events_to_tool_stream` emits `ToolBlockStart` and `InputJsonDelta`; once the partial JSON holds every required argument, `SpeculativeStreamDrainer` calls `try_dispatch`, and the commit waits at most 2 s for the speculative result.
 - **PASTE pattern path** — `run_paste_skill_activation` calls `PatternStore::predict` per active skill and dispatches candidates above threshold with per-skill trust; `observe_paste_transition` records transitions for future pattern learning.
 
 `requires_confirmation` and `is_tool_speculatable` are required methods with no trait default (#6067) — every `ToolExecutor`/`ErasedToolExecutor` implementor, including wrappers, must state its policy explicitly rather than inherit a permissive fallback. This closed a recurring wrapper-forwarding defect class where a decorator silently fell back to an inherited default instead of forwarding to its inner executor. Only executors that explicitly return `true` from `is_tool_speculatable` (and `false` from `requires_confirmation`) can be speculatively dispatched.

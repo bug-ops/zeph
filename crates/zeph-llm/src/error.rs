@@ -36,11 +36,9 @@ impl std::fmt::Display for RefusalCategory {
 }
 
 /// `stop_details` of a Claude response; populated when `stop_reason` is `refusal`.
-#[derive(serde::Deserialize, Debug, Clone, Default)]
+#[derive(Debug, Clone, Default)]
 pub(crate) struct StopDetails {
-    #[serde(default)]
     pub category: Option<String>,
-    #[serde(default)]
     pub explanation: Option<String>,
 }
 
@@ -274,6 +272,11 @@ pub enum LlmError {
     /// provider will not help — the router should break the fallback loop immediately.
     #[error("invalid input for {provider}: {message}")]
     InvalidInput { provider: String, message: String },
+
+    /// The API answered successfully but a block the turn depends on (a `tool_use` the model
+    /// stopped for) could not be decoded. Executing a guessed call would be worse than failing.
+    #[error("invalid response from {provider}: {message}")]
+    InvalidResponse { provider: String, message: String },
 
     /// The model declined to answer (`stop_reason: "refusal"`). The same request will be declined
     /// by the same policy elsewhere or on retry, so routers must not fall back and callers must

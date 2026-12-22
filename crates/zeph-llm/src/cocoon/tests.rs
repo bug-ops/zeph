@@ -490,7 +490,11 @@ async fn cocoon_api_error_on_5xx() {
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/v1/chat/completions"))
-        .respond_with(ResponseTemplate::new(500).set_body_string("internal error"))
+        .respond_with(
+            ResponseTemplate::new(500)
+                .insert_header("x-should-retry", "false")
+                .set_body_string("internal error"),
+        )
         .expect(1)
         .mount(&server)
         .await;

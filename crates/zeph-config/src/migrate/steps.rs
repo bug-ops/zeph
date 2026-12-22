@@ -1528,7 +1528,7 @@ impl Migration for MigrateInteractionConfig {
 }
 
 /// Step 119 — rewrite the retired `claude-sonnet-4-5-20250929` model id in Claude
-/// `[[llm.providers]]` entries to `claude-sonnet-5-5` (#7094).
+/// `[[llm.providers]]` entries to `claude-sonnet-5-6` (#7094).
 pub(super) struct MigrateRetiredClaudeSonnetModel;
 impl Migration for MigrateRetiredClaudeSonnetModel {
     fn name(&self) -> &'static str {

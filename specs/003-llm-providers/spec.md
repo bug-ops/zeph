@@ -30,6 +30,7 @@ related:
 ### External
 - Claude prompt caching: https://platform.claude.com/docs/en/build-with-claude/prompt-caching
 - Claude API overview: https://platform.claude.com/docs/en/api/overview
+- Claude API version 2026-10-21 migration: https://platform.claude.com/docs/en/api/migration-2026-10-21
 - Claude Context Management & Compaction: https://platform.claude.com/docs/en/build-with-claude/context-management
 - Gemini API (text generation): https://ai.google.dev/gemini-api/docs/text-generation
 - Gemini API (embeddings): https://ai.google.dev/gemini-api/docs/embeddings
@@ -45,6 +46,9 @@ related:
 | `crates/zeph-llm/src/provider.rs` | `LlmProvider` trait, `Message`, `MessagePart`, `ChatResponse` |
 | `crates/zeph-llm/src/any.rs` | `AnyProvider` enum dispatch |
 | `crates/zeph-llm/src/claude/mod.rs` | Claude impl, `split_system_into_blocks`, prompt caching |
+| `crates/zeph-llm/src/claude/transport.rs`, `reply.rs`, `sse.rs` | Anthropic SDK clients and retry middleware, lenient reply decoding, stream event state machine |
+| `crates/zeph-llm/src/retry.rs` | `RetryPolicy`, `send_with_retry` |
+| `crates/zeph-common/src/http.rs` | `env_proxy_plan`, `EnvProxyOnly` |
 | `crates/zeph-llm/src/openai/mod.rs` | OpenAI impl |
 | `crates/zeph-llm/src/ollama.rs` | Ollama impl |
 | `crates/zeph-llm/src/compatible.rs` | OpenAI-compatible HTTP impl |
@@ -88,9 +92,9 @@ AnyProvider { Ollama, Claude, OpenAi, Gemini, Candle (feature "candle"),
 
 | Provider | File | Notes |
 |---|---|---|
-| Claude | `claude.rs` | Anthropic API, prompt caching (4 breakpoints), thinking blocks |
+| Claude | `claude/` | Official `anthropic` SDK (`=0.4.0`), API version `2026-10-21`, prompt caching (4 breakpoints), thinking blocks; see Claude Transport below |
 | OpenAI | `openai.rs` | OpenAI API + compatible endpoints |
-| Ollama | `ollama.rs` | Local via `ollama-rs` 0.3.7 (shares the workspace reqwest 0.13 client, no reqwest 0.12), streaming; HTTP-status + transport-level retry (#6531) |
+| Ollama | `ollama.rs` | Local via `ollama-rs` 0.3.7 (shares the workspace reqwest 0.13 client, no reqwest 0.12), streaming; shared retry policy (#6531, #7275) |
 | Compatible | `compatible.rs` | OpenAI-compatible HTTP (LM Studio, vLLM, etc.); also used for GonkaGate Phase 1 |
 | Candle | `candle.rs` | Local inference via HuggingFace candle (feature-gated) |
 | Gemini | `gemini.rs` | Google Gemini API |
@@ -169,46 +173,50 @@ default = true
 
 Subsystems reference a provider by name via a `*_provider` field. When the field is absent, the subsystem falls back to the default provider. See `.local/specs/024-multi-model-design/spec.md` for the full per-subsystem mapping.
 
-## Ollama Retry: HTTP-Status and Transport-Level (#6531, #6491)
+## Claude Transport: Anthropic SDK (#7277)
 
-Unlike Claude/OpenAI/Gemini, `OllamaProvider::chat`/`chat_stream`/`chat_with_tools` originally
-sent every request through `ollama-rs` with no retry — `ollama-rs` discards the HTTP status
-code on non-2xx responses, so a single 429/503 or transient connection failure failed the whole
-turn immediately. `ollama.rs` now posts chat requests directly via a dedicated `reqwest` client
-(`ollama-rs`'s internal client is a different major `reqwest` version and not interchangeable
-with `retry::send_with_retry`), reusing `ChatMessageRequest`/`ChatMessageResponse` only for
-(de)serialization shape.
+The hand-written Claude client is replaced by the official `anthropic` SDK, pinned with `=0.4.0`. The API version is `anthropic::Client::API_VERSION` (`2026-10-21`), the single source for every Claude request (see [[114-claude-api-version-2026-10-21-migration/spec]]).
 
-Two independent retry layers:
+- **Clients**: `ClaudeTransport` holds two SDK clients on a `NoRedirectClient` with `max_redirects(0)`, so the key never follows a redirect: `main` (3 retries, per-call middleware) and `keepalive` (0 retries, no middleware). `total_timeout` is the request timeout, so a Claude call never exceeds it, retries included. Response and stream-event size are capped at 32 MiB
+- **Auth**: the key is sent as `x-api-key` through the SDK `default_header` (the SDK `api_key` setter would send `authorization: Bearer`)
+- **Requests**: the internal request DTOs in `claude/types.rs` stay as the representation used by the prefix guard and cache breakpoints, and are converted to SDK `MessageCreateParams` at the transport boundary. Replacing them with SDK types is #7280
+- **Responses**: decoded with SDK types through `Unvalidated`, field by field and block by block; text is selected by block type, never by position. An invalid block is dropped with a warning; a dropped thinking block drops every thinking block of the reply; a dropped `tool_use` block with `stop_reason: tool_use` is `LlmError::InvalidResponse`. `ApiUsage`, `ResponseSpeed` and `StreamUsage` remain as domain projections filled from SDK types
+- **Streams fail closed**: a stream ends with an error when text or tool input is lost, when an event is oversized or unreadable, when a refusal cannot be decoded (it is recovered from raw JSON and raised) or when it ends before `message_stop`. Only provably harmless failures (unknown event or block kinds, lost thinking) are skipped
+- **Model list** uses the same SDK client with the SDK retry defaults, outside the Zeph middleware
+- **Sampling**: `temperature`, `top_p` and `top_k` are never sent; a configured override is ignored with one warning per provider family (clones share the flag). There is no migrate-config step
+- **Errors**: `429` is `RateLimited`, `503` is `Unavailable`; other error statuses keep their body for classification; a `400` rejecting the API version is `LlmError::InvalidInput` naming the version
+- **Logging**: the SDK body target `anthropic::http::body` is switched off in the tracing filters
 
-- **HTTP-status retry**: `retry::send_with_retry` (the same helper Claude/OpenAI/Gemini use)
-  retries on real HTTP 429/503, honoring `Retry-After`. Max 3 attempts, matching the other
-  backends' `MAX_RETRIES`.
-- **Transport-level retry**: `send_with_transport_retry`, layered underneath, retries transient
-  transport failures — request timeout, or a connection reset mid-request (`is_request()`
-  without `is_connect()`) — that fail before a `reqwest::Response` exists to inspect, so they
-  never reach `send_with_retry`'s status check. Same exponential backoff schedule as
-  `send_with_retry`.
+Live verification against the Claude API passed on 2026-12-22 (HEAD `9fe35592`): streaming and non-streaming calls, multi-turn tool use, thinking replay, prompt cache reads and `404`/`400` mapping. Not exercised live: the `429`/`retry-after` path and a degraded (dropped-block) reply.
 
-Connect-phase failures (`is_connect()`, e.g. no Ollama server running) are deliberately NOT
-retried — they are far more likely to be permanent misconfiguration than a transient blip, and
-`RouterProvider`'s fallback-exhaustion diagnostics depend on this failing fast.
+- **Thinking summaries** are requested (`thinking.display = "summarized"`) but not shown to users in any channel: the stream drainer drops `ThinkingChunk` and `send_thinking_chunk` has no production caller (#7287)
+- **Message form**: on the tool path plain-text history messages are sent as strings, not block arrays (see [[088-prompt-cache-prefix-stability/spec]] section 6a)
 
-The streaming NDJSON parser introduced alongside this change buffers raw bytes across chunk
+## Shared Retry Policy (#7275, #6531, #6491)
+
+`RetryPolicy` (`retry.rs`) is the one retry rule: `x-should-retry` wins when present, otherwise `408`, `409`, `429` and `5xx` are retried; a `2xx` is never retried. The delay is `retry-after-ms`, then `retry-after` (seconds or HTTP-date), else `0.5 s * 2^n` capped at 8 s with up to 25% jitter; every wait is capped at 60 s. At most 3 retries.
+
+- **OpenAI, compatible, Gemini, Ollama, Cocoon** use `send_with_retry` under a per-call time budget (`LlmHttp::request_timeout`): a retry starts only if its delay still fits, so wall time is bounded by the time spent before the last attempt plus the budget, and an attempt that used the whole budget is not re-sent. Transport failures are retried only for timeouts and mid-request resets; **connect failures fail fast**
+- **Claude**: the SDK decides and performs the retries, its middleware caps the server delay with `RetryPolicy`, and **connection errors are retried** (approved), so fallback from an unreachable API takes longer
+- **Exhaustion**: `429` returns `RateLimited`, `503` returns `Unavailable`, any other retryable status (408, 409, other 5xx) returns the response with its body to the caller (approved deviation)
+- **Ollama** posts chat, warmup and the auxiliary endpoints (`/api/show`, `/api/embed`, `/api/tags`) through `send_with_retry`; the auxiliary ones pass no usage tracker, read the body through `crate::http::read_body` and map non-2xx through `map_error_response` (#7139). The former separate transport-retry layer is removed
+- **Not covered**: OpenAI structured output (`chat_typed`, #7284) and Claude model listing. The native Gonka transport keeps its own retry loop. Usage of failed LLM calls is not billed (#7283)
+
+## Env-Only Proxies (#7277)
+
+LLM clients (including Ollama and Whisper STT) and IP-pinned clients (scrape, search, MCP, OAuth, A2A, remote TUI) take proxies only from `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` and `NO_PROXY` (and lower-case forms), never from OS proxy settings. `env_proxy_plan(lookup)` matches hyper-util 0.1.22 routing: a set variable wins even when empty, and a set `REQUEST_METHOD` yields no proxy. It takes one lookup argument (approved deviation from the two-argument plan). `EnvProxyPlan` redacts credentials in `Debug`. Other reqwest clients in the binary now follow OS proxy settings, because the SDK enables that `reqwest` feature.
+
+### Ollama Stream Decoding
+
+The streaming NDJSON parser buffers raw bytes across chunk
 boundaries and decodes only once a complete line is assembled, rather than decoding each chunk
 independently — decoding per-chunk can silently drop a chunk that splits a multi-byte UTF-8
 character.
 
-Auxiliary endpoints (`/api/show`, `/api/embed` for single and batch embeddings, `/api/tags` for
-`list_models_remote`) no longer go through `ollama-rs` (#7139): private `post_json`/`get_json`
-send via `send_with_transport_retry` (never `send_with_retry`, which would reset the chat usage
-snapshot), read the body through
-`crate::http::read_body` and map every non-2xx through `log_api_error_body` +
-`map_error_response`, so `LlmError::ApiError` carries the scrubbed, control-free, 500-char-capped
-detail and a context-length 400 becomes `ContextLengthExceeded`. No `ollama-rs` error text reaches
-`LlmError::Other`. `warmup` is a chat request: it goes through `send_chat_request` (and so
-`send_with_retry`) with the same mapping. `wrap_transport_error` keeps the typed `LlmError::Http` (with `is_timeout()` /
-`is_connect()` and the source chain) and only logs the Ollama context (#7131).
+`post_json`/`get_json` serve the auxiliary endpoints without `ollama-rs` (#7139). A context-length
+400 becomes `ContextLengthExceeded`, no `ollama-rs` error text reaches `LlmError::Other`, and
+`wrap_transport_error` keeps the typed `LlmError::Http` (with `is_timeout()` / `is_connect()` and
+the source chain) and only logs the Ollama context (#7131).
 
 ### Ollama Tool History (#7171)
 
@@ -232,7 +240,7 @@ redaction pattern and hid context-length bodies from `body_is_context_length_err
 
 ### Retired Claude Models and Shipped Default (PR #7140)
 
-`zeph_config::RETIRED_CLAUDE_MODELS` (`&[(retired id, replacement id)]`, currently `claude-sonnet-4-5-20250929` -> `claude-sonnet-5-5`) is the single source for three consumers: the `--migrate-config` rewrite (step 119, see [[037-config-schema/spec]]), the startup WARN of `ClaudeProvider::new` (it names the replacement and points at `--migrate-config`; ids that are only stale rather than retired get a separate "not a current release" WARN), and the tests that keep shipped defaults off retired models. Shipped defaults and the `--init` wizard select `claude-sonnet-5-5`. Add a pair to the table when a model retires; never hardcode a replacement elsewhere.
+`zeph_config::RETIRED_CLAUDE_MODELS` (`&[(retired id, replacement id)]`, currently `claude-sonnet-4-5-20250929` -> `claude-sonnet-5-6`) is the single source for three consumers: the `--migrate-config` rewrite (step 119, see [[037-config-schema/spec]]), the startup WARN of `ClaudeProvider::new` (it names the replacement and points at `--migrate-config`; ids that are only stale rather than retired get a separate "not a current release" WARN), and the tests that keep shipped defaults off retired models. Shipped defaults and the `--init` wizard select `claude-sonnet-5-6`. Add a pair to the table when a model retires; never hardcode a replacement elsewhere.
 
 ### Usage Type (PR #7140, #7148)
 
@@ -282,43 +290,46 @@ Bandit returns earlier, and a Cascade router has no CoE.
 ### Key Invariants
 
 - Ollama auxiliary endpoints (show, embed, tags) MUST map non-2xx through `map_error_response` on
-  the capped body and MUST NOT call `send_with_retry`; `warmup` uses the chat path
-- Ollama chat/streaming requests MUST retry on real HTTP 429/503 via `send_with_retry` — same
-  retry semantics as Claude/OpenAI/Gemini
-- Transport-level failures (timeout, mid-request connection reset) MUST be retried by
-  `send_with_transport_retry` before status-level retry ever sees a response
-- Connect-phase failures (e.g. server unreachable) MUST NOT be retried — fail fast to preserve
+  the capped body and MUST NOT record usage; `warmup` uses the chat path
+- Retry decisions MUST come from `RetryPolicy`; NEVER add a second backoff rule in a provider
+  (Gonka's signed transport excepted)
+- Connect-phase failures MUST NOT be retried outside the Claude path — fail fast to preserve
   `RouterProvider` fallback diagnostics
+- LLM-facing and IP-pinned clients MUST be built with `env_proxies_only()`
+- Claude requests MUST NEVER carry `temperature`, `top_p` or `top_k`
+- A Claude stream that lost text or tool input MUST NEVER end successfully
 - The NDJSON stream parser MUST buffer across chunk boundaries and decode complete lines only —
   NEVER decode a chunk in isolation (risks silently dropping a split multi-byte character)
 
 ## Claude Model Capabilities, Window Ceiling and Server Compaction (#6822, #6825)
 
-`ClaudeModel` (`claude/model.rs`) is a closed enum parsed once from the model id by `from_model_id`: provider prefixes (`anthropic.`, `us.anthropic.`), `@date` / `-v1:0` suffixes and `-YYYYMMDD` stamps are ignored, and the longest numeric version wins (`sonnet-5-5` is Sonnet 5.5, not Sonnet 5). `capabilities()` is one exhaustive match, so a new variant forces every capability to be decided. Variants: Haiku45, Haiku55, Sonnet46, Sonnet5, Sonnet55, Opus46, Opus47, Opus48, Opus5, Opus55, Fable5, Fable51, Fable52, Mythos5, Mythos51, Mythos52, Legacy (anything older than 4.6 except Haiku 4.5), Unknown.
+`ClaudeModel` (`claude/model.rs`) is a closed enum parsed once from the model id by `from_model_id`: provider prefixes (`anthropic.`, `us.anthropic.`), `@date` / `-v1:0` suffixes and `-YYYYMMDD` stamps are ignored, and the longest numeric version wins (`sonnet-5-5` is Sonnet 5.5, not Sonnet 5). `capabilities()` is one exhaustive match, so a new variant forces every capability to be decided. Variants: Haiku45, Haiku55, Sonnet46, Sonnet5, Sonnet55, Sonnet56, Opus46, Opus47, Opus48, Opus5, Opus55, Opus56, Fable5, Fable51, Fable52, Mythos5, Mythos51, Mythos52, Legacy (anything older than 4.6 except Haiku 4.5), Unknown.
 
 | Capability | Models |
 |---|---|
-| `prefers_effort` (`Extended` is converted to adaptive + `effort`, no `budget_tokens`) | Opus46-48, Opus5, Opus55, Sonnet5, Sonnet55, Haiku55, Fable, Mythos, Unknown |
+| `prefers_effort` (`Extended` is converted to adaptive + `effort`, no `budget_tokens`) | Opus46-48, Opus5, Opus55, Opus56, Sonnet5, Sonnet55, Sonnet56, Haiku55, Fable, Mythos, Unknown |
 | `rejects_prefill` | Sonnet46, Opus47+, all 5.x, Fable, Mythos, Haiku55, Unknown (Opus46 only while thinking is on) |
-| `rejects_sampling` (`temperature` is never sent) | Opus47+, all 5.x, Fable, Mythos, Haiku55, Unknown |
-| `thinking_always_on` (`max_tokens` is floored at 16 000 even without a thinking config) | Opus5, Opus55, Sonnet5, Sonnet55, Haiku55, Fable, Mythos |
-| `forbids_forced_tool_choice` | Opus55, Sonnet55, Fable51, Fable52, Mythos51, Mythos52, Unknown |
-| `preserved_thinking` (`block_binding: drop_block`) | Fable51, Fable52, Mythos52, Opus55, Sonnet55, Haiku55 |
+| `thinking_always_on` (`max_tokens` is floored at 16 000 even without a thinking config) | Opus5, Opus55, Opus56, Sonnet5, Sonnet55, Sonnet56, Haiku55, Fable, Mythos |
+| `forbids_forced_tool_choice` | Opus55, Opus56, Sonnet55, Sonnet56, Fable51, Fable52, Mythos51, Mythos52, Unknown |
+| `preserved_thinking` (`block_binding: drop_block`) | Fable51, Fable52, Mythos52, Opus55, Opus56, Sonnet55, Sonnet56, Haiku55 |
 | `server_compaction` | every 4.6+ model, Fable, Mythos, Haiku55; not Haiku45, Legacy or Unknown |
 | `needs_interleaved_beta` (with `Extended` thinking and tools) | Sonnet46 |
 | `extended_ttl_beta` (`extended-cache-ttl-2025-04-25` with `prompt_cache_ttl = "1h"`) | Legacy, Haiku45 |
-| `structured_outputs` (`chat_typed` uses `output_config.format`) | Opus55, Sonnet55, Fable51, Fable52, Mythos51, Mythos52 |
+| `structured_outputs` (`chat_typed` uses `output_config.format`) | Opus55, Opus56, Sonnet55, Sonnet56, Fable51, Fable52, Mythos51, Mythos52 |
 | `supports_fast_mode` (top-level `speed: "fast"` accepted; never sent otherwise, see Fast mode below) | Opus55, Fable52, Mythos52 |
 | `needs_1m_beta` (`context-1m-2025-08-07`) | Legacy only |
+| `summarized_thinking_display` (`thinking.display = "summarized"`) | Opus56, Sonnet56 |
 | `native_window` | 1M for 4.6+, 5.x, Fable, Mythos, Haiku55; 200k for Haiku45 and Legacy (1M with `needs_1m_beta`); none for Unknown |
+
+**Opus 5.6 and Sonnet 5.6 (#7276)**: the `preserved_thinking` 5.x surface plus `mid_conversation_system` and summarized thinking display; native 1M window, 200k default ceiling like every 1M model; no fast mode. Pricing (cents per 1k tokens): Opus 5.6 0.4 / 2.0, Sonnet 5.6 0.2 / 1.0, cache read ratio 0.05 for both.
 
 **Fable 5.2 (`claude-fable-5-2`, #6980)**: `ClaudeModel::Fable52` shares the Fable 5.1 surface (same `GEN5_BOUND` arm as `Opus55 | Sonnet55 | Fable51`); parsed by `("fable", (Some(5), Some(2)))`, including dated, Vertex `@date` and Bedrock ids. Native 1M window. Pricing in `zeph-core/src/cost.rs` (cents per 1k tokens): input 0.8 ($8/M), output 4.0 ($40/M), cache read 0.02 ($0.20/M, ratio 0.025), cache write 1.25x input. A model id absent from the pricing table logs the existing one-shot unpriced WARN (`CostTracker::unpriced_models_warned`); A future `claude-fable-5-3` parses to `Unknown` until added.
 
 **Mythos 5.2 (`claude-mythos-5-2`, #7031)**: `ClaudeModel::Mythos52` takes the Fable 5.2 capability set (`GEN5_BOUND` + `mid_conversation_system`, native 1M window), per Anthropic's statement that Mythos 5.2 has the same capabilities and constraints as Fable 5.2 (documentation source, no live probe: access-gated). `Mythos5` and `Mythos51` arms are unchanged. Pricing (cents per 1k tokens): Mythos 5.2 input 0.8 / output 4.0 / cache read ratio 0.025; Mythos 5.1 1.0 / 5.0 / ratio 0.025; Mythos 5 1.0 / 5.0 / ratio 0.1.
 
-**Fast mode (`speed`, #7032)**: `[[llm.providers]]` `speed = "standard" | "fast"` (`zeph_config::ServiceSpeed`, default standard, only valid for `type = "claude"`). `ClaudeProvider::with_speed` collapses `Fast` to `Standard` with one WARN when `ModelCapabilities.supports_fast_mode` is false, so the wire `speed: "fast"` member (all five request body structs, `skip_serializing_if` none) can never reach an unsupported model (notably Opus 4.8, whose fast mode is removed 2026-11-30). No beta header is sent. `ResponseUsage.speed` carries the effective speed; `CostTracker::price_of`/`record_usage`/`price_of_auxiliary` take it and use a separate fast price table (Opus 5.5 0.8/4.0/ratio 0.05; Fable 5.2 and Mythos 5.2 1.6/8.0/ratio 0.025; cache write stays 1.25x the doubled input); a model without a fast row bills at the standard price with one WARN. Background cost (`record_background_cost`) and ensemble-member usage take cache, reasoning and speed from the serving provider's `last_response_usage()` and are priced with that provider's kind and `effective_model_identifier()` (router-safe) (#7058). The main-turn `record_cost` is unchanged and prices `auxiliary` with the main provider and `config.model_name`: a CoE shadow call (#6956) is added to the primary snapshot's `auxiliary`, so its tokens are billed at the main model's auxiliary price and speed, not the secondary's (documented limitation); context-token fill stays primary-only. The TUI status bar shows `fast` while the main provider's last call was fast. `usage.speed` is parsed through the deserialize-only `ResponseSpeed { Standard, Fast, Unknown }` (unknown or absent falls back to the configured speed); a 400 naming `speed` flips a per-provider latch so the request is retried once without `speed` (#7063). Out of scope: CLI flag, `/speed`, Opus 5 beta header.
+**Fast mode (`speed`, #7032)**: `[[llm.providers]]` `speed = "standard" | "fast"` (`zeph_config::ServiceSpeed`, default standard, only valid for `type = "claude"`). `ClaudeProvider::with_speed` collapses `Fast` to `Standard` with one WARN when `ModelCapabilities.supports_fast_mode` is false, so the wire `speed: "fast"` member (all five request body structs, `skip_serializing_if` none) can never reach an unsupported model (notably Opus 4.8, whose fast mode is removed 2026-11-30). No beta header is sent. `ResponseUsage.speed` carries the effective speed; `CostTracker::price_of`/`record_usage`/`price_of_auxiliary` take it and use a separate fast price table (Opus 5.5 0.8/4.0/ratio 0.05; Fable 5.2 and Mythos 5.2 1.6/8.0/ratio 0.025; cache write stays 1.25x the doubled input); a model without a fast row bills at the standard price with one WARN. Background cost (`record_background_cost`) and ensemble-member usage take cache, reasoning and speed from the serving provider's `last_response_usage()` and are priced with that provider's kind and `effective_model_identifier()` (router-safe) (#7058). The main-turn `record_cost` is unchanged and prices `auxiliary` with the main provider and `config.model_name`: a CoE shadow call (#6956) is added to the primary snapshot's `auxiliary`, so its tokens are billed at the main model's auxiliary price and speed, not the secondary's (documented limitation); context-token fill stays primary-only. The TUI status bar shows `fast` while the main provider's last call was fast. `usage.speed` is projected from the SDK type into `ResponseSpeed { Standard, Fast, Unknown }` (unknown or absent falls back to the configured speed); a 400 naming `speed` flips a per-provider latch so the request is retried once without `speed` (#7063). Out of scope: CLI flag, `/speed`, Opus 5 beta header.
 
-`Unknown` is conservative: no `budget_tokens`, prefill or sampling parameters, `tool_choice: auto`, no implicit thinking parameter, no beta header, no server compaction, no context window.
+`Unknown` is conservative: no `budget_tokens` or prefill, `tool_choice: auto`, no implicit thinking parameter, no beta header, no server compaction, no context window.
 
 ### Context window ceiling
 
@@ -341,12 +352,12 @@ Bandit returns earlier, and a Cascade router has no CoE.
 
 ### Thinking binding wire
 
-On `preserved_thinking` models (while not latched) the request carries `thinking: {"type": "adaptive", "block_binding": {"prefix_mismatch_behavior": "drop_block"}}` (an explicit adaptive type when thinking is not configured, equal to the server default) and the `thinking-binding-controls-2026-08-01` beta. `block_binding` is only valid beside adaptive thinking. The response's `input_transformations` (top level, or `message_start.message` when streaming) is folded into `ThinkingReplay::{Intact, Dropped { first_message_index }}`; the index is in wire `messages[]` space, never greater than the history index, so stripping from it covers at least the dropped blocks. Recovery when thinking and history disagree: `ThinkingReplay::Dropped { first_message_index }` strips thinking from that index of the agent's history once (only for `prefix_binding_mismatch` and unknown reasons; `model_binding_mismatch` and `organization_binding_mismatch` drops leave history alone so a Router/Triage model switch does not wipe reasoning), before the response's own assistant message is pushed; `LlmError::ThinkingBindingMismatch` (beta latched off, unknown model, or a rewrite that escaped the seam) strips all thinking from history and retries the call once. `chat_typed` on `structured_outputs` models sends `output_config.format = {type: json_schema, schema}` (merged into the existing `output_config`, no tools, no `tool_choice`) and parses the joined text; the schema is normalized for the supported dialect (`additionalProperties: false` on every object, bound keywords and unsupported `format`s stripped), and a recursive `$ref` graph falls back to the tool path. On other `forbids_forced_tool_choice` models it sends `tool_choice: auto` plus a must-call system instruction and retries once with a user nudge; a second miss returns `StructuredParse`. `chat_typed` on the Router is the trait default (the router has no typed entry point), so a typed call through a router uses the system-prompt schema path.
+On `preserved_thinking` models (while not latched) the request carries `thinking: {"type": "adaptive", "block_binding": {"prefix_mismatch_behavior": "drop_block"}}` (an explicit adaptive type when thinking is not configured, equal to the server default) and the `thinking-binding-controls-2026-08-01` beta. `block_binding` is only valid beside adaptive thinking. The response's `input_transformations` (top level, or `message_start.message` when streaming) is folded into `ThinkingReplay::{Intact, Dropped { first_message_index }}`; the index is in wire `messages[]` space, never greater than the history index, so stripping from it covers at least the dropped blocks. Recovery when thinking and history disagree: `ThinkingReplay::Dropped { first_message_index }` strips thinking from that index of the agent's history once (only for `prefix_binding_mismatch` and unknown reasons; `model_binding_mismatch` and `organization_binding_mismatch` drops leave history alone so a Router/Triage model switch does not wipe reasoning), before the response's own assistant message is pushed; `LlmError::ThinkingBindingMismatch` (beta latched off, unknown model, or a rewrite that escaped the seam) strips all thinking from history and retries the call once. `chat_typed` on `structured_outputs` models sends `output_config.format = {type: json_schema, schema}` (merged into the existing `output_config`, no tools, no `tool_choice`) and parses the last text block; `stop_reason: schema_enforcement_failed` is resent once, then returns `StructuredParse`; the schema is normalized for the supported dialect (`additionalProperties: false` on every object, bound keywords and unsupported `format`s stripped), and a recursive `$ref` graph falls back to the tool path. On other `forbids_forced_tool_choice` models it sends `tool_choice: auto` plus a must-call system instruction and retries once with a user nudge; a second miss returns `StructuredParse`. `chat_typed` on the Router is the trait default (the router has no typed entry point), so a typed call through a router uses the system-prompt schema path.
 
 ### Key Invariants
 
 - Capability decisions come only from `ClaudeModel::capabilities()` — NEVER from substring checks on the model id elsewhere
-- NEVER send `budget_tokens`, a prefill turn or `temperature` to a model whose capability forbids it, and NEVER send `block_binding` without adaptive thinking
+- NEVER send `budget_tokens` or a prefill turn to a model whose capability forbids it (sampling parameters are never sent to any Claude model), and NEVER send `block_binding` without adaptive thinking
 - NEVER read a thinking-binding mismatch as a beta-header rejection
 - A `stop_reason: "refusal"` (non-stream, plain chat, typed, text SSE and tool SSE via `message_delta`) MUST surface as `LlmError::Refused { provider, category, explanation }`, never as an empty reply; partial output is discarded.
 - `LlmError::forbids_provider_fallback()` (`InvalidInput` or `Refused`) MUST stop every router fallback loop (default strategies, cascade chat and stream, tools path); a refusal records no availability, reputation or Thompson outcome. Embedding paths keep `is_invalid_input()` because embeddings never refuse.
@@ -558,7 +569,7 @@ Three layers, plus one prevention primitive:
 ## Prefix Guard, Mid-Conversation System Directives and Typed Path (#6846, #6848)
 
 - `MessagePart::TurnContext` is rendered by every content branch through `Message::to_request_text`. Claude: `Retrieved` is a user text block before the user text; `Directives` is a wire `role:"system"` message only when the turn input is the last visible message or is directly followed by an assistant message, otherwise a user text block after the user text (an abandoned turn input coalesces with the next turn as plain text, so no thinking is at risk). Other providers render both blocks as user text
-- `ClaudeModel.mid_conversation_system` (Opus 5, Opus 5.5, Opus 4.8, Fable 5, Fable 5.1, Fable 5.2, Mythos 5/5.1, Sonnet 5.5) gates the system rendering; a 400 "not supported" latches the user-text fallback once, like the beta latches. `apply_cache_breakpoint` targets the last wire message that is not a mid-conversation system message
+- `ClaudeModel.mid_conversation_system` (Opus 5, Opus 5.5, Opus 5.6, Opus 4.8, Fable 5, Fable 5.1, Fable 5.2, Mythos 5/5.1/5.2, Sonnet 5.5, Sonnet 5.6) gates the system rendering; a 400 "not supported" latches the user-text fallback once, like the beta latches. `apply_cache_breakpoint` targets the last wire message that is not a mid-conversation system message
 - Prefix guard (only when `request_policy` is `Some`): after building a `chat_with_tools` or tool-stream request the provider hashes the wire projection (system blocks, tools, each wire message, `cache_control` removed) plus the wire-to-history index map and compares it with the fingerprint stored under the same `ConversationKey` (`prefix_fingerprints`: bounded `VecDeque`, capacity 16, oldest evicted, clones start empty). Divergence at wire index `k` (system or tools change means `k = 0`) drops thinking from `k` in the payload as a trailing run and reports `ThinkingReplay::Dropped { first_message_index: history_idx(k) }`, merged by minimum index with the server verdict (tool stream: a synthetic first `ToolSseEvent::ThinkingReplay`). The fingerprint is stored after the thinking drop and committed once the provider accepts the response (HTTP 200 for streams, before the stream is consumed); each internal retry recomputes it from the body it sends. One `llm.claude.prefix_guard{reason, wire_index, history_index}` span per divergence, none in steady state. One-shot `chat` calls do not touch the fingerprints
 - `LlmProvider::prefix_cache() -> PrefixCache { None, Prefix { ttl: Option<Duration> } }`: Claude is `Prefix` when `cache_user_messages`, with `ttl` from `prompt_cache_ttl` (`CacheTtl::duration`: `Ephemeral` 5 min, `OneHour` 1 h; unset means `Ephemeral`); Router and Triage are `Prefix` if any sub-provider is; two known TTLs keep the longer one and a known TTL next to an unknown one becomes unknown, so a router never reads a live cache as expired (`PrefixCache::or`; same aggregation as `thinking_binding`); Masked and Any delegate. `ttl()` is `None` when the provider cannot say, which callers treat as an unknown cache age
 - Streamed usage: `StreamUsage` merges `message_start` and `message_delta` into one `ApiUsage`, recorded through the shared `record_api_usage` after each (also calls `log_cache_usage`); compaction iterations count as auxiliary usage. `clear_response()` clears usage, cache, auxiliary and reasoning state but not `last_ttft`, so a stream failing before `message_start` leaves no stale values
@@ -572,7 +583,7 @@ Three layers, plus one prevention primitive:
 
 - A request builder MUST go through `AgentVisible` — never iterate a raw `&[Message]` for emission or adjacency
 - Provider methods are always `&self` — immutable, concurrent-safe. This scopes to **request/inference** methods (`chat`, `chat_stream`, `chat_with_tools`, …). In-place `&mut self` config setters applied only at turn boundaries between requests (e.g. `set_reasoning_effort`, and the runtime `set_thinking`/`set_thinking_budget`/`set_thinking_level`/`apply_reasoning_effort` setters from `[[specs/070-runtime-thinking-controls/spec]]`) are exempt — request methods remain `&self`.
-- `debug_request_json()` must return exactly the JSON that would be sent to the API — used for debugging and testing
+- `debug_request_json()` must return exactly the JSON that would be sent to the API — used for debugging and testing. Claude exception (approved): the dump adds a top-level `anthropic-beta` key carrying the header value
 - `last_response_usage()` is updated after every call — must be accurate for cost tracking
 - `chat`, `chat_stream`, `chat_with_tools` are independent codepaths — do not delegate one to another
 - Candle and metal/cuda features are mutually exclusive in the build
@@ -580,5 +591,5 @@ Three layers, plus one prevention primitive:
 
 ## Keepalive Ping (#6911, spec 091)
 
-- `LlmProvider::keepalive_ping(&KeepaliveRequest) -> KeepaliveOutcome` defaults to `Unsupported`; `AnyProvider`, `LlmProviderDyn`, the masking wrapper (masks the replayed messages) and the router forward it. Claude overrides it: a non-streaming request with the captured messages and tools, `max_tokens` from `keepalive_output_cap`, writing nothing to provider usage, the prefix guard or the status channel; it skips below `cache_min_tokens`.
+- `LlmProvider::keepalive_ping(&KeepaliveRequest) -> KeepaliveOutcome` defaults to `Unsupported`; `AnyProvider`, `LlmProviderDyn`, the masking wrapper (masks the replayed messages) and the router forward it. Claude overrides it: a non-streaming request on the SDK `keepalive` client (no retries, no middleware) with the captured messages and tools, `max_tokens` from `keepalive_output_cap`, writing nothing to provider usage, the prefix guard or the status channel; it skips below `cache_min_tokens`.
 - A router pings the backend named by `keepalive_provider`, else its single prefix-caching backend, else reports `Unsupported`.

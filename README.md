@@ -135,7 +135,7 @@ embed = true
 [[llm.providers]]
 name = "quality"         # reserved for planning, code, hard reasoning
 type = "claude"
-model = "claude-sonnet-5-5"
+model = "claude-sonnet-5-6"
 default = true
 
 [llm]

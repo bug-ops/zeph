@@ -28,7 +28,7 @@ export ZEPH_CLAUDE_API_KEY=sk-ant-...
 ```
 
 Cloud model settings in `config/default.toml`:
-- `llm.cloud.model` (default: `claude-sonnet-5-5`)
+- `llm.cloud.model` (default: `claude-sonnet-5-6`)
 - `llm.cloud.max_tokens` (default: 4096)
 
 OpenAI (or any OpenAI-compatible API):

@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 #[cfg(all(feature = "tui", feature = "a2a"))]
+use zeph_common::http::EnvProxyOnly as _;
+#[cfg(all(feature = "tui", feature = "a2a"))]
 use zeph_tui::{App, EventReader};
 
 /// Resolves the client-side [`SecurityPolicy`](zeph_a2a::SecurityPolicy) for a `--connect`
@@ -161,6 +163,7 @@ async fn hardened_discovery_client(
     }
 
     let mut builder = reqwest::Client::builder()
+        .env_proxies_only()
         .user_agent(concat!(
             "zeph/",
             env!("CARGO_PKG_VERSION"),

@@ -1044,6 +1044,72 @@ async fn add_remote_rejects_oversized_content_length() {
     );
 }
 
+#[tokio::test]
+async fn add_remote_hashes_wire_bytes_of_a_gzip_encoded_response() {
+    use wiremock::matchers::method;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let source = tmp.path().join("source");
+    write_plugin(
+        &source,
+        "wire-plugin",
+        &simple_manifest("wire-plugin", "wire-skill"),
+        &[("wire-skill", "body")],
+    );
+    let archive = build_tar_gz(&source);
+    let pin = crate::integrity::sha256_hex(&archive);
+
+    let mock_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-encoding", "gzip")
+                .set_body_bytes(archive),
+        )
+        .mount(&mock_server)
+        .await;
+    let mgr = PluginManager::new(
+        tmp.path().join("plugins"),
+        tmp.path().join("managed"),
+        vec![],
+        vec![],
+    );
+    let url = format!("{}/wire-plugin.tar.gz", mock_server.uri());
+    mgr.add_remote(&url, Some(&pin)).await.unwrap();
+}
+
+#[tokio::test]
+async fn add_remote_caps_wire_bytes_of_a_gzip_encoded_response() {
+    use wiremock::matchers::method;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let mock_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-encoding", "gzip")
+                .set_body_bytes(vec![
+                    0u8;
+                    usize::try_from(MAX_ARCHIVE_BYTES).unwrap() + 1024
+                ]),
+        )
+        .mount(&mock_server)
+        .await;
+    let tmp = tempfile::tempdir().unwrap();
+    let mgr = PluginManager::new(
+        tmp.path().join("plugins"),
+        tmp.path().join("managed"),
+        vec![],
+        vec![],
+    );
+    let url = format!("{}/big.tar.gz", mock_server.uri());
+    let err = mgr.add_remote(&url, None).await.unwrap_err();
+    assert_matches!(err, PluginError::DownloadFailed { ref reason, .. } if reason.contains("archive too large"),
+        "wire size must be capped, got {err:?}"
+    );
+}
+
 // --- auto_update and PluginSource tests ---
 
 #[tokio::test]

@@ -5,9 +5,8 @@ use super::cache::cache_min_tokens;
 use std::assert_matches;
 
 use super::types::{
-    ApiMessage, ApiResponse, ApiUsage, CACHE_MARKER_STABLE, CACHE_MARKER_TOOLS,
-    CACHE_MARKER_VOLATILE, CacheControl, CacheType, ContentBlock, ImageSource, StructuredContent,
-    ThinkingParam,
+    ApiMessage, ApiUsage, CACHE_MARKER_STABLE, CACHE_MARKER_TOOLS, CACHE_MARKER_VOLATILE,
+    CacheControl, CacheType, ImageSource, StructuredContent, ThinkingParam,
 };
 use super::*;
 use crate::CacheTtl;
@@ -90,7 +89,7 @@ fn new_warns_once_with_replacement_for_retired_model() {
     let out = logs.contents();
     assert_eq!(out.matches("WARN").count(), 1, "{out}");
     assert!(out.contains("claude-sonnet-4-5-20250929"), "{out}");
-    assert!(out.contains("switch to claude-sonnet-5-5"), "{out}");
+    assert!(out.contains("switch to claude-sonnet-5-6"), "{out}");
 }
 
 #[test]
@@ -186,7 +185,7 @@ fn debug_includes_model_and_max_tokens() {
     let debug = format!("{provider:?}");
     assert!(debug.contains("ClaudeProvider"));
     assert!(debug.contains("512"));
-    assert!(debug.contains("<reqwest::Client>"));
+    assert!(debug.contains("<anthropic::Client>"));
 }
 
 #[test]
@@ -203,7 +202,6 @@ fn request_body_serializes_without_system() {
         stream: false,
         thinking: None,
         output_config: None,
-        temperature: None,
         context_management: None,
         speed: None,
     };
@@ -232,7 +230,6 @@ fn request_body_serializes_with_system_blocks() {
         stream: false,
         thinking: None,
         output_config: None,
-        temperature: None,
         context_management: None,
         speed: None,
     };
@@ -253,7 +250,6 @@ fn request_body_serializes_stream_true() {
         stream: true,
         thinking: None,
         output_config: None,
-        temperature: None,
         context_management: None,
         speed: None,
     };
@@ -269,23 +265,21 @@ fn api_message_serializes() {
     };
     let json = serde_json::to_string(&msg).unwrap();
     assert!(json.contains("\"role\":\"user\""));
-    assert!(json.contains("\"content\":\"hello world\""));
+    assert!(json.contains(r#""content":[{"type":"text","text":"hello world"}]"#));
+}
+
+fn reply(json: &str) -> super::reply::ClaudeReply {
+    let raw: anthropic::Unvalidated<anthropic::types::beta::messages::BetaMessage> =
+        json.parse().unwrap();
+    super::reply::ClaudeReply::decode(&raw, "claude").unwrap()
 }
 
 #[test]
-fn content_block_deserializes() {
-    let json = r#"{"text":"response text"}"#;
-    let block: ContentBlock = serde_json::from_str(json).unwrap();
-    assert_eq!(block.text, "response text");
-}
-
-#[test]
-fn api_response_multiple_content_blocks() {
-    let json = r#"{"content":[{"text":"first"},{"text":"second"}]}"#;
-    let resp: ApiResponse = serde_json::from_str(json).unwrap();
+fn reply_keeps_text_blocks_in_order() {
+    let resp =
+        reply(r#"{"content":[{"type":"text","text":"first"},{"type":"text","text":"second"}]}"#);
     assert_eq!(resp.content.len(), 2);
-    assert_eq!(resp.content[0].text, "first");
-    assert_eq!(resp.content[1].text, "second");
+    assert_eq!(resp.text().as_deref(), Some("firstsecond"));
 }
 
 #[tokio::test]
@@ -325,7 +319,6 @@ fn request_body_serializes_with_stream_false_omits_stream() {
         stream: false,
         thinking: None,
         output_config: None,
-        temperature: None,
         context_management: None,
         speed: None,
     };
@@ -434,36 +427,16 @@ fn split_system_block2_not_padded_when_below_threshold() {
 }
 
 #[test]
-fn api_usage_deserialization() {
-    let json = r#"{"input_tokens":100,"output_tokens":50,"cache_creation_input_tokens":1000,"cache_read_input_tokens":900}"#;
-    let usage: ApiUsage = serde_json::from_str(json).unwrap();
-    assert_eq!(usage.input_tokens, 100);
-    assert_eq!(usage.output_tokens, 50);
-    assert_eq!(usage.cache_creation_input_tokens, 1000);
-    assert_eq!(usage.cache_read_input_tokens, 900);
-}
-
-#[test]
-fn api_response_with_usage() {
-    let json = r#"{"content":[{"text":"Hello"}],"usage":{"input_tokens":10,"output_tokens":5,"cache_creation_input_tokens":0,"cache_read_input_tokens":0}}"#;
-    let resp: ApiResponse = serde_json::from_str(json).unwrap();
-    assert!(resp.usage.is_some());
+fn reply_with_usage() {
+    let resp = reply(
+        r#"{"content":[{"type":"text","text":"Hello"}],"usage":{"input_tokens":10,"output_tokens":5,"cache_creation_input_tokens":0,"cache_read_input_tokens":0}}"#,
+    );
     assert_eq!(resp.usage.unwrap().input_tokens, 10);
 }
 
 #[test]
-fn api_response_deserializes() {
-    let json = r#"{"content":[{"text":"Hello world"}]}"#;
-    let resp: ApiResponse = serde_json::from_str(json).unwrap();
-    assert_eq!(resp.content.len(), 1);
-    assert_eq!(resp.content[0].text, "Hello world");
-}
-
-#[test]
-fn api_response_empty_content() {
-    let json = r#"{"content":[]}"#;
-    let resp: ApiResponse = serde_json::from_str(json).unwrap();
-    assert!(resp.content.is_empty());
+fn reply_empty_content() {
+    assert!(reply(r#"{"content":[]}"#).content.is_empty());
 }
 
 #[tokio::test]
@@ -559,7 +532,7 @@ fn anthropic_tool_serialization() {
 
 #[test]
 fn parse_tool_response_text_only() {
-    let resp = ToolApiResponse {
+    let resp = super::reply::ClaudeReply {
         content: vec![AnthropicContentBlock::Text {
             text: "Hello".into(),
             cache_control: None,
@@ -578,17 +551,19 @@ fn parse_tool_response_text_only() {
 fn response_with_dropped_thinking(
     content: &serde_json::Value,
     stop_reason: &str,
-) -> ToolApiResponse {
-    serde_json::from_value(serde_json::json!({
-        "content": content,
-        "stop_reason": stop_reason,
-        "input_transformations": [{
-            "type": "thinking_dropped",
-            "path": "messages.3.content.0",
-            "reason": "prefix_binding_mismatch"
-        }]
-    }))
-    .unwrap()
+) -> super::reply::ClaudeReply {
+    reply(
+        &serde_json::json!({
+            "content": content,
+            "stop_reason": stop_reason,
+            "input_transformations": [{
+                "type": "thinking_dropped",
+                "path": "messages.3.content.0",
+                "reason": "prefix_binding_mismatch"
+            }]
+        })
+        .to_string(),
+    )
 }
 
 #[test]
@@ -641,7 +616,7 @@ fn parse_tool_response_truncated_tool_use_reports_the_dropped_thinking() {
 
 #[test]
 fn parse_tool_response_with_tool_use() {
-    let resp = ToolApiResponse {
+    let resp = super::reply::ClaudeReply {
         content: vec![
             AnthropicContentBlock::Text {
                 text: "I'll run that".into(),
@@ -675,7 +650,7 @@ fn parse_tool_response_with_tool_use() {
 
 #[test]
 fn parse_tool_response_tool_use_only() {
-    let resp = ToolApiResponse {
+    let resp = super::reply::ClaudeReply {
         content: vec![AnthropicContentBlock::ToolUse {
             id: "toolu_456".into(),
             name: "read".into(),
@@ -702,14 +677,14 @@ fn parse_tool_response_tool_use_only() {
 #[test]
 fn parse_tool_response_json_deserialization() {
     let json = r#"{"content":[{"type":"text","text":"Let me check"},{"type":"tool_use","id":"toolu_abc","name":"bash","input":{"command":"ls"}}]}"#;
-    let resp: ToolApiResponse = serde_json::from_str(json).unwrap();
+    let resp = reply(json);
     let result = parse_tool_response(resp);
     assert_matches!(result, ChatResponse::ToolUse { .. });
 }
 
 #[test]
 fn parse_tool_response_with_compaction() {
-    let resp = ToolApiResponse {
+    let resp = super::reply::ClaudeReply {
         content: vec![AnthropicContentBlock::Compaction {
             content: Some("Context was summarized for efficiency.".into()),
         }],
@@ -1204,9 +1179,8 @@ fn messages_response_deserialization() {
             "cache_read_input_tokens": 0
         }
     });
-    let resp: ApiResponse = serde_json::from_value(raw).unwrap();
-    let text: String = resp.content.iter().map(|b| b.text.as_str()).collect();
-    assert_eq!(text, "hello claude");
+    let resp = reply(&raw.to_string());
+    assert_eq!(resp.text().as_deref(), Some("hello claude"));
 }
 
 #[tokio::test]
@@ -1404,7 +1378,7 @@ fn build_thinking_param_opus_extended_converts_to_adaptive() {
             budget_tokens: 5_000,
         })
         .unwrap();
-    let (param, _temp, effort) = p.build_thinking_param();
+    let (param, effort) = p.build_thinking_param();
     let param = param.unwrap();
     assert_eq!(param.thinking_type, ThinkingType::Adaptive);
     assert!(param.budget_tokens.is_none());
@@ -1418,7 +1392,7 @@ fn build_thinking_param_opus_adaptive_unchanged() {
             effort: Some(ThinkingEffort::High),
         })
         .unwrap();
-    let (param, _temp, effort) = p.build_thinking_param();
+    let (param, effort) = p.build_thinking_param();
     let param = param.unwrap();
     assert_eq!(param.thinking_type, ThinkingType::Adaptive);
     assert!(param.budget_tokens.is_none());
@@ -1432,7 +1406,7 @@ fn build_thinking_param_sonnet_extended_unchanged() {
             budget_tokens: 5_000,
         })
         .unwrap();
-    let (param, _temp, effort) = p.build_thinking_param();
+    let (param, effort) = p.build_thinking_param();
     let param = param.unwrap();
     assert_eq!(param.thinking_type, ThinkingType::Enabled);
     assert_eq!(param.budget_tokens, Some(5_000));
@@ -1620,11 +1594,10 @@ fn build_thinking_param_extended_returns_enabled_with_budget() {
             budget_tokens: 5000,
         })
         .unwrap();
-    let (param, temp, effort) = provider.build_thinking_param();
+    let (param, effort) = provider.build_thinking_param();
     let param = param.unwrap();
     assert_eq!(param.thinking_type, ThinkingType::Enabled);
     assert_eq!(param.budget_tokens, Some(5000));
-    assert!(temp.is_none());
     assert!(effort.is_none());
 }
 
@@ -1633,11 +1606,10 @@ fn build_thinking_param_adaptive_returns_adaptive_type() {
     let provider = ClaudeProvider::new("k".into(), "m".into(), 16_000)
         .with_thinking(ThinkingConfig::Adaptive { effort: None })
         .unwrap();
-    let (param, temp, effort) = provider.build_thinking_param();
+    let (param, effort) = provider.build_thinking_param();
     let param = param.unwrap();
     assert_eq!(param.thinking_type, ThinkingType::Adaptive);
     assert!(param.budget_tokens.is_none());
-    assert!(temp.is_none());
     assert!(effort.is_none());
 }
 
@@ -1648,11 +1620,10 @@ fn build_thinking_param_adaptive_with_effort_returns_effort() {
             effort: Some(ThinkingEffort::High),
         })
         .unwrap();
-    let (param, temp, effort) = provider.build_thinking_param();
+    let (param, effort) = provider.build_thinking_param();
     let param = param.unwrap();
     assert_eq!(param.thinking_type, ThinkingType::Adaptive);
     assert!(param.budget_tokens.is_none());
-    assert!(temp.is_none());
     assert_eq!(effort, Some(ThinkingEffort::High));
 }
 
@@ -1662,6 +1633,7 @@ fn build_thinking_param_adaptive_serializes_correctly() {
         thinking_type: ThinkingType::Adaptive,
         budget_tokens: None,
         block_binding: None,
+        display: None,
     };
     let json = serde_json::to_value(&param).unwrap();
     assert_eq!(json, serde_json::json!({"type": "adaptive"}));
@@ -1671,9 +1643,8 @@ fn build_thinking_param_adaptive_serializes_correctly() {
 #[test]
 fn build_thinking_param_no_thinking_returns_none() {
     let provider = ClaudeProvider::new("k".into(), "m".into(), 1024);
-    let (param, temp, effort) = provider.build_thinking_param();
+    let (param, effort) = provider.build_thinking_param();
     assert!(param.is_none());
-    assert!(temp.is_none());
     assert!(effort.is_none());
 }
 
@@ -1775,7 +1746,7 @@ fn extended_context_enabled_haiku_returns_200k_context_window() {
 
 #[test]
 fn parse_tool_response_with_thinking_blocks() {
-    let resp = ToolApiResponse {
+    let resp = super::reply::ClaudeReply {
         content: vec![
             AnthropicContentBlock::Thinking {
                 thinking: "let me think".into(),
@@ -1815,7 +1786,7 @@ fn parse_tool_response_with_thinking_blocks() {
 
 #[test]
 fn parse_tool_response_with_redacted_thinking() {
-    let resp = ToolApiResponse {
+    let resp = super::reply::ClaudeReply {
         content: vec![
             AnthropicContentBlock::RedactedThinking {
                 data: "redacted".into(),
@@ -1887,8 +1858,6 @@ fn build_request_does_not_include_anthropic_beta_header() {
         req.headers().get("anthropic-beta").is_none(),
         "anthropic-beta header must not be present"
     );
-    assert!(req.headers().get("anthropic-version").is_some());
-    assert!(req.headers().get("x-api-key").is_some());
 }
 
 #[test]
@@ -2536,14 +2505,14 @@ fn no_prefill_true_for_opus_4_6_with_thinking() {
     let provider = ClaudeProvider::new("key".into(), "claude-opus-4-6".into(), 32_000)
         .with_thinking(ThinkingConfig::Adaptive { effort: None })
         .unwrap();
-    let (thinking_param, _, _) = provider.build_thinking_param();
+    let (thinking_param, _) = provider.build_thinking_param();
     assert!(provider.no_prefill(thinking_param.as_ref()));
 }
 
 #[test]
 fn no_prefill_false_for_opus_4_6_without_thinking() {
     let provider = ClaudeProvider::new("key".into(), "claude-opus-4-6".into(), 32_000);
-    let (thinking_param, _, _) = provider.build_thinking_param();
+    let (thinking_param, _) = provider.build_thinking_param();
     assert!(!provider.no_prefill(thinking_param.as_ref()));
 }
 
@@ -2556,7 +2525,7 @@ fn no_prefill_true_for_sonnet_4_6_with_thinking() {
             budget_tokens: 5_000,
         })
         .unwrap();
-    let (thinking_param, _, _) = provider.build_thinking_param();
+    let (thinking_param, _) = provider.build_thinking_param();
     assert!(provider.no_prefill(thinking_param.as_ref()));
 }
 
@@ -2566,7 +2535,7 @@ fn no_prefill_true_for_sonnet_4_6_without_thinking() {
     // true with no thinking configured at all — the case #6145 added and this branch's
     // pre-rebase `no_prefill()` would have missed.
     let provider = ClaudeProvider::new("key".into(), "claude-sonnet-4-6".into(), 32_000);
-    let (thinking_param, _, _) = provider.build_thinking_param();
+    let (thinking_param, _) = provider.build_thinking_param();
     assert!(provider.no_prefill(thinking_param.as_ref()));
 }
 
@@ -2866,7 +2835,7 @@ fn thinking_binding_wire_snapshot() {
             effort: Some(ThinkingEffort::High),
         })
         .unwrap();
-    let (param, _, _) = provider.build_thinking_param();
+    let (param, _) = provider.build_thinking_param();
     let json = serde_json::to_string_pretty(&param.unwrap()).unwrap();
     insta::assert_snapshot!(json);
 }
@@ -2905,7 +2874,7 @@ fn compaction_content_block_deserialized() {
 #[test]
 fn compaction_content_block_null_content_yields_no_summary() {
     let json = r#"{"content":[{"type":"compaction","content":null}],"stop_reason":"end_turn"}"#;
-    let resp: ToolApiResponse = serde_json::from_str(json).unwrap();
+    let resp = reply(json);
     let compaction = parse_tool_response(resp).take_compaction();
     assert!(compaction.is_none());
 }
@@ -2926,7 +2895,7 @@ fn tool_response_reports_dropped_thinking() {
     let json = r#"{"content":[],"input_transformations":[
         {"type":"thinking_dropped","path":"messages.4.content.0","reason":"prefix_binding_mismatch"}
     ]}"#;
-    let resp: ToolApiResponse = serde_json::from_str(json).unwrap();
+    let resp = reply(json);
     assert_eq!(
         resp.thinking_replay(),
         crate::ThinkingReplay::Dropped {
@@ -3067,7 +3036,7 @@ fn with_server_compaction_requires_model_support() {
 #[test]
 fn preserved_thinking_model_sends_drop_block_with_explicit_adaptive() {
     let provider = ClaudeProvider::new("key".into(), "claude-sonnet-5-5".into(), 4096);
-    let (param, _, effort) = provider.build_thinking_param();
+    let (param, effort) = provider.build_thinking_param();
     let json = serde_json::to_value(param.unwrap()).unwrap();
     assert_eq!(
         json,
@@ -3117,7 +3086,7 @@ fn extended_thinking_on_opus_5_5_converts_to_effort_with_binding() {
             budget_tokens: 20_000,
         })
         .unwrap();
-    let (param, _, effort) = provider.build_thinking_param();
+    let (param, effort) = provider.build_thinking_param();
     let param = param.unwrap();
     assert_eq!(param.thinking_type, ThinkingType::Adaptive);
     assert!(param.budget_tokens.is_none());
@@ -3126,24 +3095,30 @@ fn extended_thinking_on_opus_5_5_converts_to_effort_with_binding() {
 }
 
 #[test]
-fn sampling_models_never_send_temperature() {
+fn sampling_overrides_are_never_sent_and_warn_once() {
     let overrides = GenerationOverrides {
         temperature: Some(0.2),
+        top_p: Some(0.9),
+        top_k: Some(40),
         ..GenerationOverrides::default()
     };
-    for (model, sent) in [
-        ("claude-opus-5-5", false),
-        ("claude-sonnet-5", false),
-        ("claude-haiku-5-5", false),
-        ("claude-future-9", false),
-        ("claude-sonnet-4-6", true),
-        ("claude-haiku-4-5-20251001", true),
+    for model in [
+        "claude-opus-5-5",
+        "claude-sonnet-4-6",
+        "claude-haiku-4-5-20251001",
     ] {
         let provider = ClaudeProvider::new("key".into(), model.into(), 1024)
             .with_generation_overrides(overrides.clone());
-        let body =
-            provider.debug_request_json(&[Message::from_legacy(Role::User, "hi")], &[], false);
-        assert_eq!(body.get("temperature").is_some(), sent, "{model}");
+        let messages = [Message::from_legacy(Role::User, "hi")];
+        let body = provider.debug_request_json(&messages, &[], false);
+        for field in ["temperature", "top_p", "top_k"] {
+            assert!(body.get(field).is_none(), "{model}: {field}");
+        }
+        assert!(
+            provider
+                .sampling_warned
+                .load(std::sync::atomic::Ordering::Relaxed)
+        );
     }
 }
 
@@ -3166,6 +3141,8 @@ fn context_window_is_capped_at_200k_unless_extended() {
     for (model, default_window, extended_window) in [
         ("claude-opus-5-5", Some(200_000), Some(1_000_000)),
         ("claude-sonnet-4-6", Some(200_000), Some(1_000_000)),
+        ("claude-sonnet-5-6", Some(200_000), Some(1_000_000)),
+        ("claude-opus-5-6", Some(200_000), Some(1_000_000)),
         ("claude-fable-5-1", Some(200_000), Some(1_000_000)),
         ("claude-fable-5-2", Some(200_000), Some(1_000_000)),
         ("claude-mythos-5-2", Some(200_000), Some(1_000_000)),
@@ -3852,7 +3829,7 @@ fn leading_assistant_gets_user_anchor_plain() {
     ]);
     let json = serde_json::to_value(&history).unwrap();
     assert_eq!(json[0]["role"], "user");
-    assert_eq!(json[0]["content"], LEADING_USER_ANCHOR);
+    assert_eq!(json[0]["content"][0]["text"], LEADING_USER_ANCHOR);
     assert_eq!(json[1]["role"], "assistant");
 }
 
@@ -4040,7 +4017,7 @@ fn tool_response_keeps_blocks_in_response_order() {
     ],"input_transformations":[
         {"type":"thinking_dropped","path":"messages.2.content.0","reason":"prefix_binding_mismatch"}
     ]}"#;
-    let resp: ToolApiResponse = serde_json::from_str(json).unwrap();
+    let resp = reply(json);
     let parsed = parse_tool_response(resp);
     let ChatResponse::ToolUse {
         content, replay, ..
@@ -4138,7 +4115,9 @@ fn usage_iterations_sum_only_compaction_and_leave_top_level_alone() {
             {"type": "future_kind", "input_tokens": 999, "output_tokens": 999}
         ]
     }"#;
-    let usage: ApiUsage = serde_json::from_str(json).unwrap();
+    let usage = reply(&format!(r#"{{"content":[],"usage":{json}}}"#))
+        .usage
+        .unwrap();
     let aux = usage.auxiliary().expect("compaction iteration is billed");
     assert_eq!(
         (aux.input, aux.output, aux.cache_write, aux.cache_read),
@@ -4156,8 +4135,9 @@ fn usage_iterations_sum_only_compaction_and_leave_top_level_alone() {
         Some(aux)
     );
 
-    let plain: ApiUsage =
-        serde_json::from_str(r#"{"input_tokens": 1, "output_tokens": 1}"#).unwrap();
+    let plain = reply(r#"{"content":[],"usage":{"input_tokens":1,"output_tokens":1}}"#)
+        .usage
+        .unwrap();
     provider.store_cache_usage(&plain);
     assert_eq!(
         provider.last_response_usage().and_then(|u| u.auxiliary),
@@ -4193,7 +4173,7 @@ async fn compaction_on_a_text_only_response_is_returned() {
 
 #[test]
 fn adjacent_text_blocks_stay_separate_in_non_stream_parse() {
-    let resp = ToolApiResponse {
+    let resp = super::reply::ClaudeReply {
         content: vec![
             AnthropicContentBlock::Text {
                 text: "first".into(),
@@ -4740,4 +4720,458 @@ async fn not_found_error_detail_reaches_the_user_message() {
         "{text}"
     );
     assert!(text.contains("check the model id"), "{text}");
+}
+
+#[test]
+fn reply_drops_invalid_blocks_and_keeps_the_rest() {
+    let json = r#"{"content":[{"type":"thinking","thinking":"t"},{"type":"text"},{"type":"text","text":"kept"}],"stop_reason":"end_turn"}"#;
+    let resp = reply(json);
+    assert_eq!(resp.content.len(), 1);
+    assert_eq!(resp.text().as_deref(), Some("kept"));
+}
+
+#[test]
+fn degraded_thinking_block_is_dropped_and_text_kept() {
+    let resp = reply(
+        r#"{"content":[{"type":"thinking","thinking":"t"},{"type":"text","text":"answer"}],"stop_reason":"end_turn"}"#,
+    );
+    assert_eq!(resp.content.len(), 1);
+    assert_eq!(resp.text().as_deref(), Some("answer"));
+}
+
+#[test]
+fn one_degraded_thinking_block_drops_every_thinking_block() {
+    let resp = reply(
+        r#"{"content":[{"type":"thinking","thinking":"a","signature":"s1"},{"type":"thinking","thinking":"b"},{"type":"redacted_thinking","data":"d"},{"type":"thinking","thinking":"c","signature":"s2"},{"type":"text","text":"answer"}],"stop_reason":"end_turn"}"#,
+    );
+    assert_eq!(resp.content.len(), 1, "{:?}", resp.content);
+    assert_eq!(resp.text().as_deref(), Some("answer"));
+}
+
+#[test]
+fn chat_text_concatenates_all_text_blocks() {
+    let resp = reply(
+        r#"{"content":[{"type":"text","text":"Checking. "},{"type":"thinking","thinking":"t","signature":"s"},{"type":"text","text":""},{"type":"text","text":"The answer is 42"}],"stop_reason":"end_turn"}"#,
+    );
+    assert_eq!(resp.text().as_deref(), Some("Checking. The answer is 42"));
+    let empty = reply(r#"{"content":[{"type":"text","text":""}],"stop_reason":"end_turn"}"#);
+    assert_eq!(empty.text(), None);
+}
+
+#[test]
+fn one_bad_usage_field_keeps_the_other_counters() {
+    let resp = reply(
+        r#"{"content":[],"usage":{"input_tokens":7,"cache_read_input_tokens":3,"service_tier":3,"iterations":[{"type":"compaction","input_tokens":5}]}}"#,
+    );
+    let usage = resp.usage.expect("usage survives one bad field");
+    assert_eq!(usage.input_tokens, 7);
+    assert_eq!(usage.cache_read_input_tokens, 3);
+    assert_eq!(usage.output_tokens, 0);
+    assert!(usage.auxiliary().is_some());
+}
+
+#[test]
+fn undecodable_refusal_details_survive() {
+    let resp = reply(
+        r#"{"content":[],"stop_reason":"refusal","stop_details":{"type":"refusal","category":"cyber","explanation":7}}"#,
+    );
+    let details = resp
+        .stop_details
+        .expect("refusal details are read leniently");
+    assert_eq!(details.category.as_deref(), Some("cyber"));
+}
+
+#[test]
+fn undecodable_input_transformation_is_read_leniently() {
+    let resp = reply(
+        r#"{"content":[],"input_transformations":[{"type":"thinking_dropped","path":"messages.4.content.0"}]}"#,
+    );
+    assert_matches!(
+        resp.thinking_replay(),
+        crate::ThinkingReplay::Dropped {
+            first_message_index: 4
+        }
+    );
+}
+
+#[test]
+fn undecodable_tool_use_with_tool_use_stop_is_invalid_response() {
+    let raw: anthropic::Unvalidated<anthropic::types::beta::messages::BetaMessage> = r#"{"content":[{"type":"tool_use","id":"toolu_1","name":"bash"}],"stop_reason":"tool_use"}"#
+        .parse()
+        .unwrap();
+    assert_matches!(
+        super::reply::ClaudeReply::decode(&raw, "claude"),
+        Err(LlmError::InvalidResponse { .. })
+    );
+}
+
+#[test]
+fn undecodable_tool_use_without_tool_use_stop_is_dropped() {
+    let resp = reply(
+        r#"{"content":[{"type":"tool_use","id":"toolu_1","name":"bash"},{"type":"text","text":"cut off"}],"stop_reason":"max_tokens"}"#,
+    );
+    assert_eq!(resp.text().as_deref(), Some("cut off"));
+}
+
+#[tokio::test]
+async fn next_request_after_degraded_thinking_has_no_thinking_block() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    let first = serde_json::json!({
+        "id": "msg_1", "type": "message", "role": "assistant", "model": TEST_CLAUDE_MODEL,
+        "content": [
+            {"type": "thinking", "thinking": "t"},
+            {"type": "tool_use", "id": "toolu_1", "name": "bash", "input": {"command": "ls"}}
+        ],
+        "stop_reason": "tool_use", "stop_sequence": null,
+        "usage": {"input_tokens": 1, "output_tokens": 1}
+    });
+    let second = serde_json::json!({
+        "id": "msg_2", "type": "message", "role": "assistant", "model": TEST_CLAUDE_MODEL,
+        "content": [{"type": "text", "text": "done"}],
+        "stop_reason": "end_turn", "stop_sequence": null,
+        "usage": {"input_tokens": 1, "output_tokens": 1}
+    });
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(first))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(second))
+        .mount(&server)
+        .await;
+    let provider =
+        ClaudeProvider::new("k".into(), TEST_CLAUDE_MODEL.into(), 1024).with_base_url(server.uri());
+    let tools = [bash_tool()];
+
+    let mut history = vec![Message::from_legacy(Role::User, "go")];
+    let ChatResponse::ToolUse { content, .. } =
+        provider.chat_with_tools(&history, &tools).await.unwrap()
+    else {
+        panic!("expected a tool call");
+    };
+    assert_eq!(content.tool_calls().count(), 1);
+    history.extend([
+        Message::from_parts(
+            Role::Assistant,
+            vec![MessagePart::ToolUse {
+                id: "toolu_1".into(),
+                name: "bash".into(),
+                input: serde_json::json!({"command": "ls"}),
+            }],
+        ),
+        Message::from_parts(
+            Role::User,
+            vec![MessagePart::ToolResult {
+                tool_use_id: "toolu_1".into(),
+                content: "ok".into(),
+                is_error: false,
+            }],
+        ),
+    ]);
+    provider.chat_with_tools(&history, &tools).await.unwrap();
+
+    let requests = server.received_requests().await.unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&requests[1].body).unwrap();
+    let wire = body["messages"].to_string();
+    assert!(!wire.contains("\"thinking\""), "{wire}");
+    assert!(
+        wire.contains("tool_use") && wire.contains("tool_result"),
+        "{wire}"
+    );
+}
+
+#[tokio::test]
+async fn sdk_request_carries_the_beta_header_list() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer};
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(crate::testing::claude_messages_response("ok"))
+        .mount(&server)
+        .await;
+    let provider = ClaudeProvider::new("key".into(), "claude-sonnet-4-5-20250929".into(), 256)
+        .with_extended_context(true)
+        .with_base_url(server.uri());
+    provider
+        .chat(&[Message::from_legacy(Role::User, "hi")])
+        .await
+        .unwrap();
+    let requests = server.received_requests().await.unwrap();
+    let beta = requests[0]
+        .headers
+        .get("anthropic-beta")
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(beta.contains("context-1m"), "{beta}");
+}
+
+#[test]
+fn sampling_warning_is_logged_once_across_clones() {
+    let logs = crate::testing::LogCapture::start();
+    let provider = ClaudeProvider::new("key".into(), "claude-opus-5-5".into(), 1024)
+        .with_generation_overrides(GenerationOverrides {
+            temperature: Some(0.2),
+            ..GenerationOverrides::default()
+        });
+    let clone = provider.clone();
+    let messages = [Message::from_legacy(Role::User, "hi")];
+    for p in [&provider, &clone, &provider, &clone] {
+        let _ = p.debug_request_json(&messages, &[], false);
+    }
+    assert_eq!(
+        logs.contents().matches("sampling overrides").count(),
+        1,
+        "{}",
+        logs.contents()
+    );
+}
+
+#[test]
+fn degraded_thinking_blocks_and_invalid_usage_in_one_reply() {
+    let resp = reply(
+        r#"{"content":[{"type":"thinking","thinking":"a","signature":"s1"},{"type":"thinking","thinking":"b"},{"type":"text","text":"answer"}],"stop_reason":"end_turn","usage":{"input_tokens":"many","output_tokens":4}}"#,
+    );
+    assert_eq!(resp.content.len(), 1, "{:?}", resp.content);
+    assert_eq!(resp.text().as_deref(), Some("answer"));
+    let usage = resp.usage.expect("usage survives an invalid counter");
+    assert_eq!(usage.output_tokens, 4);
+    assert_eq!(usage.input_tokens, 0);
+}
+
+#[test]
+fn message_iteration_is_kept_but_not_billed_as_auxiliary() {
+    let usage = reply(
+        r#"{"content":[],"usage":{"input_tokens":10,"output_tokens":5,"iterations":[{"type":"message","input_tokens":10,"output_tokens":5}]}}"#,
+    )
+    .usage
+    .unwrap();
+    assert_eq!(usage.iterations.len(), 1);
+    assert_eq!(
+        usage.iterations[0].kind,
+        super::types::IterationKind::Message
+    );
+    assert_eq!(
+        (usage.iterations[0].input, usage.iterations[0].output),
+        (10, 5)
+    );
+    assert!(usage.auxiliary().is_none());
+}
+
+fn model_json(id: &str) -> serde_json::Value {
+    serde_json::json!({
+        "type": "model", "id": id, "display_name": id, "created_at": "2026-01-02T00:00:00Z",
+        "capabilities": null, "deprecated_at": null
+    })
+}
+
+#[tokio::test]
+async fn list_models_pages_through_the_sdk_with_auth_and_version() {
+    use wiremock::matchers::{header, method, path, query_param};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/models"))
+        .and(query_param("after_id", "claude-a"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "data": [model_json("claude-b")], "has_more": false, "first_id": "claude-b", "last_id": "claude-b"
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v1/models"))
+        .and(header("x-api-key", "key"))
+        .and(header("anthropic-version", "2026-10-21"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "data": [model_json("claude-a")], "has_more": true, "first_id": "claude-a", "last_id": "claude-a"
+        })))
+        .mount(&server)
+        .await;
+    let provider = ClaudeProvider::new("key".into(), TEST_CLAUDE_MODEL.into(), 256)
+        .with_base_url(server.uri());
+    let models = provider.transport.list_models().await.unwrap();
+    let ids: Vec<_> = models.iter().map(|m| m.id.as_str()).collect();
+    assert_eq!(ids, ["claude-a", "claude-b"]);
+    assert_eq!(models[0].created_at, Some(1_767_312_000));
+}
+
+#[tokio::test]
+async fn list_models_does_not_follow_redirects() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    let elsewhere = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/models"))
+        .respond_with(
+            ResponseTemplate::new(302)
+                .insert_header("location", format!("{}/leak", elsewhere.uri())),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&elsewhere)
+        .await;
+    let provider = ClaudeProvider::new("key".into(), TEST_CLAUDE_MODEL.into(), 256)
+        .with_base_url(server.uri());
+    assert!(provider.transport.list_models().await.is_err());
+    assert!(elsewhere.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn messages_call_does_not_follow_redirects_or_leak_the_key() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    let elsewhere = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(
+            ResponseTemplate::new(307)
+                .insert_header("location", format!("{}/leak", elsewhere.uri())),
+        )
+        .mount(&server)
+        .await;
+    let provider = ClaudeProvider::new("key".into(), TEST_CLAUDE_MODEL.into(), 256)
+        .with_base_url(server.uri());
+    assert!(
+        provider
+            .chat(&[Message::from_legacy(Role::User, "hi")])
+            .await
+            .is_err()
+    );
+    assert!(elsewhere.received_requests().await.unwrap().is_empty());
+}
+
+fn message_reply(
+    content: &serde_json::Value,
+    stop_reason: &str,
+    input: u64,
+    output: u64,
+) -> serde_json::Value {
+    serde_json::json!({
+        "id": "msg_1", "type": "message", "role": "assistant", "model": "claude-opus-5-5",
+        "content": content, "stop_reason": stop_reason, "stop_sequence": null,
+        "usage": {"input_tokens": input, "output_tokens": output}
+    })
+}
+
+#[tokio::test]
+async fn resent_structured_reply_keeps_the_first_attempt_in_usage() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+    struct Out {
+        value: String,
+    }
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(message_reply(
+            &serde_json::json!([{"type": "text", "text": "{"}]),
+            "schema_enforcement_failed",
+            10,
+            5,
+        )))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(message_reply(
+            &serde_json::json!([{"type": "text", "text": "{\"value\":\"ok\"}"}]),
+            "end_turn",
+            20,
+            7,
+        )))
+        .mount(&server)
+        .await;
+    let provider = ClaudeProvider::new("key".into(), "claude-opus-5-5".into(), 1024)
+        .with_base_url(server.uri());
+    let out: Out = provider
+        .chat_typed(&[Message::from_legacy(Role::User, "go")])
+        .await
+        .unwrap();
+    assert_eq!(out.value, "ok");
+    assert_eq!(server.received_requests().await.unwrap().len(), 2);
+
+    let usage = provider.last_response_usage().unwrap();
+    assert_eq!((usage.input, usage.output), (20, 7));
+    let aux = usage
+        .auxiliary
+        .expect("first attempt is billed as auxiliary");
+    assert_eq!((aux.input, aux.output), (10, 5));
+}
+
+#[tokio::test]
+async fn usage_is_recorded_before_an_invalid_response_is_rejected() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(message_reply(
+            &serde_json::json!([{"type": "tool_use", "id": "toolu_1", "name": "bash"}]),
+            "tool_use",
+            3,
+            4,
+        )))
+        .mount(&server)
+        .await;
+    let provider = ClaudeProvider::new("key".into(), "claude-opus-5-5".into(), 1024)
+        .with_base_url(server.uri());
+    let tools = [ToolDefinition {
+        name: "bash".into(),
+        description: "run".into(),
+        parameters: serde_json::json!({"type": "object"}),
+        output_schema: None,
+    }];
+    let err = provider
+        .chat_with_tools(&[Message::from_legacy(Role::User, "go")], &tools)
+        .await
+        .unwrap_err();
+    assert_matches!(err, LlmError::InvalidResponse { .. });
+    let usage = provider
+        .last_response_usage()
+        .expect("billed call is recorded");
+    assert_eq!((usage.input, usage.output), (3, 4));
+}
+
+#[tokio::test]
+async fn connection_failure_shows_a_retry_notice_through_the_middleware() {
+    use crate::status::{StatusSource, StatusUpdate, status_channel};
+
+    let (tx, mut rx) = status_channel(StatusSource::Memory);
+    let provider = ClaudeProvider::new("key".into(), TEST_CLAUDE_MODEL.into(), 256)
+        .with_base_url("http://127.0.0.1:1")
+        .with_status_tx(tx);
+    let messages = [Message::from_legacy(Role::User, "hi")];
+    let (result, seen) = tokio::join!(provider.chat(&messages), async {
+        while let Ok(Some(update)) =
+            tokio::time::timeout(std::time::Duration::from_secs(10), rx.next()).await
+        {
+            if matches!(&update, StatusUpdate::Set(text) if text.as_str().contains("connection failed") && text.as_str().contains("retrying"))
+            {
+                return true;
+            }
+        }
+        false
+    });
+    assert!(result.is_err());
+    assert!(seen, "the middleware must announce the retry");
 }

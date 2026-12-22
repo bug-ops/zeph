@@ -202,6 +202,84 @@ mod tests {
         );
     }
 
+    #[derive(schemars::JsonSchema)]
+    #[expect(dead_code, reason = "only its schema is inspected")]
+    struct Nested {
+        id: u32,
+        tags: Vec<String>,
+        note: Option<String>,
+    }
+
+    #[derive(schemars::JsonSchema)]
+    #[expect(dead_code, reason = "only its schema is inspected")]
+    enum Kind {
+        A,
+        B(String),
+        C { value: i64 },
+    }
+
+    #[derive(schemars::JsonSchema)]
+    #[expect(dead_code, reason = "only its schema is inspected")]
+    struct Payload {
+        name: String,
+        count: u8,
+        ratio: f64,
+        kind: Kind,
+        nested: Nested,
+        list: Vec<Nested>,
+        maybe: Option<Kind>,
+    }
+
+    fn keywords(node: &Value, found: &mut std::collections::BTreeSet<String>) {
+        match node {
+            Value::Object(map) => {
+                for (key, value) in map {
+                    if matches!(key.as_str(), "properties" | "$defs" | "definitions") {
+                        if let Value::Object(children) = value {
+                            children.values().for_each(|child| keywords(child, found));
+                        }
+                    } else {
+                        found.insert(key.clone());
+                        keywords(value, found);
+                    }
+                }
+            }
+            Value::Array(items) => items.iter().for_each(|item| keywords(item, found)),
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn normalized_generated_schema_holds_only_supported_keywords() {
+        const ALLOWED: &[&str] = &[
+            "type",
+            "required",
+            "additionalProperties",
+            "items",
+            "enum",
+            "const",
+            "anyOf",
+            "oneOf",
+            "allOf",
+            "$ref",
+            "description",
+            "title",
+            "format",
+        ];
+        let schema = serde_json::to_value(schemars::schema_for!(Payload)).unwrap();
+        let out = claude_structured_schema(&schema).unwrap();
+        let mut found = std::collections::BTreeSet::new();
+        keywords(&out, &mut found);
+        let unexpected: Vec<_> = found
+            .iter()
+            .filter(|key| !ALLOWED.contains(&key.as_str()))
+            .collect();
+        assert!(
+            unexpected.is_empty(),
+            "unsupported keywords: {unexpected:?}"
+        );
+    }
+
     #[test]
     fn definitions_are_normalized() {
         let schema = json!({

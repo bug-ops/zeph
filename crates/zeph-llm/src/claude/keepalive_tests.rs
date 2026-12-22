@@ -135,3 +135,19 @@ async fn ping_http_error_is_returned_without_retry() {
 
     assert!(provider.keepalive_ping(&req).await.is_err());
 }
+
+#[tokio::test]
+async fn ping_5xx_is_a_single_attempt() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(ResponseTemplate::new(500).set_body_string("boom"))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let provider = provider(&server);
+    let req = request(&provider, &big_prefix());
+
+    assert!(provider.keepalive_ping(&req).await.is_err());
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+}

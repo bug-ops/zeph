@@ -37,7 +37,7 @@ Before this spec every turn rewrote the head of the request: the system prompt w
 
 | Layout | Behavior |
 |---|---|
-| `replace` | Legacy behavior, byte-identical to the pre-change baseline: per-turn system rebuild, head injection at the context floor, per-turn sweeps, model-based thinking scope |
+| `replace` | Legacy behavior (wire baseline re-established by #7277, section 6a): per-turn system rebuild, head injection at the context floor, per-turn sweeps, model-based thinking scope |
 | `append` | Frozen session prompt, delta directives, per-turn `TurnContext` on the turn input, verbatim thinking, pressure-gated sweeps, watermark trim, prefix guard |
 | `auto` | Resolved at pin time from `LlmProvider::prefix_cache()`: `Prefix` gives `append`, `None` gives `replace` |
 
@@ -54,7 +54,7 @@ Before this spec every turn rewrote the head of the request: the system prompt w
 | FR-002 | Prefer the cache-preserving shape when it relieves enough pressure | vacuous under the rolling-tail breakpoint; no cache-preserving shape exists to prefer, see #6861 |
 | FR-003 | Budget correctness wins over cache economics | holds: trim and compaction are unchanged in correctness |
 | FR-004 | Prefix invalidation is an observable event | met: `llm.claude.prefix_guard{reason, wire_index, history_index}` span |
-| FR-005 | Behavior is configurable; deployments without prompt caching see no change | met: `replace` is byte-identical, `auto` stays `replace` without `Prefix` |
+| FR-005 | Behavior is configurable; deployments without prompt caching see no change | met: `replace` follows the baseline of section 6a, `auto` stays `replace` without `Prefix` |
 | FR-006 | In `append`, request N+1 is a strict byte extension of request N (system, tools, messages, `cache_control` stripped) | met by construction plus guard |
 | FR-007 | Thinking of earlier turns remains present in `append` | met: `ThinkingScope::Verbatim` via `RequestPolicy` |
 | FR-008 | No turn-scoped `System` message beyond index 0 | met: directives are a wire-level rendering only |
@@ -85,6 +85,16 @@ Before this spec every turn rewrote the head of the request: the system prompt w
 
 - `RequestPolicy { thinking, conversation }` is stamped into `messages[0].metadata` (`#[serde(skip)]`) before every provider call. `append` stamps `Some { Verbatim, key }`, `replace` stamps `None`
 - Guard (Claude, only with `Some`): fingerprints of the wire projection, keyed by `ConversationKey`, bounded to 16 entries. On divergence at wire index `k` thinking is dropped from `k` as a trailing run and reported via `ThinkingReplay::Dropped`. The report travels on every `ChatResponse`, text-only replies included (`ChatResponse::Text { replay }`), and the turn loop strips the dropped thinking from history for either shape, so a text reply cannot make the next request trip the guard again. The fingerprint is committed once the provider accepts the response (HTTP 200 for streams, before the stream is consumed). Full contract in spec 003
+
+## 6a. Wire baseline after the SDK migration (#7277)
+
+The Claude request body is now serialized from the Anthropic SDK types, built from the internal DTOs at the transport boundary (spec 003). The former byte-identity to the hand-written serialization no longer holds; the baseline is the SDK serialization of the same request:
+
+- Key order follows the SDK types, so one prompt-cache miss is expected after upgrading
+- Messages of the plain path carry `content` as a block array; other paths may still send a string for a text-only message. On the tool path plain-text history messages are sent as strings, and a message changes form when the tail cache breakpoint leaves it
+- No `temperature`, `top_p` or `top_k`
+
+FR-006 is unchanged: in `append`, request N+1 extends request N (`cache_control` stripped). This baseline was verified against the live Claude API on 2026-12-22 (HEAD `9fe35592`): multi-turn tool use and thinking replay without `400`/`422`, and `cache_read_input_tokens` grew across turns and was still read after a message changed from block array to string. The default-flip live gate of section 9 was not evaluated by that run.
 
 ## 7. Sweeps, trim and scrub (#6563 slice)
 
@@ -123,7 +133,7 @@ Before this spec every turn rewrote the head of the request: the system prompt w
 
 ## 10. Key Invariants
 
-- `replace` requests stay byte-identical to the pre-change baseline, including a Router fixture serving one `append` and one `replace` conversation in alternation over shared sub-providers
+- `replace` requests stay identical to the SDK serialization of the same request (section 6a), including a Router fixture serving one `append` and one `replace` conversation in alternation over shared sub-providers
 - The layout never changes inside a conversation
 - No instance-level mutable policy state: policy travels per request, fingerprints are keyed per conversation
 - `TurnContext` is never persisted and never summarizer input

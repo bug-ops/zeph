@@ -5,7 +5,7 @@
 
 use std::time::Duration;
 
-use zeph_common::http::{BodyLimit, BodyReadError, read_capped};
+use zeph_common::http::{BodyLimit, BodyReadError, EnvProxyOnly as _, read_capped};
 
 use crate::error::{LlmError, body_is_context_length_error};
 
@@ -54,11 +54,57 @@ pub(crate) async fn transcription_failure(response: reqwest::Response) -> LlmErr
     }
 }
 
+/// An HTTP client together with the time budget of one provider call.
+///
+/// The budget is the client's request timeout. `send_with_retry` spends it across
+/// all attempts of one call, so retries can never multiply the configured timeout. Derefs to the
+/// inner [`reqwest::Client`] for building requests.
+///
+/// # Examples
+///
+/// ```
+/// use std::time::Duration;
+/// use zeph_llm::http::LlmHttp;
+///
+/// let http = LlmHttp::new(reqwest::Client::new(), Duration::from_secs(30));
+/// assert_eq!(http.request_timeout(), Duration::from_secs(30));
+/// ```
+#[derive(Debug, Clone)]
+pub struct LlmHttp {
+    client: reqwest::Client,
+    request_timeout: Duration,
+}
+
+impl LlmHttp {
+    /// Pair a client with the request timeout it was built with.
+    #[must_use]
+    pub fn new(client: reqwest::Client, request_timeout: Duration) -> Self {
+        Self {
+            client,
+            request_timeout,
+        }
+    }
+
+    /// Time budget of one provider call, retries included.
+    #[must_use]
+    pub fn request_timeout(&self) -> Duration {
+        self.request_timeout
+    }
+}
+
+impl std::ops::Deref for LlmHttp {
+    type Target = reqwest::Client;
+
+    fn deref(&self) -> &reqwest::Client {
+        &self.client
+    }
+}
+
 /// Create an HTTP client for LLM inference providers.
 ///
 /// Connect timeout is fixed at 30s. `request_timeout_secs` is a hard backstop
-/// for the full HTTP round-trip; it should be set larger than the agent-level
-/// `TimeoutConfig.llm_seconds` so the tokio-layer fires first in normal
+/// for the full HTTP round-trip and the budget of one call across retries; it should be set larger
+/// than the agent-level `TimeoutConfig.llm_seconds` so the tokio-layer fires first in normal
 /// operation and this only catches runaway requests.
 ///
 /// # Panics
@@ -66,14 +112,70 @@ pub(crate) async fn transcription_failure(response: reqwest::Response) -> LlmErr
 /// Panics if the underlying TLS configuration cannot be initialized, which
 /// should never happen in a correctly compiled binary.
 #[must_use]
-pub fn llm_client(request_timeout_secs: u64) -> reqwest::Client {
-    reqwest::Client::builder()
+pub fn llm_client(request_timeout_secs: u64) -> LlmHttp {
+    let request_timeout = Duration::from_secs(request_timeout_secs);
+    let client = reqwest::Client::builder()
+        .env_proxies_only()
         .connect_timeout(Duration::from_secs(30))
-        .timeout(Duration::from_secs(request_timeout_secs))
+        .timeout(request_timeout)
         .user_agent(concat!("zeph/", env!("CARGO_PKG_VERSION")))
         .redirect(reqwest::redirect::Policy::limited(10))
         .build()
-        .expect("LLM HTTP client construction must not fail")
+        .expect("LLM HTTP client construction must not fail");
+    LlmHttp::new(client, request_timeout)
+}
+
+/// An HTTP client that never follows redirects, as the Anthropic SDK requires.
+///
+/// The SDK follows redirects itself so it can drop credentials on a cross-origin hop; a client
+/// that also followed them could forward the API key to another host. Only
+/// [`no_redirect_llm_client`] builds one.
+#[derive(Debug, Clone)]
+pub struct NoRedirectClient {
+    client: reqwest::Client,
+    request_timeout: Duration,
+}
+
+impl NoRedirectClient {
+    /// The wrapped client, for handing to the SDK.
+    pub(crate) fn client(&self) -> &reqwest::Client {
+        &self.client
+    }
+
+    /// Time budget of one provider call, retries included.
+    #[must_use]
+    pub fn request_timeout(&self) -> Duration {
+        self.request_timeout
+    }
+}
+
+/// Create a non-redirecting HTTP client for the Anthropic SDK; see [`llm_client`] for the timeout.
+///
+/// # Examples
+///
+/// ```
+/// let client = zeph_llm::http::no_redirect_llm_client(60);
+/// assert_eq!(client.request_timeout().as_secs(), 60);
+/// ```
+///
+/// # Panics
+///
+/// Panics if the underlying TLS configuration cannot be initialized.
+#[must_use]
+pub fn no_redirect_llm_client(request_timeout_secs: u64) -> NoRedirectClient {
+    let request_timeout = Duration::from_secs(request_timeout_secs);
+    let client = reqwest::Client::builder()
+        .env_proxies_only()
+        .connect_timeout(Duration::from_secs(30))
+        .timeout(request_timeout)
+        .user_agent(concat!("zeph/", env!("CARGO_PKG_VERSION")))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .expect("LLM HTTP client construction must not fail");
+    NoRedirectClient {
+        client,
+        request_timeout,
+    }
 }
 
 /// Maps a non-2xx HTTP status and response body to the appropriate [`LlmError`].

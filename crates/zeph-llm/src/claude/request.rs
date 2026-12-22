@@ -19,9 +19,9 @@ use crate::tool_pairing::{
 };
 
 use super::cache::apply_cache_breakpoint;
+use super::reply::ClaudeReply;
 use super::types::{
     AnthropicContentBlock, ApiMessage, ImageSource, StructuredApiMessage, StructuredContent,
-    ToolApiResponse,
 };
 use crate::CacheTtl;
 
@@ -486,7 +486,7 @@ fn into_blocks(content: StructuredContent) -> Vec<AnthropicContentBlock> {
 ///
 /// Adjacent text blocks stay separate blocks, exactly as the streaming path produces them.
 /// The caller must have run [`crate::error::check_refusal`] first.
-pub(super) fn parse_tool_response(resp: ToolApiResponse) -> ChatResponse {
+pub(super) fn parse_tool_response(resp: ClaudeReply) -> ChatResponse {
     let truncated = resp.stop_reason.as_deref() == Some("max_tokens");
     let replay = resp.thinking_replay();
     let mut text_parts = Vec::new();

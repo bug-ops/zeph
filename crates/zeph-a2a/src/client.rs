@@ -11,7 +11,7 @@ use eventsource_stream::Eventsource;
 use futures_core::Stream;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio_stream::StreamExt;
-use zeph_common::http::{read_capped, read_prefix};
+use zeph_common::http::{EnvProxyOnly as _, read_capped, read_prefix};
 use zeph_common::net::resolve_and_validate;
 use zeph_common::text::truncate_to_bytes;
 
@@ -498,6 +498,7 @@ impl A2aClient {
         pinned: Option<&PinnedTarget>,
     ) -> Result<reqwest::Client, A2aError> {
         let mut builder = reqwest::Client::builder()
+            .env_proxies_only()
             .user_agent(concat!("zeph-a2a/", env!("CARGO_PKG_VERSION")))
             .redirect(reqwest::redirect::Policy::none());
 

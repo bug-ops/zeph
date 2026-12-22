@@ -19,6 +19,7 @@ publish = true
 age = { version = "0.12.1", default-features = false }
 # unstable_* may break in 5.x minors; zeph-acp exposes them in the `acp` bundle, so stay on one minor.
 agent-client-protocol = "~5.6.1"
+anthropic = { version = "=0.4.0", default-features = false, features = ["rustls", "reqwest-0_13"] }
 anyhow = "1.0.105"
 arboard = "3.7.0"
 arc-swap = "1.9.5"
@@ -55,6 +56,7 @@ hf-hub = { version = "1.0.0", default-features = false }
 hmac = "0.13"
 http = "1.5.0"
 http-body-util = "0.1.5"
+httpdate = "1.0.3"
 ignore = "0.4.35"
 image = { version = "0.25.10", default-features = false }
 include_dir = "0.7.4"
@@ -390,7 +392,7 @@ zeph-agent-persistence.workspace = true
 zeph-bench = { workspace = true, optional = true }
 zeph-channels.workspace = true
 zeph-commands.workspace = true
-zeph-common.workspace = true
+zeph-common = { workspace = true, features = ["http"] }
 zeph-config.workspace = true
 zeph-context.workspace = true
 zeph-core.workspace = true

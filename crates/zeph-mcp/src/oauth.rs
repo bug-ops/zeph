@@ -16,7 +16,7 @@ use rmcp::transport::auth::{
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use url::Url;
 
-use zeph_common::http::{BodyLimit, BodyReadError, read_capped};
+use zeph_common::http::{BodyLimit, BodyReadError, EnvProxyOnly as _, read_capped};
 use zeph_common::net::resolve_and_validate;
 
 use crate::error::McpError;
@@ -117,6 +117,7 @@ impl PinningOAuthHttpClient {
         timeout: Option<Duration>,
     ) -> Result<reqwest::Client, OAuthHttpClientError> {
         let mut builder = reqwest::Client::builder()
+            .env_proxies_only()
             .timeout(timeout.unwrap_or(DEFAULT_OAUTH_HTTP_TIMEOUT))
             .redirect(reqwest::redirect::Policy::none());
 

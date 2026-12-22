@@ -40,6 +40,8 @@ Runtime experiments allow:
 - Gradual rollout of new behavior to a percentage of users
 - Collecting metrics and feedback before full deployment
 
+Sampling parameters (`temperature`, `top_p`, `top_k`) have no effect on Claude providers: they are ignored with one warning ([[003-llm-providers/spec]]).
+
 ---
 
 ## 2. ExperimentConfig TOML Section

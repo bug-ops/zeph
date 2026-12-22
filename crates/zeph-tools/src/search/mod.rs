@@ -36,6 +36,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 
 use zeph_common::ToolName;
+use zeph_common::http::EnvProxyOnly as _;
 use zeph_common::secret::Secret;
 use zeph_sanitizer::IpiFilter;
 
@@ -63,6 +64,7 @@ struct WebSearchParams {
 
 fn build_client(host: &str, addrs: &[SocketAddr], timeout: Duration) -> reqwest::Client {
     let mut builder = reqwest::Client::builder()
+        .env_proxies_only()
         .timeout(timeout)
         .redirect(reqwest::redirect::Policy::none());
     builder = builder.resolve_to_addrs(host, addrs);

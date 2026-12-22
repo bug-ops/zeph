@@ -3,6 +3,12 @@
 
 use std::sync::Arc;
 
+use anthropic::error::StreamError;
+use anthropic::streaming::EventStream;
+use anthropic::types::beta::messages::{
+    BetaContentBlockDelta, BetaContentBlockStartEventContentBlock, BetaInputTransformation,
+    BetaMessageDeltaEvent, BetaMessageStreamEvent, BetaStopReason,
+};
 use eventsource_stream::Eventsource;
 use serde::Deserialize;
 use tokio_stream::StreamExt;
@@ -10,12 +16,13 @@ use zeph_common::ToolCallId;
 use zeph_config::{ServiceSpeed, StreamLimits};
 
 use crate::claude::StreamUsage;
-use crate::error::{LlmError, StopDetails, check_refusal};
+use crate::claude::reply::{lenient_transformation, refusal_details, refusal_from_json};
+use crate::error::{LlmError, check_refusal};
 use crate::provider::{ChatStream, StreamChunk, ThinkingBlock, ToolUseRequest};
-use crate::thinking_replay::{InputTransformation, ThinkingReplay};
+use crate::thinking_replay::ThinkingReplay;
 use crate::usage::UsageTracker;
 
-/// An internal SSE event emitted by `claude_sse_to_tool_stream`.
+/// An internal SSE event emitted by `claude_events_to_tool_stream`.
 ///
 /// Never exposed as a `StreamChunk` downstream — the drainer consumes these and
 /// surfaces only `StreamChunk` variants, keeping `StreamChunk` exhaustiveness stable
@@ -72,10 +79,10 @@ struct ClaudeSseState {
     tool_block: Option<(usize, String, String, String)>,
     /// Tracks the current in-flight thinking block: `(accumulated_thinking, accumulated_signature)`.
     thinking_block: Option<(String, String)>,
-    /// Index of the current content block (from `content_block_start.index`).
-    current_block_index: usize,
-    /// `true` when the current block is a thinking block.
-    in_thinking_block: bool,
+    /// `message_stop` arrived: the response ended on the provider's terminal event.
+    completed: bool,
+    /// `input_transformations` of a `message_start` that failed validation, read leniently.
+    recovered_transformations: Vec<BetaInputTransformation>,
     /// Payload of the in-flight `redacted_thinking` block, emitted at `content_block_stop`.
     redacted_thinking: Option<String>,
     /// Set once a thinking block exceeded `max_thinking_bytes`. A truncated block fails its
@@ -90,9 +97,9 @@ struct ClaudeSseState {
     speed: ServiceSpeed,
 }
 
-/// Convert a Claude streaming response into a `ChatStream`.
-pub(crate) fn claude_sse_to_stream(
-    response: reqwest::Response,
+/// Convert a Claude event stream into a `ChatStream`.
+pub(crate) fn claude_events_to_stream(
+    events: EventStream<BetaMessageStreamEvent>,
     limits: &StreamLimits,
     provider: &str,
     usage: Arc<UsageTracker>,
@@ -100,31 +107,42 @@ pub(crate) fn claude_sse_to_stream(
 ) -> ChatStream {
     let limits = limits.clone();
     let provider = provider.to_owned();
-    let event_stream = response.bytes_stream().eventsource();
     let s = async_stream::stream! {
         let mut state = ClaudeSseState { provider, usage: Some(usage), speed, ..Default::default() };
-        let mut pinned = std::pin::pin!(event_stream);
-        while let Some(event) = pinned.next().await {
-            match event {
+        let mut pinned = std::pin::pin!(events);
+        while let Some(item) = pinned.next().await {
+            match item {
                 Ok(ev) => {
-                    for chunk in parse_claude_sse_events(&mut state, &ev.data, &ev.event, &limits) {
+                    for chunk in handle_claude_event(&mut state, &ev, &limits) {
                         yield chunk;
                     }
                 }
-                Err(e) => yield Err(LlmError::SseParse(e.to_string())),
+                Err(e) => {
+                    match stream_error(&mut state, &e) {
+                        Recovery::Stop(err) => {
+                            yield Err(err);
+                            return;
+                        }
+                        Recovery::Text(text) if !text.is_empty() => yield Ok(StreamChunk::Content(text)),
+                        Recovery::Text(_) | Recovery::Continue => {}
+                    }
+                }
             }
+        }
+        if !state.completed {
+            yield Err(truncated_stream());
         }
     };
     Box::pin(s)
 }
 
-/// Convert a Claude streaming tool-use response into a [`ToolSseStream`].
+/// Convert a Claude event stream into a [`ToolSseStream`].
 ///
 /// Emits `ToolSseEvent` variants so `SpeculativeStreamDrainer` can intercept
 /// `InputJsonDelta` events for early speculative dispatch, while passing other
 /// events through to reconstruct a `ChatResponse` at the end.
-pub(crate) fn claude_sse_to_tool_stream(
-    response: reqwest::Response,
+pub(crate) fn claude_events_to_tool_stream(
+    events: EventStream<BetaMessageStreamEvent>,
     limits: &StreamLimits,
     provider: &str,
     usage: Arc<UsageTracker>,
@@ -132,22 +150,176 @@ pub(crate) fn claude_sse_to_tool_stream(
 ) -> ToolSseStream {
     let limits = limits.clone();
     let provider = provider.to_owned();
-    let event_stream = response.bytes_stream().eventsource();
     let s = async_stream::stream! {
         let mut state = ClaudeSseState { provider, usage: Some(usage), speed, ..Default::default() };
-        let mut pinned = std::pin::pin!(event_stream);
-        while let Some(event) = pinned.next().await {
-            match event {
+        let mut pinned = std::pin::pin!(events);
+        while let Some(item) = pinned.next().await {
+            match item {
                 Ok(ev) => {
-                    for tool_ev in parse_claude_tool_sse_events(&mut state, &ev.data, &ev.event, &limits) {
+                    for tool_ev in handle_claude_tool_event(&mut state, &ev, &limits) {
                         yield tool_ev;
                     }
                 }
-                Err(e) => yield ToolSseEvent::Error(LlmError::SseParse(e.to_string())),
+                Err(e) => {
+                    match stream_error(&mut state, &e) {
+                        Recovery::Stop(err) => {
+                            yield ToolSseEvent::Error(err);
+                            return;
+                        }
+                        Recovery::Text(text) if !text.is_empty() => yield ToolSseEvent::ContentChunk(text),
+                        Recovery::Text(_) | Recovery::Continue => {}
+                    }
+                    if let Some(replay) = take_recovered_replay(&mut state) {
+                        yield replay;
+                    }
+                }
             }
+        }
+        if !state.completed {
+            yield ToolSseEvent::Error(truncated_stream());
         }
     };
     Box::pin(s)
+}
+
+/// What to do after a stream failure.
+enum Recovery {
+    /// The failure lost nothing the turn depends on; keep reading.
+    Continue,
+    /// The event failed validation but carried this text: forward it.
+    Text(String),
+    /// End the turn with this error.
+    Stop(LlmError),
+}
+
+fn truncated_stream() -> LlmError {
+    LlmError::SseParse("Claude stream ended before message_stop".to_owned())
+}
+
+/// Handle a stream failure. Only what is provably harmless is skipped (unknown event or block
+/// kinds, lost thinking); a lost text or tool-input fragment, an undecodable terminal event or
+/// anything without a recoverable value ends the turn with an error.
+fn stream_error(state: &mut ClaudeSseState, error: &StreamError) -> Recovery {
+    match error {
+        StreamError::Decode(decode) => {
+            if decode.is_too_large() {
+                return Recovery::Stop(LlmError::SseParse(format!(
+                    "Claude stream event exceeds the size limit: {error}"
+                )));
+            }
+            let raw = decode
+                .unvalidated::<BetaMessageStreamEvent>()
+                .and_then(|event| serde_json::to_value(&event).ok());
+            let Some(raw) = raw else {
+                return Recovery::Stop(LlmError::SseParse(format!(
+                    "Claude stream event could not be read: {error}"
+                )));
+            };
+            tracing::warn!(%error, "claude stream event failed validation; recovering it");
+            recover_undecodable(state, &raw)
+        }
+        StreamError::Event(event) => Recovery::Stop(LlmError::SseParse(format!(
+            "Claude stream error ({}): {}",
+            event.error_type().map_or("unknown", |t| t.as_str()),
+            event.message().unwrap_or_default()
+        ))),
+        other => Recovery::Stop(LlmError::SseParse(other.to_string())),
+    }
+}
+
+fn json_str<'a>(value: &'a serde_json::Value, path: &[&str]) -> Option<&'a str> {
+    path.iter()
+        .try_fold(value, |v, key| v.get(key))
+        .and_then(serde_json::Value::as_str)
+}
+
+fn lost(what: &str) -> Recovery {
+    Recovery::Stop(LlmError::SseParse(format!(
+        "Claude stream lost {what}; the reply would be incomplete"
+    )))
+}
+
+/// Decide the fate of an event that failed SDK validation, from its raw JSON.
+fn recover_undecodable(state: &mut ClaudeSseState, raw: &serde_json::Value) -> Recovery {
+    match json_str(raw, &["type"]) {
+        Some("message_start") => recover_message_start(state, raw),
+        Some("message_delta") => recover_message_delta(state, raw),
+        Some("message_stop") => {
+            state.completed = true;
+            Recovery::Continue
+        }
+        Some("content_block_stop") => lost("a content_block_stop"),
+        Some("content_block_start") => match json_str(raw, &["content_block", "type"]) {
+            Some("tool_use") => poison_tool(state),
+            Some("compaction") => lost("a compaction block"),
+            Some("thinking" | "redacted_thinking") => {
+                drop_thinking(state);
+                Recovery::Continue
+            }
+            _ => Recovery::Continue,
+        },
+        Some("content_block_delta") => match json_str(raw, &["delta", "type"]) {
+            Some("text_delta") => match raw.pointer("/delta/text") {
+                None | Some(serde_json::Value::Null) => Recovery::Continue,
+                Some(serde_json::Value::String(text)) => Recovery::Text(text.clone()),
+                Some(_) => lost("a text delta"),
+            },
+            Some("input_json_delta") => poison_tool(state),
+            Some("compaction_delta") => lost("a compaction delta"),
+            Some("thinking_delta" | "signature_delta") => {
+                drop_thinking(state);
+                Recovery::Continue
+            }
+            _ => Recovery::Continue,
+        },
+        Some(_) => Recovery::Continue,
+        None => lost("an event of unknown type"),
+    }
+}
+
+/// A lost `tool_use` fragment makes the call unusable and ends the turn with an error.
+fn poison_tool(state: &mut ClaudeSseState) -> Recovery {
+    state.tool_block = None;
+    Recovery::Stop(LlmError::InvalidResponse {
+        provider: state.provider.clone(),
+        message: "a tool_use block of the stream could not be decoded".to_owned(),
+    })
+}
+
+fn recover_message_start(state: &mut ClaudeSseState, raw: &serde_json::Value) -> Recovery {
+    let Some(message) = raw.get("message") else {
+        return lost("message_start");
+    };
+    record_reported_usage(state, message.get("usage").map(StreamUsage::from_json));
+    state.recovered_transformations = message
+        .get("input_transformations")
+        .and_then(serde_json::Value::as_array)
+        .map_or_default(|items| items.iter().filter_map(lenient_transformation).collect());
+    Recovery::Continue
+}
+
+/// Recover what `message_delta` carries (stop reason, refusal details, usage) field by field.
+fn recover_message_delta(state: &mut ClaudeSseState, raw: &serde_json::Value) -> Recovery {
+    let Some(stop_reason) = json_str(raw, &["delta", "stop_reason"]) else {
+        return lost("the stop reason of message_delta");
+    };
+    record_reported_usage(state, raw.get("usage").map(StreamUsage::from_json));
+    let details = raw
+        .pointer("/delta/stop_details")
+        .and_then(refusal_from_json);
+    if let Err(refused) = check_refusal(&state.provider, Some(stop_reason), details.as_ref()) {
+        return Recovery::Stop(refused);
+    }
+    Recovery::Continue
+}
+
+/// The thinking-replay report of a recovered `message_start`, once.
+fn take_recovered_replay(state: &mut ClaudeSseState) -> Option<ToolSseEvent> {
+    let transformations = std::mem::take(&mut state.recovered_transformations);
+    match ThinkingReplay::from_transformations(&transformations) {
+        ThinkingReplay::Intact => None,
+        dropped @ ThinkingReplay::Dropped { .. } => Some(ToolSseEvent::ThinkingReplay(dropped)),
+    }
 }
 
 /// Convert a Gemini streaming response into a `ChatStream`.
@@ -174,32 +346,28 @@ fn stateless_sse_to_stream(
     Box::pin(mapped)
 }
 
-/// Parse a single Claude SSE event for the text-streaming path.
-///
-/// Returns zero or more `StreamChunk` results. Most events produce at most one chunk,
-/// but having a slice return avoids Option-chaining at call sites.
-fn parse_claude_sse_events(
+/// Handle one Claude event on the text-streaming path.
+fn handle_claude_event(
     state: &mut ClaudeSseState,
-    data: &str,
-    event_type: &str,
+    event: &BetaMessageStreamEvent,
     limits: &StreamLimits,
 ) -> Vec<Result<StreamChunk, LlmError>> {
-    match event_type {
-        "message_start" => {
-            record_message_start_usage(state, data);
+    match event {
+        BetaMessageStreamEvent::MessageStart(e) => {
+            record_reported_usage(state, Some(StreamUsage::from_start(&e.message.usage)));
             vec![]
         }
-        "content_block_start" => {
-            match serde_json::from_str::<ClaudeContentBlockStart>(data) {
-                Ok(ev) if ev.content_block.block_type == "compaction" => {
-                    tracing::debug!("Claude compaction block started");
-                    state.compaction_buf = Some(String::new());
-                }
-                _ => {}
+        BetaMessageStreamEvent::ContentBlockStart(e) => {
+            if matches!(
+                e.content_block,
+                BetaContentBlockStartEventContentBlock::Compaction(_)
+            ) {
+                tracing::debug!("Claude compaction block started");
+                state.compaction_buf = Some(String::new());
             }
             vec![]
         }
-        "content_block_stop" => {
+        BetaMessageStreamEvent::ContentBlockStop(_) => {
             if let Some(summary) = state.compaction_buf.take().filter(|s| !s.is_empty()) {
                 tracing::info!(
                     summary_len = summary.len(),
@@ -209,186 +377,169 @@ fn parse_claude_sse_events(
             }
             vec![]
         }
-        "message_delta" => on_message_delta(state, data).map(Err).into_iter().collect(),
-        "content_block_delta" => match serde_json::from_str::<ClaudeStreamEvent>(data) {
-            Ok(event) => {
-                if let Some(delta) = event.delta {
-                    match delta.delta_type.as_str() {
-                        "text_delta" if !delta.text.is_empty() => {
-                            return vec![Ok(StreamChunk::Content(delta.text))];
-                        }
-                        "compaction_delta" => {
-                            if let (Some(buf), Some(content)) =
-                                (state.compaction_buf.as_mut(), delta.content.as_deref())
-                            {
-                                append_capped(buf, content, limits.max_compaction_bytes);
-                            }
-                        }
-                        "thinking_delta" if !delta.thinking.is_empty() => {
-                            return vec![Ok(StreamChunk::Thinking(delta.thinking))];
-                        }
-                        "signature_delta" => {
-                            tracing::debug!("Claude signature_delta (not emitted to stream)");
-                        }
-                        _ => {}
-                    }
+        BetaMessageStreamEvent::MessageDelta(e) => {
+            on_message_delta(state, e).map(Err).into_iter().collect()
+        }
+        BetaMessageStreamEvent::MessageStop(_) => {
+            state.completed = true;
+            vec![]
+        }
+        BetaMessageStreamEvent::ContentBlockDelta(e) => match &e.delta {
+            BetaContentBlockDelta::Text(d) if !d.text.is_empty() => {
+                vec![Ok(StreamChunk::Content(d.text.clone()))]
+            }
+            BetaContentBlockDelta::Compaction(d) => {
+                if let (Some(buf), Some(content)) =
+                    (state.compaction_buf.as_mut(), d.content.as_deref())
+                {
+                    append_capped(buf, content, limits.max_compaction_bytes);
                 }
                 vec![]
             }
-            Err(e) => vec![Err(LlmError::SseParse(format!(
-                "failed to parse SSE data: {e}"
-            )))],
-        },
-        "error" => match serde_json::from_str::<ClaudeStreamEvent>(data) {
-            Ok(event) => {
-                if let Some(err) = event.error {
-                    vec![Err(LlmError::SseParse(format!(
-                        "Claude stream error ({}): {}",
-                        err.error_type, err.message
-                    )))]
-                } else {
-                    vec![Err(LlmError::SseParse(format!(
-                        "Claude stream error: {data}"
-                    )))]
-                }
+            BetaContentBlockDelta::Thinking(d) if !d.thinking.is_empty() => {
+                vec![Ok(StreamChunk::Thinking(d.thinking.clone()))]
             }
-            Err(_) => vec![Err(LlmError::SseParse(format!(
-                "Claude stream error: {data}"
-            )))],
+            BetaContentBlockDelta::Signature(_) => {
+                tracing::debug!("Claude signature_delta (not emitted to stream)");
+                vec![]
+            }
+            _ => vec![],
         },
         _ => vec![],
     }
 }
 
-/// Parse a single Claude SSE event for the tool-use streaming path.
+/// Handle one Claude event on the tool-use streaming path.
 ///
 /// Emits `ToolSseEvent` variants so `SpeculativeStreamDrainer` can handle
 /// `InputJsonDelta` incrementally while accumulating thinking blocks for the
 /// final `ChatResponse` (critic H2).
-fn parse_claude_tool_sse_events(
+fn handle_claude_tool_event(
     state: &mut ClaudeSseState,
-    data: &str,
-    event_type: &str,
+    event: &BetaMessageStreamEvent,
     limits: &StreamLimits,
 ) -> Vec<ToolSseEvent> {
-    match event_type {
-        "message_start" => parse_message_start(state, data),
-        "content_block_start" => {
-            let Ok(ev) = serde_json::from_str::<ClaudeContentBlockStartFull>(data) else {
-                return vec![];
-            };
-            state.current_block_index = ev.index;
-            state.in_thinking_block = false;
-            match ev.content_block.block_type.as_str() {
-                "text" => vec![ToolSseEvent::TextBlockStart],
-                "redacted_thinking" => {
-                    if let Some(data) = ev.content_block.data
-                        && !state.thinking_dropped
-                    {
-                        if data.len() > limits.max_thinking_bytes {
-                            drop_thinking(state, limits.max_thinking_bytes);
-                        } else {
-                            state.redacted_thinking = Some(data);
-                        }
+    match event {
+        BetaMessageStreamEvent::MessageStart(e) => {
+            record_reported_usage(state, Some(StreamUsage::from_start(&e.message.usage)));
+            let transformations = e
+                .message
+                .input_transformations
+                .as_deref()
+                .unwrap_or_default();
+            match ThinkingReplay::from_transformations(transformations) {
+                ThinkingReplay::Intact => vec![],
+                dropped @ ThinkingReplay::Dropped { .. } => {
+                    vec![ToolSseEvent::ThinkingReplay(dropped)]
+                }
+            }
+        }
+        BetaMessageStreamEvent::ContentBlockStart(e) => match &e.content_block {
+            BetaContentBlockStartEventContentBlock::Text(_) => {
+                vec![ToolSseEvent::TextBlockStart]
+            }
+            BetaContentBlockStartEventContentBlock::RedactedThinking(b) => {
+                if !state.thinking_dropped {
+                    if b.data.len() > limits.max_thinking_bytes {
+                        drop_thinking_over_cap(state, limits.max_thinking_bytes);
+                    } else {
+                        state.redacted_thinking = Some(b.data.clone());
                     }
-                    vec![]
                 }
-                "compaction" => {
-                    state.compaction_buf = Some(String::new());
-                    vec![]
-                }
-                "tool_use" => {
-                    let id = ev.content_block.id.unwrap_or_default();
-                    let name = ev.content_block.name.unwrap_or_default();
-                    // Store metadata so InputJsonDelta can accumulate into the right buffer.
-                    state.tool_block = Some((ev.index, id.clone(), name.clone(), String::new()));
-                    // Emit ToolBlockStart immediately so the drainer knows id+name before any
-                    // InputJsonDelta arrives for this index (fixes the tool_meta timing gap).
-                    vec![ToolSseEvent::ToolBlockStart {
-                        index: ev.index,
-                        id: id.into(),
-                        name,
-                    }]
-                }
-                "thinking" => {
-                    state.in_thinking_block = true;
-                    state.thinking_block = Some((String::new(), String::new()));
-                    vec![]
-                }
-                _ => vec![],
+                vec![]
             }
-        }
-        "content_block_stop" => {
-            let mut events = vec![];
-            if let Some(summary) = state.compaction_buf.take().filter(|s| !s.is_empty()) {
-                tracing::info!(
-                    summary_len = summary.len(),
-                    "Claude server-side compaction block completed in tool stream"
-                );
-                events.push(ToolSseEvent::Compaction(summary));
+            BetaContentBlockStartEventContentBlock::Compaction(_) => {
+                state.compaction_buf = Some(String::new());
+                vec![]
             }
-            if let Some((index, id, name, json)) = state.tool_block.take() {
-                events.push(ToolSseEvent::ToolCallComplete {
+            BetaContentBlockStartEventContentBlock::ToolUse(b) => {
+                let index = usize::try_from(e.index).unwrap_or_default();
+                state.tool_block = Some((index, b.id.clone(), b.name.clone(), String::new()));
+                vec![ToolSseEvent::ToolBlockStart {
                     index,
-                    id: id.into(),
-                    name,
-                    full_json: json,
-                });
+                    id: b.id.clone().into(),
+                    name: b.name.clone(),
+                }]
             }
-            let thinking_block = state.thinking_block.take();
-            let redacted = state.redacted_thinking.take();
-            if !state.thinking_dropped {
-                if let Some((thinking, signature)) = thinking_block
-                    && (!thinking.is_empty() || !signature.is_empty())
-                {
-                    events.push(ToolSseEvent::ThinkingBlockDone(ThinkingBlock::Thinking {
-                        thinking,
-                        signature,
-                    }));
-                }
-                if let Some(data) = redacted {
-                    events.push(ToolSseEvent::ThinkingBlockDone(ThinkingBlock::Redacted {
-                        data,
-                    }));
-                }
+            BetaContentBlockStartEventContentBlock::Thinking(_) => {
+                state.thinking_block = Some((String::new(), String::new()));
+                vec![]
             }
-            state.in_thinking_block = false;
-            events
+            _ => vec![],
+        },
+        BetaMessageStreamEvent::ContentBlockStop(_) => finish_tool_block(state),
+        BetaMessageStreamEvent::ContentBlockDelta(e) => {
+            handle_tool_delta(state, e.index, &e.delta, limits)
         }
-        "content_block_delta" => parse_tool_delta_event(state, data, limits),
-        "message_delta" => on_message_delta(state, data)
+        BetaMessageStreamEvent::MessageDelta(e) => on_message_delta(state, e)
             .map(ToolSseEvent::Error)
             .into_iter()
             .collect(),
-        "error" => parse_sse_error_event(data),
+        BetaMessageStreamEvent::MessageStop(_) => {
+            state.completed = true;
+            vec![]
+        }
         _ => vec![],
     }
 }
 
-fn parse_tool_delta_event(
+/// Close the current block and emit what it completed.
+fn finish_tool_block(state: &mut ClaudeSseState) -> Vec<ToolSseEvent> {
+    let mut events = vec![];
+    if let Some(summary) = state.compaction_buf.take().filter(|s| !s.is_empty()) {
+        tracing::info!(
+            summary_len = summary.len(),
+            "Claude server-side compaction block completed in tool stream"
+        );
+        events.push(ToolSseEvent::Compaction(summary));
+    }
+    if let Some((index, id, name, json)) = state.tool_block.take() {
+        events.push(ToolSseEvent::ToolCallComplete {
+            index,
+            id: id.into(),
+            name,
+            full_json: json,
+        });
+    }
+    let thinking_block = state.thinking_block.take();
+    let redacted = state.redacted_thinking.take();
+    if !state.thinking_dropped {
+        if let Some((thinking, signature)) = thinking_block
+            && (!thinking.is_empty() || !signature.is_empty())
+        {
+            events.push(ToolSseEvent::ThinkingBlockDone(ThinkingBlock::Thinking {
+                thinking,
+                signature,
+            }));
+        }
+        if let Some(data) = redacted {
+            events.push(ToolSseEvent::ThinkingBlockDone(ThinkingBlock::Redacted {
+                data,
+            }));
+        }
+    }
+    events
+}
+
+fn handle_tool_delta(
     state: &mut ClaudeSseState,
-    data: &str,
+    block_index: i64,
+    delta: &BetaContentBlockDelta,
     limits: &StreamLimits,
 ) -> Vec<ToolSseEvent> {
-    let Ok(event) = serde_json::from_str::<ClaudeStreamEvent>(data) else {
-        return vec![ToolSseEvent::Error(LlmError::SseParse(format!(
-            "failed to parse SSE data: {data}"
-        )))];
-    };
-    let Some(delta) = event.delta else {
-        return vec![];
-    };
-    match delta.delta_type.as_str() {
-        "text_delta" if !delta.text.is_empty() => vec![ToolSseEvent::ContentChunk(delta.text)],
-        "compaction_delta" => {
+    match delta {
+        BetaContentBlockDelta::Text(d) if !d.text.is_empty() => {
+            vec![ToolSseEvent::ContentChunk(d.text.clone())]
+        }
+        BetaContentBlockDelta::Compaction(d) => {
             if let (Some(buf), Some(content)) =
-                (state.compaction_buf.as_mut(), delta.content.as_deref())
+                (state.compaction_buf.as_mut(), d.content.as_deref())
             {
                 append_capped(buf, content, limits.max_compaction_bytes);
             }
             vec![]
         }
-        "input_json_delta" if !delta.partial_json.is_empty() => {
+        BetaContentBlockDelta::InputJson(d) if !d.partial_json.is_empty() => {
             if let Some((_, _, _, ref mut json)) = state.tool_block {
                 if json.len() >= limits.max_tool_json_bytes {
                     tracing::warn!(
@@ -396,35 +547,34 @@ fn parse_tool_delta_event(
                         "tool JSON buffer exceeded cap; discarding excess"
                     );
                 } else {
-                    json.push_str(&delta.partial_json);
+                    json.push_str(&d.partial_json);
                 }
             }
-            let index = state.current_block_index;
             vec![ToolSseEvent::InputJsonDelta {
-                index,
-                delta: delta.partial_json,
+                index: usize::try_from(block_index).unwrap_or_default(),
+                delta: d.partial_json.clone(),
             }]
         }
-        "thinking_delta" if !delta.thinking.is_empty() => {
+        BetaContentBlockDelta::Thinking(d) if !d.thinking.is_empty() => {
             if let Some((ref t, ref s)) = state.thinking_block
                 && !state.thinking_dropped
             {
-                if t.len() + s.len() + delta.thinking.len() > limits.max_thinking_bytes {
-                    drop_thinking(state, limits.max_thinking_bytes);
+                if t.len() + s.len() + d.thinking.len() > limits.max_thinking_bytes {
+                    drop_thinking_over_cap(state, limits.max_thinking_bytes);
                 } else if let Some((ref mut t, _)) = state.thinking_block {
-                    t.push_str(&delta.thinking);
+                    t.push_str(&d.thinking);
                 }
             }
-            vec![ToolSseEvent::ThinkingChunk(delta.thinking)]
+            vec![ToolSseEvent::ThinkingChunk(d.thinking.clone())]
         }
-        "signature_delta" if !delta.signature.is_empty() => {
+        BetaContentBlockDelta::Signature(d) if !d.signature.is_empty() => {
             if let Some((ref t, ref s)) = state.thinking_block
                 && !state.thinking_dropped
             {
-                if t.len() + s.len() + delta.signature.len() > limits.max_thinking_bytes {
-                    drop_thinking(state, limits.max_thinking_bytes);
+                if t.len() + s.len() + d.signature.len() > limits.max_thinking_bytes {
+                    drop_thinking_over_cap(state, limits.max_thinking_bytes);
                 } else if let Some((_, ref mut s)) = state.thinking_block {
-                    s.push_str(&delta.signature);
+                    s.push_str(&d.signature);
                 }
             }
             vec![]
@@ -435,16 +585,20 @@ fn parse_tool_delta_event(
 
 /// Drop the in-flight thinking block and every later one in this response.
 ///
-/// A truncated block fails its signature check and later blocks are bound to it, so the whole
-/// remaining thinking is discarded rather than cut.
-fn drop_thinking(state: &mut ClaudeSseState, cap: usize) {
+/// A truncated or lost block fails its signature check and later blocks are bound to it, so the
+/// whole remaining thinking is discarded rather than cut.
+fn drop_thinking(state: &mut ClaudeSseState) {
+    state.thinking_dropped = true;
+    state.thinking_block = None;
+    state.redacted_thinking = None;
+}
+
+fn drop_thinking_over_cap(state: &mut ClaudeSseState, cap: usize) {
     tracing::warn!(
         cap,
         "thinking block exceeded cap; dropping it and all later thinking in this response"
     );
-    state.thinking_dropped = true;
-    state.thinking_block = None;
-    state.redacted_thinking = None;
+    drop_thinking(state);
 }
 
 /// Merge the usage an event reports into the stream's running total and record it.
@@ -456,24 +610,16 @@ fn record_reported_usage(state: &mut ClaudeSseState, reported: Option<StreamUsag
     crate::claude::record_stream_usage(&tracker, &state.stream_usage, state.speed);
 }
 
-/// Record the usage carried by a `message_start` event.
-fn record_message_start_usage(state: &mut ClaudeSseState, data: &str) {
-    if let Ok(ev) = serde_json::from_str::<ClaudeMessageStart>(data) {
-        record_reported_usage(state, ev.message.usage);
-    }
-}
-
 /// Handle a `message_delta` event: record its usage (a refused response is billed too), then
 /// return [`LlmError::Refused`] when it reports a refusal.
-fn on_message_delta(state: &mut ClaudeSseState, data: &str) -> Option<LlmError> {
-    let ev = serde_json::from_str::<ClaudeMessageDelta>(data).ok()?;
-    record_reported_usage(state, ev.usage);
-    check_refusal(
-        &state.provider,
-        ev.delta.stop_reason.as_deref(),
-        ev.delta.stop_details.as_ref(),
-    )
-    .err()
+fn on_message_delta(state: &mut ClaudeSseState, event: &BetaMessageDeltaEvent) -> Option<LlmError> {
+    record_reported_usage(state, event.usage.as_ref().map(StreamUsage::from_delta));
+    let stop_reason = event.delta.stop_reason.as_ref().map(BetaStopReason::as_str);
+    let details = event.delta.stop_details.as_ref().and_then(refusal_details);
+    if let Err(refused) = check_refusal(&state.provider, stop_reason, details.as_ref()) {
+        return Some(refused);
+    }
+    None
 }
 
 /// Append `add` to `buf` without letting `buf` exceed `cap` bytes, cutting on a char boundary.
@@ -485,38 +631,6 @@ fn append_capped(buf: &mut String, add: &str, cap: usize) {
     }
     tracing::warn!(cap, "compaction buffer exceeded cap; discarding excess");
     buf.push_str(zeph_common::text::truncate_to_bytes_ref(add, remaining));
-}
-
-/// Record the usage of a `message_start` event and surface its `thinking_dropped` report, if any.
-fn parse_message_start(state: &mut ClaudeSseState, data: &str) -> Vec<ToolSseEvent> {
-    let Ok(ev) = serde_json::from_str::<ClaudeMessageStart>(data) else {
-        return vec![];
-    };
-    record_reported_usage(state, ev.message.usage);
-    match ThinkingReplay::from_transformations(&ev.message.input_transformations) {
-        ThinkingReplay::Intact => vec![],
-        dropped @ ThinkingReplay::Dropped { .. } => vec![ToolSseEvent::ThinkingReplay(dropped)],
-    }
-}
-
-fn parse_sse_error_event(data: &str) -> Vec<ToolSseEvent> {
-    match serde_json::from_str::<ClaudeStreamEvent>(data) {
-        Ok(event) => {
-            if let Some(err) = event.error {
-                vec![ToolSseEvent::Error(LlmError::SseParse(format!(
-                    "Claude stream error ({}): {}",
-                    err.error_type, err.message
-                )))]
-            } else {
-                vec![ToolSseEvent::Error(LlmError::SseParse(format!(
-                    "Claude stream error: {data}"
-                )))]
-            }
-        }
-        Err(_) => vec![ToolSseEvent::Error(LlmError::SseParse(format!(
-            "Claude stream error: {data}"
-        )))],
-    }
 }
 
 fn parse_openai_sse_event(data: &str) -> Option<Result<StreamChunk, LlmError>> {
@@ -546,106 +660,6 @@ fn parse_openai_sse_event(data: &str) -> Option<Result<StreamChunk, LlmError>> {
             "failed to parse SSE data: {e}"
         )))),
     }
-}
-
-#[derive(Deserialize)]
-struct ClaudeStreamEvent {
-    #[serde(default)]
-    delta: Option<ClaudeDelta>,
-    #[serde(default)]
-    error: Option<ClaudeStreamError>,
-}
-
-/// `message_start` event: the beta `input_transformations` report and the usage are consumed.
-#[derive(Deserialize)]
-struct ClaudeMessageStart {
-    message: ClaudeMessageStartBody,
-}
-
-#[derive(Deserialize)]
-struct ClaudeMessageStartBody {
-    #[serde(default)]
-    input_transformations: Vec<InputTransformation>,
-    #[serde(default)]
-    usage: Option<StreamUsage>,
-}
-
-/// `message_delta` event: the stop reason, its details and the usage are consumed.
-#[derive(Deserialize)]
-struct ClaudeMessageDelta {
-    delta: ClaudeMessageDeltaBody,
-    #[serde(default)]
-    usage: Option<StreamUsage>,
-}
-
-#[derive(Deserialize)]
-struct ClaudeMessageDeltaBody {
-    #[serde(default)]
-    stop_reason: Option<String>,
-    #[serde(default)]
-    stop_details: Option<StopDetails>,
-}
-
-/// Used for `content_block_start` events in the text-streaming path (type only).
-#[derive(Deserialize)]
-struct ClaudeContentBlockStart {
-    content_block: ClaudeContentBlockMeta,
-}
-
-#[derive(Deserialize)]
-struct ClaudeContentBlockMeta {
-    #[serde(rename = "type")]
-    block_type: String,
-}
-
-/// Used for `content_block_start` events in the tool-streaming path (full metadata).
-#[derive(Deserialize)]
-struct ClaudeContentBlockStartFull {
-    #[serde(default)]
-    index: usize,
-    content_block: ClaudeContentBlockMetaFull,
-}
-
-/// Full metadata for a content block (type + optional tool-use fields).
-#[derive(Deserialize)]
-struct ClaudeContentBlockMetaFull {
-    #[serde(rename = "type")]
-    block_type: String,
-    /// Present when `type == "tool_use"`.
-    #[serde(default)]
-    id: Option<String>,
-    /// Present when `type == "tool_use"`.
-    #[serde(default)]
-    name: Option<String>,
-    /// Present when `type == "redacted_thinking"`.
-    #[serde(default)]
-    data: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct ClaudeDelta {
-    #[serde(rename = "type")]
-    delta_type: String,
-    #[serde(default)]
-    text: String,
-    #[serde(default)]
-    thinking: String,
-    /// Present in `input_json_delta` events for tool-use streaming.
-    #[serde(default, rename = "partial_json")]
-    partial_json: String,
-    /// Present in `signature_delta` events for thinking blocks.
-    #[serde(default)]
-    signature: String,
-    /// Present in `compaction_delta` events: the complete summary, sent in a single delta.
-    #[serde(default)]
-    content: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct ClaudeStreamError {
-    #[serde(rename = "type")]
-    error_type: String,
-    message: String,
 }
 
 #[derive(Deserialize)]
@@ -770,6 +784,79 @@ mod tests {
     use std::assert_matches;
     use zeph_config::StreamLimits;
 
+    fn claude_event(data: &str, event_type: &str) -> BetaMessageStreamEvent {
+        let mut value: serde_json::Value = serde_json::from_str(data).unwrap();
+        value["type"] = event_type.into();
+        if event_type.starts_with("content_block") && value.get("index").is_none() {
+            value["index"] = 0.into();
+        }
+        if event_type == "content_block_start" {
+            let block = &mut value["content_block"];
+            let defaults = match block["type"].as_str() {
+                Some("thinking") => vec![("thinking", ""), ("signature", "")],
+                Some("text") => vec![("text", "")],
+                _ => vec![],
+            };
+            for (key, default) in defaults {
+                if block.get(key).is_none() {
+                    block[key] = default.into();
+                }
+            }
+            if block["type"] == "tool_use" && block.get("input").is_none() {
+                block["input"] = serde_json::json!({});
+            }
+        }
+        if event_type == "message_start" {
+            let message = &mut value["message"];
+            for (key, default) in [
+                ("id", serde_json::json!("msg_test")),
+                ("type", serde_json::json!("message")),
+                ("role", serde_json::json!("assistant")),
+                ("model", serde_json::json!("claude-test")),
+                ("content", serde_json::json!([])),
+                ("stop_reason", serde_json::Value::Null),
+                ("stop_sequence", serde_json::Value::Null),
+                (
+                    "usage",
+                    serde_json::json!({"input_tokens": 0, "output_tokens": 0}),
+                ),
+            ] {
+                if message.get(key).is_none() {
+                    message[key] = default;
+                }
+            }
+        }
+        let raw: anthropic::Unvalidated<BetaMessageStreamEvent> =
+            value.to_string().parse().unwrap();
+        raw.try_into().unwrap()
+    }
+
+    fn parse_claude_sse_events(
+        state: &mut ClaudeSseState,
+        data: &str,
+        event_type: &str,
+        limits: &StreamLimits,
+    ) -> Vec<Result<StreamChunk, LlmError>> {
+        handle_claude_event(state, &claude_event(data, event_type), limits)
+    }
+
+    fn parse_tool_delta_event(
+        state: &mut ClaudeSseState,
+        data: &str,
+        limits: &StreamLimits,
+    ) -> Vec<ToolSseEvent> {
+        parse_claude_tool_sse_events(state, data, "content_block_delta", limits)
+    }
+
+    fn parse_claude_tool_sse_events(
+        state: &mut ClaudeSseState,
+        data: &str,
+        event_type: &str,
+        limits: &StreamLimits,
+    ) -> Vec<ToolSseEvent> {
+        handle_claude_tool_event(state, &claude_event(data, event_type), limits)
+    }
+
     #[test]
     fn claude_parse_text_delta() {
         let mut state = ClaudeSseState::default();
@@ -796,24 +883,6 @@ mod tests {
             "content_block_delta",
             &StreamLimits::default(),
         );
-        assert!(results.is_empty());
-    }
-
-    #[test]
-    fn claude_parse_error_event() {
-        let mut state = ClaudeSseState::default();
-        let data = r#"{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}"#;
-        let mut results =
-            parse_claude_sse_events(&mut state, data, "error", &StreamLimits::default());
-        assert_eq!(results.len(), 1);
-        let err = results.remove(0).unwrap_err();
-        assert!(err.to_string().contains("overloaded_error"));
-    }
-
-    #[test]
-    fn claude_parse_unknown_event_skipped() {
-        let mut state = ClaudeSseState::default();
-        let results = parse_claude_sse_events(&mut state, "{}", "ping", &StreamLimits::default());
         assert!(results.is_empty());
     }
 
@@ -1051,7 +1120,6 @@ mod tests {
     fn claude_tool_sse_input_json_delta_emitted() {
         let mut state = ClaudeSseState {
             tool_block: Some((0, "toolu_01".into(), "bash".into(), String::new())),
-            current_block_index: 0,
             ..Default::default()
         };
         let data = r#"{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"cmd\":\"ls"}}"#;
@@ -1075,7 +1143,6 @@ mod tests {
                 "read_file".into(),
                 r#"{"path":"a.rs"}"#.into(),
             )),
-            current_block_index: 1,
             ..Default::default()
         };
         let events = parse_claude_tool_sse_events(
@@ -1094,7 +1161,6 @@ mod tests {
     fn claude_tool_sse_thinking_block_done_on_stop() {
         let mut state = ClaudeSseState {
             thinking_block: Some(("think".into(), "sig".into())),
-            in_thinking_block: true,
             ..Default::default()
         };
         let events = parse_claude_tool_sse_events(
@@ -1294,7 +1360,6 @@ mod tests {
                 "bash".into(),
                 "x".repeat(4 * 1024 * 1024),
             )),
-            current_block_index: 0,
             ..Default::default()
         };
         let data = r#"{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"OVERFLOW"}}"#;
@@ -1311,7 +1376,6 @@ mod tests {
     fn tool_json_buf_accepts_data_below_cap() {
         let mut state = ClaudeSseState {
             tool_block: Some((0, "toolu_01".into(), "bash".into(), String::new())),
-            current_block_index: 0,
             ..Default::default()
         };
         let data = r#"{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"k\":1}"}}"#;
@@ -1465,7 +1529,6 @@ mod tests {
     fn thinking_buf_accepts_data_below_cap() {
         let mut state = ClaudeSseState {
             thinking_block: Some((String::new(), String::new())),
-            in_thinking_block: true,
             ..Default::default()
         };
         let data = r#"{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"step one"}}"#;

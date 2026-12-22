@@ -26,7 +26,7 @@ use serde::Deserialize;
 use url::Url;
 
 use zeph_common::ToolName;
-use zeph_common::http::{BodyLimit, BodyReadError, read_capped};
+use zeph_common::http::{BodyLimit, BodyReadError, EnvProxyOnly as _, read_capped};
 use zeph_common::native_tools::{FETCH_ID, WEB_SCRAPE_ID, WEB_SCRAPE_OUTPUT_NAME};
 
 use zeph_sanitizer::IpiFilter;
@@ -247,6 +247,7 @@ impl WebScrapeExecutor {
 
     fn build_client(&self, host: &str, addrs: &[SocketAddr]) -> reqwest::Client {
         let mut builder = reqwest::Client::builder()
+            .env_proxies_only()
             .timeout(self.timeout)
             .redirect(reqwest::redirect::Policy::none());
         builder = builder.resolve_to_addrs(host, addrs);

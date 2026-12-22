@@ -16,7 +16,7 @@ Or in config:
 [llm]
 [[llm.providers]]
 type = "claude"
-model = "claude-sonnet-5"
+model = "claude-sonnet-5-6"
 max_tokens = 4096
 # server_compaction = true          # Server-side context compaction (Claude API beta)
 # server_compaction_trigger_tokens = 140000  # optional; minimum 50000
@@ -25,9 +25,11 @@ max_tokens = 4096
 
 Claude does not support embeddings. Use a multi-provider setup to combine Claude chat with Ollama embeddings, or use OpenAI embeddings.
 
+Zeph talks to Claude through the official `anthropic` Rust SDK, using API version `2026-10-21`. Sampling parameters are never sent: a `temperature`, `top_p` or `top_k` override (for example an ACP temperature preset or an experiment variation) has no effect on Claude, and Zeph logs one warning per provider.
+
 ### Model Support
 
-Zeph recognizes the Claude 5 family, including `claude-fable-5-2` (Fable 5.2) and `claude-mythos-5-2` (Mythos 5.2), with built-in pricing for cost tracking. Dated, Bedrock and Vertex style identifiers for these models resolve to the same capability set.
+Zeph recognizes the Claude 5 family, including `claude-opus-5-6` (Opus 5.6), `claude-sonnet-5-6` (Sonnet 5.6), `claude-fable-5-2` (Fable 5.2) and `claude-mythos-5-2` (Mythos 5.2), with built-in pricing for cost tracking. Dated, Bedrock and Vertex style identifiers for these models resolve to the same capability set.
 
 ### Fast Mode
 
@@ -44,7 +46,7 @@ Fast mode is honored only by models that advertise it: Opus 5.5, Fable 5.2 and M
 
 For providers that run in a non-standard speed, `/provider status` shows `Speed: configured X, last response Y`, where Y is parsed from the response `usage.speed` (`n/a` before the first response). If Claude rejects the `speed` parameter with a 400, Zeph stops sending it for that provider (one-shot latch) and continues at standard speed. Background and ensemble calls are billed at the speed and model of the provider that served them.
 
-The shipped defaults and `zeph --init` select `claude-sonnet-5-5`. If your config still names the retired `claude-sonnet-4-5-20250929`, Zeph logs a startup `WARN` naming the replacement, and `zeph migrate-config --in-place` rewrites the id for you.
+The shipped defaults and `zeph --init` select `claude-sonnet-5-6`. If your config still names the retired `claude-sonnet-4-5-20250929`, Zeph logs a startup `WARN` naming the replacement, and `zeph migrate-config --in-place` rewrites the id for you.
 
 A Claude 404 is reported as `not_found_error: model: <id> (check the model id and account access)` and is logged once.
 
@@ -59,6 +61,14 @@ Enable `server_compaction = true` to let the Claude API manage context length on
 ### Extended Context Window
 
 Current Claude models have a 1M-token native context window, but Zeph caps the window it plans against at 200k so budgets stay conservative. Set `enable_extended_context = true` to lift that cap to the model's native window; the `auto_budget` feature scales accordingly. Models whose window is 200k regardless (Haiku 4.5) ignore the flag, and legacy Sonnet 4/4.5 additionally send the `context-1m-2025-08-07` beta header. You can also raise the budget directly with `memory.context_budget_tokens`. Enable with the `--extended-context` CLI flag or in the provider entry in config.
+
+## Retries and Proxies
+
+Chat requests to Claude, OpenAI, OpenAI-compatible, Gemini and Ollama providers share one retry policy, with exceptions: structured (typed JSON) output from OpenAI and OpenAI-compatible providers is not retried ([#7284](https://github.com/bug-ops/zeph/issues/7284)), and Claude model listing uses the SDK's default retry policy. Under the shared policy, Zeph retries HTTP 408, 409, 429 and 5xx responses up to 3 times, follows the server's `x-should-retry` header, and waits for `retry-after` (at most 60 seconds) or an exponential backoff. All attempts of one call share a single time budget (`[timeouts] llm_request_timeout_secs`; 10 minutes for Ollama), so retries never multiply the timeout.
+
+> **Breaking change:** LLM providers ignore the operating system proxy settings. Set `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` and `NO_PROXY` instead.
+
+The same proxy rule applies to web scraping, web search, MCP, MCP OAuth, A2A, the remote TUI and Whisper transcription. Zeph's other HTTP clients now do follow the OS proxy settings, so check them if your system has a proxy configured.
 
 ## Gemini
 

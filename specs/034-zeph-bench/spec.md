@@ -282,7 +282,7 @@ zeph bench show --results <path>
 ### Always (without asking)
 - Run `cargo nextest run --features bench` after changes
 - Use a dedicated, bench-namespaced per-scenario SQLite path (`bench-<run_id>-<scenario_id>.db`)
-- Force temperature=0 in deterministic mode regardless of config
+- Force temperature=0 in deterministic mode regardless of config (no effect on Claude providers, which ignore sampling parameters, so Claude runs are not deterministic; see [[003-llm-providers/spec]])
 - Mark errored scenarios in output instead of aborting the run
 
 ### Ask First

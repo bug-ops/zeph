@@ -82,7 +82,7 @@ The `Channel` trait (`crates/zeph-core/src/channel.rs`) is the only I/O boundary
 - All methods are `&self` (immutable) — providers are **concurrent-safe and shared via `Arc`**
 - Object-safe: no generic methods, returns `impl Future<Output = Result<...>> + Send`
 - Three distinct capabilities: `chat`, `chat_stream`, `chat_with_tools` — must be independent codepaths
-- `debug_request_json()` must always return the exact JSON payload that would be sent to the API
+- `debug_request_json()` must always return the exact JSON payload that would be sent to the API (Claude additionally adds an `anthropic-beta` key with the header value, see [[003-llm-providers/spec]])
 - `AnyProvider` enum wraps all implementations — no `Box<dyn LlmProvider>` in hot paths
 
 **NEVER**: add `&mut self` to provider methods or store mutable state without interior mutability.

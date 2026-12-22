@@ -75,7 +75,8 @@ fn replace_history() -> Vec<Message> {
 fn wire(model: &str) -> String {
     let provider =
         ClaudeProvider::new("key".into(), model.into(), 4096).with_cache_user_messages(true);
-    let json = provider.debug_request_json(&replace_history(), &tools(), false);
+    let mut json = provider.debug_request_json(&replace_history(), &tools(), false);
+    json.as_object_mut().unwrap().remove("anthropic-beta");
     serde_json::to_string_pretty(&json).unwrap()
 }
 
@@ -248,7 +249,7 @@ fn turn_context_reaches_the_plain_chat_path() {
         false,
     );
     assert_eq!(
-        json["messages"][0]["content"],
+        json["messages"][0]["content"][0]["text"],
         "retrieved facts\nquestion\ndirective notes"
     );
 }
