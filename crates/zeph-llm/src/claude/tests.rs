@@ -5151,3 +5151,27 @@ async fn usage_is_recorded_before_an_invalid_response_is_rejected() {
         .expect("billed call is recorded");
     assert_eq!((usage.input, usage.output), (3, 4));
 }
+
+#[tokio::test]
+async fn connection_failure_shows_a_retry_notice_through_the_middleware() {
+    use crate::status::{StatusSource, StatusUpdate, status_channel};
+
+    let (tx, mut rx) = status_channel(StatusSource::Memory);
+    let provider = ClaudeProvider::new("key".into(), TEST_CLAUDE_MODEL.into(), 256)
+        .with_base_url("http://127.0.0.1:1")
+        .with_status_tx(tx);
+    let messages = [Message::from_legacy(Role::User, "hi")];
+    let (result, seen) = tokio::join!(provider.chat(&messages), async {
+        while let Ok(Some(update)) =
+            tokio::time::timeout(std::time::Duration::from_secs(10), rx.next()).await
+        {
+            if matches!(&update, StatusUpdate::Set(text) if text.as_str().contains("connection failed") && text.as_str().contains("retrying"))
+            {
+                return true;
+            }
+        }
+        false
+    });
+    assert!(result.is_err());
+    assert!(seen, "the middleware must announce the retry");
+}

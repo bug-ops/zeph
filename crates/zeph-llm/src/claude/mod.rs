@@ -1471,9 +1471,12 @@ impl ClaudeProvider {
             thinking: thinking_param,
             output_config,
         } = self.thinking_request();
+        // The real request logs a prefix divergence; the dump must not log it a second time.
         let GuardedHistory {
             system, history, ..
-        } = self.guarded_history(messages, thinking_param.as_ref(), tools);
+        } = tracing::subscriber::with_default(tracing::subscriber::NoSubscriber::default(), || {
+            self.guarded_history(messages, thinking_param.as_ref(), tools)
+        });
         let api_tools = self.get_or_build_api_tools(tools);
         let body = ToolRequestBody {
             model: &self.model,

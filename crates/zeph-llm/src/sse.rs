@@ -483,7 +483,7 @@ fn handle_claude_tool_event(
     }
 }
 
-/// Close the block at `index` and emit what it completed.
+/// Close the current block and emit what it completed.
 fn finish_tool_block(state: &mut ClaudeSseState) -> Vec<ToolSseEvent> {
     let mut events = vec![];
     if let Some(summary) = state.compaction_buf.take().filter(|s| !s.is_empty()) {
@@ -611,8 +611,7 @@ fn record_reported_usage(state: &mut ClaudeSseState, reported: Option<StreamUsag
 }
 
 /// Handle a `message_delta` event: record its usage (a refused response is billed too), then
-/// return [`LlmError::Refused`] when it reports a refusal, or [`LlmError::InvalidResponse`] when
-/// the model stopped for a tool call whose block was lost.
+/// return [`LlmError::Refused`] when it reports a refusal.
 fn on_message_delta(state: &mut ClaudeSseState, event: &BetaMessageDeltaEvent) -> Option<LlmError> {
     record_reported_usage(state, event.usage.as_ref().map(StreamUsage::from_delta));
     let stop_reason = event.delta.stop_reason.as_ref().map(BetaStopReason::as_str);

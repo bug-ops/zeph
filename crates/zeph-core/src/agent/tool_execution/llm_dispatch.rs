@@ -190,18 +190,7 @@ impl<C: Channel> Agent<C> {
         llm_timeout: std::time::Duration,
         llm_span: tracing::Span,
     ) -> Result<Option<ChatResponse>, crate::agent::error::AgentError> {
-        let streaming_engine = self
-            .services
-            .speculation_engine
-            .as_ref()
-            .filter(|e| {
-                matches!(
-                    e.mode(),
-                    zeph_config::tools::SpeculationMode::Decoding
-                        | zeph_config::tools::SpeculationMode::Both
-                )
-            })
-            .map(std::sync::Arc::clone);
+        let streaming_engine = self.streaming_speculation_engine();
 
         let opened_stream = if streaming_engine.is_some() {
             match self
@@ -400,6 +389,23 @@ impl<C: Channel> Agent<C> {
         }
     }
 
+    /// The speculation engine when its mode sends the tool request as a stream.
+    fn streaming_speculation_engine(
+        &self,
+    ) -> Option<std::sync::Arc<crate::agent::speculative::SpeculationEngine>> {
+        self.services
+            .speculation_engine
+            .as_ref()
+            .filter(|e| {
+                matches!(
+                    e.mode(),
+                    zeph_config::tools::SpeculationMode::Decoding
+                        | zeph_config::tools::SpeculationMode::Both
+                )
+            })
+            .map(std::sync::Arc::clone)
+    }
+
     fn prepare_chat_debug_dump(
         &self,
         tool_defs: &[ToolDefinition],
@@ -431,8 +437,11 @@ impl<C: Channel> Agent<C> {
                 let provider_request = if d.is_trace_format() {
                     serde_json::Value::Null
                 } else {
-                    self.provider
-                        .debug_request_json(messages_for_dump, tool_defs, false) // lgtm[rust/cleartext-logging]
+                    self.provider.debug_request_json(
+                        messages_for_dump,
+                        tool_defs,
+                        self.streaming_speculation_engine().is_some(),
+                    ) // lgtm[rust/cleartext-logging]
                 };
                 d.dump_request(&crate::debug_dump::RequestDebugDump {
                     model_name: &self.runtime.config.model_name,

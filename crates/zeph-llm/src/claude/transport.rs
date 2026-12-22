@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use parking_lot::Mutex;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anthropic::Unvalidated;
 use anthropic::error::CallError;
@@ -41,6 +41,7 @@ pub(super) const API_VERSION: &str = anthropic::Client::API_VERSION;
 pub(super) struct ClaudeTransport {
     clients: Result<Clients, String>,
     max_retries: u32,
+    budget: Duration,
 }
 
 #[derive(Clone)]
@@ -102,6 +103,7 @@ impl ClaudeTransport {
         Self {
             clients,
             max_retries,
+            budget: http.request_timeout(),
         }
     }
 
@@ -138,6 +140,7 @@ impl ClaudeTransport {
                 slot: slot.clone(),
                 attempts: Arc::new(AtomicU32::new(0)),
                 max_retries: self.max_retries,
+                deadline: Instant::now() + self.budget,
             });
         let result = call.await;
         slot.clear();
@@ -217,6 +220,7 @@ impl ClaudeTransport {
                 slot: slot.clone(),
                 attempts: Arc::new(AtomicU32::new(0)),
                 max_retries: self.max_retries,
+                deadline: Instant::now() + self.budget,
             });
         let result = call.await;
         slot.clear();
@@ -298,9 +302,18 @@ struct AttemptMiddleware {
     slot: SpinnerSlot,
     attempts: Arc<AtomicU32>,
     max_retries: u32,
+    /// End of the call's total time budget; the SDK retries only while a wait still fits.
+    deadline: Instant,
 }
 
+/// Shortest wait the SDK may put before retrying a transport failure.
+const MIN_TRANSPORT_RETRY_WAIT: Duration = Duration::from_secs(1);
+
 impl AttemptMiddleware {
+    fn has_room_for(&self, wait: Duration) -> bool {
+        self.deadline.saturating_duration_since(Instant::now()) > wait
+    }
+
     /// Apply [`RetryPolicy`] to a response: cap the server's delay and show the spinner.
     fn on_response(&self, response: &mut Response, attempt: u32) {
         if attempt >= self.max_retries {
@@ -316,6 +329,9 @@ impl AttemptMiddleware {
         headers.remove("retry-after");
         if let Ok(value) = delay.as_millis().to_string().parse() {
             headers.insert("retry-after-ms", value);
+        }
+        if !self.has_room_for(delay) {
+            return;
         }
         if let Some(tx) = &self.status {
             let msg = format!(
@@ -333,7 +349,7 @@ impl AttemptMiddleware {
 impl AttemptMiddleware {
     /// Log a transport failure the SDK may retry and show it in the status line.
     fn on_transport_error(&self, label: &str, attempt: u32) {
-        if attempt >= self.max_retries {
+        if attempt >= self.max_retries || !self.has_room_for(MIN_TRANSPORT_RETRY_WAIT) {
             return;
         }
         let msg = format!(
@@ -388,6 +404,7 @@ mod tests {
             slot: SpinnerSlot::default(),
             attempts: Arc::new(AtomicU32::new(0)),
             max_retries: 3,
+            deadline: Instant::now() + Duration::from_secs(600),
         };
         middleware.on_transport_error("connection failed", 0);
         let update = rx.next().await.unwrap();
@@ -406,6 +423,7 @@ mod tests {
             slot: SpinnerSlot::default(),
             attempts: Arc::new(AtomicU32::new(0)),
             max_retries: 3,
+            deadline: Instant::now() + Duration::from_secs(600),
         };
         middleware.on_transport_error("connection failed", 3);
         assert!(middleware.slot.0.lock().is_none());
@@ -418,6 +436,7 @@ mod tests {
             slot: SpinnerSlot::default(),
             attempts: Arc::new(AtomicU32::new(0)),
             max_retries: 3,
+            deadline: Instant::now() + Duration::from_secs(600),
         }
     }
 
@@ -474,5 +493,17 @@ mod tests {
         middleware.on_response(&mut response, 0);
         assert!(response.headers().get("retry-after-ms").is_none());
         assert!(middleware.slot.0.lock().is_none());
+    }
+
+    #[test]
+    fn no_retry_notice_when_the_budget_is_spent() {
+        let (tx, _rx) = status_channel(StatusSource::Memory);
+        let mut spent = middleware(Some(tx));
+        spent.deadline = Instant::now();
+        spent.on_transport_error("connection failed", 0);
+        assert!(spent.slot.0.lock().is_none());
+        let mut response = rate_limited("30");
+        spent.on_response(&mut response, 0);
+        assert!(spent.slot.0.lock().is_none());
     }
 }
