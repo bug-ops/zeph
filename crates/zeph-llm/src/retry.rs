@@ -50,6 +50,9 @@ impl RetryPolicy {
 
     /// Whether `status` is retried, honouring an explicit `x-should-retry` header.
     pub(crate) fn is_retryable(status: StatusCode, headers: &HeaderMap) -> bool {
+        if status.is_success() {
+            return false;
+        }
         match headers.get("x-should-retry").and_then(|v| v.to_str().ok()) {
             Some("true") => true,
             Some("false") => false,
@@ -517,6 +520,19 @@ mod tests {
             let status = StatusCode::from_u16(code).unwrap();
             assert_eq!(
                 RetryPolicy::classify(status, &HeaderMap::new(), 0, 0.0),
+                RetryDecision::Stop,
+                "{code}"
+            );
+        }
+    }
+
+    #[test]
+    fn success_is_never_retried_even_with_x_should_retry() {
+        let yes = headers(&[("x-should-retry", "true")]);
+        for code in [200, 201, 204] {
+            let status = StatusCode::from_u16(code).unwrap();
+            assert_eq!(
+                RetryPolicy::classify(status, &yes, 0, 0.0),
                 RetryDecision::Stop,
                 "{code}"
             );

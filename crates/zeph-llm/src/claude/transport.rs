@@ -462,4 +462,17 @@ mod tests {
         assert!(response.headers().get("retry-after-ms").is_none());
         assert!(middleware.slot.0.lock().is_none());
     }
+
+    #[test]
+    fn success_with_x_should_retry_shows_no_spinner() {
+        let (tx, _rx) = status_channel(StatusSource::Memory);
+        let middleware = middleware(Some(tx));
+        let mut response = Response::default();
+        response
+            .headers_mut()
+            .insert("x-should-retry", "true".parse().unwrap());
+        middleware.on_response(&mut response, 0);
+        assert!(response.headers().get("retry-after-ms").is_none());
+        assert!(middleware.slot.0.lock().is_none());
+    }
 }

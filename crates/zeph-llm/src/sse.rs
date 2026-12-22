@@ -22,7 +22,7 @@ use crate::provider::{ChatStream, StreamChunk, ThinkingBlock, ToolUseRequest};
 use crate::thinking_replay::ThinkingReplay;
 use crate::usage::UsageTracker;
 
-/// An internal SSE event emitted by `claude_sse_to_tool_stream`.
+/// An internal SSE event emitted by `claude_events_to_tool_stream`.
 ///
 /// Never exposed as a `StreamChunk` downstream — the drainer consumes these and
 /// surfaces only `StreamChunk` variants, keeping `StreamChunk` exhaustiveness stable
@@ -79,10 +79,6 @@ struct ClaudeSseState {
     tool_block: Option<(usize, String, String, String)>,
     /// Tracks the current in-flight thinking block: `(accumulated_thinking, accumulated_signature)`.
     thinking_block: Option<(String, String)>,
-    /// Indices whose `tool_use` block lost an event to a decode failure; the call is unusable.
-    poisoned_tools: std::collections::HashSet<i64>,
-    /// A `tool_use` block was lost; with a `tool_use` stop reason the response is invalid.
-    dropped_tool_use: bool,
     /// `message_stop` arrived: the response ended on the provider's terminal event.
     completed: bool,
     /// `input_transformations` of a `message_start` that failed validation, read leniently.
@@ -245,7 +241,6 @@ fn lost(what: &str) -> Recovery {
 
 /// Decide the fate of an event that failed SDK validation, from its raw JSON.
 fn recover_undecodable(state: &mut ClaudeSseState, raw: &serde_json::Value) -> Recovery {
-    let index = raw.get("index").and_then(serde_json::Value::as_i64);
     match json_str(raw, &["type"]) {
         Some("message_start") => recover_message_start(state, raw),
         Some("message_delta") => recover_message_delta(state, raw),
@@ -255,7 +250,7 @@ fn recover_undecodable(state: &mut ClaudeSseState, raw: &serde_json::Value) -> R
         }
         Some("content_block_stop") => lost("a content_block_stop"),
         Some("content_block_start") => match json_str(raw, &["content_block", "type"]) {
-            Some("tool_use") => poison_tool(state, index),
+            Some("tool_use") => poison_tool(state),
             Some("compaction") => lost("a compaction block"),
             Some("thinking" | "redacted_thinking") => {
                 drop_thinking(state);
@@ -269,7 +264,7 @@ fn recover_undecodable(state: &mut ClaudeSseState, raw: &serde_json::Value) -> R
                 Some(serde_json::Value::String(text)) => Recovery::Text(text.clone()),
                 Some(_) => lost("a text delta"),
             },
-            Some("input_json_delta") => poison_tool(state, index),
+            Some("input_json_delta") => poison_tool(state),
             Some("compaction_delta") => lost("a compaction delta"),
             Some("thinking_delta" | "signature_delta") => {
                 drop_thinking(state);
@@ -282,14 +277,9 @@ fn recover_undecodable(state: &mut ClaudeSseState, raw: &serde_json::Value) -> R
     }
 }
 
-/// A lost `tool_use` fragment makes the call unusable: no further deltas of its index are
-/// forwarded and the turn ends with an error.
-fn poison_tool(state: &mut ClaudeSseState, index: Option<i64>) -> Recovery {
-    if let Some(index) = index {
-        state.poisoned_tools.insert(index);
-    }
+/// A lost `tool_use` fragment makes the call unusable and ends the turn with an error.
+fn poison_tool(state: &mut ClaudeSseState) -> Recovery {
     state.tool_block = None;
-    state.dropped_tool_use = true;
     Recovery::Stop(LlmError::InvalidResponse {
         provider: state.provider.clone(),
         message: "a tool_use block of the stream could not be decoded".to_owned(),
@@ -319,12 +309,6 @@ fn recover_message_delta(state: &mut ClaudeSseState, raw: &serde_json::Value) ->
         .and_then(refusal_from_json);
     if let Err(refused) = check_refusal(&state.provider, Some(stop_reason), details.as_ref()) {
         return Recovery::Stop(refused);
-    }
-    if state.dropped_tool_use && stop_reason == "tool_use" {
-        return Recovery::Stop(LlmError::InvalidResponse {
-            provider: state.provider.clone(),
-            message: "a tool_use block of the stream could not be decoded".to_owned(),
-        });
     }
     Recovery::Continue
 }
@@ -483,7 +467,7 @@ fn handle_claude_tool_event(
             }
             _ => vec![],
         },
-        BetaMessageStreamEvent::ContentBlockStop(e) => finish_tool_block(state, e.index),
+        BetaMessageStreamEvent::ContentBlockStop(_) => finish_tool_block(state),
         BetaMessageStreamEvent::ContentBlockDelta(e) => {
             handle_tool_delta(state, e.index, &e.delta, limits)
         }
@@ -500,10 +484,7 @@ fn handle_claude_tool_event(
 }
 
 /// Close the block at `index` and emit what it completed.
-fn finish_tool_block(state: &mut ClaudeSseState, index: i64) -> Vec<ToolSseEvent> {
-    if state.poisoned_tools.remove(&index) {
-        return vec![];
-    }
+fn finish_tool_block(state: &mut ClaudeSseState) -> Vec<ToolSseEvent> {
     let mut events = vec![];
     if let Some(summary) = state.compaction_buf.take().filter(|s| !s.is_empty()) {
         tracing::info!(
@@ -546,9 +527,6 @@ fn handle_tool_delta(
     delta: &BetaContentBlockDelta,
     limits: &StreamLimits,
 ) -> Vec<ToolSseEvent> {
-    if state.poisoned_tools.contains(&block_index) {
-        return vec![];
-    }
     match delta {
         BetaContentBlockDelta::Text(d) if !d.text.is_empty() => {
             vec![ToolSseEvent::ContentChunk(d.text.clone())]
@@ -642,10 +620,7 @@ fn on_message_delta(state: &mut ClaudeSseState, event: &BetaMessageDeltaEvent) -
     if let Err(refused) = check_refusal(&state.provider, stop_reason, details.as_ref()) {
         return Some(refused);
     }
-    (state.dropped_tool_use && stop_reason == Some("tool_use")).then(|| LlmError::InvalidResponse {
-        provider: state.provider.clone(),
-        message: "a tool_use block of the stream could not be decoded".to_owned(),
-    })
+    None
 }
 
 /// Append `add` to `buf` without letting `buf` exceed `cap` bytes, cutting on a char boundary.

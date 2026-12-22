@@ -27,6 +27,10 @@ fn https_safe_client() -> reqwest::Result<reqwest::Client> {
     );
     reqwest::Client::builder()
         .default_headers(headers)
+        .no_gzip()
+        .no_brotli()
+        .no_deflate()
+        .no_zstd()
         .redirect(reqwest::redirect::Policy::custom(|attempt| {
             if attempt.url().scheme() == "https" {
                 attempt.follow()
