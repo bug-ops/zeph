@@ -226,18 +226,16 @@ mod tests {
     use super::*;
     use crate::cost::{DailyBudget, ModelPricing};
 
-    fn priced_tracker(limit_cents: f64) -> Arc<CostTracker> {
-        Arc::new(
-            CostTracker::new(DailyBudget::Limited(Cents::new(limit_cents))).with_pricing(
-                "m",
-                ModelPricing {
-                    prompt_cents_per_1k: CentsPer1k::new(1.0),
-                    completion_cents_per_1k: CentsPer1k::new(1.0),
-                    cache_read_cents_per_1k: CentsPer1k::new(0.0),
-                    cache_write_cents_per_1k: CentsPer1k::new(0.0),
-                },
-            ),
-        )
+    fn priced_tracker(limit: Cents) -> Arc<CostTracker> {
+        Arc::new(CostTracker::new(DailyBudget::Limited(limit)).with_pricing(
+            "m",
+            ModelPricing {
+                prompt_cents_per_1k: CentsPer1k::new(1.0),
+                completion_cents_per_1k: CentsPer1k::new(1.0),
+                cache_read_cents_per_1k: CentsPer1k::new(0.0),
+                cache_write_cents_per_1k: CentsPer1k::new(0.0),
+            },
+        ))
     }
 
     fn call(input: u64) -> CallUsage {
@@ -259,7 +257,11 @@ mod tests {
     async fn gate_counts_queued_calls_of_every_queue() {
         let own = UsageQueue::default();
         let shared = UsageQueue::default();
-        let gate = DailyBudgetGate::new(priced_tracker(2.0), own.clone(), [shared.clone()]);
+        let gate = DailyBudgetGate::new(
+            priced_tracker(Cents::new(2.0)),
+            own.clone(),
+            [shared.clone()],
+        );
         assert!(gate.check().is_ok());
 
         own.sink(UsageSource::Background)(call(1000));
