@@ -1033,6 +1033,19 @@ pub(crate) fn apply_summary_provider<C: Channel>(
     }
 }
 
+/// Wires `[orchestration.adaptorch]` into an agent; every entry point builds its agent through
+/// this so the setting behaves the same in all of them.
+pub(crate) fn apply_topology_advisor<C: Channel>(
+    agent: Agent<C>,
+    advisor: Option<std::sync::Arc<zeph_orchestration::TopologyAdvisor>>,
+) -> Agent<C> {
+    if let Some(advisor) = advisor {
+        agent.with_topology_advisor(advisor)
+    } else {
+        agent
+    }
+}
+
 pub(crate) fn apply_quarantine_provider<C: Channel>(
     agent: Agent<C>,
     quarantine: Option<(zeph_llm::any::AnyProvider, zeph_sanitizer::QuarantineConfig)>,
@@ -2701,11 +2714,12 @@ pub(crate) fn apply_mcp_pruning<C: Channel>(
 /// optionally resolving a dedicated embedding provider for query embeddings.
 pub(crate) fn apply_mcp_discovery<C: Channel>(
     agent: zeph_core::agent::Agent<C>,
-    config: &zeph_core::config::Config,
+    app: &crate::bootstrap::AppBuilder,
 ) -> zeph_core::agent::Agent<C> {
     use zeph_core::config::ToolDiscoveryStrategyConfig;
     use zeph_mcp::ToolDiscoveryStrategy;
 
+    let config = app.config();
     let discovery = &config.mcp.tool_discovery;
 
     let strategy = match discovery.strategy {
@@ -2736,7 +2750,7 @@ pub(crate) fn apply_mcp_discovery<C: Channel>(
                     provider = %discovery.embedding_provider,
                     "MCP tool discovery embedding provider configured"
                 );
-                Some(p)
+                Some(app.meter_embeddings(p))
             }
             Err(e) => {
                 tracing::warn!(

@@ -409,7 +409,7 @@ impl AppBuilder {
         ),
         BootstrapError,
     > {
-        let mut provider = create_provider(&self.config)?;
+        let mut provider = self.meter_embeddings(create_provider(&self.config)?);
 
         let (status_tx, status_rx) =
             zeph_llm::status::status_channel(zeph_llm::status::StatusSource::Agent);
@@ -848,6 +848,24 @@ impl AppBuilder {
         self.usage_queue.clone()
     }
 
+    /// Report the paid embedding requests of `provider` into the queue the agents charge.
+    ///
+    /// Attach it to every provider that may embed, before it is cloned. It does not meter chat
+    /// calls, so it combines with any of the chat metering choices above.
+    pub(crate) fn meter_embeddings(&self, provider: AnyProvider) -> AnyProvider {
+        provider.with_embed_usage_sink(self.usage_queue.sink(zeph_memory::UsageSource::Background))
+    }
+
+    /// [`create_embedding_provider`] with its embedding requests billed.
+    pub(crate) fn create_embedding_provider(&self, primary: &AnyProvider) -> AnyProvider {
+        self.meter_embeddings(create_embedding_provider(&self.config, primary))
+    }
+
+    /// [`resolve_index_embed_provider`] with its embedding requests billed.
+    pub(crate) fn resolve_index_embed_provider(&self, fallback: AnyProvider) -> AnyProvider {
+        self.meter_embeddings(resolve_index_embed_provider(&self.config, fallback))
+    }
+
     /// Meter a provider handed to a subsystem that does not bill its own calls.
     pub(crate) fn background_metered(&self, provider: AnyProvider) -> AnyProvider {
         self.usage_queue
@@ -870,7 +888,7 @@ impl AppBuilder {
         match create_named_provider(name, &self.config) {
             Ok(provider) => {
                 tracing::info!(config_key, provider = %name, "subsystem provider configured");
-                Some(UnmeteredProvider(provider))
+                Some(UnmeteredProvider(self.meter_embeddings(provider)))
             }
             Err(e) => {
                 tracing::warn!(
@@ -931,7 +949,7 @@ impl AppBuilder {
         match create_named_provider(name, &self.config) {
             Ok(ep) => {
                 tracing::info!(provider = %name, "Using dedicated embed provider");
-                Some(ep)
+                Some(self.meter_embeddings(ep))
             }
             Err(e) => {
                 tracing::warn!(

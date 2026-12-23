@@ -314,6 +314,10 @@ fn default_pricing() -> HashMap<String, ModelPricing> {
     m.insert("gpt-5".into(), openai_pricing(0.125, 1.0));
     // GPT-5 mini ($0.25/$2 per 1M tokens)
     m.insert("gpt-5-mini".into(), openai_pricing(0.025, 0.2));
+    // OpenAI embeddings, input only ($0.02 / $0.13 / $0.10 per 1M tokens)
+    m.insert("text-embedding-3-small".into(), openai_pricing(0.002, 0.0));
+    m.insert("text-embedding-3-large".into(), openai_pricing(0.013, 0.0));
+    m.insert("text-embedding-ada-002".into(), openai_pricing(0.01, 0.0));
     m
 }
 
@@ -906,6 +910,20 @@ mod tests {
         // 0.025 + 0.2 = 0.225
         let spend = tracker.current_spend().as_f64();
         assert!((spend - 0.225).abs() < 0.001);
+    }
+
+    #[test]
+    fn embedding_models_are_priced_by_input_only() {
+        for (model, expected) in [
+            ("text-embedding-3-small", 0.002),
+            ("text-embedding-3-large", 0.013),
+            ("text-embedding-ada-002", 0.01),
+        ] {
+            let tracker = CostTracker::new(DailyBudget::Limited(Cents::new(1000.0)));
+            record(&tracker, "cloud", model, 1000, 0);
+            let spend = tracker.current_spend().as_f64();
+            assert!((spend - expected).abs() < 1e-9, "{model}: {spend}");
+        }
     }
 
     #[test]

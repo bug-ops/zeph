@@ -10,7 +10,7 @@ use std::collections::HashSet;
 use std::io;
 use std::path::Path;
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use std::sync::RwLock;
 use tokio::task::JoinSet;
@@ -20,6 +20,7 @@ use zeph_config::features::VaultBackend;
 use zeph_core::redact::scrub_content;
 use zeph_core::vault::{AgeVaultProvider, ArcAgeVaultProvider, VaultProvider};
 use zeph_llm::gonka::RequestSigner;
+use zeph_llm::gonka::endpoints::GonkaEndpoint;
 
 use crate::commands::doctor::{CheckResult, CheckStatus, DoctorReport};
 
@@ -175,7 +176,7 @@ fn build_probe_client(timeout_secs: u64) -> reqwest::Result<reqwest::Client> {
 /// The caller instruments this future with a tracing span.
 async fn probe_node(
     check_name: String,
-    node_url: String,
+    endpoint: GonkaEndpoint,
     node_label: String,
     model: String,
     signer: Arc<RequestSigner>,
@@ -185,13 +186,8 @@ async fn probe_node(
     let start = Instant::now();
     let body_bytes = build_probe_body(&model);
 
-    let timestamp_ns = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-
-    let sig = match signer.sign(&body_bytes, timestamp_ns, signer.address()) {
-        Ok(s) => s,
+    let request = match signer.signed_post(&client, &endpoint, "/chat/completions", body_bytes) {
+        Ok(request) => request,
         Err(e) => {
             return (
                 check_name.clone(),
@@ -203,16 +199,6 @@ async fn probe_node(
             );
         }
     };
-
-    let url = format!("{}/chat/completions", node_url.trim_end_matches('/'));
-
-    let request = client
-        .post(&url)
-        .header("Content-Type", "application/json")
-        .header("X-Timestamp", timestamp_ns.to_string())
-        .header("X-Signature", &sig)
-        .header("X-Address", signer.address())
-        .body(body_bytes);
 
     let result = tokio::time::timeout(Duration::from_secs(timeout_secs), request.send()).await;
     let check_result = classify_probe_result(result, &check_name, &node_label, timeout_secs, start);
@@ -351,8 +337,11 @@ async fn probe_all_nodes(
 
             let label = node.name.clone().unwrap_or_else(|| node.url.clone());
             let check_name = format!("gonka.node[{idx}]");
-            let node_url = node.url.clone();
-            let span_url = node_url.clone();
+            let endpoint = GonkaEndpoint {
+                base_url: node.url.clone(),
+                address: node.address.clone(),
+            };
+            let span_url = node.url.clone();
             let signer = Arc::clone(&signer);
             let client = Arc::clone(&client);
             let model = model.clone();
@@ -361,7 +350,7 @@ async fn probe_all_nodes(
                 async move {
                     let (name, result) = probe_node(
                         check_name,
-                        node_url,
+                        endpoint,
                         label,
                         model,
                         signer,
@@ -624,7 +613,10 @@ mod tests {
 
         let (_, result) = probe_node(
             "gonka.node[0]".to_owned(),
-            origin.uri(),
+            GonkaEndpoint {
+                base_url: origin.uri(),
+                address: "gonka1node".to_owned(),
+            },
             "node".to_owned(),
             "model".to_owned(),
             signer,
@@ -636,6 +628,46 @@ mod tests {
         assert_eq!(result.status, CheckStatus::Warn);
         assert!(result.detail.contains("HTTP 307"), "{}", result.detail);
         assert!(target.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn gonka_doctor_probe_signs_like_the_provider() {
+        use wiremock::matchers::any;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let node = MockServer::start().await;
+        Mock::given(any())
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&node)
+            .await;
+        let signer = Arc::new(RequestSigner::from_hex(&"11".repeat(32), "gonka").unwrap());
+
+        probe_node(
+            "gonka.node[0]".to_owned(),
+            GonkaEndpoint {
+                base_url: format!("{}/", node.uri()),
+                address: "gonka1node".to_owned(),
+            },
+            "node".to_owned(),
+            "model".to_owned(),
+            Arc::clone(&signer),
+            Arc::new(build_probe_client(5).unwrap()),
+            5,
+        )
+        .await;
+
+        let requests = node.received_requests().await.unwrap();
+        let request = &requests[0];
+        let header = |name: &str| request.headers[name].to_str().unwrap();
+        assert_eq!(request.url.path(), "/chat/completions");
+        assert_eq!(header("x-gonka-sender"), signer.address());
+        let timestamp_ns = header("x-gonka-timestamp").parse().unwrap();
+        assert_eq!(
+            header("x-gonka-signature"),
+            signer
+                .sign(&request.body, timestamp_ns, "gonka1node")
+                .unwrap()
+        );
     }
 
     #[tokio::test]

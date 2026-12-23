@@ -719,10 +719,9 @@ async fn handled_slash_command_reports_authoritative_queue_count() {
 async fn model_command_reports_a_dropped_reasoning_override() {
     let claude =
         zeph_llm::claude::ClaudeProvider::new("key".into(), "claude-sonnet-5".into(), 4096);
-    let mut provider = AnyProvider::Claude(claude);
-    provider.set_thinking_budget(Some(8000)).unwrap();
-    let mut agent = agent_with_model_pool(provider);
+    let mut agent = agent_with_model_pool(AnyProvider::Claude(claude));
     agent.runtime.config.active_provider_name = "mock".to_owned();
+    zeph_commands::ModelAccess::handle_think_tokens(&mut agent, "8000").await;
 
     let with_override = agent.model_switch_as_string("model-a").await;
     let without_override = agent.model_switch_as_string("model-b").await;

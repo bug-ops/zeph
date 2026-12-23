@@ -63,6 +63,7 @@ pub mod terminal_title;
 pub use any::AnyChannel;
 pub use cli::CliChannel;
 pub use json_cli::JsonCliChannel;
+pub use line_editor::restore_terminal_mode;
 
 /// Shared timeout for interactive confirmation dialogs across all remote channels.
 ///

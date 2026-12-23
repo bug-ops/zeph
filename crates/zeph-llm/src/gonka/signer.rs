@@ -32,6 +32,7 @@ use ripemd::Digest as _;
 use zeroize::Zeroizing;
 
 use crate::error::LlmError;
+use crate::gonka::endpoints::{GonkaEndpoint, now_ns};
 
 /// Gonka request signer backed by a secp256k1 private key.
 ///
@@ -89,6 +90,56 @@ impl RequestSigner {
     #[must_use]
     pub fn address(&self) -> &str {
         &self.address
+    }
+
+    /// Builds the signed `POST {endpoint.base_url}{path}` that a Gonka node accepts.
+    ///
+    /// The signature binds `body`, a fresh timestamp and the node's `endpoint.address`, so a
+    /// request cannot be replayed against another node. The provider and `zeph gonka doctor`
+    /// both send through this, so a probe tests what real requests do.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`Self::sign`].
+    ///
+    /// # Examples
+    ///
+    /// ```rust,no_run
+    /// use zeph_llm::gonka::RequestSigner;
+    /// use zeph_llm::gonka::endpoints::GonkaEndpoint;
+    ///
+    /// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
+    /// let signer = RequestSigner::from_hex(&"11".repeat(32), "gonka")?;
+    /// let node = GonkaEndpoint {
+    ///     base_url: "https://node1.gonka.ai".into(),
+    ///     address: "gonka1node".into(),
+    /// };
+    /// // A followed redirect would resend the signed request to another host.
+    /// let client = reqwest::Client::builder()
+    ///     .redirect(reqwest::redirect::Policy::none())
+    ///     .build()?;
+    /// let request = signer.signed_post(&client, &node, "/chat/completions", b"{}".to_vec())?;
+    /// request.send().await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn signed_post(
+        &self,
+        client: &reqwest::Client,
+        endpoint: &GonkaEndpoint,
+        path: &str,
+        body: Vec<u8>,
+    ) -> Result<reqwest::RequestBuilder, LlmError> {
+        let timestamp_ns = u128::from(now_ns());
+        let signature = self.sign(&body, timestamp_ns, &endpoint.address)?;
+        let base_url = endpoint.base_url.trim_end_matches('/');
+        Ok(client
+            .post(format!("{base_url}{path}"))
+            .header("Content-Type", "application/json")
+            .header("X-Gonka-Timestamp", timestamp_ns.to_string())
+            .header("X-Gonka-Signature", signature)
+            .header("X-Gonka-Sender", self.address())
+            .body(body))
     }
 
     /// Signs a Gonka request and returns a base64-encoded (STANDARD, with padding) signature.

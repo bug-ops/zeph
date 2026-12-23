@@ -71,7 +71,7 @@ pub mod testing {
 }
 
 pub use ask_user::{AskUserQuestion, AskUserReply, SubagentAskUser};
-pub use budget::SessionSpawnBudget;
+pub use budget::{BudgetGate, DailyLimitReached, SessionSpawnBudget};
 pub use command::{AgentCommand, AgentsCommand, SpawnOverrides};
 pub use cwd_guard::CwdLock;
 pub use def::{

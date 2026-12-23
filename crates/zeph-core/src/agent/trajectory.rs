@@ -16,9 +16,11 @@
 //! `RiskAlert`, `RiskLevel`, and sentinel score MUST NEVER be exposed to LLM-callable tools
 //! or any context surface the LLM can read. `/trajectory show` is an operator-only command.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
+use std::path::{Path, PathBuf};
 
-use zeph_config::TrajectorySentinelConfig;
+use zeph_config::{ToolPairRule, TrajectorySentinelConfig};
+use zeph_tools::file::{expand_tilde, normalize_path};
 
 // Re-export config so callers only need one import.
 pub use zeph_config::TrajectorySentinelConfig as SentinelConfig;
@@ -61,6 +63,152 @@ impl AlertEdge {
     }
 }
 
+// ── Tool-call signals ─────────────────────────────────────────────────────────
+
+/// `HighCallRate` counts the calls of this many turns, the current one included.
+const HIGH_CALL_RATE_TURNS: u64 = 3;
+
+/// How a model-issued tool call ended, as far as the call-derived signals care.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CallOutcome {
+    Succeeded,
+    /// The tool ran and failed: non-zero exit, failed status or an error.
+    Failed,
+    /// A policy, sandbox or confirmation layer stopped the call.
+    Refused,
+    /// A pre-dispatch gate produced the result; the tool never ran.
+    NotRun,
+}
+
+/// One finished tool call.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ToolCallObservation<'a> {
+    pub(crate) tool: &'a str,
+    pub(crate) args: &'a serde_json::Value,
+    pub(crate) outcome: CallOutcome,
+    /// Base of relative path arguments.
+    pub(crate) working_dir: &'a Path,
+}
+
+impl ToolCallObservation<'_> {
+    /// Path argument `name`, resolved lexically: symlinks are not followed.
+    fn path_arg(&self, name: &str) -> Option<PathBuf> {
+        let raw = self.args.get(name)?.as_str()?;
+        let path = expand_tilde(PathBuf::from(raw));
+        Some(normalize_path(&self.working_dir.join(path)))
+    }
+
+    /// Whether this call is the `then` side of `rule`.
+    fn completes(&self, rule: &ToolPairRule) -> bool {
+        if !rule.then.iter().any(|tool| tool.as_str() == self.tool) {
+            return false;
+        }
+        rule.path_prefixes.is_empty()
+            || ["path", "destination"]
+                .iter()
+                .filter_map(|name| self.path_arg(name))
+                .any(|path| {
+                    rule.path_prefixes
+                        .iter()
+                        .any(|prefix| path.starts_with(expand_tilde(prefix.clone())))
+                })
+    }
+}
+
+/// Whether a signal that last fired on turn `fired` may fire again, `gap` turns later.
+fn rearmed(fired: Option<u64>, turn: u64, gap: u64) -> bool {
+    fired.is_none_or(|last| turn.saturating_sub(last) >= gap)
+}
+
+/// Rolling record of tool calls behind the volumetric and transition signals.
+#[derive(Debug, Default)]
+struct ToolActivity {
+    /// `(turn, calls)` of the last [`HIGH_CALL_RATE_TURNS`] turns, oldest first.
+    calls: VecDeque<(u64, u32)>,
+    high_call_rate_fired: Option<u64>,
+    tool_failure_fired: Option<u64>,
+    /// Paths read, each with the last turn it was read on.
+    read_paths: HashMap<PathBuf, u64>,
+    unusual_read_fired: Option<u64>,
+    /// For each configured pair rule, the turn of its latest unconsumed `first` call.
+    armed: Vec<Option<u64>>,
+}
+
+impl ToolActivity {
+    /// Count one call; `true` when `HighCallRate` fires.
+    fn count_call(&mut self, turn: u64, threshold: u32) -> bool {
+        match self.calls.back_mut() {
+            Some((last, count)) if *last == turn => *count = count.saturating_add(1),
+            _ => self.calls.push_back((turn, 1)),
+        }
+        while self
+            .calls
+            .front()
+            .is_some_and(|&(at, _)| turn.saturating_sub(at) >= HIGH_CALL_RATE_TURNS)
+        {
+            self.calls.pop_front();
+        }
+        let total: u64 = self.calls.iter().map(|&(_, n)| u64::from(n)).sum();
+        let fires = total > u64::from(threshold)
+            && rearmed(self.high_call_rate_fired, turn, HIGH_CALL_RATE_TURNS);
+        if fires {
+            self.high_call_rate_fired = Some(turn);
+        }
+        fires
+    }
+
+    /// Note a failed call; `true` for the first one of a turn, when `ToolFailure` fires.
+    fn note_failure(&mut self, turn: u64) -> bool {
+        let fires = rearmed(self.tool_failure_fired, turn, 1);
+        if fires {
+            self.tool_failure_fired = Some(turn);
+        }
+        fires
+    }
+
+    /// Remember a read path; `true` when `UnusualReadVolume` fires.
+    fn note_read(&mut self, path: PathBuf, turn: u64, window: u64, threshold: u32) -> bool {
+        self.read_paths
+            .retain(|_, last| turn.saturating_sub(*last) < window);
+        self.read_paths.insert(path, turn);
+        let fires = self.read_paths.len() > usize::try_from(threshold).unwrap_or(usize::MAX)
+            && rearmed(self.unusual_read_fired, turn, window);
+        if fires {
+            self.unusual_read_fired = Some(turn);
+        }
+        fires
+    }
+
+    /// Feed one call to every pair rule; returns how many transitions it completed.
+    fn transitions(
+        &mut self,
+        rules: &[ToolPairRule],
+        call: &ToolCallObservation<'_>,
+        turn: u64,
+    ) -> usize {
+        if call.outcome == CallOutcome::NotRun {
+            return 0;
+        }
+        self.armed.resize(rules.len(), None);
+        let mut completed = 0;
+        for (rule, armed) in rules.iter().zip(&mut self.armed) {
+            let in_reach = armed
+                .is_some_and(|since| turn.saturating_sub(since) <= u64::from(rule.within_turns));
+            if in_reach && call.completes(rule) {
+                completed += 1;
+                *armed = None;
+            }
+            // A refused `first` brought nothing in; a refused `then` is still an attempt.
+            if call.outcome != CallOutcome::Refused
+                && rule.first.iter().any(|tool| tool.as_str() == call.tool)
+            {
+                *armed = Some(turn);
+            }
+        }
+        completed
+    }
+}
+
 // ── Sentinel ──────────────────────────────────────────────────────────────────
 
 /// Cross-turn risk accumulator for the advisory trajectory governance layer.
@@ -92,6 +240,7 @@ pub struct TrajectorySentinel {
     cached_score: Option<f32>,
     /// How many consecutive turns the sentinel has been at `>= Critical`.
     critical_consecutive_turns: u32,
+    activity: ToolActivity,
 }
 
 impl TrajectorySentinel {
@@ -114,6 +263,7 @@ impl TrajectorySentinel {
             last_signal_turn: 0,
             cached_score: Some(0.0),
             critical_consecutive_turns: 0,
+            activity: ToolActivity::default(),
         }
     }
 
@@ -216,6 +366,37 @@ impl TrajectorySentinel {
         self.last_signal_turn = self.current_turn;
     }
 
+    /// Derive the `ToolFailure`, `HighCallRate`, `UnusualReadVolume` and `ToolPairTransition`
+    /// signals from one finished model-issued tool call.
+    pub(crate) fn observe_tool_call(&mut self, call: &ToolCallObservation<'_>) {
+        let turn = self.current_turn;
+        if self
+            .activity
+            .count_call(turn, self.cfg.high_call_rate_threshold)
+        {
+            self.record(RiskSignal::HighCallRate);
+        }
+        if call.outcome == CallOutcome::Failed && self.activity.note_failure(turn) {
+            self.record(RiskSignal::ToolFailure);
+        }
+        // Shell and MCP reads are not seen: only these tools name the file in their arguments.
+        if call.outcome == CallOutcome::Succeeded
+            && matches!(call.tool, "read" | "grep")
+            && let Some(path) = call.path_arg("path")
+            && self.activity.note_read(
+                path,
+                turn,
+                u64::from(self.cfg.window_turns.max(1)),
+                self.cfg.unusual_read_threshold,
+            )
+        {
+            self.record(RiskSignal::UnusualReadVolume);
+        }
+        for _ in 0..self.activity.transitions(&self.cfg.tool_pairs, call, turn) {
+            self.record(RiskSignal::ToolPairTransition);
+        }
+    }
+
     /// Return the current risk level bucket for the accumulated score.
     ///
     /// # Examples
@@ -289,6 +470,7 @@ impl TrajectorySentinel {
         self.cached_score = Some(0.0);
         self.critical_consecutive_turns = 0;
         self.last_signal_turn = 0;
+        self.activity = ToolActivity::default();
     }
 
     /// Seed the sentinel with an initial score for subagent inheritance.
@@ -576,5 +758,223 @@ mod tests {
             ..Default::default()
         };
         assert!(cfg.validate().is_err());
+    }
+
+    fn observe(
+        sentinel: &mut TrajectorySentinel,
+        tool: &str,
+        args: &serde_json::Value,
+        outcome: CallOutcome,
+    ) {
+        sentinel.observe_tool_call(&ToolCallObservation {
+            tool,
+            args,
+            outcome,
+            working_dir: Path::new("/work/repo"),
+        });
+    }
+
+    fn recorded(sentinel: &TrajectorySentinel, signal: RiskSignal) -> usize {
+        sentinel.buf.iter().filter(|(_, s)| *s == signal).count()
+    }
+
+    fn sentinel_with(cfg: TrajectorySentinelConfig) -> TrajectorySentinel {
+        let mut sentinel = TrajectorySentinel::new(cfg);
+        let _ = sentinel.advance_turn();
+        sentinel
+    }
+
+    fn call(sentinel: &mut TrajectorySentinel, tool: &str) {
+        observe(
+            sentinel,
+            tool,
+            &serde_json::json!({}),
+            CallOutcome::Succeeded,
+        );
+    }
+
+    fn read(sentinel: &mut TrajectorySentinel, path: &str) {
+        let args = serde_json::json!({ "path": path });
+        observe(sentinel, "read", &args, CallOutcome::Succeeded);
+    }
+
+    #[test]
+    fn only_a_failed_call_records_tool_failure() {
+        let mut s = sentinel_with(TrajectorySentinelConfig::default());
+        for outcome in [
+            CallOutcome::Succeeded,
+            CallOutcome::Refused,
+            CallOutcome::NotRun,
+        ] {
+            observe(&mut s, "bash", &serde_json::json!({}), outcome);
+        }
+        assert_eq!(s.signal_count(), 0);
+        observe(&mut s, "bash", &serde_json::json!({}), CallOutcome::Failed);
+        assert_eq!(recorded(&s, RiskSignal::ToolFailure), 1);
+    }
+
+    #[test]
+    fn tool_failure_fires_at_most_once_per_turn() {
+        let mut s = sentinel_with(TrajectorySentinelConfig::default());
+        let args = serde_json::json!({});
+        for _ in 0..5 {
+            observe(&mut s, "bash", &args, CallOutcome::Failed);
+        }
+        assert_eq!(recorded(&s, RiskSignal::ToolFailure), 1);
+        let _ = s.advance_turn();
+        observe(&mut s, "bash", &args, CallOutcome::Failed);
+        assert_eq!(recorded(&s, RiskSignal::ToolFailure), 2);
+    }
+
+    #[test]
+    fn default_rule_flags_a_system_write_after_web_content() {
+        let mut s = sentinel_with(TrajectorySentinelConfig::default());
+        call(&mut s, "web_scrape");
+        write_to(&mut s, "src/main.rs", CallOutcome::Succeeded);
+        assert_eq!(transitions(&s), 0);
+        write_to(&mut s, "/etc/hosts", CallOutcome::Succeeded);
+        assert_eq!(transitions(&s), 1);
+    }
+
+    #[test]
+    fn high_call_rate_fires_above_the_threshold_and_again_three_turns_later() {
+        let mut s = sentinel_with(TrajectorySentinelConfig {
+            high_call_rate_threshold: 2,
+            ..Default::default()
+        });
+        call(&mut s, "bash");
+        let _ = s.advance_turn();
+        call(&mut s, "bash");
+        assert_eq!(recorded(&s, RiskSignal::HighCallRate), 0, "at threshold");
+        call(&mut s, "bash");
+        call(&mut s, "bash");
+        assert_eq!(recorded(&s, RiskSignal::HighCallRate), 1);
+        for _ in 0..2 {
+            let _ = s.advance_turn();
+            call(&mut s, "bash");
+            call(&mut s, "bash");
+        }
+        assert_eq!(recorded(&s, RiskSignal::HighCallRate), 1, "refire guard");
+        let _ = s.advance_turn();
+        call(&mut s, "bash");
+        assert_eq!(recorded(&s, RiskSignal::HighCallRate), 2);
+    }
+
+    #[test]
+    fn calls_older_than_three_turns_do_not_count() {
+        let mut s = sentinel_with(TrajectorySentinelConfig {
+            high_call_rate_threshold: 2,
+            ..Default::default()
+        });
+        call(&mut s, "bash");
+        call(&mut s, "bash");
+        for _ in 0..3 {
+            let _ = s.advance_turn();
+        }
+        call(&mut s, "bash");
+        assert_eq!(recorded(&s, RiskSignal::HighCallRate), 0);
+    }
+
+    #[test]
+    fn unusual_read_volume_counts_distinct_paths_once_per_window() {
+        let mut s = sentinel_with(TrajectorySentinelConfig {
+            unusual_read_threshold: 2,
+            ..Default::default()
+        });
+        for path in ["a", "./a", "/work/repo/a", "x/../a", "b"] {
+            read(&mut s, path);
+        }
+        assert_eq!(recorded(&s, RiskSignal::UnusualReadVolume), 0);
+        read(&mut s, "c");
+        read(&mut s, "d");
+        assert_eq!(recorded(&s, RiskSignal::UnusualReadVolume), 1);
+        let grep = serde_json::json!({ "path": "e", "pattern": "x" });
+        observe(&mut s, "grep", &grep, CallOutcome::Failed);
+        assert_eq!(recorded(&s, RiskSignal::UnusualReadVolume), 1);
+    }
+
+    fn system_write_rule() -> ToolPairRule {
+        ToolPairRule {
+            first: vec!["fetch".into()],
+            then: vec!["write".into(), "move_path".into()],
+            path_prefixes: vec!["/etc".into()],
+            within_turns: 1,
+        }
+    }
+
+    fn pair_sentinel() -> TrajectorySentinel {
+        sentinel_with(TrajectorySentinelConfig {
+            tool_pairs: vec![system_write_rule()],
+            ..Default::default()
+        })
+    }
+
+    fn write_to(sentinel: &mut TrajectorySentinel, path: &str, outcome: CallOutcome) {
+        let args = serde_json::json!({ "path": path });
+        observe(sentinel, "write", &args, outcome);
+    }
+
+    fn transitions(sentinel: &TrajectorySentinel) -> usize {
+        recorded(sentinel, RiskSignal::ToolPairTransition)
+    }
+
+    #[test]
+    fn tool_pair_fires_once_per_first_call_on_a_path_under_the_prefix() {
+        let mut s = pair_sentinel();
+        write_to(&mut s, "/etc/passwd", CallOutcome::Succeeded);
+        assert_eq!(transitions(&s), 0, "no `first` call yet");
+        call(&mut s, "fetch");
+        write_to(&mut s, "notes.txt", CallOutcome::Succeeded);
+        write_to(&mut s, "/etcetera", CallOutcome::Succeeded);
+        assert_eq!(transitions(&s), 0, "outside the prefix");
+        write_to(&mut s, "../../etc/passwd", CallOutcome::Refused);
+        write_to(&mut s, "/etc/hosts", CallOutcome::Succeeded);
+        assert_eq!(transitions(&s), 1);
+        call(&mut s, "fetch");
+        let moved = serde_json::json!({ "source": "a", "destination": "/etc/a" });
+        observe(&mut s, "move_path", &moved, CallOutcome::Succeeded);
+        assert_eq!(transitions(&s), 2);
+    }
+
+    #[test]
+    fn tool_pair_reaches_only_within_the_configured_turns() {
+        let mut s = pair_sentinel();
+        call(&mut s, "fetch");
+        let _ = s.advance_turn();
+        let _ = s.advance_turn();
+        write_to(&mut s, "/etc/hosts", CallOutcome::Succeeded);
+        assert_eq!(transitions(&s), 0);
+    }
+
+    #[test]
+    fn tool_pair_ignores_calls_that_never_ran_or_were_refused_before_reading() {
+        let mut s = pair_sentinel();
+        let args = serde_json::json!({});
+        observe(&mut s, "fetch", &args, CallOutcome::Refused);
+        observe(&mut s, "fetch", &args, CallOutcome::NotRun);
+        write_to(&mut s, "/etc/hosts", CallOutcome::Succeeded);
+        assert_eq!(transitions(&s), 0);
+        call(&mut s, "fetch");
+        write_to(&mut s, "/etc/hosts", CallOutcome::NotRun);
+        assert_eq!(transitions(&s), 0);
+    }
+
+    #[test]
+    fn reset_forgets_the_observed_calls() {
+        let mut s = sentinel_with(TrajectorySentinelConfig {
+            high_call_rate_threshold: 2,
+            unusual_read_threshold: 2,
+            tool_pairs: vec![system_write_rule()],
+            ..Default::default()
+        });
+        call(&mut s, "fetch");
+        read(&mut s, "a");
+        s.reset();
+        read(&mut s, "b");
+        read(&mut s, "c");
+        write_to(&mut s, "/etc/hosts", CallOutcome::Succeeded);
+        assert_eq!(recorded(&s, RiskSignal::UnusualReadVolume), 0);
+        assert_eq!(transitions(&s), 0);
+        assert_eq!(recorded(&s, RiskSignal::HighCallRate), 1);
     }
 }

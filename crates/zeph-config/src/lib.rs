@@ -211,7 +211,7 @@ pub use sanitizer::{
 pub use sanitizer::{GuardrailAction, GuardrailConfig, GuardrailFailStrategy};
 pub use security::{
     CapabilityScopesConfig, PatternStrictness, ScannerConfig, ScopeConfig, SecurityConfig,
-    ShadowSentinelConfig, TimeoutConfig, TrajectorySentinelConfig, TrustConfig,
+    ShadowSentinelConfig, TimeoutConfig, ToolPairRule, TrajectorySentinelConfig, TrustConfig,
 };
 pub use serve::ServeConfig;
 pub use session::{RecapConfig, ResumeConfig, SessionConfig};

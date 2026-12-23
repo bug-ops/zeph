@@ -84,6 +84,7 @@ use coe::CoeRouter;
 use reputation::ReputationTracker;
 use thompson::ThompsonState;
 
+use crate::any::AnyProvider;
 use crate::ema::EmaTracker;
 use crate::status::StatusSender;
 
@@ -183,7 +184,7 @@ pub struct RouterProvider {
     bandit_config: Option<BanditRouterConfig>,
     /// Dedicated embedding provider for bandit feature vectors.
     /// When `None`, bandit falls back to Thompson/uniform on embed failure.
-    bandit_embedding_provider: Option<Arc<dyn crate::provider_dyn::LlmProviderDyn>>,
+    bandit_embedding_provider: Option<Arc<AnyProvider>>,
     /// LRU embedding cache: maps query-string hash to feature vector.
     /// Shared across requests; keyed by `u64` hash of query text.
     bandit_embed_cache: Arc<Mutex<BanditEmbedCache>>,
@@ -197,6 +198,8 @@ pub struct RouterProvider {
     quality_gate: Option<f32>,
     /// `CoE` (Collaborative Entropy) router. `None` when `CoE` is disabled.
     coe: Option<Arc<CoeRouter>>,
+    /// The provider behind [`CoeRouter::embed`], kept concrete so a usage sink can be attached.
+    coe_embed: Option<Arc<AnyProvider>>,
     /// Per-call timeout for `embed()` across all non-bandit providers (milliseconds).
     /// Defaults to 5000 ms. A stalled provider is skipped and the next one is tried.
     embed_timeout_ms: u64,

@@ -125,6 +125,17 @@ fn network_denied_for_task(task: Option<&zeph_orchestration::TaskNode>) -> bool 
     )
 }
 
+/// Whether a running task of the plan is assigned to one of the sub-agents in `handles`.
+fn runs_any_of(scheduler: &zeph_orchestration::DagScheduler, handles: &[String]) -> bool {
+    scheduler.graph().tasks.iter().any(|task| {
+        task.status == zeph_orchestration::TaskStatus::Running
+            && task
+                .assigned_agent
+                .as_ref()
+                .is_some_and(|agent| handles.contains(agent))
+    })
+}
+
 /// Derive the per-task tool allowlist to intersect into `SpawnContext::inherited_tool_allowlist`
 /// for `task`, narrowed against the real spawn-time `universe` of usable tool ids (#6526).
 ///
@@ -868,9 +879,16 @@ impl<C: crate::channel::Channel> Agent<C> {
             .as_mut()
             .expect("subagent_manager checked above");
 
+        let budget_stops = self.runtime.metrics.usage_queue.budget_stops();
         let on_done = {
             use zeph_orchestration::{TaskEvent, TaskOutcome};
             move |handle_id: String, result: Result<String, zeph_subagent::SubAgentError>| {
+                // A daily-limit stop pauses the plan instead of failing the task: with no
+                // task event the task stays resumable.
+                if matches!(result, Err(zeph_subagent::SubAgentError::DailyBudget(_))) {
+                    budget_stops.report(handle_id);
+                    return;
+                }
                 let tx = event_tx;
                 let sup = task_supervisor.clone();
                 let task_handle = handle_id.clone();
@@ -1186,6 +1204,8 @@ impl<C: crate::channel::Channel> Agent<C> {
         // Reset on process restart — restart-safety is provided by predicate_outcome.is_none().
         let mut in_flight_predicate_evals: std::collections::HashSet<zeph_orchestration::TaskId> =
             std::collections::HashSet::new();
+        let budget_stops = self.runtime.metrics.usage_queue.budget_stops();
+        let mut stopped_by_subagent = false;
 
         let loop_end = 'tick: loop {
             let actions = scheduler.tick();
@@ -1206,7 +1226,7 @@ impl<C: crate::channel::Channel> Agent<C> {
             // of leaking (issue #6288: an unconditional `break 'tick` here would bypass the
             // per-tick reap entirely on the terminating tick).
             let mut done_status: Option<zeph_orchestration::GraphStatus> = None;
-            let mut budget_stop = false;
+            let mut budget_stop = stopped_by_subagent;
 
             'actions: for action in actions {
                 if calls_llm(&action) {
@@ -1657,7 +1677,7 @@ impl<C: crate::channel::Channel> Agent<C> {
 
             scheduler.record_batch_backoff(any_spawn_success, any_concurrency_failure);
 
-            self.process_pending_secret_requests(&mut denied_secrets)
+            self.process_pending_secret_requests(&mut denied_secrets, &cancel_token)
                 .await;
             self.notify_peer_messages().await;
 
@@ -1681,6 +1701,11 @@ impl<C: crate::channel::Channel> Agent<C> {
                         break 'tick SchedulerLoopEnd::Finished(s);
                     }
                     break 'tick SchedulerLoopEnd::Finished(zeph_orchestration::GraphStatus::Canceled);
+                }
+                // The limit is not re-checked: it may have cleared since (daily reset), and a
+                // stopped task has no agent left to finish it.
+                () = budget_stops.wait() => {
+                    stopped_by_subagent = runs_any_of(scheduler, &budget_stops.take());
                 }
                 () = scheduler.wait_event() => {}
                 result = async {
@@ -1751,7 +1776,7 @@ impl<C: crate::channel::Channel> Agent<C> {
             }
         };
 
-        self.process_pending_secret_requests(&mut std::collections::HashSet::new())
+        self.process_pending_secret_requests(&mut std::collections::HashSet::new(), &cancel_token)
             .await;
         self.notify_peer_messages().await;
 
@@ -2100,11 +2125,10 @@ impl<C: crate::channel::Channel> Agent<C> {
         };
         let mut finished = Vec::new();
         for (id, status) in mgr.statuses() {
+            // `Canceled` is reaped only once its task ended: joining it earlier would block.
             let terminal_status = matches!(
                 status.state,
-                zeph_subagent::SubAgentState::Completed
-                    | zeph_subagent::SubAgentState::Failed
-                    | zeph_subagent::SubAgentState::Canceled
+                zeph_subagent::SubAgentState::Completed | zeph_subagent::SubAgentState::Failed
             );
             if terminal_status || mgr.is_task_finished(&id) {
                 finished.push(id);
@@ -2123,10 +2147,12 @@ impl<C: crate::channel::Channel> Agent<C> {
     /// sub-agent. Denial is the default on timeout or channel error.
     ///
     /// `denied` tracks `(handle_id, secret_key)` pairs already denied this plan execution.
-    /// Re-requests for a denied pair are auto-denied without prompting the user.
+    /// Re-requests for a denied pair are auto-denied without prompting the user. Firing
+    /// `cancel` dismisses the prompt and denies the request.
     pub(super) async fn process_pending_secret_requests(
         &mut self,
         denied: &mut std::collections::HashSet<(String, String)>,
+        cancel: &CancellationToken,
     ) {
         loop {
             let pending = self
@@ -2159,13 +2185,15 @@ impl<C: crate::channel::Channel> Agent<C> {
                 ))
             );
             let approved = tokio::select! {
+                biased;
+                () = cancel.cancelled() => false,
                 result = self.channel.confirm(&prompt) => result.unwrap_or(false),
                 () = tokio::time::sleep(std::time::Duration::from_mins(2)) => {
                     let _ = self.channel.send("Secret request timed out.").await;
                     false
                 }
             };
-            if approved {
+            if approved && !cancel.is_cancelled() {
                 let ttl = std::time::Duration::from_mins(5);
                 let key = req.secret_key.clone();
                 let resolved = self.resolve_subagent_secret(&key);
@@ -3935,6 +3963,13 @@ mod tests {
             .await
             .unwrap();
         mgr.cancel(&task_id).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while !mgr.is_task_finished(&task_id) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("a canceled sub-agent task must end");
         agent.services.orchestration.subagent_manager = Some(mgr);
 
         assert_eq!(
@@ -5043,5 +5078,244 @@ mod tests {
 
         assert!(logs_contain("daily limit reached, verification skipped"));
         assert!(logs_contain("task_id=0"));
+    }
+
+    fn worker_def() -> zeph_subagent::SubAgentDef {
+        zeph_subagent::SubAgentDef::parse(
+            "---\nname: worker\ndescription: A worker\n---\n\nDo things.\n",
+        )
+        .unwrap()
+    }
+
+    /// Regression for #7380: joining a canceled sub-agent that is still unwinding would block the
+    /// agent loop until its in-flight call returns.
+    #[tokio::test]
+    async fn canceled_sub_agent_that_is_still_unwinding_is_not_joined() {
+        use crate::agent::agent_tests::*;
+        use zeph_subagent::SubAgentManager;
+
+        let mut agent = crate::agent::Agent::new(
+            mock_provider(vec!["unused".into()]),
+            MockChannel::new(vec![]),
+            create_test_registry(),
+            None,
+            5,
+            MockToolExecutor::no_tools(),
+        );
+        let supervisor =
+            zeph_common::TaskSupervisor::new(tokio_util::sync::CancellationToken::new());
+        let join_handle: zeph_common::task_supervisor::BlockingHandle<
+            Result<String, zeph_subagent::SubAgentError>,
+        > = supervisor.spawn_oneshot(Arc::from("unwinding"), std::future::pending);
+        let task_id = "unwinding-task".to_owned();
+        let (handle, _status_tx) = working_handle(&task_id, &worker_def(), join_handle);
+        let mut mgr = SubAgentManager::new(4);
+        mgr.insert_handle_for_test(task_id.clone(), handle);
+        mgr.cancel(&task_id).unwrap();
+        agent.services.orchestration.subagent_manager = Some(mgr);
+
+        let limit = std::time::Duration::from_secs(10);
+        tokio::time::timeout(limit, agent.collect_finished_subagents())
+            .await
+            .expect("the reap must not wait for the unwinding task");
+        let polled = tokio::time::timeout(limit, agent.poll_subagents())
+            .await
+            .expect("the poll must not wait for the unwinding task");
+
+        assert!(polled.is_empty(), "nothing is collected yet: {polled:?}");
+        let mgr = agent.services.orchestration.subagent_manager.as_ref();
+        assert_eq!(mgr.unwrap().statuses().len(), 1);
+    }
+
+    /// Regression for #7395: a canceled turn must not grant a secret, whatever the channel says.
+    #[tokio::test]
+    async fn canceled_secret_prompt_grants_nothing() {
+        use crate::agent::agent_tests::*;
+        use zeph_subagent::{SecretRequest, SubAgentManager};
+
+        let channel = MockChannel::new(vec![]);
+        let prompts = channel.confirmed_prompts.clone();
+        let mut agent = crate::agent::Agent::new(
+            mock_provider(vec!["unused".into()]),
+            channel,
+            create_test_registry(),
+            None,
+            5,
+            MockToolExecutor::no_tools(),
+        );
+        let supervisor =
+            zeph_common::TaskSupervisor::new(tokio_util::sync::CancellationToken::new());
+        let join_handle: zeph_common::task_supervisor::BlockingHandle<
+            Result<String, zeph_subagent::SubAgentError>,
+        > = supervisor.spawn_oneshot(Arc::from("asking"), std::future::pending);
+        let task_id = "asking-task".to_owned();
+        let (mut handle, _status_tx) = working_handle(&task_id, &worker_def(), join_handle);
+        let (request_tx, request_rx) = tokio::sync::mpsc::channel(1);
+        handle.pending_secret_rx = request_rx;
+        request_tx
+            .try_send(SecretRequest {
+                secret_key: "api-key".to_owned(),
+                reason: None,
+            })
+            .unwrap();
+        let mut mgr = SubAgentManager::new(4);
+        mgr.insert_handle_for_test(task_id, handle);
+        agent.services.orchestration.subagent_manager = Some(mgr);
+        let cancel = tokio_util::sync::CancellationToken::new();
+        cancel.cancel();
+        let mut denied = std::collections::HashSet::new();
+
+        agent
+            .process_pending_secret_requests(&mut denied, &cancel)
+            .await;
+
+        assert_eq!(denied.len(), 1, "the request must be denied");
+        assert!(prompts.lock().unwrap().is_empty(), "no prompt after cancel");
+    }
+
+    type CentPlan = (
+        crate::agent::Agent<crate::agent::agent_tests::MockChannel>,
+        zeph_orchestration::DagScheduler,
+        std::sync::Arc<std::sync::Mutex<u32>>,
+    );
+
+    /// A one-task plan for a sub-agent whose first model call spends the whole daily limit.
+    fn one_cent_plan() -> CentPlan {
+        use crate::agent::agent_tests::*;
+        use zeph_common::money::{Cents, CentsPer1k};
+        use zeph_llm::any::AnyProvider;
+        use zeph_llm::mock::MockProvider;
+        use zeph_llm::provider::{ChatResponse, ResponseUsage, ToolUseRequest};
+        use zeph_orchestration::{DagScheduler, RuleBasedRouter, TaskGraph, TaskNode};
+        use zeph_subagent::SubAgentManager;
+
+        let call = ToolUseRequest {
+            id: "c1".to_owned().into(),
+            name: "read".into(),
+            input: serde_json::json!({}),
+        };
+        let (mock, calls) = MockProvider::default()
+            .with_model_identifier("cent-model")
+            .with_response_usage(ResponseUsage {
+                input: 1_000,
+                ..ResponseUsage::default()
+            })
+            .with_tool_use(vec![
+                ChatResponse::tool_use(None, vec![call]),
+                ChatResponse::text("done"),
+            ]);
+        let free = CentsPer1k::new(0.0);
+        let tracker =
+            crate::cost::CostTracker::new(crate::cost::DailyBudget::Limited(Cents::new(1.0)))
+                .with_pricing(
+                    "cent-model",
+                    crate::cost::ModelPricing {
+                        prompt_cents_per_1k: CentsPer1k::new(1.0),
+                        completion_cents_per_1k: free,
+                        cache_read_cents_per_1k: free,
+                        cache_write_cents_per_1k: free,
+                    },
+                );
+        let mut agent = crate::agent::Agent::new(
+            AnyProvider::Mock(mock),
+            MockChannel::new(vec![]),
+            create_test_registry(),
+            None,
+            5,
+            MockToolExecutor::no_tools(),
+        )
+        .with_cost_tracker(tracker);
+        let config = zeph_config::OrchestrationConfig::default();
+        agent.services.orchestration.orchestration_config = config.clone();
+        let mut mgr = SubAgentManager::new(4);
+        mgr.definitions_mut().push(worker_def());
+        agent.services.orchestration.subagent_manager = Some(mgr);
+        let mut graph = TaskGraph::new("goal");
+        graph.tasks.push(TaskNode::new(0, "t", "do a task"));
+        let scheduler = DagScheduler::new(
+            graph,
+            &config,
+            Box::new(RuleBasedRouter),
+            vec![worker_def()],
+            None,
+        )
+        .unwrap();
+        (agent, scheduler, calls)
+    }
+
+    async fn run_to_budget_stop(
+        agent: &mut crate::agent::Agent<crate::agent::agent_tests::MockChannel>,
+        scheduler: &mut zeph_orchestration::DagScheduler,
+    ) {
+        let end = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            agent.run_scheduler_loop(scheduler, 1, tokio_util::sync::CancellationToken::new()),
+        )
+        .await
+        .expect("run_scheduler_loop must not hang")
+        .unwrap();
+
+        assert_eq!(
+            end,
+            SchedulerLoopEnd::BudgetExhausted {
+                interrupted: vec![zeph_orchestration::TaskId(0)]
+            }
+        );
+    }
+
+    /// Regression for #7379: a sub-agent stops at the daily limit and the plan pauses with its
+    /// task unfinished instead of failing it.
+    #[tokio::test]
+    async fn sub_agent_daily_limit_pauses_the_plan() {
+        let (mut agent, mut scheduler, calls) = one_cent_plan();
+
+        run_to_budget_stop(&mut agent, &mut scheduler).await;
+
+        assert_eq!(
+            *calls.lock().unwrap(),
+            1,
+            "no model call may start past the limit"
+        );
+    }
+
+    /// Regression for #7379: the limit may clear (daily reset) before the scheduler sees the stop.
+    /// The task has no agent and will send no event, so the plan must still pause.
+    #[tokio::test]
+    async fn limit_cleared_after_a_sub_agent_stop_still_pauses_the_plan() {
+        let (mut agent, mut scheduler, _calls) = one_cent_plan();
+        let mut spawned = 0;
+        for action in scheduler.tick() {
+            if let zeph_orchestration::SchedulerAction::Spawn {
+                task_id,
+                agent_def_name,
+                prompt,
+            } = action
+            {
+                agent
+                    .handle_scheduler_spawn_action(
+                        &mut scheduler,
+                        task_id,
+                        agent_def_name,
+                        prompt,
+                        &mut spawned,
+                        1,
+                    )
+                    .await;
+            }
+        }
+        let handle_id = scheduler.graph().tasks[0].assigned_agent.clone().unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            let mgr = agent.services.orchestration.subagent_manager.as_ref();
+            while !mgr.unwrap().is_task_finished(&handle_id) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the sub-agent must stop on the limit");
+        agent.runtime.metrics.cost_tracker = Some(std::sync::Arc::new(
+            crate::cost::CostTracker::new(crate::cost::DailyBudget::Unlimited),
+        ));
+
+        run_to_budget_stop(&mut agent, &mut scheduler).await;
     }
 }

@@ -81,12 +81,12 @@ fn spawn_cancel_request_bridge(
                 // `done_rx` is checked first so prompt completion deterministically wins once
                 // it's ready, even if `cancellation` also becomes ready in the same poll (e.g.
                 // a `$/cancel_request` arriving right as the prompt finishes) — otherwise an
-                // unbiased pick could call `notify_one()` after this watcher's job is already
+                // unbiased pick could cancel after this watcher's job is already
                 // done, leaking a stale permit onto the session's shared `cancel_signal` that
                 // would silently cancel the *next*, unrelated prompt.
                 biased;
                 _ = done_rx => {}
-                () = cancellation.cancelled() => cancel_signal.notify_one(),
+                () = cancellation.cancelled() => crate::agent::cancel_turn(&cancel_signal),
             }
             Ok(())
         });

@@ -206,6 +206,9 @@ pub(crate) struct SharedCore {
     /// session sharing this core means updates from any session apply to the one true
     /// in-process state instead of a disposable copy.
     pub(crate) rl_head: Option<zeph_skills::rl_head::RoutingHead>,
+    /// `[orchestration.adaptorch]` advisor. One per process: every session learns into the same
+    /// arm table, and a second instance would overwrite its state file.
+    pub(crate) topology_advisor: Option<std::sync::Arc<zeph_orchestration::TopologyAdvisor>>,
 }
 
 /// Build the resources common to `zeph serve-sessions` and standalone ACP session
@@ -224,7 +227,7 @@ pub(crate) async fn build_shared_core(
     supervisor: &zeph_common::TaskSupervisor,
 ) -> anyhow::Result<SharedCore> {
     let (provider, _status_tx, _status_rx) = app.build_provider().await?;
-    let embedding_provider = crate::bootstrap::create_embedding_provider(app.config(), &provider);
+    let embedding_provider = app.create_embedding_provider(&provider);
     let budget_tokens = app.auto_budget_tokens(&provider);
     // Safe-mode gate (#6031): shared by ACP and `serve` (both build agents from this
     // `SharedCore`) — an empty registry with no matching disables skill loading/matching for
@@ -288,6 +291,7 @@ pub(crate) async fn build_shared_core(
         memory,
         budget_tokens,
         rl_head,
+        topology_advisor: app.build_topology_advisor(),
     })
 }
 
@@ -524,6 +528,8 @@ pub(crate) struct SharedAgentDeps {
     ensemble_members: Vec<(String, zeph_llm::any::AnyProvider)>,
     orchestrator_provider: Option<zeph_llm::any::AnyProvider>,
     predicate_provider: Option<zeph_llm::any::AnyProvider>,
+    /// `[orchestration.adaptorch]` advisor, shared by all sessions so they learn one arm table.
+    topology_advisor: Option<std::sync::Arc<zeph_orchestration::TopologyAdvisor>>,
     /// `pub(crate)`: see `feedback_classifier`'s doc comment.
     pub(crate) quarantine_provider:
         Option<(zeph_llm::any::AnyProvider, zeph_sanitizer::QuarantineConfig)>,
@@ -720,6 +726,7 @@ async fn build_acp_deps(
             memory,
             budget_tokens,
             rl_head,
+            topology_advisor,
         },
         acp_mem_supervisor,
     ) = if let Some(p) = prebuilt_core {
@@ -955,7 +962,7 @@ async fn build_acp_deps(
     );
     let base_executor =
         crate::agent_setup::with_search_executor(base_executor, web_search_executor);
-    let index_provider = crate::bootstrap::resolve_index_embed_provider(config, provider.clone());
+    let index_provider = app.resolve_index_embed_provider(provider.clone());
     let inner_executor: std::sync::Arc<dyn zeph_tools::ErasedToolExecutor> = {
         let base: std::sync::Arc<dyn zeph_tools::ErasedToolExecutor> =
             std::sync::Arc::new(base_executor);
@@ -1311,6 +1318,7 @@ async fn build_acp_deps(
         predicate_provider: app
             .build_predicate_provider()
             .map(crate::bootstrap::UnmeteredProvider::billed_by_agent),
+        topology_advisor,
         quarantine_provider: app.build_quarantine_provider()?,
         guardrail_provider: app.build_guardrail_provider()?,
         audit_logger: acp_audit_logger,
@@ -1789,6 +1797,7 @@ async fn spawn_acp_agent(
     let ensemble_members = d.ensemble_members.clone();
     let orchestrator_provider = d.orchestrator_provider.clone();
     let predicate_provider = d.predicate_provider.clone();
+    let topology_advisor = d.topology_advisor.clone();
     let quarantine_provider = d.quarantine_provider.clone();
     let usage_queue = d.usage_queue.clone();
     let session_usage_queue = session_ctx.usage_queue.clone();
@@ -1825,10 +1834,10 @@ async fn spawn_acp_agent(
         .map(zeph_acp::ClientSystemPrompt::into_instruction_block);
 
     // Per-session receivers: each session gets its own mpsc::Receiver forwarded from the
-    // shared broadcast senders. The CancellationToken is derived from the AcpContext cancel
-    // signal so the forwarding task exits when the session ends (eviction, shutdown, or
-    // natural completion). This satisfies critic finding S1.
+    // shared broadcast senders. The forwarding tasks end with this session (completion or
+    // abort), not with a turn: they must not wait on the session's cancel signal.
     let adapter_cancel = zeph_memory::CancellationToken::new();
+    let _adapter_guard = adapter_cancel.clone().drop_guard();
     let reload_rx = broadcast_to_mpsc(skill_reload_tx.subscribe(), adapter_cancel.clone());
     let config_reload_rx = broadcast_to_mpsc(config_reload_tx.subscribe(), adapter_cancel.clone());
     #[cfg(feature = "scheduler")]
@@ -1953,15 +1962,6 @@ async fn spawn_acp_agent(
         let cancel_signal = Arc::clone(&ctx.cancel_signal);
         let provider_override = Arc::clone(&ctx.provider_override);
         let parent_tool_use_id = ctx.parent_tool_use_id.clone();
-        // Link adapter_cancel to session cancel_signal so the broadcast forwarding task
-        // exits when the ACP session is cancelled (eviction, shutdown, or completion).
-        let adapter_cancel_clone = adapter_cancel.clone();
-        let cancel_signal_clone = Arc::clone(&cancel_signal);
-        tokio::spawn(async move {
-            // EXEMPT(#5144): per-session cancel bridge; self-terminating single await; name collision risk under spawn
-            cancel_signal_clone.notified().await;
-            adapter_cancel_clone.cancel();
-        });
         let mut base: Arc<dyn ErasedToolExecutor> = Arc::clone(&tool_executor) as Arc<_>;
         if let Some(fs) = ctx.file_executor {
             // Suppress FileExecutor's read/write/glob when AcpFileExecutor is active.
@@ -1993,9 +1993,6 @@ async fn spawn_acp_agent(
             parent_tool_use_id,
         )
     } else {
-        // No AcpContext: the adapter forwarding tasks (skill reload, config reload, and
-        // scheduler receivers) run until adapter_cancel.cancel() is called explicitly at
-        // function end (line below), or until the mpsc sender is dropped.
         let base: Arc<dyn ErasedToolExecutor> = Arc::new(zeph_tools::CompositeExecutor::new(
             skill_loader_executor,
             zeph_tools::CompositeExecutor::new(
@@ -2443,6 +2440,8 @@ async fn spawn_acp_agent(
         agent = agent.with_predicate_provider(pp);
     }
 
+    agent = agent_setup::apply_topology_advisor(agent, topology_advisor);
+
     agent = agent_setup::apply_quarantine_provider(agent, quarantine_provider);
     {
         agent = agent_setup::apply_guardrail(agent, guardrail_provider);
@@ -2498,11 +2497,8 @@ async fn spawn_acp_agent(
         tracing::error!("ACP agent loop error: {e:#}");
     }
 
-    agent.shutdown().await;
-
-    // Ensure the adapter cancellation token is dropped/cancelled after the agent loop exits,
-    // which terminates the broadcast forwarding tasks for this session.
-    adapter_cancel.cancel();
+    // The MCP manager and memory are shared by all ACP sessions, so only this agent shuts down.
+    agent.shutdown_session().await;
 }
 
 /// Collect model keys from config when `acp.available_models` is not set.
@@ -2512,12 +2508,12 @@ async fn spawn_acp_agent(
 /// entry comes first and each entry starts with its configured model, because a new session
 /// starts on the first key.
 ///
-/// The disk cache of the entry's provider type is consulted (24 h TTL). When it is cold only the
-/// configured model is listed, so startup is never blocked on network I/O; `/model refresh`
-/// populates the caches at runtime.
+/// Embedding-only entries cannot serve chat and are left out. The disk cache the entry's own
+/// provider writes is consulted (24 h TTL). When it is cold only the configured model is listed,
+/// so startup is never blocked on network I/O; `/model refresh` populates the caches at runtime.
 #[cfg(feature = "acp")]
 async fn discover_models_from_config(config: &zeph_core::config::Config) -> Vec<String> {
-    use zeph_llm::model_cache::ModelCache;
+    use zeph_llm::model_cache::{ModelCache, writer_slug};
 
     let primary = config.llm.primary_provider();
     let ordered = primary.into_iter().chain(
@@ -2525,7 +2521,8 @@ async fn discover_models_from_config(config: &zeph_core::config::Config) -> Vec<
             .llm
             .providers
             .iter()
-            .filter(|&entry| primary.is_none_or(|primary| !std::ptr::eq(entry, primary))),
+            .filter(|&entry| primary.is_none_or(|primary| !std::ptr::eq(entry, primary)))
+            .filter(|entry| !entry.embed),
     );
 
     let mut models: Vec<String> = Vec::new();
@@ -2535,8 +2532,10 @@ async fn discover_models_from_config(config: &zeph_core::config::Config) -> Vec<
             .filter(|model| !model.is_empty())
             .unwrap_or_else(|| "unknown".to_owned());
         let mut block = vec![format!("{name}:{configured}")];
-        let cache = ModelCache::for_slug(entry.provider_type.as_str());
-        if !cache.is_stale_async().await
+        let cache = writer_slug(entry.provider_type, entry.base_url.as_deref())
+            .map(|slug| ModelCache::for_slug(&slug));
+        if let Some(cache) = cache
+            && !cache.is_stale_async().await
             && let Ok(Some(cached)) = cache.load_async().await
         {
             block.extend(
@@ -4795,6 +4794,50 @@ mod tests {
         assert!(factory("unknown:model-a").is_none());
     }
 
+    /// #7329: embedding entries are no chat keys, and cached models belong to the entry whose
+    /// provider cached them.
+    #[tokio::test]
+    async fn acp_discovery_skips_embed_entries_and_keeps_caches_per_host() {
+        use zeph_core::config::ProviderKind;
+        use zeph_llm::model_cache::{ModelCache, RemoteModelInfo, writer_slug};
+
+        let host = |name: &str| format!("http://{name}-{}.invalid:11434", std::process::id());
+        let ollama = |name: &str| zeph_core::config::ProviderEntry {
+            base_url: Some(host(name)),
+            ..entry(ProviderKind::Ollama, name, "configured")
+        };
+        let mut config = zeph_core::config::Config::default();
+        config.llm.providers = vec![
+            ollama("gpu1"),
+            ollama("gpu2"),
+            zeph_core::config::ProviderEntry {
+                embed: true,
+                ..entry(ProviderKind::Ollama, "embedder", "embed-model")
+            },
+        ];
+        let slug = writer_slug(ProviderKind::Ollama, Some(&host("gpu1"))).unwrap();
+        // The model cache lives in the user's cache directory: remove it even if the test fails.
+        let cache = std::mem::DropGuard::new(ModelCache::for_slug(&slug), |cache| {
+            cache.invalidate();
+        });
+        cache
+            .save(&[RemoteModelInfo {
+                id: "cached-on-gpu1".into(),
+                display_name: "cached-on-gpu1".into(),
+                context_window: None,
+                created_at: None,
+            }])
+            .await
+            .unwrap();
+
+        let discovered = discover_models_from_config(&config).await;
+
+        assert_eq!(
+            discovered,
+            ["gpu1:configured", "gpu1:cached-on-gpu1", "gpu2:configured"]
+        );
+    }
+
     /// #7308: a new session starts on the first key, which must be the default entry's model.
     #[tokio::test]
     async fn acp_discovery_lists_the_default_entry_first() {
@@ -5379,6 +5422,290 @@ mod tests {
         }
     }
 
+    /// #7328: `[orchestration.adaptorch]` reaches the ACP and `serve-sessions` agents.
+    #[cfg(all(feature = "acp-http", feature = "session"))]
+    #[tokio::test]
+    async fn build_combined_deps_carries_the_topology_advisor_when_enabled() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config =
+            zeph_core::config::Config::load(std::path::Path::new("/nonexistent")).unwrap();
+        config.llm.providers = vec![zeph_core::config::ProviderEntry {
+            provider_type: zeph_core::config::ProviderKind::Ollama,
+            base_url: Some("http://127.0.0.1:1".to_owned()),
+            model: Some("test-model".to_owned()),
+            ..Default::default()
+        }];
+        config.memory.sqlite_path = ":memory:".to_owned();
+        config.orchestration.adaptorch.enabled = true;
+        config.orchestration.adaptorch.state_path = dir
+            .path()
+            .join("adaptorch.json")
+            .to_string_lossy()
+            .into_owned();
+        let app = crate::bootstrap::AppBuilder::for_test(config);
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let supervisor = std::sync::Arc::new(zeph_common::TaskSupervisor::new(cancel));
+
+        let (serve_deps, acp_deps, _keepalive) = Box::pin(build_combined_deps(&app, &supervisor))
+            .await
+            .expect("build_combined_deps must succeed against a mock-provider AppBuilder");
+
+        let serve_advisor = serve_deps.topology_advisor.expect("serve advisor");
+        let acp_advisor = acp_deps.topology_advisor.expect("ACP advisor");
+        assert!(
+            std::sync::Arc::ptr_eq(&serve_advisor, &acp_advisor),
+            "a second advisor over the same state file would overwrite the first one's arms"
+        );
+    }
+
+    /// #7328, #7336: an ACP session agent runs with the topology advisor and, when its input
+    /// ends, persists the advisor state without stopping the MCP manager other sessions use.
+    #[cfg(feature = "acp")]
+    #[test]
+    fn spawn_acp_agent_saves_adaptorch_state_and_keeps_the_shared_mcp_manager() {
+        // Building a full `Agent` overflows the default test thread stack (#6699).
+        let result = std::thread::Builder::new()
+            .stack_size(32 * 1024 * 1024)
+            .spawn(|| {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("failed to build test runtime")
+                    .block_on(Box::pin(spawn_acp_agent_teardown_body()));
+            })
+            .expect("failed to spawn test thread")
+            .join();
+        if let Err(e) = result {
+            std::panic::resume_unwind(e);
+        }
+    }
+
+    #[cfg(feature = "acp")]
+    async fn spawn_acp_agent_teardown_body() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_path = dir.path().join("adaptorch.json");
+        let mut config = mock_acp_config();
+        config.orchestration.adaptorch.enabled = true;
+        config.orchestration.adaptorch.state_path = state_path.to_string_lossy().into_owned();
+        let (deps, _keepalive) = Box::pin(mock_acp_deps(config)).await;
+        let manager = std::sync::Arc::clone(&deps.mcp_manager);
+        let (channel, handle) = zeph_core::LoopbackChannel::pair(64);
+        drop(handle);
+
+        Box::pin(spawn_acp_agent(
+            std::sync::Arc::new(deps),
+            channel,
+            None,
+            zeph_acp::SessionContext {
+                session_id: agent_client_protocol::v1::schema::SessionId::new("teardown"),
+                conversation_id: None,
+                working_dir: dir.path().to_path_buf(),
+                usage_queue: zeph_core::UsageQueue::default(),
+            },
+        ))
+        .await;
+
+        assert!(
+            state_path.exists(),
+            "the session agent must carry the advisor"
+        );
+        let entry = zeph_mcp::ServerEntry {
+            id: "late".into(),
+            transport: zeph_mcp::McpTransport::Stdio {
+                command: "nonexistent-mcp-binary".into(),
+                args: Vec::new(),
+                env: std::collections::HashMap::new(),
+            },
+            timeout: std::time::Duration::from_secs(5),
+            trust_level: zeph_mcp::McpTrustLevel::Untrusted,
+            tool_allowlist: None,
+            allow_untrusted_without_allowlist: false,
+            expected_tools: Vec::new(),
+            roots: Vec::new(),
+            tool_metadata: std::collections::HashMap::new(),
+            elicitation_enabled: false,
+            elicitation_timeout_secs: 120,
+            env_isolation: false,
+            media_passthrough: false,
+        };
+        assert!(
+            !matches!(
+                manager.add_server(&entry).await,
+                Err(zeph_mcp::McpError::ManagerShuttingDown { .. })
+            ),
+            "one session's teardown must not stop the shared MCP manager"
+        );
+    }
+
+    /// #7336: `session/cancel` and `session/close` must reach the running turn with every
+    /// per-session waiter of the cancel signal wired: the elicitation bridge and the agent's own.
+    #[cfg(feature = "acp")]
+    #[test]
+    fn session_cancel_and_close_interrupt_a_running_turn() {
+        // Building a full `Agent` overflows the default test thread stack (#6699).
+        let result = std::thread::Builder::new()
+            .stack_size(32 * 1024 * 1024)
+            .spawn(|| {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("failed to build test runtime")
+                    .block_on(Box::pin(session_cancel_and_close_body()));
+            })
+            .expect("failed to spawn test thread")
+            .join();
+        if let Err(e) = result {
+            std::panic::resume_unwind(e);
+        }
+    }
+
+    #[cfg(feature = "acp")]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one client script drives both sessions over a single connection"
+    )]
+    async fn session_cancel_and_close_body() {
+        use agent_client_protocol as acp;
+        use tokio_util::compat::{TokioAsyncReadCompatExt as _, TokioAsyncWriteCompatExt as _};
+
+        const HANG_MS: u64 = 600_000;
+        let dir = tempfile::tempdir().unwrap();
+        let (mut deps, _keepalive) = Box::pin(mock_acp_deps(mock_acp_config())).await;
+        // The first turn of each session hangs, so only a cancellation ends it.
+        let (provider, started) = zeph_llm::mock::MockProvider::default()
+            .with_per_call_delays(vec![HANG_MS, 0, HANG_MS])
+            .with_concurrency_tracking();
+        deps.provider = zeph_llm::any::AnyProvider::Mock(provider);
+        let shared = std::sync::Arc::new(deps);
+        let spawner: zeph_acp::AgentSpawner =
+            std::sync::Arc::new(move |channel, acp_ctx, session_ctx| {
+                let shared = std::sync::Arc::clone(&shared);
+                Box::pin(spawn_acp_agent(shared, channel, acp_ctx, session_ctx))
+            });
+        let server_config = zeph_acp::AcpServerConfig {
+            permission_file: Some(dir.path().join("permissions.toml")),
+            ..zeph_acp::AcpServerConfig::default()
+        };
+
+        let (server, client) = tokio::io::duplex(64 * 1024);
+        let (server_read, server_write) = tokio::io::split(server);
+        let (client_read, client_write) = tokio::io::split(client);
+        let server_fut = zeph_acp::serve_connection(
+            spawner,
+            server_config,
+            server_write.compat_write(),
+            server_read.compat(),
+            "acp-local".to_owned(),
+        );
+        let in_flight = |count: usize| {
+            let started = std::sync::Arc::clone(&started);
+            async move {
+                // The peak stays at `count` because a cancelled call never decrements.
+                while started.load(std::sync::atomic::Ordering::SeqCst) < count {
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+            }
+        };
+        let client_fut = acp::Client.v1().connect_with(
+            acp::ByteStreams::new(client_write.compat_write(), client_read.compat()),
+            async |cx| {
+                let limit = std::time::Duration::from_secs(20);
+                let capabilities =
+                    serde_json::from_value(serde_json::json!({"elicitation": {"form": {}}}))
+                        .expect("client capabilities");
+                cx.send_request(
+                    acp::v1::schema::InitializeRequest::new(acp::schema::ProtocolVersion::LATEST)
+                        .client_capabilities(capabilities),
+                )
+                .block_task()
+                .await?;
+                let new_session = || acp::v1::schema::NewSessionRequest::new(dir.path());
+                let prompt = |id: &acp::v1::schema::SessionId, text: &str| {
+                    acp::v1::schema::PromptRequest::new(
+                        id.clone(),
+                        vec![acp::v1::schema::ContentBlock::from(text)],
+                    )
+                };
+
+                let id = cx
+                    .send_request(new_session())
+                    .block_task()
+                    .await?
+                    .session_id;
+                let first = cx.send_request(prompt(&id, "one"));
+                tokio::time::timeout(limit, in_flight(1))
+                    .await
+                    .expect("the first turn must reach the model");
+                cx.send_notification(acp::v1::schema::CancelNotification::new(id.clone()))?;
+                let first = first.block_task().await?;
+                assert_eq!(first.stop_reason, acp::v1::schema::StopReason::Cancelled);
+                let second =
+                    tokio::time::timeout(limit, cx.send_request(prompt(&id, "two")).block_task())
+                        .await
+                        .expect(
+                            "the cancelled turn must be over, not still waiting for the model",
+                        )?;
+                assert_eq!(second.stop_reason, acp::v1::schema::StopReason::EndTurn);
+
+                let id = cx
+                    .send_request(new_session())
+                    .block_task()
+                    .await?
+                    .session_id;
+                let hanging = cx.send_request(prompt(&id, "three"));
+                tokio::time::timeout(limit, in_flight(2))
+                    .await
+                    .expect("the third turn must reach the model");
+                let closing = std::time::Instant::now();
+                cx.send_request(acp::v1::schema::CloseSessionRequest::new(id.clone()))
+                    .block_task()
+                    .await?;
+                assert!(
+                    closing.elapsed() < std::time::Duration::from_secs(4),
+                    "close must interrupt the turn at once, took {:?}",
+                    closing.elapsed()
+                );
+                let hanging = hanging.block_task().await?;
+                assert_eq!(hanging.stop_reason, acp::v1::schema::StopReason::Cancelled);
+                Ok(())
+            },
+        );
+        tokio::select! {
+            res = server_fut => panic!("server exited before the client: {res:?}"),
+            result = client_fut => result.expect("client"),
+        }
+    }
+
+    #[cfg(feature = "acp")]
+    fn mock_acp_config() -> zeph_core::config::Config {
+        let mut config =
+            zeph_core::config::Config::load(std::path::Path::new("/nonexistent")).unwrap();
+        config.llm.providers = vec![zeph_core::config::ProviderEntry {
+            provider_type: zeph_core::config::ProviderKind::Ollama,
+            base_url: Some("http://127.0.0.1:1".to_owned()),
+            model: Some("test-model".to_owned()),
+            ..Default::default()
+        }];
+        ":memory:".clone_into(&mut config.memory.sqlite_path);
+        config.session.enabled = false;
+        config
+    }
+
+    #[cfg(feature = "acp")]
+    async fn mock_acp_deps(
+        config: zeph_core::config::Config,
+    ) -> (SharedAgentDeps, Box<dyn std::any::Any>) {
+        let app = crate::bootstrap::AppBuilder::for_test(config);
+        Box::pin(build_acp_deps(
+            &app,
+            None,
+            None,
+            crate::agent_setup::OAuthStartup::Connect,
+        ))
+        .await
+        .expect("build_acp_deps must succeed against a mock-provider AppBuilder")
+    }
+
     /// #7323: the ACP transports must start the OAuth MCP connection that `connect_all` skips,
     /// both when they build their own core (stdio, HTTP) and next to `serve-sessions`.
     #[cfg(feature = "acp")]
@@ -5551,36 +5878,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn broadcast_lag_does_not_block_direct_cancel_signal() {
+    async fn broadcast_lag_does_not_block_adapter_shutdown() {
         let (btx, brx) = tokio::sync::broadcast::channel::<u32>(1);
         let adapter_cancel = zeph_memory::CancellationToken::new();
         let mut rx = broadcast_to_mpsc(brx, adapter_cancel.clone());
-        let cancel_signal = std::sync::Arc::new(tokio::sync::Notify::new());
-
-        {
-            let cancel_signal = std::sync::Arc::clone(&cancel_signal);
-            let adapter_cancel = adapter_cancel.clone();
-            tokio::spawn(async move {
-                // EXEMPT(#5144): test-only spawn
-                cancel_signal.notified().await;
-                adapter_cancel.cancel();
-            });
-        }
+        let guard = adapter_cancel.clone().drop_guard();
 
         btx.send(1).unwrap();
         btx.send(2).unwrap();
         btx.send(3).unwrap();
         tokio::task::yield_now().await;
 
-        cancel_signal.notify_one();
+        drop(guard);
         drop(btx);
-
-        tokio::time::timeout(
-            std::time::Duration::from_secs(1),
-            adapter_cancel.cancelled(),
-        )
-        .await
-        .expect("direct ACP cancel signal should not be blocked by reload lag");
 
         loop {
             let next = tokio::time::timeout(std::time::Duration::from_secs(1), rx.recv())

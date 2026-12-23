@@ -24,6 +24,7 @@ use zeph_sanitizer::{ContentSanitizer, ContentSource};
 use zeph_tools::executor::{ErasedToolExecutor, ToolCall};
 use zeph_tools::{McpToolIds, McpToolIdsHandle, PreDispatchBlock, PreDispatchBlockSink, ToolName};
 
+use super::budget::BudgetGate;
 use super::filter::FilteredToolExecutor;
 use super::forward::ForwardSender;
 use super::grants::{GrantedSecret, PermissionGrants, SecretRequest, ToolGrantCheck};
@@ -248,6 +249,8 @@ pub(super) struct AgentLoopArgs {
     pub(super) tool_grants: Arc<Mutex<PermissionGrants>>,
     /// Pre-dispatch policy gates inherited from the parent agent (#7035).
     pub(super) gates: ToolGates,
+    /// The parent's daily cost limit, checked before every model call.
+    pub(super) budget_gate: Option<Arc<dyn BudgetGate>>,
 }
 
 /// Record a progress heartbeat, if this loop has a live handle. No-op for `None` (untracked
@@ -507,15 +510,7 @@ async fn call_provider_with_status(
         // the TUI sidebar and `collect_finished_subagents()` never see a terminal
         // state, so the handle is never reaped (#6381, same defect class as #6257's
         // setup-phase fix).
-        let _ = status_tx.send(SubAgentStatus {
-            state: SubAgentState::Failed,
-            last_message: Some(timeout_err.to_string()),
-            turns_used: turns,
-            started_at,
-        });
-        if let Some(f) = forward {
-            f.send_terminal(SubAgentState::Failed);
-        }
+        publish_failed_status(status_tx, forward, &timeout_err, turns, started_at);
         timeout_err
     })?;
     match llm_result {
@@ -545,28 +540,45 @@ async fn call_provider_with_status(
 /// — kept as one call site so `run_agent_loop` stays under clippy's `too_many_lines`
 /// threshold.
 ///
-/// `status_tx` always publishes `Completed` here, matching this loop's pre-existing behavior
-/// (unchanged, including for the graceful-cancel and max-turns-exhausted break paths — not in
-/// scope to change here). The *forwarded* terminal state is independently accurate: callers
-/// pass `forward_state = SubAgentState::Canceled` when the loop broke due to cancellation
-/// (impl-critic M1) so a `--bare` consumer reading the forwarded terminal isn't misled, while
-/// every other exit path passes `Completed` (identical to `status_tx`).
-fn publish_completed_status(
+/// `state` is `Canceled` when the loop broke on cancellation and `Completed` on every other
+/// exit, so neither the status channel nor the forwarded terminal reports a cancelled run as
+/// completed.
+fn publish_final_status(
     status_tx: &watch::Sender<SubAgentStatus>,
     forward: Option<&ForwardSender>,
-    forward_state: SubAgentState,
+    state: SubAgentState,
     last_result: &str,
     turns: u32,
     started_at: Instant,
 ) {
     let _ = status_tx.send(SubAgentStatus {
-        state: SubAgentState::Completed,
+        state,
         last_message: Some(status_snippet(last_result)),
         turns_used: turns,
         started_at,
     });
     if let Some(f) = forward {
-        f.send_terminal(forward_state);
+        f.send_terminal(state);
+    }
+}
+
+/// Publish a terminal `Failed` status and its forwarded terminal chunk for a loop that stops
+/// with `error`.
+fn publish_failed_status(
+    status_tx: &watch::Sender<SubAgentStatus>,
+    forward: Option<&ForwardSender>,
+    error: &super::error::SubAgentError,
+    turns: u32,
+    started_at: Instant,
+) {
+    let _ = status_tx.send(SubAgentStatus {
+        state: SubAgentState::Failed,
+        last_message: Some(error.to_string()),
+        turns_used: turns,
+        started_at,
+    });
+    if let Some(f) = forward {
+        f.send_terminal(SubAgentState::Failed);
     }
 }
 
@@ -870,7 +882,7 @@ async fn run_turn(
     gates: &mut ToolGates,
     mcp_tool_ids: Option<&McpToolIdsHandle>,
 ) -> Result<TurnOutcome, super::error::SubAgentError> {
-    let (response, streamed) = call_provider_with_status(
+    let call = call_provider_with_status(
         provider,
         messages,
         tool_defs,
@@ -880,8 +892,11 @@ async fn run_turn(
         llm_timeout,
         debug_dump_sink,
         forward,
-    )
-    .await?;
+    );
+    let Some(call) = cancel.run_until_cancelled(call).await else {
+        return Ok(TurnOutcome::Cancelled);
+    };
+    let (response, streamed) = call?;
 
     strip_dropped_thinking(messages, &response);
 
@@ -935,7 +950,7 @@ async fn run_turn(
     }
 
     let prev_len = messages.len();
-    let no_tool = handle_tool_step(
+    let step = handle_tool_step(
         executor,
         response,
         messages,
@@ -950,8 +965,11 @@ async fn run_turn(
         active_tool_grants_seen,
         gates,
         mcp_tool_ids,
-    )
-    .await;
+    );
+    // A cancelled step leaves `messages` partial; the loop ends and none of it is recorded.
+    let Some(no_tool) = cancel.run_until_cancelled(step).await else {
+        return Ok(TurnOutcome::Cancelled);
+    };
 
     if no_tool {
         let mut nudge_messages = Vec::new();
@@ -1563,6 +1581,7 @@ pub(super) async fn run_agent_loop(
         secret_registry,
         tool_grants,
         mut gates,
+        budget_gate,
     } = args;
     let debug_dump_sink = debug_dump_sink.as_deref();
     let secret_registry = secret_registry.as_deref();
@@ -1597,9 +1616,8 @@ pub(super) async fn run_agent_loop(
     // `revoke_all()`-triggered revocation (issue #6567).
     let mut active_tool_grants_seen: std::collections::HashSet<String> =
         std::collections::HashSet::new();
-    // Forwarded terminal state, independent of status_tx's always-Completed publish below
-    // (impl-critic M1) — set to Canceled on either cancellation exit path.
-    let mut forward_terminal_state = SubAgentState::Completed;
+    // Set to `Canceled` on either cancellation exit path.
+    let mut terminal_state = SubAgentState::Completed;
     // #6494: captures a `run_turn` error so control still falls through to the unconditional
     // post-loop finalize block below instead of an early `?`-return skipping it — a skipped
     // finalize leaves the transcript chained-but-unanchored, reopening the whole-strip
@@ -1611,11 +1629,18 @@ pub(super) async fn run_agent_loop(
 
         if cancel.is_cancelled() {
             tracing::debug!("sub-agent cancelled, stopping loop");
-            forward_terminal_state = SubAgentState::Canceled;
+            terminal_state = SubAgentState::Canceled;
             break;
         }
         if turns >= max_turns {
             tracing::debug!(turns, max_turns, "sub-agent reached max_turns limit");
+            break;
+        }
+        if let Some(Err(stop)) = budget_gate.as_deref().map(BudgetGate::check) {
+            tracing::warn!(task_id = %loop_task_id, %stop, "sub-agent stopped by the daily limit");
+            let stop = super::error::SubAgentError::from(stop);
+            publish_failed_status(&status_tx, forward.as_ref(), &stop, turns, started_at);
+            pending_error = Some(stop);
             break;
         }
 
@@ -1657,15 +1682,15 @@ pub(super) async fn run_agent_loop(
             Ok(TurnOutcome::NudgeSent | TurnOutcome::SecretHandled) => {}
             Ok(TurnOutcome::Done) => break,
             Ok(TurnOutcome::Cancelled) => {
-                forward_terminal_state = SubAgentState::Canceled;
+                terminal_state = SubAgentState::Canceled;
                 break;
             }
             Err(e) => {
                 // `call_provider_with_status` already published a terminal `Failed` status
                 // (and forwarded terminal chunk) before returning this error — capture it and
                 // fall through to the unconditional post-loop finalize instead of an early
-                // return. `forward_terminal_state` is intentionally left untouched here: the
-                // post-loop `publish_completed_status` call (its only reader) is unconditionally
+                // return. `terminal_state` is intentionally left untouched here: the
+                // post-loop `publish_final_status` call (its only reader) is unconditionally
                 // skipped whenever `pending_error.is_some()`, which is always true on this arm,
                 // so setting it would be a dead store.
                 pending_error = Some(e);
@@ -1688,10 +1713,10 @@ pub(super) async fn run_agent_loop(
     // — publishing `Completed` here as well would overwrite that status and double-forward a
     // terminal chunk.
     if pending_error.is_none() {
-        publish_completed_status(
+        publish_final_status(
             &status_tx,
             forward.as_ref(),
-            forward_terminal_state,
+            terminal_state,
             &last_result,
             turns,
             started_at,

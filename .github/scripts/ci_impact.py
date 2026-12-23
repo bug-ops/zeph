@@ -63,6 +63,7 @@ CROSS_READERS = {
     "crates/zeph-config/tests/default_toml_consistency.rs": "reads crates/zeph-core/config/default.toml (EXTRA_OWNERS)",
     "crates/zeph-config/tests/interaction_config.rs": "reads crates/zeph-core/config/default.toml (EXTRA_OWNERS)",
     "crates/zeph-config/src/providers/thinking.rs": "reads root config/default.toml (unknown root path, full run)",
+    "crates/zeph-config/src/security.rs": "reads root config/default.toml (unknown root path, full run)",
     "crates/zeph-subagent/tests/book_examples.rs": "reads book/src/advanced/sub-agents.md (EXTRA_OWNERS)",
     "crates/zeph-subagent/tests/bundled_definitions.rs": "reads root .zeph/agents (unknown root path, full run)",
     "crates/zeph-tui/tests/e2e.rs": "runs the whole binary through cargo (owner-independent e2e)",

@@ -1,11 +1,71 @@
 // SPDX-FileCopyrightText: 2026 Andrei G <bug-ops>
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Session-wide cumulative subagent spawn budget (issue #6545).
+//! Limits on what sub-agents may consume: the session spawn cap (issue #6545) and the daily
+//! cost limit checked before every sub-agent model call (issue #7379).
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use zeph_common::money::Cents;
+
 use crate::error::SubAgentError;
+
+/// The daily cost limit is spent, so no further model call may start.
+///
+/// # Examples
+///
+/// ```rust
+/// use zeph_common::money::Cents;
+/// use zeph_subagent::DailyLimitReached;
+///
+/// let stop = DailyLimitReached {
+///     spent: Cents::new(120.0),
+///     limit: Cents::new(100.0),
+/// };
+/// assert!(stop.to_string().contains("daily budget exhausted"));
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, thiserror::Error)]
+#[error(
+    "daily budget exhausted: spent {:.2} / {:.2} cents \
+     (raise or disable via `[cost] max_daily_cents` in config.toml; 0 = unlimited)",
+    .spent.as_f64(),
+    .limit.as_f64()
+)]
+pub struct DailyLimitReached {
+    /// Spend so far today, including calls not charged yet.
+    pub spent: Cents,
+    /// The configured daily limit.
+    pub limit: Cents,
+}
+
+/// Parent-owned check run by the sub-agent loop before every model call.
+///
+/// Implementors must count the calls made so far, including calls the parent has not charged
+/// yet, and must not block. Callers stop the loop on the first error.
+///
+/// # Examples
+///
+/// ```rust
+/// use zeph_subagent::{BudgetGate, DailyLimitReached};
+///
+/// struct Unlimited;
+///
+/// impl BudgetGate for Unlimited {
+///     fn check(&self) -> Result<(), DailyLimitReached> {
+///         Ok(())
+///     }
+/// }
+///
+/// assert!(Unlimited.check().is_ok());
+/// ```
+pub trait BudgetGate: Send + Sync {
+    /// Whether another billed model call may start.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DailyLimitReached`] once today's spend has reached the limit.
+    fn check(&self) -> Result<(), DailyLimitReached>;
+}
 
 /// Session-wide cumulative counter of subagent spawns.
 ///

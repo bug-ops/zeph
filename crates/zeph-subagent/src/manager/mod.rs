@@ -161,6 +161,10 @@ pub struct SpawnContext {
     /// rather than `0.0`, preventing a subagent spawn from acting as a free risk reset.
     /// The subagent loop applies this via `TrajectorySentinel::seed_score` after build.
     pub seed_trajectory_score: Option<f32>,
+    /// The parent's daily cost limit, checked before every model call of the sub-agent.
+    ///
+    /// `None` (cost tracking disabled) means no limit.
+    pub budget_gate: Option<Arc<dyn crate::budget::BudgetGate>>,
     /// Parent's content isolation config, propagated so the subagent loop can run the
     /// same sanitizer settings on hook-replaced tool output.
     pub content_isolation: ContentIsolationConfig,

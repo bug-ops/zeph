@@ -1024,6 +1024,7 @@ impl SubAgentManager {
             secret_registry: self.secret_registry.clone(),
             tool_grants: tool_grants_for_loop,
             gates: tool_gates,
+            budget_gate: ctx.budget_gate,
         };
 
         let join_handle = self.spawn_agent_task(Arc::from(task_id.as_str()), move || async move {
@@ -1582,6 +1583,7 @@ impl SubAgentManager {
             ),
             spawn_context.and_then(|ctx| ctx.block_sink.clone()),
         );
+        let budget_gate_for_loop = spawn_context.and_then(|ctx| ctx.budget_gate.clone());
         let join_handle = self.spawn_agent_task(Arc::from(new_task_id.as_str()), move || {
             run_agent_loop(AgentLoopArgs {
                 provider,
@@ -1616,6 +1618,7 @@ impl SubAgentManager {
                 secret_registry: secret_registry_for_loop,
                 tool_grants: tool_grants_for_loop,
                 gates: tool_gates,
+                budget_gate: budget_gate_for_loop,
             })
         });
 
@@ -1739,6 +1742,10 @@ impl SubAgentManager {
 
                 let (notify_result, output) = match result {
                     Ok(Ok(output)) => (Ok(output.clone()), Ok(output)),
+                    // Kept typed: the scheduler pauses the plan on it instead of failing the task.
+                    Ok(Err(SubAgentError::DailyBudget(stop))) => {
+                        (Err(stop.into()), Err(stop.into()))
+                    }
                     Ok(Err(e)) => {
                         let msg = e.to_string();
                         (

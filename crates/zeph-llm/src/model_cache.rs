@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
+use zeph_config::ProviderKind;
 
 use crate::LlmError;
 
@@ -31,6 +32,45 @@ struct CacheEnvelope {
     /// Unix timestamp when this cache was written.
     fetched_at: u64,
     models: Vec<RemoteModelInfo>,
+}
+
+/// Slug under which a provider of `kind` at `base_url` caches its model list.
+///
+/// Readers of a `[[llm.providers]]` entry's models must use it, so that they find what
+/// `list_models_remote` of that entry's provider saved. `base_url` is the entry's `base_url`;
+/// `None` means the kind's default endpoint. Returns `None` for a kind that caches no list, and
+/// for `compatible` without a `base_url`.
+///
+/// # Examples
+///
+/// ```
+/// use zeph_config::ProviderKind;
+/// use zeph_llm::model_cache::writer_slug;
+///
+/// assert_eq!(
+///     writer_slug(ProviderKind::OpenAi, None).as_deref(),
+///     Some("api_openai_com")
+/// );
+/// assert_ne!(
+///     writer_slug(ProviderKind::Ollama, Some("http://gpu1:11434")),
+///     writer_slug(ProviderKind::Ollama, Some("http://gpu2:11434")),
+/// );
+/// assert_eq!(writer_slug(ProviderKind::Candle, None), None);
+/// ```
+#[must_use]
+pub fn writer_slug(kind: ProviderKind, base_url: Option<&str>) -> Option<String> {
+    match kind {
+        ProviderKind::Ollama => Some(crate::ollama::cache_slug_for(
+            base_url.unwrap_or("http://localhost:11434"),
+        )),
+        ProviderKind::OpenAi => Some(crate::openai::host_cache_slug(
+            base_url.unwrap_or("https://api.openai.com/v1"),
+        )),
+        ProviderKind::Compatible => base_url.map(crate::openai::host_cache_slug),
+        ProviderKind::Claude => Some("claude".to_owned()),
+        ProviderKind::Gemini => Some("gemini".to_owned()),
+        _ => None,
+    }
 }
 
 /// Filesystem cache for a single provider's model list.
@@ -192,6 +232,28 @@ mod tests {
             path: dir.path().join("test.json"),
         };
         (cache, dir)
+    }
+
+    #[test]
+    fn writer_slug_is_the_slug_the_provider_writes() {
+        let base_url = "http://llm.example.com:8000/v1";
+        assert_eq!(
+            writer_slug(ProviderKind::Compatible, Some(base_url)),
+            Some(crate::openai::host_cache_slug(base_url))
+        );
+        assert_eq!(writer_slug(ProviderKind::Compatible, None), None);
+        assert_ne!(
+            writer_slug(ProviderKind::Compatible, Some("http://localhost:8000/v1")),
+            writer_slug(ProviderKind::Compatible, Some("http://localhost:8001/v1"))
+        );
+        assert_eq!(
+            writer_slug(ProviderKind::Ollama, None),
+            Some(crate::ollama::cache_slug_for("http://localhost:11434/"))
+        );
+        assert_ne!(
+            writer_slug(ProviderKind::Ollama, Some("http://localhost:11434")),
+            writer_slug(ProviderKind::Ollama, Some("http://localhost:11435"))
+        );
     }
 
     #[test]

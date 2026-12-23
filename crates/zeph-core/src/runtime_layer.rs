@@ -87,7 +87,20 @@ pub trait RuntimeLayer: Send + Sync {
         Box::pin(std::future::ready(()))
     }
 
-    /// Called before tool execution.
+    /// Called once for every model-issued tool call, before any gate decides whether it runs.
+    ///
+    /// Calls of built-in context tools are not reported. Every reported call gets a matching
+    /// [`after_tool`](Self::after_tool), also a call a gate rejects, unless the turn is canceled
+    /// first. Observe-only.
+    fn on_tool_call<'a>(
+        &'a self,
+        _ctx: &'a LayerContext<'_>,
+        _call: &'a ToolCall,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+        Box::pin(std::future::ready(()))
+    }
+
+    /// Called before tool execution, only for a call that passed every gate.
     ///
     /// Return `Some(result)` to short-circuit the actual tool execution.
     /// Return `None` to proceed normally.

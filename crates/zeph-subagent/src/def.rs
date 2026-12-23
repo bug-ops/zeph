@@ -994,6 +994,8 @@ struct WritablePermissions<'a> {
     timeout_secs: u64,
     ttl_secs: u64,
     permission_mode: PermissionMode,
+    #[serde(skip_serializing_if = "is_default_max_history_messages")]
+    max_history_messages: usize,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     worktree: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1010,18 +1012,40 @@ fn is_ask_user_denied(grant: &AskUserGrant) -> bool {
     *grant == AskUserGrant::Deny
 }
 
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde `skip_serializing_if` passes the field by reference"
+)]
+fn is_default_max_history_messages(limit: &usize) -> bool {
+    *limit == default_max_history_messages()
+}
+
 impl<'a> WritablePermissions<'a> {
     fn from_def(p: &'a SubAgentPermissions) -> Self {
+        // Exhaustive destructure: a field missing from this view would be lost on save.
+        let SubAgentPermissions {
+            secrets,
+            max_turns,
+            background,
+            timeout_secs,
+            ttl_secs,
+            permission_mode,
+            max_history_messages,
+            worktree,
+            instructions,
+            ask_user,
+        } = p;
         Self {
-            secrets: &p.secrets,
-            max_turns: p.max_turns,
-            background: p.background,
-            timeout_secs: p.timeout_secs,
-            ttl_secs: p.ttl_secs,
-            permission_mode: p.permission_mode,
-            worktree: p.worktree,
-            instructions: p.instructions,
-            ask_user: p.ask_user,
+            secrets,
+            max_turns: *max_turns,
+            background: *background,
+            timeout_secs: *timeout_secs,
+            ttl_secs: *ttl_secs,
+            permission_mode: *permission_mode,
+            max_history_messages: *max_history_messages,
+            worktree: *worktree,
+            instructions: *instructions,
+            ask_user: *ask_user,
         }
     }
 
@@ -1034,6 +1058,7 @@ impl<'a> WritablePermissions<'a> {
             timeout_secs,
             ttl_secs,
             permission_mode,
+            max_history_messages,
             worktree,
             instructions,
             ask_user,
@@ -1044,6 +1069,7 @@ impl<'a> WritablePermissions<'a> {
             && *timeout_secs == default_timeout()
             && *ttl_secs == default_ttl()
             && *permission_mode == PermissionMode::Default
+            && is_default_max_history_messages(max_history_messages)
             && !*worktree
             && instructions.is_none()
             && *ask_user == AskUserGrant::Deny
@@ -1953,6 +1979,17 @@ mod tests {
         assert!(md.contains("permissions:"), "{md}");
         let reparsed = SubAgentDef::parse(&md).unwrap();
         assert!(reparsed.permissions.worktree);
+    }
+
+    /// Regression for #7265: a saved definition must keep its history window.
+    #[test]
+    fn serialize_roundtrip_keeps_max_history_messages() {
+        for limit in [50, 0] {
+            let mut def = SubAgentDef::default_template("hist", "Short history");
+            def.permissions.max_history_messages = limit;
+            let reparsed = SubAgentDef::parse(&def.serialize_to_markdown()).unwrap();
+            assert_eq!(reparsed.permissions.max_history_messages, limit);
+        }
     }
 
     #[test]

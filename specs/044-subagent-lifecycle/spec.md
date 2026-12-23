@@ -246,7 +246,7 @@ AND memory content exceeding the token budget is truncated, not omitted entirely
 | Transcript write fails (disk full) | Error logged at `ERROR`; session continues; partial transcript preserved |
 | Hook shell command not found | Hook fails; logged at `WARN`; session continues |
 | Grant checked after TTL expiry | Returns `Err`; no panic |
-| Subagent cancelled mid-turn | Tool in progress receives cancellation signal; transcript records `Cancelled` exit reason |
+| Subagent cancelled mid-turn | The in-flight LLM, tool or hook future is dropped and the run reports `Canceled` (§25); transcript records `Cancelled` exit reason |
 | `load_all()` encounters symlink outside allowed boundary | File is skipped with a security warning in logs |
 | Subagent with `memory: user` writes to a file outside `~/.zeph/agent-memory/<name>/` | `MemoryAwareExecutor` rejects the call; the canonicalized path does not start with the allowed prefix |
 | Subagent name contains path traversal components in memory path construction | `MemoryAwareExecutor` validates the agent name via `is_valid_agent_name()` before constructing the memory path |
@@ -879,6 +879,36 @@ The sub-agent loop (`handle_tool_step`, `crates/zeph-subagent/src/agent_loop.rs`
 - **Effort and per-spawn overrides (#6917).** Definition frontmatter `effort` and `/agent spawn|bg <name> [--model <provider>] [--effort low|medium|high] <prompt>`; precedence spawn > definition > parent. The effective provider and effort are recorded in `TranscriptMeta` and on the spawn span, and resume reuses them. See [[107-subagent-reasoning-effort-and-per-spawn-model/spec]].
 
 ---
+
+## 25. Daily Limit, Cancellation and Result Display (#7379, #7380, #7397)
+
+### Daily limit
+
+- `SpawnContext.budget_gate` (`BudgetGate`) is checked before every sub-agent model call, on spawn and resume. It counts recorded spend plus the calls still queued in the parent's usage queues
+- At the limit the loop stops with `SubAgentError::DailyBudget`. A running plan pauses (budget exhausted) with the task left resumable, not failed; a background sub-agent is collected with a notice carrying the limit error
+
+### Cancellation
+
+- Cancel is raced against the in-flight LLM call, the tool step (hooks included) and the secret-request wait. Hook processes are killed on drop, as is a foreground shell command
+- A cancelled tool step is not written to the transcript
+- The parent collects a `Canceled` handle only after its task has ended, so it never blocks on an unwinding sub-agent, and does not report it as completed
+- A canceled parent turn denies a pending secret request
+
+### Result display
+
+- Plan results shown to the user use `OutputSanitizer::sanitize_for_display` (no model-facing wrapper). The completion, canceled-summary and budget-limit messages are also masked and scrubbed like other sub-agent text
+- `permissions.max_history_messages` survives saving a definition
+
+### Key Invariants
+
+- NEVER start a sub-agent model call without consulting the budget gate when one is set
+- NEVER join a sub-agent task that is still unwinding from the agent loop
+
+### Known limits
+
+- A model call canceled before the provider reports usage is not billed
+- A shell command abandoned by cancel gets no audit entry and no transactional rollback
+- The "Plan failed" message sends up to 500 characters of each failed task's output without the scrub above
 
 ## 24. See Also
 

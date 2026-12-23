@@ -367,6 +367,9 @@ pub(crate) struct SessionEntry {
     /// safety net for the other entry-removal path (LRU eviction in `do_fork_session`/
     /// `do_resume_session`), mirroring `elicitation_bridge_handle`'s existing pattern.
     pub(crate) agent_loop_handle: Mutex<Option<JoinHandle<()>>>,
+    /// The title generation call, billed to `usage_queue`: `do_close_session` waits for it so the
+    /// agent's final usage drain includes it.
+    title_task: Mutex<Option<JoinHandle<()>>>,
     /// Releases this session's IDE-provided MCP servers when the entry is dropped (close,
     /// delete, idle reaping, LRU eviction). `None` when the IDE sent no `mcpServers`.
     pub(crate) ide_mcp_lease: Option<ide_mcp::IdeMcpLease>,
@@ -379,6 +382,16 @@ pub(crate) struct SessionEntry {
     /// Lifetime token and cost totals for the session-close usage summary.
     #[cfg(feature = "unstable-session-usage")]
     pub(crate) usage_accumulator: Mutex<SessionUsageAccumulator>,
+}
+
+/// Cancel the turn of a session on its shared `cancel_signal`.
+///
+/// `notify_one` alone wakes a single waiter, while both the prompt's drain loop and the agent's
+/// per-turn bridge wait. The stored permit covers a turn that has not registered its waiter yet;
+/// the next prompt drains it before its message is sent, and the agent before a self-started turn.
+pub(crate) fn cancel_turn(cancel_signal: &tokio::sync::Notify) {
+    cancel_signal.notify_waiters();
+    cancel_signal.notify_one();
 }
 
 impl Drop for SessionEntry {
@@ -435,6 +448,8 @@ type SessionMap = Arc<Mutex<std::collections::HashMap<acp::v1::schema::SessionId
 pub struct ZephAcpAgentState {
     pub(crate) spawner: AgentSpawner,
     pub(crate) sessions: SessionMap,
+    /// Ids of closed sessions whose agent loop is still draining; they cannot be reused yet.
+    pub(crate) closing: session::ClosingSet,
     pub(crate) agent_name: String,
     agent_version: String,
     max_sessions: usize,
@@ -833,7 +848,12 @@ impl ZephAcpAgentState {
     ) -> acp::Result<()> {
         tracing::debug!(session_id = %args.session_id, "ACP cancel");
         if let Some(entry) = self.sessions.lock().get(&args.session_id) {
-            entry.cancel_signal.notify_one();
+            // A prompt in flight holds the output receiver.
+            if entry.output_rx.lock().is_none() {
+                cancel_turn(&entry.cancel_signal);
+            } else {
+                entry.cancel_signal.notify_waiters();
+            }
         }
         Ok(())
     }

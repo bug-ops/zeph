@@ -10,8 +10,8 @@ use std::assert_matches;
 fn migrations_registry_has_all_steps() {
     assert_eq!(
         MIGRATIONS.len(),
-        124,
-        "MIGRATIONS registry must contain all 124 sequential steps"
+        125,
+        "MIGRATIONS registry must contain all 125 sequential steps"
     );
     for m in MIGRATIONS.iter() {
         assert!(
@@ -2205,7 +2205,7 @@ fn migrate_focus_auto_consolidate_noop_when_only_commented_section() {
 
 #[test]
 fn registry_has_fifty_entries() {
-    assert_eq!(MIGRATIONS.len(), 124);
+    assert_eq!(MIGRATIONS.len(), 125);
 }
 
 /// Mirrors the SC-003 wire-X-into-registry check below for `MigrateTuiPanelSizing` (#6675):
@@ -2444,6 +2444,7 @@ fn registry_preserves_order_matches_dispatch() {
         "migrate_mcp_oauth_client_config",
         "migrate_acp_model_keys",
         "migrate_planner_max_tokens_default",
+        "migrate_trajectory_tool_pairs",
     ];
     let actual: Vec<&str> = MIGRATIONS.iter().map(|m| m.name()).collect();
     assert_eq!(actual, expected);
@@ -5926,5 +5927,85 @@ fn planner_max_tokens_other_values_are_kept() {
     ] {
         let result = migrate_planner_max_tokens_default(src).unwrap();
         assert_eq!((result.output.as_str(), result.changed_count), (src, 0));
+    }
+}
+
+// ── spaced and quoted section headers (#7338) ───────────────────────────
+
+#[test]
+fn spaced_and_quoted_headers_are_recognised() {
+    for header in [
+        "[security]",
+        "[ security ]",
+        "[\"security\"]",
+        "['security']  # note",
+    ] {
+        assert!(section_header_present(header, "security"), "{header}");
+        let src = format!("{header}\nredact_secrets = false\n[agent]\nname = \"z\"\n");
+        let out = insert_after_section(&src, "security", "# added = 1\n");
+        assert_eq!(
+            out,
+            format!("{header}\nredact_secrets = false\n# added = 1\n[agent]\nname = \"z\"\n")
+        );
+    }
+    assert!(section_header_present(
+        "[ memory . \"graph\" ]",
+        "memory.graph"
+    ));
+    assert!(!section_header_present("[[security]]", "security"));
+    assert!(!section_header_present("[\"security.x\"]", "security"));
+    assert!(section_header_present("[\"a]b\"]", "a]b"));
+}
+
+#[test]
+fn full_migration_of_spaced_header_adds_no_duplicate_table() {
+    for header in ["[ security ]", "[\"security\"]"] {
+        let src = format!("{header}\nredact_secrets = false\n\n[agent]\nname = \"z\"\n");
+        let first = run_full_migration(&src);
+        first.parse::<DocumentMut>().expect("valid TOML");
+        let body: Vec<&str> = first
+            .lines()
+            .skip_while(|line| line.trim() != header)
+            .skip(1)
+            .take_while(|line| !line.starts_with('['))
+            .collect();
+        assert!(
+            body.iter()
+                .any(|line| line.starts_with("# autonomy_level = ")),
+            "{first}"
+        );
+        assert_eq!(first, run_full_migration(&first));
+    }
+}
+
+// ── migrate_trajectory_tool_pairs (#7390) ──────────────────────────────
+
+#[test]
+fn trajectory_tool_pairs_advisory_is_added_once_inside_the_section() {
+    let src = "[security.trajectory]\nhigh_at = 4.0\n\n[agent]\nname = \"z\"\n";
+    let first = migrate_trajectory_tool_pairs(src).unwrap();
+    assert_eq!(first.changed_count, 1);
+    let marker = first
+        .output
+        .find("# [[security.trajectory.tool_pairs]]")
+        .expect("advisory added");
+    assert!(
+        marker < first.output.find("[agent]").unwrap(),
+        "{}",
+        first.output
+    );
+    let second = migrate_trajectory_tool_pairs(&first.output).unwrap();
+    assert_eq!(second.changed_count, 0);
+    assert_eq!(second.output, first.output);
+}
+
+#[test]
+fn trajectory_tool_pairs_advisory_skips_configured_rules() {
+    let src = "[[security.trajectory.tool_pairs]]\nfirst = [\"fetch\"]\nthen = [\"write\"]\n";
+    let inline = "[security.trajectory]\ntool_pairs = []\n";
+    for input in [src, inline] {
+        let result = migrate_trajectory_tool_pairs(input).unwrap();
+        assert_eq!(result.changed_count, 0, "{input}");
+        assert_eq!(result.output, input);
     }
 }

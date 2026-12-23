@@ -2957,6 +2957,29 @@ async fn execute_bash_with_context(
     .await
 }
 
+/// A foreground child that is killed when its run future is dropped before the child is reaped.
+struct KillOnAbandon(tokio::process::Child);
+
+impl Drop for KillOnAbandon {
+    fn drop(&mut self) {
+        // `id()` is `None` once the child was waited for: a finished command is left alone.
+        let Some(pid) = self.0.id() else {
+            return;
+        };
+        #[cfg(unix)]
+        if let Ok(raw) = i32::try_from(pid) {
+            use nix::sys::signal::{Signal, kill};
+            // Stop the shell first so it cannot start the next command while its current one
+            // dies, and wait for `pkill`: children are unfindable once the shell is gone.
+            let _ = kill(nix::unistd::Pid::from_raw(raw), Signal::SIGSTOP);
+            let _ = std::process::Command::new("pkill")
+                .args(["-KILL", "-P", &pid.to_string()])
+                .status();
+        }
+        let _ = self.0.start_kill();
+    }
+}
+
 /// Sandbox, spawn and stream `cmd` to completion, recording how it terminated.
 async fn run_bash_command(
     mut cmd: Command,
@@ -2976,11 +2999,11 @@ async fn run_bash_command(
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
 
     let mut child = match cmd.spawn() {
-        Ok(c) => c,
+        Ok(c) => KillOnAbandon(c),
         Err(ref e) => return spawn_error_run(e),
     };
 
-    let (mut line_rx, _reader_tasks) = spawn_output_readers(&mut child);
+    let (mut line_rx, _reader_tasks) = spawn_output_readers(&mut child.0);
 
     let mut combined = String::new();
     let mut stdout_buf = String::new();
@@ -2997,13 +3020,13 @@ async fn run_bash_command(
         &mut combined,
         &mut stdout_buf,
         &mut stderr_buf,
-        &mut child,
+        &mut child.0,
     )
     .await;
     finish_bash_run(
         outcome,
         timeout.as_secs(),
-        &mut child,
+        &mut child.0,
         combined,
         stdout_buf,
         stderr_buf,

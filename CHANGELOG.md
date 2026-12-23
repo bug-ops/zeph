@@ -24,6 +24,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- `sub-agents`: the daily cost limit stops running sub-agents and pauses the plan, and cancel ends the in-flight model or tool call. **BREAKING:** `SpawnContext::budget_gate`, `SubAgentError::DailyBudget`, new `poll_subagents` result. (#7379, #7380) (#7434)
+- `sub-agents`: saving a definition keeps `max_history_messages`. (#7265) (#7434)
+- `cost`, `llm`: embedding calls and OpenAI-compatible streamed replies are recorded, typed-reply retries keep the rejected attempt's usage, and `tokens_per_sec` needs a measured first token. (#7327, #7333, #7344, #7367) (#7434)
+- `llm`: OpenAI embeddings and model listing retry on rate limits, `gonka doctor` signs probes like the provider, and `/model` and `/provider` handle entries without a model and report reasoning resets correctly. (#7302, #7318, #7389, #7388) (#7434)
+- `agent`: cancel dismisses pending confirmations, secret prompts and elicitations, and interrupts `/plan` planning and context preparation. (#7395, #7396, #7398) (#7434)
+- `orchestration`: plan results shown to the user carry no external-data wrapper and are scrubbed, and `/plan list` and `/plan status` include stored plans. **BREAKING:** new `OutputSanitizer::sanitize_for_display`. (#7397, #7401) (#7434)
+- `agent`: `--json` emits `tool_call` for rejected tool calls, and speculative dispatch waits for required arguments. **BREAKING:** `SpeculativeStreamDrainer::new` takes `RequiredArgs`. (#7369, #7374) (#7434)
+- `security`: the trajectory sentinel raises all its signals, with configurable `[[security.trajectory.tool_pairs]]`, so sessions can reach a higher risk level; `/clear` and `/scope reset` reset it in trusted local sessions. **BREAKING:** new config field, `TrackingAccess::handle_scope` takes `&mut self`, new `SyntheticKind::Declined`. (#7390, #7393) (#7434)
+- `config`, `security`: `default.toml` matches the code, `--migrate-config` finds spaced or quoted headers, and PII redaction keeps surrounding whitespace. (#7392, #7340, #7338, #7370) (#7434)
+- `mcp`, `daemon`: failed tool calls are audited, and the daemon logs provider status and notices. (#7399, #7386) (#7434)
+- `acp`: `session/close` drains and bills usage without stopping shared MCP servers, cancel and close reach the running turn without cancelling later self-started ones, the model list omits embedding entries, and `[orchestration.adaptorch]` applies in ACP, daemon and `serve-sessions`. (#7336, #7329, #7328, #7432) (#7434)
+- `cli`, `tui`: SIGTERM restores the terminal, output is not hidden behind the splash, `doctor` skips OAuth MCP servers, and the durable-key message and `skill mine` provider fallback are corrected. (#7400, #7402, #7300, #7368, #7273) (#7434)
+- `ci`: the config watcher test no longer depends on wall-clock silence. (#7387) (#7434)
 - `orchestration`: Ctrl+C cancels a running `/plan confirm`, including verification, replan and the final summary. (#7404)
 - `orchestration`: completion events of parallel sub-agents no longer replace each other, which left a plan waiting until its timeout. (#7404)
 - `channels`: Telegram Guest Mode receives guest messages; the interactive CLI exits after a signal shutdown without a key press. (#7322, #7331) (#7404)

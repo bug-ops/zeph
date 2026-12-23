@@ -403,6 +403,7 @@ pub(crate) async fn build_agent_factory(
         // retroactively wraps each already-set `AnyProvider` field). Previously entirely absent
         // from `/sessions*` agents — the HTTP/SSE entry point most exposed to untrusted external
         // input (spec-068 §9) had none of this pipeline.
+        agent = crate::agent_setup::apply_topology_advisor(agent, deps.topology_advisor);
         agent = crate::agent_setup::apply_quarantine_provider(agent, deps.quarantine_provider);
         agent = crate::agent_setup::apply_guardrail(agent, deps.guardrail_provider);
         #[cfg(feature = "classifiers")]
@@ -1018,6 +1019,10 @@ mod tests {
     /// this asserts the documented, directly observable side effect instead:
     /// `DebugDumper::new` creates its timestamped subdirectory synchronously on construction.
     #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the test spells out a full ServeAgentDeps literal before the single assertion"
+    )]
     async fn build_agent_factory_wires_debug_dumper_when_enabled() {
         let memory = make_memory().await;
         let cid = memory.sqlite().create_conversation().await.unwrap();
@@ -1095,6 +1100,7 @@ mod tests {
             pii_filter_enabled: false,
             causal_ipi_config: zeph_sanitizer::causal_ipi::CausalIpiConfig::default(),
             causal_provider: None,
+            topology_advisor: None,
             nli_config: zeph_sanitizer::nli::NliConfig::default(),
             nli_provider: None,
             secret_registry: None,
@@ -1209,6 +1215,7 @@ mod tests {
             pii_filter_enabled: false,
             causal_ipi_config: zeph_sanitizer::causal_ipi::CausalIpiConfig::default(),
             causal_provider: None,
+            topology_advisor: None,
             nli_config: zeph_sanitizer::nli::NliConfig::default(),
             nli_provider: None,
             secret_registry: None,
@@ -1320,6 +1327,7 @@ mod tests {
             pii_filter_enabled: false,
             causal_ipi_config: zeph_sanitizer::causal_ipi::CausalIpiConfig::default(),
             causal_provider: None,
+            topology_advisor: None,
             nli_config: zeph_sanitizer::nli::NliConfig::default(),
             nli_provider: None,
             secret_registry: None,
@@ -1498,6 +1506,7 @@ mod tests {
             pii_filter_enabled: false,
             causal_ipi_config: zeph_sanitizer::causal_ipi::CausalIpiConfig::default(),
             causal_provider: None,
+            topology_advisor: None,
             nli_config: zeph_sanitizer::nli::NliConfig::default(),
             nli_provider: None,
             secret_registry: None,
@@ -1626,6 +1635,7 @@ mod tests {
             pii_filter_enabled: false,
             causal_ipi_config: zeph_sanitizer::causal_ipi::CausalIpiConfig::default(),
             causal_provider: None,
+            topology_advisor: None,
             nli_config: zeph_sanitizer::nli::NliConfig::default(),
             nli_provider: None,
             secret_registry: None,
@@ -1755,6 +1765,7 @@ mod tests {
             pii_filter_enabled: false,
             causal_ipi_config: zeph_sanitizer::causal_ipi::CausalIpiConfig::default(),
             causal_provider: None,
+            topology_advisor: None,
             nli_config: zeph_sanitizer::nli::NliConfig::default(),
             nli_provider: None,
             secret_registry: None,
@@ -1877,6 +1888,7 @@ mod tests {
             pii_filter_enabled: false,
             causal_ipi_config: zeph_sanitizer::causal_ipi::CausalIpiConfig::default(),
             causal_provider: None,
+            topology_advisor: None,
             nli_config: zeph_sanitizer::nli::NliConfig::default(),
             nli_provider: None,
             secret_registry: None,
@@ -1982,6 +1994,7 @@ mod tests {
             pii_filter_enabled: false,
             causal_ipi_config: zeph_sanitizer::causal_ipi::CausalIpiConfig::default(),
             causal_provider: None,
+            topology_advisor: None,
             nli_config: zeph_sanitizer::nli::NliConfig::default(),
             nli_provider: None,
             secret_registry: None,
@@ -1992,6 +2005,39 @@ mod tests {
             hooks_config: zeph_config::HooksConfig::default(),
             store_routing: zeph_core::config::StoreRoutingConfig::default(),
         }
+    }
+
+    /// #7328: the advisor in `ServeAgentDeps` reaches the session agent, whose shutdown writes
+    /// the advisor state.
+    #[tokio::test]
+    async fn build_agent_factory_wires_the_topology_advisor() {
+        let memory = make_memory().await;
+        let cid = memory.sqlite().create_conversation().await.unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let state_path = dir.path().join("adaptorch.json");
+        let session_config =
+            zeph_core::AgentSessionConfig::from_config(&zeph_core::config::Config::default(), 4096);
+        let (condenser, token_counter) = make_test_condenser();
+        let mut deps = make_gate_test_deps(
+            Arc::clone(&memory),
+            session_config,
+            condenser,
+            token_counter,
+            crate::agent_setup::PolicyGatePieces::default(),
+        );
+        deps.topology_advisor = Some(Arc::new(zeph_orchestration::TopologyAdvisor::new(
+            Arc::new(AnyProvider::Mock(zeph_llm::mock::MockProvider::default())),
+            state_path.clone(),
+            std::time::Duration::from_secs(1),
+        )));
+
+        let session_id = zeph_common::SessionId::new("advisor-session");
+        let (_, build_agent) = Box::pin(build_agent_factory(deps, session_id, cid, false)).await;
+        let (channel, _handle) = zeph_core::LoopbackChannel::pair(8);
+        let mut agent = build_agent(channel);
+        agent.shutdown().await;
+
+        assert!(state_path.exists());
     }
 
     fn make_tool_call(tool_id: &str) -> zeph_tools::ToolCall {

@@ -413,6 +413,7 @@ fn chat_request_serialization() {
         frequency_penalty: None,
         presence_penalty: None,
         logprobs: false,
+        stream_options: None,
     };
     let json = serde_json::to_string(&body).unwrap();
     assert!(json.contains("\"model\":\"gpt-5.2\""));
@@ -440,6 +441,7 @@ fn chat_request_serialization_non_gpt5_uses_max_tokens() {
         frequency_penalty: None,
         presence_penalty: None,
         logprobs: false,
+        stream_options: None,
     };
     let json = serde_json::to_string(&body).unwrap();
     assert!(json.contains("\"max_tokens\":256"));
@@ -460,6 +462,7 @@ fn chat_request_with_stream_flag() {
         frequency_penalty: None,
         presence_penalty: None,
         logprobs: false,
+        stream_options: None,
     };
     let json = serde_json::to_string(&body).unwrap();
     assert!(json.contains("\"stream\":true"));
@@ -479,6 +482,7 @@ fn chat_request_with_reasoning_effort() {
         frequency_penalty: None,
         presence_penalty: None,
         logprobs: false,
+        stream_options: None,
     };
     let json = serde_json::to_string(&body).unwrap();
     assert!(json.contains("\"reasoning_effort\":\"medium\""));
@@ -2032,7 +2036,15 @@ fn cache_slug_localhost_with_port() {
         completion_tokens_param: None,
         vision: None,
     });
-    assert_eq!(p.cache_slug(), "localhost");
+    assert_eq!(p.cache_slug(), "localhost_8080");
+}
+
+#[test]
+fn cache_slug_leaves_userinfo_out() {
+    assert_eq!(
+        host_cache_slug("http://user:secret@llm.example.com:8000/v1"),
+        "llm_example_com_8000"
+    );
 }
 
 // Tests for list_models_remote JSON response parsing (inline, no HTTP server needed).
@@ -3612,4 +3624,195 @@ async fn compatible_provider_stream_refusal_carries_its_name() {
         items.as_slice(),
         [Err(LlmError::Refused { provider, .. })] if provider == "local-vllm"
     );
+}
+
+fn metered_endpoint(base_url: &str) -> OpenAiProvider {
+    OpenAiProvider::new(OpenAiConfig {
+        api_key: "k".into(),
+        base_url: base_url.to_owned(),
+        model: "gpt-4o".into(),
+        max_tokens: 16,
+        embedding_model: Some("text-embedding-3-small".into()),
+        reasoning_effort: None,
+        context_window: None,
+        completion_tokens_param: None,
+        vision: None,
+    })
+}
+
+fn recording_sink() -> (
+    crate::UsageSink,
+    Arc<parking_lot::Mutex<Vec<crate::CallUsage>>>,
+) {
+    let calls = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&calls);
+    (Arc::new(move |call| recorded.lock().push(call)), calls)
+}
+
+async fn embeddings_server() -> wiremock::MockServer {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/embeddings"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "data": [{"index": 0, "embedding": [0.5]}],
+            "usage": {"prompt_tokens": 7, "total_tokens": 7}
+        })))
+        .mount(&server)
+        .await;
+    server
+}
+
+#[tokio::test]
+async fn embedding_usage_reaches_the_sink_through_wrappers() {
+    let server = embeddings_server().await;
+    let (sink, calls) = recording_sink();
+    let provider = crate::any::AnyProvider::OpenAi(metered_endpoint(&server.uri()))
+        .metered(Arc::new(|_| panic!("an embedding is not a chat call")))
+        .with_embed_usage_sink(sink);
+
+    provider.embed("hello").await.unwrap();
+    provider.clone().embed_batch(&["hello"]).await.unwrap();
+
+    let calls = calls.lock();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0].model, "text-embedding-3-small");
+    assert_eq!(calls[0].provider_kind, "cloud");
+    assert_eq!((calls[0].usage.input, calls[0].usage.output), (7, 0));
+}
+
+#[tokio::test]
+async fn embedding_usage_reaches_the_sink_through_a_router() {
+    let server = embeddings_server().await;
+    let (sink, calls) = recording_sink();
+    let embedder = crate::any::AnyProvider::OpenAi(metered_endpoint(&server.uri()));
+    let router =
+        crate::router::RouterProvider::new(vec![embedder.clone()]).with_embed_provider(embedder);
+    let provider = crate::any::AnyProvider::Router(Box::new(router)).with_embed_usage_sink(sink);
+
+    provider.embed("hello").await.unwrap();
+
+    assert_eq!(calls.lock().len(), 1);
+}
+
+#[tokio::test]
+async fn embed_retries_a_rate_limited_request() {
+    let body = r#"{"data":[{"index":0,"embedding":[0.5]}]}"#;
+    let ok = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    let limited = "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 0\r\nContent-Length: 0\r\n\r\n";
+    let (port, _handle) = spawn_sequenced_mock_server(vec![
+        limited,
+        Box::leak(ok.clone().into_boxed_str()),
+        limited,
+        Box::leak(ok.into_boxed_str()),
+    ])
+    .await;
+    let provider = metered_endpoint(&format!("http://127.0.0.1:{port}"));
+
+    assert_eq!(provider.embed("a").await.unwrap(), vec![0.5]);
+    assert_eq!(provider.embed_batch(&["a"]).await.unwrap().len(), 1);
+}
+
+async fn streaming_server(events: &[&str]) -> wiremock::MockServer {
+    use std::fmt::Write as _;
+    use wiremock::matchers::{body_partial_json, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    let body = events.iter().fold(String::new(), |mut body, event| {
+        let _ = write!(body, "data: {event}\n\n");
+        body
+    });
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .and(body_partial_json(serde_json::json!({
+            "stream_options": {"include_usage": true}
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(body, "text/event-stream"))
+        .mount(&server)
+        .await;
+    server
+}
+
+const STREAM_USAGE_CHUNK: &str =
+    r#"{"choices":[],"usage":{"prompt_tokens":11,"completion_tokens":3}}"#;
+
+#[tokio::test]
+async fn streamed_reply_records_the_trailing_usage_chunk() {
+    use tokio_stream::StreamExt as _;
+
+    let server = streaming_server(&[
+        r#"{"choices":[{"delta":{"content":"hi"},"finish_reason":null}],"usage":null}"#,
+        r#"{"choices":[{"delta":{},"finish_reason":"stop"}],"usage":null}"#,
+        STREAM_USAGE_CHUNK,
+        "[DONE]",
+    ])
+    .await;
+    let (sink, calls) = recording_sink();
+    let openai = crate::any::AnyProvider::OpenAi(metered_endpoint(&server.uri()));
+    let router =
+        crate::any::AnyProvider::Router(Box::new(crate::router::RouterProvider::new(vec![
+            openai.clone(),
+        ])));
+
+    for provider in [openai.clone().metered(sink), openai, router] {
+        let items: Vec<_> = provider
+            .chat_stream(&logprobs_test_messages())
+            .await
+            .unwrap()
+            .collect()
+            .await;
+        assert_eq!(items.len(), 1, "{items:?}");
+        if !provider.is_metered() {
+            let usage = provider.last_response_usage().expect("usage reported");
+            assert_eq!((usage.input, usage.output), (11, 3));
+        }
+    }
+    assert_eq!(calls.lock().len(), 1);
+    assert_eq!(calls.lock()[0].usage.input, 11);
+}
+
+#[tokio::test]
+async fn refused_stream_is_billed_before_the_refusal_is_reported() {
+    use tokio_stream::StreamExt as _;
+
+    let server = streaming_server(&[
+        r#"{"choices":[{"delta":{"refusal":"no"},"finish_reason":null}]}"#,
+        r#"{"choices":[{"delta":{},"finish_reason":"stop"}]}"#,
+        STREAM_USAGE_CHUNK,
+        "[DONE]",
+    ])
+    .await;
+    let provider = metered_endpoint(&server.uri());
+
+    let mut stream = provider
+        .chat_stream(&logprobs_test_messages())
+        .await
+        .unwrap();
+    assert_matches!(stream.next().await, Some(Err(LlmError::Refused { .. })));
+
+    assert_eq!(provider.last_response_usage().map(|u| u.input), Some(11));
+}
+
+#[tokio::test]
+async fn list_models_retries_a_rate_limited_request() {
+    let body = r#"{"data":[{"id":"retried-model","object":"model"}]}"#;
+    let ok = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    let limited = "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 0\r\nContent-Length: 0\r\n\r\n";
+    let (port, _handle) =
+        spawn_sequenced_mock_server(vec![limited, Box::leak(ok.into_boxed_str())]).await;
+    let provider = metered_endpoint(&format!("http://127.0.0.1:{port}"));
+
+    let models = provider.list_models_remote().await;
+    crate::model_cache::ModelCache::for_slug(&provider.cache_slug()).invalidate();
+
+    assert_eq!(models.unwrap()[0].id, "retried-model");
 }

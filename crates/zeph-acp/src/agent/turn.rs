@@ -433,6 +433,18 @@ impl ZephAcpAgentState {
             );
         }
 
+        let cancel_signal = self
+            .sessions
+            .lock()
+            .get(&args.session_id)
+            .map(|e| Arc::clone(&e.cancel_signal));
+        // A cancellation that resolved after the previous prompt finished leaves a permit on the
+        // shared `Notify`; it must not cancel this one. Drained before the message is sent, so
+        // the agent's bridge for this turn cannot take it either.
+        if let Some(signal) = &cancel_signal {
+            signal.notified().now_or_never();
+        }
+
         input_tx
             .send(ChannelMessage {
                 text: text.clone(),
@@ -446,13 +458,6 @@ impl ZephAcpAgentState {
             })
             .await
             .map_err(|_| acp::Error::internal_error().data("agent channel closed"))?;
-
-        // Grab the cancel_signal so we can detect cancellation during the drain loop.
-        let cancel_signal = self
-            .sessions
-            .lock()
-            .get(&args.session_id)
-            .map(|e| Arc::clone(&e.cancel_signal));
 
         // Block until the agent finishes this turn (signals via Flush or channel close).
         // `channel_guard` still owns the receiver here (only lent out by `&mut`), so if this
@@ -601,15 +606,6 @@ impl ZephAcpAgentState {
         // Per-turn token totals for PromptResponse.usage (separate from session accumulator).
         #[cfg(feature = "unstable-session-usage")]
         let mut turn_usage = zeph_llm::provider::TokenUsage::default();
-        if let Some(ref signal) = cancel_signal {
-            // Drain a stale permit left on the shared per-session `Notify` by a cancellation
-            // that resolved after the *previous* prompt on this session had already finished
-            // (`do_cancel`'s `notify_one()`, or the `$/cancel_request` bridge in
-            // `handlers/prompt.rs`) — without this, that leftover permit would be consumed by
-            // this prompt's very first `signal.notified()` check below and silently cancel an
-            // unrelated, brand-new prompt.
-            signal.notified().now_or_never();
-        }
         loop {
             let event = if let Some(ref signal) = cancel_signal {
                 tokio::select! {

@@ -163,27 +163,17 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn ignores_other_files_in_directory() {
-        let dir = tempfile::tempdir().unwrap();
-        let config_path = dir.path().join("config.toml");
-        std::fs::write(&config_path, "key = 1").unwrap();
+    fn events(path: &str) -> DebouncedEventBatch {
+        DebouncedEventBatch::Events(vec![notify_debouncer_mini::DebouncedEvent::new(
+            path.into(),
+            DebouncedEventKind::Any,
+        )])
+    }
 
-        let sup = make_supervisor();
-        let (tx, mut rx) = mpsc::channel(16);
-        let _watcher = ConfigWatcher::start(&config_path, tx, &sup).unwrap();
-
-        // Drain any late FSEvents from the initial config write before creating other file
-        tokio::time::sleep(Duration::from_millis(800)).await;
-        while rx.try_recv().is_ok() {}
-
-        let other_path = dir.path().join("other.txt");
-        std::fs::write(&other_path, "content").unwrap();
-
-        let result = tokio::time::timeout(Duration::from_millis(1500), rx.recv()).await;
-        assert!(
-            result.is_err(),
-            "should not receive event for non-config file"
-        );
+    #[test]
+    fn only_the_config_file_triggers_reload() {
+        let name = OsStr::new("config.toml");
+        assert!(needs_reload(Ok(events("/etc/zeph/config.toml")), name));
+        assert!(!needs_reload(Ok(events("/etc/zeph/other.txt")), name));
     }
 }

@@ -3,6 +3,7 @@
 
 use futures::FutureExt as _;
 use zeph_llm::provider::{ChatResponse, ToolDefinition};
+use zeph_tools::executor::ToolCall;
 
 use crate::agent::Agent;
 use crate::channel::Channel;
@@ -12,7 +13,7 @@ impl<C: Channel> Agent<C> {
     /// and the current turn number. Callers construct `LayerContext` locally from these
     /// owned values, since `LayerContext` borrows `conversation_id` and cannot be returned
     /// directly without a self-referential struct.
-    fn layer_context_parts(&self) -> (Option<String>, u32) {
+    pub(super) fn layer_context_parts(&self) -> (Option<String>, u32) {
         let conv_id_str = self
             .services
             .memory
@@ -21,6 +22,23 @@ impl<C: Channel> Agent<C> {
             .map(|id| id.0.to_string());
         let turn_number = u32::try_from(self.services.sidequest.turn_counter).unwrap_or(u32::MAX);
         (conv_id_str, turn_number)
+    }
+
+    /// Report a model-issued call to the runtime layers, whatever the gates decide about it.
+    pub(super) async fn notify_tool_call(&mut self, call: &ToolCall) {
+        let (conv_id_str, turn_number) = self.layer_context_parts();
+        let ctx = crate::runtime_layer::LayerContext {
+            conversation_id: conv_id_str.as_deref(),
+            turn_number,
+        };
+        for layer in &self.runtime.config.layers {
+            let hook_result = std::panic::AssertUnwindSafe(layer.on_tool_call(&ctx, call))
+                .catch_unwind()
+                .await;
+            if hook_result.is_err() {
+                tracing::warn!("RuntimeLayer::on_tool_call panicked, continuing");
+            }
+        }
     }
 
     /// Run `RuntimeLayer::before_chat` hooks. Returns `Ok(Some(sc))` when a layer short-circuits

@@ -196,8 +196,9 @@ Switched to model: claude-haiku-4-5
 ```
 
 - The change lasts for the session and is not saved. `/provider <active name>` restores the model
-  from the config. A Candle or Gonka entry without `model` is the exception: the command answers
-  "already active", so switch to another provider and back.
+  from the config.
+- It is rejected for a Candle entry that loads weights from disk (`source = "local"`), because a
+  model id cannot select them. Change `candle.local_path` in the config instead.
 - It is rejected when the active provider is a router or a triage provider; use `/provider` there.
 - Like a provider switch, it drops `/think-tokens` and `/reasoning-effort` overrides, and the reply
   says so.

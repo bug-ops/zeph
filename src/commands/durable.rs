@@ -146,7 +146,10 @@ fn load_durable_cipher(
     let provider = AgeVaultProvider::load(key_path, vault_path)
         .map_err(|e| anyhow::anyhow!("failed to load vault: {e}"))?;
     let key = provider.get(CURRENT_KEY_VAULT_NAME).ok_or_else(|| {
-        anyhow::anyhow!("{CURRENT_KEY_VAULT_NAME} not found in vault; cannot --reveal payloads")
+        anyhow::anyhow!(
+            "{CURRENT_KEY_VAULT_NAME} not found in vault; create it with `zeph init` or disable \
+             durable execution (`[durable] enabled = false`)"
+        )
     })?;
     let mut cipher = XChaCha20Poly1305Cipher::from_vault_b64_with_id(config.key_id, key)
         .map_err(|e| anyhow::anyhow!("invalid {CURRENT_KEY_VAULT_NAME}: {e}"))?;
@@ -464,7 +467,8 @@ async fn open_backend(
         backend
     };
     if reveal && config.durable.encrypt_payload {
-        let cipher = load_durable_cipher(&config.durable, key_path, vault_path)?;
+        let cipher = load_durable_cipher(&config.durable, key_path, vault_path)
+            .context("cannot --reveal payloads")?;
         Ok(Some(backend.with_cipher(Arc::new(cipher))))
     } else {
         Ok(Some(backend))
@@ -2455,6 +2459,39 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// #7368: only the `--reveal` path may mention `--reveal`; the write path used by normal
+    /// startup names the missing key and how to fix it.
+    #[tokio::test]
+    #[serial]
+    async fn missing_durable_key_error_mentions_reveal_only_for_reveal() {
+        let _guard = VaultDirGuard::new();
+        let vault_root = zeph_core::vault::default_vault_dir();
+        zeph_core::vault::AgeVaultProvider::init_vault(&vault_root).unwrap();
+        let (key_path, vault_path) = (
+            vault_root.join("vault-key.txt"),
+            vault_root.join("secrets.age"),
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.memory.sqlite_path = dir.path().join("zeph.db").to_string_lossy().into_owned();
+        std::fs::write(resolve_durable_db_url(&config), []).unwrap();
+
+        let write = load_write_cipher(&config, &key_path, &vault_path)
+            .err()
+            .expect("missing key must fail the write path");
+        let write = format!("{write:#}");
+        assert!(write.contains("ZEPH_DURABLE_KEY not found"), "{write}");
+        assert!(write.contains("zeph init"), "{write}");
+        assert!(!write.contains("--reveal"), "{write}");
+
+        let reveal = open_backend(&config, true, &key_path, &vault_path)
+            .await
+            .expect_err("missing key must fail --reveal");
+        let reveal = format!("{reveal:#}");
+        assert!(reveal.contains("cannot --reveal payloads"), "{reveal}");
+        assert!(reveal.contains("ZEPH_DURABLE_KEY not found"), "{reveal}");
     }
 
     /// Initialize the age vault (assumes [`VaultDirGuard`] is already in scope) and seed

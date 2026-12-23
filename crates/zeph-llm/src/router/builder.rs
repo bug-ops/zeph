@@ -28,6 +28,7 @@ use crate::ema::EmaTracker;
 use crate::error::LlmError;
 use crate::provider::LlmProvider;
 use crate::status::StatusSender;
+use crate::usage::UsageSink;
 
 impl RouterProvider {
     /// Apply `overrides` to every candidate. The `CoE` escalation secondary is not affected.
@@ -65,6 +66,7 @@ impl RouterProvider {
             bandit_state_path: None,
             bandit_config: None,
             bandit_embedding_provider: None,
+            coe_embed: None,
             bandit_embed_cache: Arc::new(Mutex::new(BanditEmbedCache::default())),
             asi: None,
             asi_config: None,
@@ -172,6 +174,7 @@ impl RouterProvider {
             );
             return self;
         }
+        self.coe_embed = Some(Arc::new(embed.clone()));
         self.coe = Some(Arc::new(CoeRouter {
             config,
             secondary_kind: secondary.provider_kind_str(),
@@ -313,8 +316,7 @@ impl RouterProvider {
         self.bandit = Some(Arc::new(Mutex::new(state)));
         self.bandit_state_path = Some(path);
         self.bandit_embed_cache = Arc::new(Mutex::new(BanditEmbedCache::new(cache_size)));
-        self.bandit_embedding_provider =
-            embedding_provider.map(|p| Arc::new(p) as Arc<dyn crate::provider_dyn::LlmProviderDyn>);
+        self.bandit_embedding_provider = embedding_provider.map(Arc::new);
         // Initialize Thompson state for cold-start fallback (total_updates < warmup_queries).
         // Uses default uniform priors; no persistence path needed since it's a fallback only.
         self.thompson = Some(Arc::new(Mutex::new(ThompsonState::default())));
@@ -465,6 +467,30 @@ impl RouterProvider {
                     .map(|c| c.secondary_kind)
             })
             .unwrap_or("local")
+    }
+
+    /// Report the embedding requests of every provider this router can embed with to `sink`.
+    pub(crate) fn with_embed_usage_sink(mut self, sink: &UsageSink) -> Self {
+        let metered = |p: &AnyProvider| p.clone().with_embed_usage_sink(Arc::clone(sink));
+        self.state.providers = self.state.providers.iter().map(metered).collect();
+        self.state.dedicated_embed_provider = self
+            .state
+            .dedicated_embed_provider
+            .map(|p| Arc::new(metered(&p)));
+        self.bandit_embedding_provider = self
+            .bandit_embedding_provider
+            .map(|p| Arc::new(metered(&p)));
+        if let (Some(coe), Some(embed)) = (&self.coe, &self.coe_embed) {
+            self.coe = Some(Arc::new(CoeRouter {
+                config: coe.config.clone(),
+                secondary: Arc::clone(&coe.secondary),
+                secondary_kind: coe.secondary_kind,
+                secondary_model: coe.secondary_model.clone(),
+                embed: Arc::new(metered(embed)) as Arc<dyn crate::provider_dyn::LlmProviderDyn>,
+                metrics: Arc::clone(&coe.metrics),
+            }));
+        }
+        self
     }
 
     /// Persist current reputation state to disk. No-op if reputation is disabled.

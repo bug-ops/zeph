@@ -48,13 +48,19 @@ use super::{AgentSpawner, ZephAcpAgent};
 use super::{
     DEFAULT_MODE_ID, NotifyReceiver, NotifySender, SESSION_ENTRY_GENERATION, SessionConfigSeed,
     SessionContext, SessionEntry, ZephAcpAgentState, build_config_options, build_mode_state,
-    model_meta, session_event_to_updates,
+    cancel_turn, model_meta, session_event_to_updates,
 };
 
 const LOOPBACK_CHANNEL_CAPACITY: usize = 64;
 
+/// How long `do_close_session` waits for a title generation call still in flight.
+const TITLE_JOIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// How long `do_close_session` gives a shutdown to finish once told to skip its LLM work.
+const AGENT_LOOP_INTERRUPT_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// Bound on how long `do_close_session`/`do_delete_session` wait for a session's agent-loop
-/// task to stop after it is aborted (#6674).
+/// task to stop, on its own or after it is aborted (#6674).
 ///
 /// `abort()` only takes effect at the task's next `.await` point, so a task deep in a long
 /// synchronous section could take a moment to unwind. This timeout bounds *the handler's*
@@ -102,6 +108,29 @@ async fn resolve_conversation_id(
     }
 }
 
+/// Ids reserved by sessions that are still draining after `session/close`.
+pub(crate) type ClosingSet =
+    Arc<parking_lot::Mutex<std::collections::HashSet<acp::v1::schema::SessionId>>>;
+
+/// Releases a closing session's id when dropped.
+struct CloseReservation {
+    closing: ClosingSet,
+    session_id: acp::v1::schema::SessionId,
+}
+
+impl Drop for CloseReservation {
+    fn drop(&mut self) {
+        self.closing.lock().remove(&self.session_id);
+    }
+}
+
+/// A session removed from the live set whose agent loop is still to be drained.
+pub(crate) struct ClosingSession {
+    // Declared first: dropping this aborts the agent loop before the id is released.
+    entry: SessionEntry,
+    reservation: CloseReservation,
+}
+
 impl ZephAcpAgentState {
     /// Spawn the per-session notification drainer bound to `cx`.
     ///
@@ -146,7 +175,7 @@ impl ZephAcpAgentState {
     /// entry already exists in `self.sessions`. That gap is exactly the race #6674 is about: if
     /// a `session/close`/`session/delete` for this `SessionId` lands while the entry exists but
     /// this call hasn't run yet, `stop_agent_loop` finds `agent_loop_handle == None` and aborts
-    /// nothing — `cancel_signal.notify_one()` alone does not stop a loop that isn't checking it
+    /// nothing — cancelling the turn alone does not stop a loop that isn't checking it
     /// yet, or ever. So when the entry is no longer present here (removed by that close/delete),
     /// `handle` must be aborted directly rather than silently dropped — `JoinHandle::drop` does
     /// not abort the task on its own, and without this the loop this call was meant to track
@@ -162,26 +191,74 @@ impl ZephAcpAgentState {
         }
     }
 
+    /// Fail when `session_id` belongs to a session whose close has not finished.
+    fn ensure_not_closing(&self, session_id: &acp::v1::schema::SessionId) -> acp::Result<()> {
+        if self.closing.lock().contains(session_id) {
+            return Err(acp::Error::invalid_request()
+                .data("session is closing; retry after session/close has responded"));
+        }
+        Ok(())
+    }
+
+    /// Let a closing session's agent finish (#7336): cancel the turn, wait for the title call it
+    /// is billed for and end the input so `run()` returns and the shutdown drain runs. A loop
+    /// that overstays is told to skip the remaining LLM work, then aborted.
+    ///
+    /// This takes seconds, so it runs off the dispatch loop; [`Self::ensure_not_closing`] keeps
+    /// the id from being reused meanwhile (#6674).
+    async fn close_agent_loop(entry: &mut SessionEntry) {
+        cancel_turn(&entry.cancel_signal);
+        // Nobody reads the output any more: a full channel must not stall the turn or the shutdown.
+        drop(entry.output_rx.lock().take());
+
+        // Joined while the input is open, so that the final usage drain includes the title call.
+        let title_task = entry.title_task.lock().take();
+        if let Some(task) = title_task
+            && tokio::time::timeout(TITLE_JOIN_TIMEOUT, task)
+                .await
+                .is_err()
+        {
+            tracing::debug!("title generation still running at session close");
+        }
+
+        drop(std::mem::replace(&mut entry.input_tx, mpsc::channel(1).0));
+
+        // The handle stays in the entry so that dropping this future still aborts the loop.
+        let Some(handle) = entry.agent_loop_handle.get_mut().as_mut() else {
+            return;
+        };
+        if tokio::time::timeout(AGENT_LOOP_SHUTDOWN_TIMEOUT, &mut *handle)
+            .await
+            .is_ok()
+        {
+            return;
+        }
+        entry.cancel_signal.notify_waiters();
+        if tokio::time::timeout(AGENT_LOOP_INTERRUPT_GRACE, &mut *handle)
+            .await
+            .is_ok()
+        {
+            return;
+        }
+        tracing::warn!("session agent-loop task did not finish on close, aborting it");
+        handle.abort();
+        if tokio::time::timeout(AGENT_LOOP_SHUTDOWN_TIMEOUT, handle)
+            .await
+            .is_err()
+        {
+            tracing::warn!(
+                "session agent-loop task did not stop within {AGENT_LOOP_SHUTDOWN_TIMEOUT:?} after abort"
+            );
+        }
+    }
+
     /// Abort and await (bounded) `entry`'s agent-loop task before it is dropped, so a
     /// subsequent `session/load` or `session/resume` reusing the same `SessionId` can never
-    /// race a still-running loop left over from a closed/deleted session generation (#6674).
+    /// race a still-running loop left over from a deleted session generation (#6674).
     ///
-    /// `cancel_signal` is notified first — the same signal `do_cancel` (`mod.rs`) uses to
-    /// interrupt an in-flight turn — but this is *not* a graceful wait: there is no `.await`
-    /// between the `notify_one()` and the `abort()` immediately below to give the loop any
-    /// chance to observe the signal and unwind on its own. For `do_close_session` specifically
-    /// (unlike `do_delete_session`, which discards session state outright), this is a known,
-    /// accepted risk: an `abort()` landing mid-write could tear an in-flight persistence write.
-    /// This is the same abort-only shape the issue's own suggested fix direction describes; a
-    /// graceful-then-abort shutdown (mirroring `TaskSupervisor::shutdown_all(timeout)`) is
-    /// tracked as a follow-up, out of scope here. Whichever future implementation lands: the
-    /// grace period must be inserted *before* the entry leaves `self.sessions` (i.e. before
-    /// `stop_agent_loop` is even called), not between `notify_one()` and `abort()` here —
-    /// inserting it here would reopen #6674's exact race, since the entry is already removed
-    /// by the time this runs and a concurrent `session/load`/`session/resume` could build a new
-    /// generation while the old loop is still alive and ungraced.
+    /// Deletion discards the session, so there is nothing to drain.
     async fn stop_agent_loop(entry: &SessionEntry) {
-        entry.cancel_signal.notify_one();
+        cancel_turn(&entry.cancel_signal);
         let Some(handle) = entry.agent_loop_handle.lock().take() else {
             return;
         };
@@ -238,7 +315,6 @@ impl ZephAcpAgentState {
     fn start_elicitation_bridge(
         &self,
         cx: &acp::v1::ConnectionTo<acp::Client>,
-        cancel_signal: &Arc<tokio::sync::Notify>,
     ) -> (
         Option<elicitation::ElicitationSender>,
         Option<tokio::task::JoinHandle<()>>,
@@ -250,8 +326,7 @@ impl ZephAcpAgentState {
             return (None, None);
         }
         let (tx, rx) = elicitation::elicitation_channel();
-        let handle =
-            elicitation::spawn_elicitation_bridge(cx.clone(), rx, Arc::clone(cancel_signal));
+        let handle = elicitation::spawn_elicitation_bridge(cx.clone(), rx);
         (Some(tx), Some(handle))
     }
 
@@ -283,8 +358,7 @@ impl ZephAcpAgentState {
         let session_cwd = args.cwd.clone();
 
         #[cfg(feature = "unstable-elicitation")]
-        let (elicitation_tx, elicitation_bridge_handle) =
-            self.start_elicitation_bridge(cx, &cancel_signal);
+        let (elicitation_tx, elicitation_bridge_handle) = self.start_elicitation_bridge(cx);
 
         let mut acp_ctx = self
             .build_acp_context(
@@ -356,11 +430,13 @@ impl ZephAcpAgentState {
         Ok(resp)
     }
 
+    /// Take a session out of the live set and reserve its id until
+    /// [`Self::finish_close_session`] is done. `None` when the session is not live.
     #[tracing::instrument(skip_all, name = "acp.handler.close_session", fields(session_id = %args.session_id))]
-    pub(crate) async fn do_close_session(
+    pub(crate) async fn begin_close_session(
         &self,
-        args: acp::v1::schema::CloseSessionRequest,
-    ) -> acp::Result<acp::v1::schema::CloseSessionResponse> {
+        args: &acp::v1::schema::CloseSessionRequest,
+    ) -> Option<ClosingSession> {
         tracing::debug!(session_id = %args.session_id, "ACP session closed");
         // Send cumulative usage summary BEFORE removing the session so the notify_tx is still live.
         #[cfg(feature = "unstable-session-usage")]
@@ -386,29 +462,51 @@ impl ZephAcpAgentState {
                 }
             }
         }
-        let removed = self.sessions.lock().remove(&args.session_id);
-        if let Some(entry) = removed {
-            // #6674: abort and await (bounded) the session's agent-loop task before doing
-            // anything else with the removed entry, so it can never keep running — and
-            // emitting events/notifications under this `SessionId` — past this point.
-            Self::stop_agent_loop(&entry).await;
-            // Snapshot the session's config fields (#5373) so a later `session/resume` or
-            // `session/fork` of this now-evicted session can inherit them instead of
-            // resetting to configured defaults.
-            if let Some(ref store) = self.store {
-                let snapshot = zeph_memory::store::AcpSessionConfigSnapshot {
-                    current_model: entry.current_model.lock().clone(),
-                    temperature_preset: (*entry.temperature_preset.lock()).as_str().to_owned(),
-                    thinking_enabled: entry.thinking_enabled.load(Ordering::Relaxed),
-                    auto_approve_level: entry.auto_approve_level.lock().clone(),
-                };
-                if let Err(e) = store
-                    .save_session_config(&args.session_id.to_string(), &snapshot)
-                    .await
-                {
-                    tracing::warn!(error = %e, "failed to persist session config snapshot on close");
-                }
-            }
+        let entry = self.sessions.lock().remove(&args.session_id)?;
+        self.closing.lock().insert(args.session_id.clone());
+        Some(ClosingSession {
+            entry,
+            reservation: CloseReservation {
+                closing: Arc::clone(&self.closing),
+                session_id: args.session_id.clone(),
+            },
+        })
+    }
+
+    /// Drain the agent loop of a session taken by [`Self::begin_close_session`].
+    #[tracing::instrument(skip_all, name = "acp.session.drain", fields(session_id = %closing.reservation.session_id))]
+    pub(crate) async fn finish_close_session(&self, mut closing: ClosingSession) {
+        // #6674: the agent-loop task must be finished before anything else happens with the
+        // removed entry, so it can never keep emitting events under this `SessionId`.
+        Self::close_agent_loop(&mut closing.entry).await;
+        // Snapshot the session's config fields (#5373) so a later `session/resume` or
+        // `session/fork` of this now-evicted session can inherit them instead of
+        // resetting to configured defaults.
+        let Some(ref store) = self.store else {
+            return;
+        };
+        let entry = &closing.entry;
+        let snapshot = zeph_memory::store::AcpSessionConfigSnapshot {
+            current_model: entry.current_model.lock().clone(),
+            temperature_preset: (*entry.temperature_preset.lock()).as_str().to_owned(),
+            thinking_enabled: entry.thinking_enabled.load(Ordering::Relaxed),
+            auto_approve_level: entry.auto_approve_level.lock().clone(),
+        };
+        if let Err(e) = store
+            .save_session_config(&closing.reservation.session_id.to_string(), &snapshot)
+            .await
+        {
+            tracing::warn!(error = %e, "failed to persist session config snapshot on close");
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn do_close_session(
+        &self,
+        args: acp::v1::schema::CloseSessionRequest,
+    ) -> acp::Result<acp::v1::schema::CloseSessionResponse> {
+        if let Some(closing) = self.begin_close_session(&args).await {
+            self.finish_close_session(closing).await;
         }
         Ok(acp::v1::schema::CloseSessionResponse::default())
     }
@@ -419,6 +517,7 @@ impl ZephAcpAgentState {
         args: acp::v1::schema::DeleteSessionRequest,
     ) -> acp::Result<acp::v1::schema::DeleteSessionResponse> {
         tracing::debug!(session_id = %args.session_id, "ACP session deleted");
+        self.ensure_not_closing(&args.session_id)?;
         // Permanent deletion — no usage summary is sent. See do_close_session for graceful
         // close that emits a cumulative UsageUpdate before removing the session. In-memory
         // removal is unconditional and happens first: the id lookup here is not owner-scoped
@@ -468,6 +567,7 @@ impl ZephAcpAgentState {
             crate::client_prompt::ClientSystemPrompt::from_request(args.system_prompt.as_ref())?;
         self.validate_additional_directories(&args.additional_directories)
             .await?;
+        self.ensure_not_closing(&args.session_id)?;
         if self.sessions.lock().contains_key(&args.session_id) {
             reject_prompt_for_live_session(client_system_prompt.as_ref())?;
             return Ok(acp::v1::schema::LoadSessionResponse::new());
@@ -508,8 +608,7 @@ impl ZephAcpAgentState {
         let provider_override_for_ctx = Arc::clone(&provider_override);
         let (notify_tx, notify_rx) = mpsc::channel(256);
         #[cfg(feature = "unstable-elicitation")]
-        let (elicitation_tx, elicitation_bridge_handle) =
-            self.start_elicitation_bridge(cx, &cancel_signal);
+        let (elicitation_tx, elicitation_bridge_handle) = self.start_elicitation_bridge(cx);
         let mut acp_ctx = self
             .build_acp_context(
                 &args.session_id,
@@ -731,6 +830,7 @@ impl ZephAcpAgentState {
             crate::client_prompt::ClientSystemPrompt::from_request(args.system_prompt.as_ref())?;
         self.validate_additional_directories(&args.additional_directories)
             .await?;
+        self.ensure_not_closing(&args.session_id)?;
         let in_memory = self.sessions.lock().contains_key(&args.session_id);
 
         if !in_memory {
@@ -790,8 +890,7 @@ impl ZephAcpAgentState {
         let provider_override_for_ctx = Arc::clone(&provider_override);
         let (notify_tx, notify_rx) = mpsc::channel(256);
         #[cfg(feature = "unstable-elicitation")]
-        let (elicitation_tx, elicitation_bridge_handle) =
-            self.start_elicitation_bridge(cx, &cancel_signal);
+        let (elicitation_tx, elicitation_bridge_handle) = self.start_elicitation_bridge(cx);
         let mut acp_ctx = self
             .build_acp_context(
                 &new_id,
@@ -885,6 +984,7 @@ impl ZephAcpAgentState {
             crate::client_prompt::ClientSystemPrompt::from_request(args.system_prompt.as_ref())?;
         self.validate_additional_directories(&args.additional_directories)
             .await?;
+        self.ensure_not_closing(&args.session_id)?;
         if self.sessions.lock().contains_key(&args.session_id) {
             reject_prompt_for_live_session(client_system_prompt.as_ref())?;
             return Ok(acp::v1::schema::ResumeSessionResponse::new());
@@ -944,8 +1044,7 @@ impl ZephAcpAgentState {
         let provider_override_for_ctx = Arc::clone(&provider_override);
         let (notify_tx, notify_rx) = mpsc::channel(256);
         #[cfg(feature = "unstable-elicitation")]
-        let (elicitation_tx, elicitation_bridge_handle) =
-            self.start_elicitation_bridge(cx, &cancel_signal);
+        let (elicitation_tx, elicitation_bridge_handle) = self.start_elicitation_bridge(cx);
         let mut acp_ctx = self
             .build_acp_context(
                 &args.session_id,
@@ -1326,7 +1425,7 @@ impl ZephAcpAgentState {
         session_id: &acp::v1::schema::SessionId,
         user_text: &str,
     ) {
-        let (should_generate, current_model, notify_tx, usage_queue) = {
+        let (current_model, notify_tx, usage_queue) = {
             let sessions = self.sessions.lock();
             let Some(entry) = sessions.get(session_id) else {
                 return;
@@ -1338,11 +1437,8 @@ impl ZephAcpAgentState {
             entry.first_prompt_done.store(true, Ordering::Relaxed);
             let model = entry.current_model.lock().clone();
             let tx = entry.notify_tx.clone();
-            (true, model, tx, entry.usage_queue.clone())
+            (model, tx, entry.usage_queue.clone())
         };
-        if !should_generate {
-            return;
-        }
         if let Some(ref factory) = self.provider_factory
             && !current_model.is_empty()
             && let Some(provider) = factory(&current_model)
@@ -1355,7 +1451,7 @@ impl ZephAcpAgentState {
             let sessions = Arc::clone(&self.sessions);
             // EXEMPT(#5144): one-off LLM title generation per new session; already has a 15s
             // timeout, errors are logged. Unique-naming each session's task floods the registry.
-            tokio::spawn(async move {
+            let task = tokio::spawn(async move {
                 let prompt = format!(
                     "Generate a concise 5-7 word title for a conversation that starts \
                      with: {user_text}\nRespond with only the title, no quotes."
@@ -1398,6 +1494,9 @@ impl ZephAcpAgentState {
                     tracing::debug!(error = %e, "session title notification dropped");
                 }
             });
+            if let Some(entry) = self.sessions.lock().get(session_id) {
+                *entry.title_task.lock() = Some(task);
+            }
         }
     }
 
@@ -1448,6 +1547,7 @@ impl ZephAcpAgentState {
             temperature_preset: Mutex::new(config.temperature_preset),
             shell_executor,
             agent_loop_handle: Mutex::new(None),
+            title_task: Mutex::new(None),
             ide_mcp_lease: None,
             #[cfg(feature = "unstable-elicitation")]
             elicitation_bridge_handle: None,
@@ -1623,5 +1723,168 @@ mod inherited_session_config_tests {
         tokio::task::yield_now().await;
 
         assert!(probe.is_finished(), "the bridge must end with its session");
+    }
+}
+
+#[cfg(test)]
+mod close_teardown_tests {
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    use agent_client_protocol::v1::schema;
+    use futures::FutureExt as _;
+    use tokio::sync::{mpsc, oneshot};
+    use zeph_core::channel::{Channel as _, LoopbackChannel};
+    use zeph_llm::any::AnyProvider;
+    use zeph_llm::mock::MockProvider;
+
+    use crate::agent::{AgentSpawner, SessionConfigSeed, ZephAcpAgentState};
+
+    fn state_with_title_provider(delay_ms: u64) -> ZephAcpAgentState {
+        let spawner: AgentSpawner = Arc::new(|_ch, _ctx, _sc| Box::pin(async {}));
+        ZephAcpAgentState::new(spawner, 4, 1800, None).with_provider_factory(
+            Arc::new(move |_| {
+                Some(AnyProvider::Mock(
+                    MockProvider::default().with_delay(delay_ms),
+                ))
+            }),
+            Arc::new(parking_lot::RwLock::new(vec!["mock:model".to_owned()])),
+        )
+    }
+
+    fn register_session(
+        state: &ZephAcpAgentState,
+    ) -> (schema::SessionId, LoopbackChannel, super::NotifyReceiver) {
+        let session_id = schema::SessionId::new("close-teardown".to_owned());
+        let (channel, handle) = LoopbackChannel::pair(4);
+        let (notify_tx, notify_rx) = mpsc::channel(256);
+        let entry = ZephAcpAgentState::make_session_entry(
+            handle,
+            "mock:model".to_owned(),
+            PathBuf::from("."),
+            None,
+            Arc::new(parking_lot::RwLock::new(None)),
+            SessionConfigSeed {
+                thinking_enabled: false,
+                auto_approve_level: "suggest".to_owned(),
+                temperature_preset: zeph_config::AcpTemperaturePreset::default(),
+            },
+            notify_tx,
+            notify_rx,
+        );
+        state.sessions.lock().insert(session_id.clone(), entry);
+        let notify_rx = state
+            .sessions
+            .lock()
+            .get(&session_id)
+            .and_then(|e| e.notify_rx.lock().take())
+            .expect("notify receiver of a fresh entry");
+        (session_id, channel, notify_rx)
+    }
+
+    /// #7336: close lets the agent loop end its input and drain, after the title call it is
+    /// billed for has finished.
+    #[tokio::test(start_paused = true)]
+    async fn close_waits_for_the_title_call_then_lets_the_loop_finish() {
+        let state = state_with_title_provider(1_000);
+        let (session_id, mut channel, mut notify_rx) = register_session(&state);
+        let (drained_tx, drained_rx) = oneshot::channel();
+        let agent_loop = tokio::spawn(async move {
+            while matches!(channel.recv().await, Ok(Some(_))) {}
+            let mut title_done = false;
+            while let Ok((notification, _ack)) = notify_rx.try_recv() {
+                title_done |= matches!(
+                    notification.update,
+                    schema::SessionUpdate::SessionInfoUpdate(_)
+                );
+            }
+            let _ = drained_tx.send(title_done);
+        });
+        state.set_agent_loop_handle(&session_id, agent_loop);
+        state.maybe_generate_session_title(&session_id, "hello");
+
+        state
+            .do_close_session(schema::CloseSessionRequest::new(session_id))
+            .await
+            .expect("close");
+
+        assert_eq!(
+            drained_rx.await,
+            Ok(true),
+            "the loop must finish by itself, after the title call"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn close_cancels_the_turn_without_waiting_for_the_title_call() {
+        let state = state_with_title_provider(4_000);
+        let (session_id, mut channel, notify_rx) = register_session(&state);
+        // Nothing acknowledges notifications here, and the usage summary would wait for that.
+        drop(notify_rx);
+        let cancel = Arc::clone(
+            &state
+                .sessions
+                .lock()
+                .get(&session_id)
+                .expect("registered")
+                .cancel_signal,
+        );
+        let (cancelled_tx, cancelled_rx) = oneshot::channel();
+        let started = tokio::time::Instant::now();
+        let agent_loop = tokio::spawn(async move {
+            cancel.notified().await;
+            let _ = cancelled_tx.send(started.elapsed());
+            while matches!(channel.recv().await, Ok(Some(_))) {}
+        });
+        state.set_agent_loop_handle(&session_id, agent_loop);
+        state.maybe_generate_session_title(&session_id, "hello");
+
+        state
+            .do_close_session(schema::CloseSessionRequest::new(session_id))
+            .await
+            .expect("close");
+
+        let cancelled_after = cancelled_rx.await.expect("the turn must be cancelled");
+        assert!(
+            cancelled_after < std::time::Duration::from_secs(1),
+            "cancelled after {cancelled_after:?}"
+        );
+    }
+
+    /// A loop that does not finish is told to skip its LLM work and aborted in the end.
+    #[tokio::test(start_paused = true)]
+    async fn close_interrupts_then_aborts_a_stuck_loop() {
+        let state = state_with_title_provider(0);
+        let (session_id, channel, _notify_rx) = register_session(&state);
+        let cancel = Arc::clone(
+            &state
+                .sessions
+                .lock()
+                .get(&session_id)
+                .expect("registered")
+                .cancel_signal,
+        );
+        let (interrupted_tx, interrupted_rx) = oneshot::channel();
+        let (alive_tx, alive_rx) = oneshot::channel::<()>();
+        let agent_loop = tokio::spawn(async move {
+            let _channel = channel;
+            let _alive = alive_tx;
+            // The turn cancellation, then the interrupt of the shutdown, which first drains the
+            // permit of the former like `Agent::shutdown` does.
+            cancel.notified().await;
+            cancel.notified().now_or_never();
+            cancel.notified().await;
+            let _ = interrupted_tx.send(());
+            std::future::pending::<()>().await;
+        });
+        state.set_agent_loop_handle(&session_id, agent_loop);
+
+        state
+            .do_close_session(schema::CloseSessionRequest::new(session_id))
+            .await
+            .expect("close");
+
+        assert_eq!(interrupted_rx.await, Ok(()));
+        assert!(alive_rx.await.is_err(), "the stuck loop must be aborted");
     }
 }

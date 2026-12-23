@@ -1340,3 +1340,78 @@ fn optional_subsystem_provider_states_who_bills_it_and_names_the_config_key() {
     assert!(builder.build_verify_provider().is_none());
     assert!(logs_contain("orchestration.verify_provider"));
 }
+
+// ── embedding usage (#7327) ───────────────────────────────────────────────────
+
+struct NoTools;
+
+impl zeph_tools::executor::ToolExecutor for NoTools {
+    fn execute(
+        &self,
+        _response: &str,
+    ) -> impl std::future::Future<
+        Output = Result<Option<zeph_tools::executor::ToolOutput>, zeph_tools::executor::ToolError>,
+    > + Send {
+        std::future::ready(Ok(None))
+    }
+    zeph_tools::tool_executor_no_inner_defaults!();
+}
+
+/// An agent that takes the app's usage queue charges it on shutdown, so the spend shows which
+/// startup providers reported their embedding requests.
+#[tokio::test]
+async fn startup_providers_report_embedding_usage() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+    use zeph_core::cost::{CostTracker, DailyBudget};
+    use zeph_llm::provider::LlmProvider as _;
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/embeddings"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "data": [{"index": 0, "embedding": [0.5]}],
+            "usage": {"prompt_tokens": 1_000_000}
+        })))
+        .mount(&server)
+        .await;
+    let mut config = Config::load(Path::new("/nonexistent")).unwrap();
+    config.llm.providers = vec![ProviderEntry {
+        provider_type: ProviderKind::Compatible,
+        name: Some("local".into()),
+        base_url: Some(server.uri()),
+        model: Some("m".into()),
+        embedding_model: Some("text-embedding-3-small".into()),
+        ..ProviderEntry::default()
+    }];
+    let app = AppBuilder::for_test(config);
+
+    let (primary, _status_tx, _status_rx) = app.build_provider().await.unwrap();
+    let embedding = app.create_embedding_provider(&primary);
+    let index = app.resolve_index_embed_provider(primary.clone());
+    for provider in [&primary, &embedding, &index] {
+        provider.embed("hello").await.unwrap();
+    }
+    let (metrics_tx, metrics) =
+        tokio::sync::watch::channel(zeph_core::metrics::MetricsSnapshot::default());
+    let (channel, _handle) = zeph_core::LoopbackChannel::pair(8);
+    let mut agent = zeph_core::agent::Agent::new(
+        primary,
+        channel,
+        zeph_skills::registry::SkillRegistry::empty(),
+        None,
+        1,
+        NoTools,
+    )
+    .with_usage_queue(app.usage_queue())
+    .with_cost_tracker(CostTracker::new(DailyBudget::Unlimited))
+    .with_metrics(metrics_tx);
+
+    agent.shutdown().await;
+
+    let spent = metrics.borrow().cost_spent_cents.as_f64();
+    assert!(
+        (spent - 6.0).abs() < 1e-9,
+        "three calls at 2 cents each: {spent}"
+    );
+}

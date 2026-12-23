@@ -434,6 +434,9 @@ pub enum SyntheticKind {
     RateLimited,
     /// The utility policy skipped or stopped the call.
     UtilitySkipped,
+    /// The user declined the confirmation prompt. Neither a failure nor a reason to skip
+    /// dependants.
+    Declined,
 }
 
 /// Typed outcome of a tool call, set once where the result is produced.

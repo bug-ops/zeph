@@ -81,7 +81,8 @@ impl RouterProvider {
 
         let provider = self.bandit_embedding_provider.as_ref()?;
         let timeout = std::time::Duration::from_millis(cfg.embedding_timeout_ms);
-        let embed_future = provider.embed(query);
+        // Boxed: the embedder is an `AnyProvider`, which would make this future recursive.
+        let embed_future = crate::provider_dyn::LlmProviderDyn::embed(provider.as_ref(), query);
         let embedding = match tokio::time::timeout(timeout, embed_future).await {
             Ok(Ok(emb)) => emb,
             Ok(Err(e)) => {

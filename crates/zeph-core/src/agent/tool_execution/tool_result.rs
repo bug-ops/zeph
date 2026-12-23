@@ -8,6 +8,7 @@ use zeph_skills::evolution::FailureKind;
 use super::sanitize::ToolOutputOrigin;
 use super::{AnomalyOutcome, ToolResultClassification, ToolResultKind, truncate_utf8};
 use crate::agent::Agent;
+use crate::agent::trajectory::{CallOutcome, ToolCallObservation};
 use crate::channel::{Channel, ToolOutputEvent};
 use crate::overflow_tools::OverflowToolExecutor;
 
@@ -41,7 +42,61 @@ fn failure_kind_for_status(status: zeph_tools::ToolStatus) -> FailureKind {
     }
 }
 
+/// How the trajectory sentinel sees a tool result (spec 050). A refusal is not a tool failure:
+/// the layer that refused records its own signal.
+fn call_outcome(
+    result: &Result<Option<zeph_tools::ToolOutput>, zeph_tools::ToolError>,
+) -> CallOutcome {
+    use zeph_tools::{SyntheticKind, ToolError, ToolStatus};
+    match result {
+        Ok(None) => CallOutcome::Succeeded,
+        Ok(Some(out)) => match out.status {
+            ToolStatus::Success => CallOutcome::Succeeded,
+            ToolStatus::NonZeroExit(_) | ToolStatus::Failed => CallOutcome::Failed,
+            // The user's refusal answers an attempt the model made; the gates' placeholders
+            // stand for calls that were stopped before one.
+            ToolStatus::Synthetic(SyntheticKind::Declined) => CallOutcome::Refused,
+            ToolStatus::Synthetic(
+                SyntheticKind::GateRefused
+                | SyntheticKind::HookBlocked
+                | SyntheticKind::RateLimited
+                | SyntheticKind::UtilitySkipped,
+            ) => CallOutcome::NotRun,
+        },
+        Err(
+            ToolError::Blocked { .. }
+            | ToolError::BlockedWithFix { .. }
+            | ToolError::SandboxViolation { .. }
+            | ToolError::ConfirmationRequired { .. }
+            | ToolError::Cancelled
+            | ToolError::OutOfScope { .. }
+            | ToolError::SafetyDenied { .. }
+            | ToolError::TrajectoryRiskExceeded { .. },
+        ) => CallOutcome::Refused,
+        Err(_) => CallOutcome::Failed,
+    }
+}
+
 impl<C: Channel> Agent<C> {
+    fn observe_trajectory_signals(
+        &mut self,
+        tc: &zeph_llm::provider::ToolUseRequest,
+        outcome: CallOutcome,
+    ) {
+        if self.builtin_tool(tc.name.as_str()).is_some() {
+            return;
+        }
+        self.services
+            .security
+            .trajectory
+            .observe_tool_call(&ToolCallObservation {
+                tool: tc.name.as_str(),
+                args: &tc.input,
+                outcome,
+                working_dir: &self.runtime.lifecycle.last_known_cwd,
+            });
+    }
+
     fn fire_vigil_audit_entry(
         &mut self,
         tool_name: &str,
@@ -434,6 +489,7 @@ impl<C: Channel> Agent<C> {
         batch_source_kind: &mut zeph_sanitizer::ContentSourceKind,
         mcp_ids: &zeph_tools::McpToolIds,
     ) -> Result<(), crate::agent::error::AgentError> {
+        self.observe_trajectory_signals(tc, call_outcome(&tool_result));
         let ToolResultClassification {
             output,
             outcome,
@@ -694,6 +750,108 @@ impl<C: Channel> Agent<C> {
             .tool_state
             .last_tool_per_skill
             .insert(skill_name, tool_name.to_owned());
+    }
+}
+
+#[cfg(test)]
+mod call_outcome_tests {
+    use zeph_tools::{ToolError, ToolOutput, ToolStatus};
+
+    use super::*;
+
+    fn outcome_of(status: ToolStatus) -> CallOutcome {
+        call_outcome(&Ok(Some(ToolOutput {
+            status,
+            ..Default::default()
+        })))
+    }
+
+    #[test]
+    fn synthetic_results_and_refusals_are_not_tool_failures() {
+        assert_eq!(
+            outcome_of(ToolStatus::Synthetic(
+                zeph_tools::SyntheticKind::RateLimited
+            )),
+            CallOutcome::NotRun
+        );
+        for refusal in [
+            ToolError::Cancelled,
+            ToolError::Blocked {
+                command: "x".into(),
+            },
+            ToolError::SandboxViolation { path: "/x".into() },
+        ] {
+            assert_eq!(call_outcome(&Err(refusal)), CallOutcome::Refused);
+        }
+    }
+
+    #[test]
+    fn non_zero_exit_failed_status_and_errors_are_failures() {
+        for status in [ToolStatus::from_exit_code(1), ToolStatus::Failed] {
+            assert_eq!(outcome_of(status), CallOutcome::Failed);
+        }
+        assert_eq!(
+            call_outcome(&Err(ToolError::Timeout { timeout_secs: 1 })),
+            CallOutcome::Failed
+        );
+        assert_eq!(call_outcome(&Ok(None)), CallOutcome::Succeeded);
+    }
+}
+
+#[cfg(test)]
+mod trajectory_wiring_tests {
+    use std::future::Future;
+
+    use zeph_llm::provider::ToolUseRequest;
+    use zeph_tools::executor::{ToolCall, ToolExecutor};
+    use zeph_tools::{ToolError, ToolOutput, ToolStatus};
+
+    use crate::agent::agent_tests::{MockChannel, create_test_registry, mock_provider};
+
+    struct FailingExecutor;
+
+    impl ToolExecutor for FailingExecutor {
+        fn execute(
+            &self,
+            _response: &str,
+        ) -> impl Future<Output = Result<Option<ToolOutput>, ToolError>> + Send {
+            std::future::ready(Ok(None))
+        }
+
+        fn execute_tool_call(
+            &self,
+            call: &ToolCall,
+        ) -> impl Future<Output = Result<Option<ToolOutput>, ToolError>> + Send {
+            std::future::ready(Ok(Some(ToolOutput {
+                tool_name: call.tool_id.clone(),
+                status: ToolStatus::Failed,
+                ..Default::default()
+            })))
+        }
+
+        zeph_tools::tool_executor_no_inner_defaults!();
+    }
+
+    #[tokio::test]
+    async fn a_failing_native_tool_call_raises_the_trajectory_score() {
+        let mut agent = crate::agent::Agent::new(
+            mock_provider(vec![]),
+            MockChannel::new(vec![]),
+            create_test_registry(),
+            None,
+            5,
+            FailingExecutor,
+        );
+        assert!(agent.services.security.trajectory.score_now() <= 0.0);
+
+        let call = ToolUseRequest {
+            id: "call-1".into(),
+            name: "bash".into(),
+            input: serde_json::json!({ "command": "false" }),
+        };
+        agent.handle_native_tool_calls(None, &[call]).await.unwrap();
+
+        assert!(agent.services.security.trajectory.score_now() > 0.0);
     }
 }
 

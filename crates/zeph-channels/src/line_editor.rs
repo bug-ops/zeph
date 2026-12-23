@@ -63,6 +63,24 @@ impl Drop for RawModeGuard {
     }
 }
 
+/// Leaves the raw mode entered by the line editor; a no-op when it was never entered.
+///
+/// A signal handler that ends the process runs no destructors, so it calls this to hand the
+/// terminal back with echo and canonical input.
+///
+/// # Errors
+///
+/// Returns `io::Error` if the terminal attributes cannot be written.
+///
+/// # Examples
+///
+/// ```
+/// zeph_channels::restore_terminal_mode().unwrap();
+/// ```
+pub fn restore_terminal_mode() -> io::Result<()> {
+    terminal::disable_raw_mode()
+}
+
 /// Maximum number of bytes read per line in piped mode to prevent OOM on unterminated input.
 const MAX_LINE_LEN: u64 = 1 << 20; // 1 MiB
 

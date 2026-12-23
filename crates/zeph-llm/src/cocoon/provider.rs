@@ -9,6 +9,7 @@
 //! to the localhost sidecar which handles RA-TLS, proxy selection, and TEE routing.
 
 use std::sync::Arc;
+use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 
@@ -22,7 +23,7 @@ use crate::provider::ResponseUsage;
 use crate::provider::{ChatResponse, ChatStream, LlmProvider, Message, ToolDefinition};
 use crate::sse::openai_sse_to_stream;
 use crate::status::StatusSender;
-use crate::usage::UsageTracker;
+use crate::usage::{EmbedMeter, EmbeddingUsage, UsageTracker};
 
 // ── Wire types (local copies, same pattern as gonka/provider.rs) ─────────────
 
@@ -65,6 +66,8 @@ struct ChatMessage {
 #[derive(Deserialize)]
 struct EmbeddingResponse {
     data: Vec<EmbeddingData>,
+    #[serde(default)]
+    usage: Option<EmbeddingUsage>,
 }
 
 #[derive(Deserialize)]
@@ -117,6 +120,7 @@ pub struct CocoonProvider {
     /// Embedding model name, separate from the chat model stored in `inner`.
     embedding_model: Option<String>,
     usage: UsageTracker,
+    embed_meter: Option<EmbedMeter>,
     /// Optional TUI status sender.
     pub(crate) status_tx: Option<StatusSender>,
     /// Name reported by [`LlmProvider::name`]. Defaults to `"cocoon"`; set the TOML-configured
@@ -143,6 +147,7 @@ impl Clone for CocoonProvider {
             client: Arc::clone(&self.client),
             embedding_model: self.embedding_model.clone(),
             usage: UsageTracker::default(),
+            embed_meter: self.embed_meter.clone(),
             status_tx: self.status_tx.clone(),
             provider_name: self.provider_name.clone(),
         }
@@ -193,6 +198,7 @@ impl CocoonProvider {
             client,
             embedding_model,
             usage: UsageTracker::default(),
+            embed_meter: None,
             status_tx: None,
             provider_name: "cocoon".to_owned(),
         }
@@ -209,6 +215,16 @@ impl CocoonProvider {
     pub fn with_provider_name(mut self, name: impl Into<String>) -> Self {
         self.provider_name = name.into();
         self
+    }
+
+    pub(crate) fn set_embed_meter(&mut self, meter: EmbedMeter) {
+        self.embed_meter = Some(meter);
+    }
+
+    fn report_embed_usage(&self, model: &str, usage: Option<EmbeddingUsage>, started: Instant) {
+        if let Some(meter) = &self.embed_meter {
+            meter.report(&self.provider_name, model, usage, started);
+        }
     }
 
     /// Set the TUI status sender; lifecycle events are forwarded to the TUI when set.
@@ -365,7 +381,7 @@ impl LlmProvider for CocoonProvider {
                 let text = crate::http::read_body(response).await?;
                 return Err(crate::http::api_failure("cocoon", status, &text));
             }
-            Ok(openai_sse_to_stream(response, "cocoon"))
+            Ok(openai_sse_to_stream(response, "cocoon", None))
         }
         .instrument(span)
         .await
@@ -389,6 +405,7 @@ impl LlmProvider for CocoonProvider {
             let body_bytes = serde_json::to_vec(&body)
                 .map_err(|e| LlmError::Other(format!("embed body serialization: {e}")))?;
 
+            let started = Instant::now();
             let response = self
                 .client
                 .post(
@@ -411,6 +428,7 @@ impl LlmProvider for CocoonProvider {
             }
 
             let resp: EmbeddingResponse = serde_json::from_str(&body_text)?;
+            self.report_embed_usage(model, resp.usage, started);
             resp.data
                 .into_iter()
                 .next()
@@ -449,6 +467,7 @@ impl LlmProvider for CocoonProvider {
             let body_bytes = serde_json::to_vec(&body)
                 .map_err(|e| LlmError::Other(format!("embed_batch body serialization: {e}")))?;
 
+            let started = Instant::now();
             let response = self
                 .client
                 .post(
@@ -471,6 +490,7 @@ impl LlmProvider for CocoonProvider {
             }
 
             let resp: EmbeddingResponse = serde_json::from_str(&body_text)?;
+            self.report_embed_usage(model, resp.usage, started);
             if resp.data.len() != texts.len() {
                 return Err(LlmError::Other(format!(
                     "cocoon returned {} embeddings for {} inputs",

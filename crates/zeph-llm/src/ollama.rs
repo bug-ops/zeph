@@ -385,6 +385,11 @@ impl OllamaProvider {
         Ok(())
     }
 
+    /// The slug [`Self::list_models_remote`] caches this server's models under.
+    pub(crate) fn cache_slug(&self) -> String {
+        cache_slug_for(self.client.url_str())
+    }
+
     /// Fetch the list of locally available models from Ollama and cache them on disk.
     ///
     /// On error the existing cache is preserved and the error is returned.
@@ -411,7 +416,7 @@ impl OllamaProvider {
             })
             .collect();
 
-        let cache = crate::model_cache::ModelCache::for_slug("ollama");
+        let cache = crate::model_cache::ModelCache::for_slug(&self.cache_slug());
         cache.save(&models).await?;
         Ok(models)
     }
@@ -1058,6 +1063,16 @@ fn parse_num_ctx(parameters: &str) -> Option<usize> {
         }
     }
     None
+}
+
+/// Model cache slug of the Ollama server at `base_url`: its host and port.
+pub(crate) fn cache_slug_for(base_url: &str) -> String {
+    let (host, port) = parse_host_port(base_url);
+    let host = host
+        .trim_prefix("https://")
+        .trim_prefix("http://")
+        .replace(['.', '-', ':'], "_");
+    format!("ollama_{host}_{port}")
 }
 
 fn parse_host_port(base_url: &str) -> (String, u16) {

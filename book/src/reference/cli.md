@@ -145,6 +145,9 @@ zeph init                              # or use --migrate-config to add the [ski
 
 Runs preflight checks for configuration, providers, memory backends, MCP servers, vault files and skills.
 
+MCP servers with OAuth enabled are not probed, because `doctor` does not authenticate. They are
+listed as `skipped: OAuth server`.
+
 | Flag | Description |
 |------|-------------|
 | `--json` | Emit results as JSON (`schema_version` = 1) |

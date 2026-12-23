@@ -695,6 +695,17 @@ pub(crate) struct ProviderState {
     pub(crate) provider_pool: Vec<ProviderEntry>,
     /// Resolved secrets and timeout settings needed to reconstruct providers at runtime.
     pub(crate) provider_config_snapshot: Option<ProviderConfigSnapshot>,
+    pub(crate) runtime_overrides: RuntimeOverrides,
+}
+
+/// What runtime commands changed on the active provider, compared to its configured entry.
+/// Cleared whenever a provider is built from an entry.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct RuntimeOverrides {
+    /// `/model` replaced the configured model.
+    pub(crate) model: bool,
+    /// `/think-tokens` or `/reasoning-effort` replaced the configured reasoning settings.
+    pub(crate) reasoning: bool,
 }
 
 /// Groups metrics and cost tracking state.
@@ -1930,6 +1941,7 @@ impl ProviderState {
             stt: None,
             provider_pool: Vec::new(),
             provider_config_snapshot: None,
+            runtime_overrides: RuntimeOverrides::default(),
         }
     }
 }

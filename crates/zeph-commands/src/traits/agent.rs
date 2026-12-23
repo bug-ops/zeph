@@ -467,7 +467,7 @@ impl TrackingAccess for NullAgent {
         String::new()
     }
 
-    fn handle_scope(&self, _args: &str) -> String {
+    fn handle_scope(&mut self, _args: &str) -> String {
         String::new()
     }
 }

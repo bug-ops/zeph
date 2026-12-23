@@ -9,7 +9,7 @@ use zeph_commands::ModelAccess;
 use zeph_llm::provider::LlmProvider;
 
 use super::Agent;
-use super::provider_cmd::reasoning_reset_note;
+use super::provider_cmd::{loads_local_weights, reasoning_reset_note};
 use crate::channel::Channel;
 
 const ROUTED_PROVIDER: &str = "the active provider routes between several models; \
@@ -54,6 +54,13 @@ impl<C: crate::channel::Channel> Agent<C> {
                  use `/provider <name>` to switch"
             ));
         };
+        if loads_local_weights(entry) {
+            return Err(format!(
+                "provider '{current_name}' loads its model from `candle.local_path`, \
+                 which `/model` cannot change"
+            ));
+        }
+        let model_overridden = entry.effective_model() != model_id;
         let mut entry = entry.clone();
         entry.model = Some(model_id.to_owned());
         let provider = crate::provider_factory::build_provider_for_switch(
@@ -63,8 +70,18 @@ impl<C: crate::channel::Channel> Agent<C> {
         )
         .map_err(|e| format!("failed to build a provider for '{model_id}': {e}"))?;
         self.apply_provider(&entry, provider).await;
+        self.runtime.providers.runtime_overrides.model = model_overridden;
         tracing::info!(model = model_id, "model switched");
         Ok(())
+    }
+
+    /// The cache file the active provider writes its model list to.
+    fn model_cache(&self) -> zeph_llm::model_cache::ModelCache {
+        let slug = self
+            .provider
+            .model_cache_slug()
+            .unwrap_or_else(|| self.provider.name().to_owned());
+        zeph_llm::model_cache::ModelCache::for_slug(&slug)
     }
 
     /// Refresh the remote model cache, then return a result message.
@@ -91,7 +108,7 @@ impl<C: crate::channel::Channel> Agent<C> {
 
     /// List available models, returning a formatted string.
     pub(crate) async fn model_list_as_string(&mut self) -> String {
-        let cache = zeph_llm::model_cache::ModelCache::for_slug(self.provider.name());
+        let cache = self.model_cache();
         let cached = if cache.is_stale_async().await {
             None
         } else {
@@ -120,7 +137,7 @@ impl<C: crate::channel::Channel> Agent<C> {
         if self.provider_is_routed() {
             return format!("Error: {ROUTED_PROVIDER}");
         }
-        let cache = zeph_llm::model_cache::ModelCache::for_slug(self.provider.name());
+        let cache = self.model_cache();
         let known_models: Option<Vec<zeph_llm::model_cache::RemoteModelInfo>> =
             if cache.is_stale_async().await {
                 match self.provider.list_models_remote().await {
@@ -264,6 +281,7 @@ impl<C: Channel + Send + 'static> ModelAccess for Agent<C> {
             let had_reasoning_effort = self.provider.current_reasoning_effort().is_some();
             match self.provider.set_thinking_budget(budget) {
                 Ok(()) => {
+                    self.runtime.providers.runtime_overrides.reasoning = true;
                     let mut msg = match budget {
                         Some(n) => format!("think-tokens: set to {n} (provider: {provider_name})"),
                         None => format!("think-tokens: disabled (provider: {provider_name})"),
@@ -310,6 +328,7 @@ impl<C: Channel + Send + 'static> ModelAccess for Agent<C> {
             let had_thinking_budget = self.provider.current_thinking_budget().is_some();
             match self.provider.apply_reasoning_effort(effort) {
                 Ok(()) => {
+                    self.runtime.providers.runtime_overrides.reasoning = true;
                     let mut msg = format!(
                         "reasoning-effort: set to {} (provider: {provider_name})",
                         effort.as_str()

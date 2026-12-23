@@ -104,7 +104,23 @@ pub struct FileExecutor {
     read_allow_globs: Option<globset::GlobSet>,
 }
 
-pub(crate) fn expand_tilde(path: PathBuf) -> PathBuf {
+/// Expands a leading `~` or `~/` to the home directory, so that configured and model-supplied
+/// paths name the same file a shell would.
+///
+/// Any other path, including `~user`, is returned unchanged, as is every path when the home
+/// directory is unknown.
+///
+/// # Examples
+///
+/// ```
+/// use std::path::PathBuf;
+/// use zeph_tools::file::expand_tilde;
+///
+/// assert_eq!(expand_tilde(PathBuf::from("/etc/hosts")), PathBuf::from("/etc/hosts"));
+/// assert_eq!(expand_tilde(PathBuf::from("~user/x")), PathBuf::from("~user/x"));
+/// ```
+#[must_use]
+pub fn expand_tilde(path: PathBuf) -> PathBuf {
     let s = path.to_string_lossy();
     if let Some(rest) = s
         .strip_prefix("~/")
@@ -767,7 +783,20 @@ impl ToolExecutor for FileExecutor {
 /// Lexically normalize a path by collapsing `.` and `..` components without
 /// any filesystem access. This prevents `..` components from bypassing the
 /// sandbox check inside `validate_path`.
-pub(crate) fn normalize_path(path: &Path) -> PathBuf {
+///
+/// Symlinks are not resolved, so the result is not a canonical path.
+///
+/// # Examples
+///
+/// ```
+/// use std::path::{Path, PathBuf};
+/// use zeph_tools::file::normalize_path;
+///
+/// assert_eq!(normalize_path(Path::new("/work/./a/../b")), PathBuf::from("/work/b"));
+/// assert_eq!(normalize_path(Path::new("/../etc")), PathBuf::from("/etc"));
+/// ```
+#[must_use]
+pub fn normalize_path(path: &Path) -> PathBuf {
     use std::path::Component;
     // On Windows, paths may have a drive prefix (e.g. `D:` or `\\?\D:`).
     // We track it separately so that `RootDir` (the `\` after the drive letter)

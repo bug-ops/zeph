@@ -139,37 +139,46 @@ impl<C: Channel> Agent<C> {
 
     /// Poll all active sub-agents for completed/failed/canceled results.
     ///
-    /// Non-blocking: returns immediately with a list of `(task_id, name, result, success)`
+    /// Non-blocking: returns immediately with a list of `(task_id, name, result, state)`
     /// tuples for agents that have finished. Each completed agent is removed from the
-    /// manager. `name` and `success` are captured here (before `collect()` removes the
+    /// manager. `name` and `state` are captured here (before `collect()` removes the
     /// manager entry) so callers can notify view layers (e.g. the TUI transcript pane) about
     /// the terminal state without needing to re-resolve the agent definition afterwards
-    /// (#6570).
+    /// (#6570). A cancelled agent whose task is still unwinding is left for a later poll.
     #[tracing::instrument(name = "core.agent.poll_subagents", skip_all, level = "debug")]
-    pub async fn poll_subagents(&mut self) -> Vec<(String, String, String, bool)> {
+    pub async fn poll_subagents(
+        &mut self,
+    ) -> Vec<(String, String, String, zeph_subagent::SubAgentState)> {
         let Some(mgr) = &mut self.services.orchestration.subagent_manager else {
             return vec![];
         };
 
-        let finished: Vec<(String, bool)> =
-            mgr.statuses()
-                .into_iter()
-                .filter_map(|(id, status)| match status.state {
-                    zeph_subagent::SubAgentState::Completed => Some((id, true)),
-                    zeph_subagent::SubAgentState::Failed
-                    | zeph_subagent::SubAgentState::Canceled => Some((id, false)),
-                    _ => None,
-                })
-                .collect();
+        let finished: Vec<(String, zeph_subagent::SubAgentState)> = mgr
+            .statuses()
+            .into_iter()
+            .filter_map(|(id, status)| match status.state {
+                state @ (zeph_subagent::SubAgentState::Completed
+                | zeph_subagent::SubAgentState::Failed) => Some((id, state)),
+                // Joining a task that is still unwinding would block the agent loop.
+                state @ zeph_subagent::SubAgentState::Canceled if mgr.is_task_finished(&id) => {
+                    Some((id, state))
+                }
+                _ => None,
+            })
+            .collect();
 
         let mut results = vec![];
-        for (task_id, success) in finished {
+        for (task_id, state) in finished {
             let name = mgr.agents_def(&task_id).map_or_else(
                 || zeph_common::text::truncate_to_bytes_ref(&task_id, 8).to_owned(),
                 |d| d.name.clone(),
             );
             match mgr.collect(&task_id).await {
-                Ok(result) => results.push((task_id, name, result, success)),
+                Ok(result) => results.push((task_id, name, result, state)),
+                // Without a notice a background run stopped by the daily limit just vanishes.
+                Err(e @ zeph_subagent::SubAgentError::DailyBudget(_)) => {
+                    results.push((task_id, name, e.to_string(), state));
+                }
                 Err(e) => {
                     tracing::warn!(task_id, error = %e, "failed to collect sub-agent result");
                 }
@@ -226,23 +235,14 @@ impl<C: Channel> Agent<C> {
     /// Non-blocking poll: notify the user when background sub-agents complete.
     pub(super) async fn notify_completed_subagents(&mut self) -> Result<(), error::AgentError> {
         let completed = self.poll_subagents().await;
-        for (task_id, name, result, success) in completed {
+        for (task_id, name, result, state) in completed {
             let result = scrub_subagent_text(
                 &result,
                 self.services.security.secret_registry.as_deref(),
                 &self.services.security.pii_filter,
             );
-            let notice = if result.is_empty() {
-                format!(
-                    "[sub-agent {id}] completed (no output)",
-                    id = zeph_common::text::truncate_to_bytes_ref(&task_id, 8)
-                )
-            } else {
-                format!(
-                    "[sub-agent {id}] completed:\n{result}",
-                    id = zeph_common::text::truncate_to_bytes_ref(&task_id, 8)
-                )
-            };
+            let notice = completion_notice(&task_id, state, &result);
+            let success = state == zeph_subagent::SubAgentState::Completed;
             if let Err(e) = self.channel.send(&notice).await {
                 tracing::warn!(error = %e, "failed to send sub-agent completion notice");
             }
@@ -323,6 +323,60 @@ impl<C: Channel> Agent<C> {
         }
     }
 
+    /// Put one pending sub-agent secret request to the user and deliver or deny it.
+    ///
+    /// A cancelled turn denies the request.
+    async fn bridge_subagent_secret_request(&mut self) {
+        // Fetch the pending request first, then release the borrow before
+        // calling channel.confirm() (which requires &mut self).
+        #[expect(
+            clippy::redundant_closure_for_method_calls,
+            reason = "pending keeps the closure to make the adapted argument explicit"
+        )]
+        let pending = self
+            .services
+            .orchestration
+            .subagent_manager
+            .as_mut()
+            .and_then(|m| m.try_recv_secret_request());
+        if let Some((req_task_id, req)) = pending {
+            // req.secret_key is pre-validated to [a-zA-Z0-9_-] in manager.rs
+            // (SEC-P1-02), so it is safe to embed in the prompt string.
+            let confirm_prompt = format!(
+                "Sub-agent requests secret '{}'. Allow?",
+                crate::text::truncate_to_chars(&req.secret_key, 100)
+            );
+            let cancel = self.runtime.lifecycle.cancel_token.clone();
+            let answer = cancel
+                .run_until_cancelled(self.channel.confirm(&confirm_prompt))
+                .await;
+            // A late "yes" must not grant anything to a cancelled turn (#7395).
+            let approved = matches!(answer, Some(Ok(true))) && !cancel.is_cancelled();
+            if approved {
+                let ttl = std::time::Duration::from_mins(5);
+                let key = req.secret_key.clone();
+                let resolved = self.resolve_subagent_secret(&key);
+                if let Some(mgr) = self.services.orchestration.subagent_manager.as_mut() {
+                    if let Some(secret) = resolved {
+                        if mgr.approve_secret(&req_task_id, &key, ttl).is_ok()
+                            && let Err(e) = mgr.deliver_secret(&req_task_id, &key, secret)
+                        {
+                            tracing::warn!(error = %e, "sub-agent secret delivery failed");
+                            let _ = mgr.deny_secret(&req_task_id);
+                        }
+                    } else {
+                        tracing::warn!(
+                            "sub-agent requested secret not resolvable from vault; denying"
+                        );
+                        let _ = mgr.deny_secret(&req_task_id);
+                    }
+                }
+            } else if let Some(mgr) = self.services.orchestration.subagent_manager.as_mut() {
+                let _ = mgr.deny_secret(&req_task_id);
+            }
+        }
+    }
+
     /// Poll a sub-agent until it reaches a terminal state, bridging secret requests to the
     /// channel. Returns a human-readable status string and success flag suitable for
     /// sending to the user and emitting lifecycle events.
@@ -335,50 +389,7 @@ impl<C: Channel> Agent<C> {
         let result = loop {
             tokio::time::sleep(std::time::Duration::from_millis(500)).await;
 
-            // Bridge secret requests from sub-agent to channel.confirm().
-            // Fetch the pending request first, then release the borrow before
-            // calling channel.confirm() (which requires &mut self).
-            #[expect(
-                clippy::redundant_closure_for_method_calls,
-                reason = "pending keeps the closure to make the adapted argument explicit"
-            )]
-            let pending = self
-                .services
-                .orchestration
-                .subagent_manager
-                .as_mut()
-                .and_then(|m| m.try_recv_secret_request());
-            if let Some((req_task_id, req)) = pending {
-                // req.secret_key is pre-validated to [a-zA-Z0-9_-] in manager.rs
-                // (SEC-P1-02), so it is safe to embed in the prompt string.
-                let confirm_prompt = format!(
-                    "Sub-agent requests secret '{}'. Allow?",
-                    crate::text::truncate_to_chars(&req.secret_key, 100)
-                );
-                let approved = self.channel.confirm(&confirm_prompt).await.unwrap_or(false);
-                if approved {
-                    let ttl = std::time::Duration::from_mins(5);
-                    let key = req.secret_key.clone();
-                    let resolved = self.resolve_subagent_secret(&key);
-                    if let Some(mgr) = self.services.orchestration.subagent_manager.as_mut() {
-                        if let Some(secret) = resolved {
-                            if mgr.approve_secret(&req_task_id, &key, ttl).is_ok()
-                                && let Err(e) = mgr.deliver_secret(&req_task_id, &key, secret)
-                            {
-                                tracing::warn!(error = %e, "sub-agent secret delivery failed");
-                                let _ = mgr.deny_secret(&req_task_id);
-                            }
-                        } else {
-                            tracing::warn!(
-                                "sub-agent requested secret not resolvable from vault; denying"
-                            );
-                            let _ = mgr.deny_secret(&req_task_id);
-                        }
-                    }
-                } else if let Some(mgr) = self.services.orchestration.subagent_manager.as_mut() {
-                    let _ = mgr.deny_secret(&req_task_id);
-                }
-            }
+            self.bridge_subagent_secret_request().await;
 
             self.relay_subagent_questions(task_id).await;
 
@@ -1429,6 +1440,22 @@ impl<C: Channel> Agent<C> {
         Some(inherited)
     }
 
+    /// The daily limit for a sub-agent loop; `None` without cost tracking.
+    fn subagent_budget_gate(&self) -> Option<Arc<dyn zeph_subagent::BudgetGate>> {
+        let metrics = &self.runtime.metrics;
+        let tracker = Arc::clone(metrics.cost_tracker.as_ref()?);
+        let others = metrics
+            .session_usage_queue
+            .iter()
+            .chain(&metrics.shared_usage_queue)
+            .cloned();
+        Some(Arc::new(crate::usage_queue::DailyBudgetGate::new(
+            tracker,
+            metrics.usage_queue.clone(),
+            others,
+        )))
+    }
+
     /// Build a `SpawnContext` from current agent state for sub-agent spawning.
     pub(super) fn build_spawn_context(
         &self,
@@ -1459,6 +1486,7 @@ impl<C: Channel> Agent<C> {
                 let score = child.score_now();
                 if score > 0.0 { Some(score) } else { None }
             },
+            budget_gate: self.subagent_budget_gate(),
             content_isolation: self.runtime.config.security.content_isolation.clone(),
             credential_scrub: self.runtime.config.redact_credentials.into(),
             // Spec 046 FR-012/NFR-007: the sub-agent's PeerToolExecutor constructs its own
@@ -1683,12 +1711,28 @@ enum DurableSpawnGate {
     None,
 }
 
+/// The notice for a background sub-agent that reached `state`; a cancelled or failed run is
+/// never reported as completed (#7380).
+fn completion_notice(task_id: &str, state: zeph_subagent::SubAgentState, result: &str) -> String {
+    let id = zeph_common::text::truncate_to_bytes_ref(task_id, 8);
+    match state {
+        zeph_subagent::SubAgentState::Canceled => format!("[sub-agent {id}] canceled"),
+        zeph_subagent::SubAgentState::Completed if result.is_empty() => {
+            format!("[sub-agent {id}] completed (no output)")
+        }
+        zeph_subagent::SubAgentState::Completed => {
+            format!("[sub-agent {id}] completed:\n{result}")
+        }
+        _ => format!("[sub-agent {id}] failed:\n{result}"),
+    }
+}
+
 /// Masks secrets and PII in sub-agent-authored text before it reaches an operator-visible
 /// channel notice (#6571, #7014, #7021).
 ///
 /// Same order as the live-forward path: exact-value registry masking, then shape-based scrub,
 /// then PII scrub when enabled.
-fn scrub_subagent_text(
+pub(super) fn scrub_subagent_text(
     raw: &str,
     registry: Option<&SecretMaskRegistry>,
     pii_filter: &PiiFilter,

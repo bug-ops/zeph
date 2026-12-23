@@ -8,7 +8,7 @@ use crate::channel::Channel;
 
 impl<C: Channel> Agent<C> {
     /// Handle `/scope [list|reset]` and return a user-visible result.
-    pub(super) fn handle_scope_command_as_string(&self, args: &str) -> String {
+    pub(super) fn handle_scope_command_as_string(&mut self, args: &str) -> String {
         let mut parts = args.split_whitespace();
         let subcmd = parts.next().unwrap_or("list");
         match subcmd {
@@ -33,8 +33,9 @@ impl<C: Channel> Agent<C> {
                     .capability_scopes
                     .default_scope
                     .clone();
+                self.services.security.reset_trajectory();
                 format!(
-                    "Scope reset to default ('{default}'). Use ScopedToolExecutor::set_scope_for_task at runtime to apply."
+                    "Scope reset to default ('{default}'). Use ScopedToolExecutor::set_scope_for_task at runtime to apply. Trajectory sentinel reset."
                 )
             }
             other => format!("Unknown /scope subcommand: {other}. Use: list, reset"),

@@ -12,7 +12,7 @@
 
 use toml_edit::{DocumentMut, Item, TableLike, Value};
 
-use super::{MigrateError, MigrationResult};
+use super::{MigrateError, MigrationResult, insert_after_section};
 
 /// The guardrail timeout the shipped configs used to write out.
 const OLD_GUARDRAIL_TIMEOUT_MS: i64 = 500;
@@ -210,6 +210,52 @@ pub fn migrate_security_provider_refs(toml_src: &str) -> Result<MigrationResult,
         output,
         changed_count,
         sections_changed,
+    })
+}
+
+const TOOL_PAIRS_ADVISORY: &str = "\
+# ToolPairTransition: a `then` tool at most `within_turns` turns after a `first` tool (#7390).\n\
+# The rule below is the built-in default; your rules replace it, `tool_pairs = []` turns it off.\n\
+# [[security.trajectory.tool_pairs]]\n\
+# first = [\"web_scrape\", \"fetch\"]\n\
+# then = [\"write\", \"edit\"]\n\
+# path_prefixes = [\"/etc\", \"/private/etc\", \"/usr\", \"/bin\", \"/sbin\", \"/lib\", \"/lib64\", \"/boot\", \"/System\", \"/Library\"]\n\
+# within_turns = 1\n";
+
+/// Adds the built-in `[[security.trajectory.tool_pairs]]` rule, commented out, to configs that do
+/// not have the key, so operators learn that the `ToolPairTransition` rules can be changed.
+///
+/// # Errors
+///
+/// Returns [`MigrateError`] when `toml_src` is not valid TOML.
+///
+/// # Examples
+///
+/// ```
+/// use zeph_config::migrate::migrate_trajectory_tool_pairs;
+///
+/// let out = migrate_trajectory_tool_pairs("[security.trajectory]\nhigh_at = 4.0\n")?;
+/// assert!(out.output.contains("# [[security.trajectory.tool_pairs]]"));
+/// # Ok::<(), zeph_config::migrate::MigrateError>(())
+/// ```
+pub fn migrate_trajectory_tool_pairs(toml_src: &str) -> Result<MigrationResult, MigrateError> {
+    let doc = toml_src.parse::<DocumentMut>()?;
+    let configured = doc
+        .get("security")
+        .and_then(|security| security.get("trajectory"))
+        .and_then(|trajectory| trajectory.get("tool_pairs"))
+        .is_some();
+    if configured || toml_src.contains("[[security.trajectory.tool_pairs]]") {
+        return Ok(MigrationResult {
+            output: toml_src.to_owned(),
+            changed_count: 0,
+            sections_changed: Vec::new(),
+        });
+    }
+    Ok(MigrationResult {
+        output: insert_after_section(toml_src, "security.trajectory", TOOL_PAIRS_ADVISORY),
+        changed_count: 1,
+        sections_changed: vec!["security.trajectory.tool_pairs".to_owned()],
     })
 }
 

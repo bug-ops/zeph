@@ -936,14 +936,10 @@ async fn review_command_output_is_delivered_to_client() {
 /// AC #10: `session/cancel` prior to prompt causes the prompt to complete with
 /// `StopReason::Cancelled`.
 ///
-/// `do_cancel` stores its signal via `cancel_signal.notify_one()`. `drain_agent_events` now
-/// drains any stale permit on this shared per-session `Notify` *before* its main loop starts
-/// (hardening against the same leftover-permit race fixed for the `$/cancel_request` bridge —
-/// see `late_cancel_after_prompt_completion_does_not_affect_next_prompt`), so a cancel that
-/// arrives while no prompt is in flight on this session is a no-op rather than retroactively
-/// cancelling whichever prompt happens to be sent next. `session/cancel` has no request id to
-/// scope it to a specific turn, so there is no well-defined "current turn" for it to cancel
-/// when none is running.
+/// With no prompt in flight `do_cancel` leaves no permit on the session's `Notify`, so a cancel
+/// that arrives between prompts is a no-op rather than cancelling whichever prompt is sent next.
+/// `session/cancel` has no request id to scope it to a specific turn, so there is no well-defined
+/// "current turn" for it to cancel when none is running.
 ///
 /// This test sends `CancelNotification` before any `PromptRequest` on a brand-new session and
 /// asserts the upcoming prompt completes normally — i.e. the early cancel notification is
@@ -3097,6 +3093,74 @@ async fn permission_gated_prompt_denial_does_not_deadlock() {
                 !decision,
                 "IDE selected reject_once, expected the gate to deny"
             );
+        })
+        .await;
+}
+
+/// #7336: a close that takes seconds to drain keeps the id reserved and the connection served.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn close_drains_off_the_dispatch_loop_and_reserves_the_id() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let workdir = temp_workdir();
+            // Ignores cancellation and end of input, so close has to abort it.
+            let spawner: AgentSpawner = Arc::new(|channel, _ctx, _session| {
+                Box::pin(async move {
+                    let _channel = channel;
+                    std::future::pending::<()>().await;
+                })
+            });
+            let (sw, sr, cw, cr) = duplex_pair();
+            let server_fut = serve_connection(
+                spawner,
+                test_config("test-agent"),
+                sw,
+                sr,
+                "acp-local".to_owned(),
+            );
+            let client_fut =
+                acp::Client
+                    .v1()
+                    .connect_with(acp::ByteStreams::new(cw, cr), async |cx| {
+                        cx.send_request(acp::v1::schema::InitializeRequest::new(
+                            acp::schema::ProtocolVersion::LATEST,
+                        ))
+                        .block_task()
+                        .await?;
+                        let new_session =
+                            || acp::v1::schema::NewSessionRequest::new(workdir.path());
+                        let id = cx
+                            .send_request(new_session())
+                            .block_task()
+                            .await?
+                            .session_id;
+                        let load =
+                            || acp::v1::schema::LoadSessionRequest::new(id.clone(), workdir.path());
+
+                        let started = tokio::time::Instant::now();
+                        let closing =
+                            cx.send_request(acp::v1::schema::CloseSessionRequest::new(id.clone()));
+                        let reused = cx.send_request(load()).block_task().await;
+                        let error = reused.expect_err("the closing id is reserved");
+                        assert!(error.to_string().contains("session is closing"), "{error}");
+                        cx.send_request(new_session()).block_task().await?;
+                        assert!(
+                            started.elapsed() < std::time::Duration::from_secs(1),
+                            "the dispatch loop must not wait for the drain"
+                        );
+
+                        closing.block_task().await?;
+                        assert!(started.elapsed() >= std::time::Duration::from_secs(5));
+                        let after = cx.send_request(load()).block_task().await;
+                        let error = after.expect_err("no store to load from");
+                        assert!(!error.to_string().contains("session is closing"), "{error}");
+                        Ok(())
+                    });
+            tokio::select! {
+                res = server_fut => panic!("server exited before client: {res:?}"),
+                result = client_fut => result.expect("client"),
+            }
         })
         .await;
 }

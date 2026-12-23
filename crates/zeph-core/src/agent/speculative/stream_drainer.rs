@@ -15,7 +15,8 @@ use std::sync::Arc;
 
 use tokio_stream::StreamExt;
 use tracing::debug;
-use zeph_llm::provider::{AssistantContentBuilder, ChatResponse, ToolUseRequest};
+use zeph_common::ToolName;
+use zeph_llm::provider::{AssistantContentBuilder, ChatResponse, ToolDefinition, ToolUseRequest};
 use zeph_llm::sse::{ToolSseEvent, ToolSseStream};
 use zeph_llm::thinking_replay::ThinkingReplay;
 
@@ -33,6 +34,34 @@ pub struct DrainedTurn {
     pub ttft_ms: Option<u64>,
 }
 
+/// Required argument names of every tool offered in a request, from its input schema.
+///
+/// A tool that is absent is never speculated on: without its schema there is no way to tell when
+/// its arguments are complete.
+#[derive(Debug, Default)]
+pub struct RequiredArgs(HashMap<ToolName, Vec<String>>);
+
+impl<'a> FromIterator<&'a ToolDefinition> for RequiredArgs {
+    fn from_iter<T: IntoIterator<Item = &'a ToolDefinition>>(definitions: T) -> Self {
+        Self(
+            definitions
+                .into_iter()
+                .map(|definition| {
+                    let required = definition
+                        .parameters
+                        .get("required")
+                        .and_then(serde_json::Value::as_array)
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|key| key.as_str().map(str::to_owned))
+                        .collect();
+                    (definition.name.clone(), required)
+                })
+                .collect(),
+        )
+    }
+}
+
 /// Drives a `ToolSseStream`, intercepts `InputJsonDelta` events for speculative dispatch,
 /// and reassembles a `ChatResponse` for the normal tool-dispatch path.
 ///
@@ -45,6 +74,7 @@ pub struct SpeculativeStreamDrainer {
     /// Dispatch gates applied before any speculative execution: speculation obeys the same
     /// turn-set and `requires` rules as the normal path.
     gate: DispatchGate,
+    required: RequiredArgs,
     /// Per-tool-index partial JSON parser.
     parsers: HashMap<usize, PartialJsonParser>,
 }
@@ -55,21 +85,59 @@ impl SpeculativeStreamDrainer {
     /// `confidence_threshold` gates speculation. Trust level is enforced internally
     /// by `engine.try_dispatch`. `gate` is the snapshot taken for the current request; it is
     /// required so no caller can speculate without the turn-set, `requires`, tools-enabled and
-    /// quota rules the normal path obeys.
+    /// quota rules the normal path obeys. `required` comes from the tool definitions of the same
+    /// request.
     #[must_use]
     pub fn new(
         stream: ToolSseStream,
         engine: Arc<SpeculationEngine>,
         confidence_threshold: f32,
         gate: DispatchGate,
+        required: RequiredArgs,
     ) -> Self {
         Self {
             stream,
             engine,
             confidence_threshold,
             gate,
+            required,
             parsers: HashMap::new(),
         }
+    }
+
+    /// Feed one argument fragment to the call's parser and dispatch the call once its arguments
+    /// are complete; `true` when the dispatch fired.
+    fn speculate(&mut self, index: usize, name: &str, delta: &str) -> bool {
+        let Some(required) = self.required.0.get(name) else {
+            return false;
+        };
+        let parser = self.parsers.entry(index).or_insert_with(|| {
+            let mut parser = PartialJsonParser::new();
+            parser.set_required(required.clone());
+            parser
+        });
+        let PrefixState::ValidPrefix {
+            known_leaves,
+            missing_required,
+        } = parser.push(delta)
+        else {
+            return false;
+        };
+        // Without required arguments only the closing brace says that no more are coming.
+        if !missing_required.is_empty() || (required.is_empty() && !parser.is_object_closed()) {
+            return false;
+        }
+        let prediction = Prediction {
+            tool_id: name.into(),
+            args: known_leaves,
+            confidence: self.confidence_threshold,
+            source: PredictionSource::StreamPartial,
+        };
+        self.engine.try_dispatch(
+            &prediction,
+            zeph_common::SkillTrustLevel::Trusted,
+            &self.gate,
+        )
     }
 
     /// Drain the stream, firing speculative dispatches and building the final `ChatResponse`.
@@ -110,29 +178,12 @@ impl SpeculativeStreamDrainer {
                     tool_meta.insert(index, (id, name));
                 }
                 ToolSseEvent::InputJsonDelta { index, delta } => {
-                    let parser = self.parsers.entry(index).or_default();
-                    if let PrefixState::ValidPrefix {
-                        known_leaves,
-                        missing_required,
-                    } = parser.push(&delta)
-                        && missing_required.is_empty()
+                    if let Some((_llm_id, name)) = tool_meta.get(&index)
                         && !dispatched.contains(&index)
-                        && let Some((_llm_id, name)) = tool_meta.get(&index)
+                        && self.speculate(index, name, &delta)
                     {
-                        let pred = Prediction {
-                            tool_id: name.as_str().into(),
-                            args: known_leaves,
-                            confidence: self.confidence_threshold,
-                            source: PredictionSource::StreamPartial,
-                        };
-                        if self.engine.try_dispatch(
-                            &pred,
-                            zeph_common::SkillTrustLevel::Trusted,
-                            &self.gate,
-                        ) {
-                            dispatched.insert(index);
-                            debug!(tool = %name, index, "speculative dispatch fired from SSE delta");
-                        }
+                        dispatched.insert(index);
+                        debug!(tool = %name, index, "speculative dispatch fired from SSE delta");
                     }
                 }
                 ToolSseEvent::ToolCallComplete {
@@ -253,6 +304,7 @@ mod tests {
             engine,
             0.8,
             DispatchGate::open(),
+            RequiredArgs::default(),
         );
         assert!(drainer.parsers.is_empty());
     }
@@ -350,6 +402,7 @@ mod tests {
             engine,
             0.0,
             DispatchGate::open(),
+            required_args("bash", &["command"]),
         );
         let DrainedTurn {
             response: result, ..
@@ -417,6 +470,7 @@ mod tests {
             engine,
             0.8,
             DispatchGate::open(),
+            RequiredArgs::default(),
         );
         let DrainedTurn {
             response: result,
@@ -485,6 +539,7 @@ mod tests {
             engine,
             0.8,
             DispatchGate::open(),
+            RequiredArgs::default(),
         );
         let DrainedTurn {
             response: result,
@@ -500,7 +555,6 @@ mod tests {
 
     #[tokio::test]
     async fn drive_tool_call_complete_returns_ordered_tool_use() {
-        use std::sync::Arc;
         use zeph_config::tools::SpeculativeConfig;
         use zeph_tools::{ToolCall, ToolError, ToolExecutor, ToolOutput};
 
@@ -571,6 +625,7 @@ mod tests {
             engine,
             0.8,
             DispatchGate::open(),
+            RequiredArgs::default(),
         );
         let DrainedTurn {
             response: result, ..
@@ -603,6 +658,71 @@ mod tests {
         );
     }
 
+    fn required_args(tool: &str, required: &[&str]) -> RequiredArgs {
+        let definition = ToolDefinition {
+            name: tool.into(),
+            description: String::new(),
+            parameters: serde_json::json!({ "required": required }),
+            output_schema: None,
+        };
+        std::iter::once(&definition).collect()
+    }
+
+    /// Whether streaming `deltas` for a `test` call started a speculative execution.
+    async fn speculates(required: RequiredArgs, deltas: &[&str]) -> bool {
+        use zeph_config::tools::{SpeculationMode, SpeculativeConfig};
+
+        let engine = Arc::new(super::super::SpeculationEngine::new(
+            Arc::new(super::super::tests::AlwaysOkExecutor),
+            SpeculativeConfig {
+                mode: SpeculationMode::Decoding,
+                ..Default::default()
+            },
+        ));
+        let mut events = vec![ToolSseEvent::ToolBlockStart {
+            index: 0,
+            id: "toolu_01".into(),
+            name: "test".into(),
+        }];
+        events.extend(deltas.iter().map(|delta| ToolSseEvent::InputJsonDelta {
+            index: 0,
+            delta: (*delta).to_owned(),
+        }));
+        SpeculativeStreamDrainer::new(
+            Box::pin(tokio_stream::iter(events)),
+            Arc::clone(&engine),
+            0.0,
+            DispatchGate::open(),
+            required,
+        )
+        .drive()
+        .await
+        .unwrap();
+        !engine.cache.is_empty()
+    }
+
+    /// #7374: a call must not run before its required arguments are complete.
+    #[tokio::test]
+    async fn incomplete_required_args_are_not_dispatched() {
+        let required = || required_args("test", &["path", "content"]);
+        assert!(!speculates(required(), &[r#"{"path": "/tm"#]).await);
+        assert!(!speculates(required(), &[r#"{"path": "/tmp/a", "content": "he"#]).await);
+        assert!(speculates(required(), &[r#"{"path": "/tmp/a", "content": "he""#]).await);
+    }
+
+    #[tokio::test]
+    async fn tool_without_required_args_is_dispatched_only_when_the_object_closes() {
+        let required = || required_args("test", &[]);
+        assert!(!speculates(required(), &["{"]).await);
+        assert!(!speculates(required(), &[r#"{"path": "/tmp""#]).await);
+        assert!(speculates(required(), &[r#"{"path": "/tmp""#, "}"]).await);
+    }
+
+    #[tokio::test]
+    async fn tool_missing_from_the_definitions_is_never_dispatched() {
+        assert!(!speculates(required_args("other", &[]), &[r#"{"path": "/tmp"}"#]).await);
+    }
+
     fn streamed_call_events() -> Vec<ToolSseEvent> {
         vec![
             ToolSseEvent::ToolBlockStart {
@@ -632,6 +752,7 @@ mod tests {
             Arc::clone(&engine),
             0.0,
             gate,
+            required_args("test", &["command"]),
         );
         drainer.drive().await.unwrap();
         engine
@@ -685,6 +806,7 @@ mod tests {
                 engine,
                 0.8,
                 DispatchGate::open(),
+                RequiredArgs::default(),
             )
             .drive()
             .await
@@ -730,6 +852,7 @@ mod tests {
             engine,
             0.8,
             DispatchGate::open(),
+            RequiredArgs::default(),
         )
         .drive()
         .await
@@ -762,6 +885,7 @@ mod tests {
             engine,
             0.8,
             DispatchGate::open(),
+            RequiredArgs::default(),
         )
         .drive()
         .await
@@ -835,6 +959,7 @@ mod tests {
             engine,
             0.8,
             DispatchGate::open(),
+            RequiredArgs::default(),
         );
         let result = drainer.drive().await;
         assert!(result.is_err());
@@ -860,6 +985,7 @@ mod tests {
             engine,
             0.8,
             DispatchGate::open(),
+            RequiredArgs::default(),
         );
 
         let DrainedTurn { response, .. } = drainer.drive().await.unwrap();

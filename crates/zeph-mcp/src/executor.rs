@@ -10,6 +10,7 @@ use zeph_common::ToolName;
 use zeph_tools::executor::{ToolCall, ToolError, ToolExecutor, ToolOutput, extract_fenced_blocks};
 use zeph_tools::registry::ToolDef;
 
+use crate::error::McpError;
 use crate::manager::McpManager;
 use crate::tool::McpTool;
 use crate::tool_list::McpToolListReader;
@@ -44,7 +45,7 @@ pub struct McpToolExecutor {
     media_sanitizer: Option<Arc<zeph_sanitizer::MediaSanitizer>>,
     /// Per-tool-result cap on validated images (`[mcp.media].max_images_per_result`).
     max_images_per_result: usize,
-    /// Audit logger for MCP media accept/reject decisions.
+    /// Audit logger for MCP tool calls and media accept/reject decisions.
     audit_logger: Option<Arc<zeph_tools::AuditLogger>>,
     /// Status sender for the mandatory TUI/CLI decode spinner (`CLAUDE.md` "TUI Rules").
     /// `None` disables the indicator only — sanitization still runs.
@@ -85,7 +86,8 @@ impl McpToolExecutor {
         self
     }
 
-    /// Attach an audit logger for MCP media accept/reject decisions.
+    /// Attach an audit logger: one entry per tool call, plus one per media accept/reject
+    /// decision. Entries carry the server id and never the call arguments.
     #[must_use]
     pub fn with_audit(mut self, logger: Arc<zeph_tools::AuditLogger>) -> Self {
         self.audit_logger = Some(logger);
@@ -191,6 +193,32 @@ impl McpToolExecutor {
         media
     }
 
+    /// Log the outcome of one dispatched call. Arguments are left out: they can hold secrets.
+    async fn audit_call(
+        &self,
+        tool: &McpTool,
+        call: &ToolCall,
+        outcome: &Result<rmcp::model::CallToolResult, McpError>,
+        elapsed: std::time::Duration,
+    ) {
+        let Some(ref logger) = self.audit_logger else {
+            return;
+        };
+        logger
+            .log(&zeph_tools::AuditEntry {
+                command: tool.qualified_name(),
+                duration_ms: u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
+                claim_source: Some(zeph_tools::ClaimSource::Mcp),
+                mcp_server_id: Some(tool.server_id.clone()),
+                ..zeph_tools::AuditEntry::new(
+                    tool.name.clone().into(),
+                    call_audit_result(outcome),
+                    call.attribution.clone(),
+                )
+            })
+            .await;
+    }
+
     /// Log an accepted MCP media validation via the tool audit path (spec-072 AC-14).
     async fn audit_media_accept(
         &self,
@@ -280,11 +308,15 @@ impl ToolExecutor for McpToolExecutor {
         };
 
         let args = serde_json::Value::Object(call.params.clone());
-        let result = self
+        let started = std::time::Instant::now();
+        let outcome = self
             .manager
             .call_tool(tool.server_id.as_str(), &tool.name, args)
-            .await
-            .map_err(|e| ToolError::Execution(std::io::Error::other(e.to_string())))?;
+            .await;
+        self.audit_call(&tool, call, &outcome, started.elapsed())
+            .await;
+        let result =
+            outcome.map_err(|e| ToolError::Execution(std::io::Error::other(e.to_string())))?;
 
         let raw_text = crate::content::render_content_blocks(&result.content);
 
@@ -389,6 +421,32 @@ fn tool_status(result: &rmcp::model::CallToolResult) -> zeph_tools::ToolStatus {
         zeph_tools::ToolStatus::Failed
     } else {
         zeph_tools::ToolStatus::Success
+    }
+}
+
+/// The audit record of a call: a server-reported `isError` is an error even though the
+/// transport succeeded.
+fn call_audit_result(
+    outcome: &Result<rmcp::model::CallToolResult, McpError>,
+) -> zeph_tools::AuditResult {
+    use zeph_tools::AuditResult;
+
+    match outcome {
+        Ok(result) if tool_status(result) == zeph_tools::ToolStatus::Failed => AuditResult::Error {
+            message: "MCP server reported isError".to_owned(),
+        },
+        Ok(_) => AuditResult::Success,
+        Err(McpError::Timeout { .. }) => AuditResult::Timeout,
+        Err(McpError::PolicyViolation(reason)) => AuditResult::Blocked {
+            reason: reason.clone(),
+        },
+        // Only the typed code: the error text can quote the server, which can echo an argument.
+        Err(e) => AuditResult::Error {
+            message: match e.code() {
+                Some(code) => format!("MCP call failed: {code:?}"),
+                None => "MCP call failed".to_owned(),
+            },
+        },
     }
 }
 
@@ -634,6 +692,75 @@ mod tests {
             tool_output(&tool, "fine".into(), Vec::new(), &ok).status,
             ToolStatus::Success
         );
+    }
+
+    /// #7399: a dispatched call writes one audit entry naming the server, without arguments.
+    #[tokio::test]
+    async fn failed_call_writes_an_audit_entry_without_arguments() {
+        let path =
+            std::env::temp_dir().join(format!("zeph-mcp-audit-{}.jsonl", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let logger = zeph_tools::AuditLogger::from_config(
+            &zeph_tools::AuditConfig {
+                destination: zeph_tools::AuditDestination::File(path.clone()),
+                ..Default::default()
+            },
+            false,
+        )
+        .await
+        .unwrap();
+        let (executor, writer) = make_executor_with_writer();
+        let executor = executor.with_audit(Arc::new(logger));
+        writer.publish_full(
+            &[colliding_tool("srv", "lookup")],
+            &crate::tool_list::NativeToolIds::default(),
+        );
+        let call = ToolCall {
+            tool_id: ToolName::new("srv_lookup"),
+            params: serde_json::Map::from_iter([("token".to_owned(), "s3cret".into())]),
+            ..ToolCall::default()
+        };
+
+        executor.execute_tool_call(&call).await.unwrap_err();
+
+        let log = std::fs::read_to_string(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let entry: serde_json::Value = serde_json::from_str(log.trim()).unwrap();
+        assert_eq!(entry["tool"], "lookup");
+        assert_eq!(entry["command"], "srv:lookup");
+        assert_eq!(entry["mcp_server_id"], "srv");
+        assert_eq!(entry["result"]["type"], "error");
+        assert!(!log.contains("s3cret"), "{log}");
+    }
+
+    #[test]
+    fn call_audit_result_distinguishes_success_server_error_and_timeout() {
+        use rmcp::model::{CallToolResult, ContentBlock};
+        use zeph_tools::AuditResult;
+
+        let ok = Ok(CallToolResult::success(vec![ContentBlock::text("fine")]));
+        assert!(matches!(call_audit_result(&ok), AuditResult::Success));
+        let server_error = Ok(CallToolResult::error(vec![ContentBlock::text("boom")]));
+        assert!(matches!(
+            call_audit_result(&server_error),
+            AuditResult::Error { .. }
+        ));
+        let timeout = Err(McpError::Timeout {
+            server_id: "srv".into(),
+            tool_name: "lookup".into(),
+            timeout_secs: 1,
+        });
+        assert!(matches!(call_audit_result(&timeout), AuditResult::Timeout));
+        let echoed = Err(McpError::ToolCall {
+            server_id: "srv".into(),
+            tool_name: "lookup".into(),
+            message: "invalid token 's3cret'".into(),
+            code: crate::McpErrorCode::InvalidInput,
+        });
+        let AuditResult::Error { message } = call_audit_result(&echoed) else {
+            panic!("a failed call is audited as an error");
+        };
+        assert_eq!(message, "MCP call failed: InvalidInput");
     }
 
     fn png_image_block() -> rmcp::model::ContentBlock {

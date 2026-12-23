@@ -127,7 +127,7 @@ Spec 050 closes (1) and (2) in Phase 1 and reserves (3) as a research item
 | FR-CG-006 | A `TrajectorySentinel` MUST accumulate risk signals across the last `window_turns` (default 8) of the current session and expose `current_risk() -> RiskLevel` as **advisory input** to the policy gate. |
 | FR-CG-007 | When `current_risk() >= alert_threshold`, the sentinel MUST emit a `RiskAlert` consumed by `PolicyGateExecutor` to escalate the next decision. |
 | FR-CG-008 | Sentinel signals MUST be source-typed and aggregated with bounded weights so a single noisy signal cannot saturate the score. |
-| FR-CG-009 | Sentinel state MUST be cleared on `/clear`, on session-restart, and when the operator runs `/trajectory reset`. |
+| FR-CG-009 | Sentinel state MUST be cleared on `/clear`, `/scope reset` (wherever the command is accepted), on session-restart, and when the operator runs `/trajectory reset`. All three commands require a trusted local session (`Channel::supports_exit`): ACP and other untrusted sessions refuse them, so the sentinel cannot be reset from there. A clear also drops the published risk level, the queued signals, the alert edge and the tool-call activity window. |
 | FR-CG-010 | After `auto_recover_after_turns` consecutive turns at `Critical` with no new high-weight signal, the sentinel MUST self-decay below `critical_at` so unattended agents (scheduler, Telegram) recover without operator action. |
 | FR-CG-011 | When a subagent is spawned while the parent's `current_risk() >= Elevated`, the subagent's `TrajectorySentinel` MUST be initialised with a damped copy of the parent's score (factor `0.5`) so the spawn cannot be used as a free risk reset. |
 | FR-CG-012 | The audit entry MUST record both `scope_at_definition` (scope name in effect when `tool_definitions` was assembled for the LLM) and `scope_at_dispatch` (scope name when the call was admitted/rejected). |
@@ -492,8 +492,25 @@ Gaps` for the residual aggregate-attack window between resets.
 | `PolicyGateExecutor::check_policy` | `PolicyDeny` |
 | `ScopedToolExecutor::execute_tool_call` | `OutOfScope` |
 | `agent/tool_execution/sanitize.rs` | `VigilFlagged`, `PiiRedaction`, `ExfiltrationRedaction` |
-| `agent/tool_execution/dispatch.rs` | `ToolFailure`, `HighCallRate`, `UnusualReadVolume`, `ToolPairTransition` |
+| `agent/tool_execution/tool_result.rs` | `ToolFailure`, `HighCallRate`, `UnusualReadVolume`, `ToolPairTransition` (counting rules below) |
 | `agent/builder.rs` (subagent spawn) | `spawn_child` — see FR-CG-011 |
+
+#### Tool-call signals (#7390)
+
+The parent native tool loop passes every model-issued call, built-in context tools excepted, to the sentinel with its final result.
+
+| Signal | Counting rule |
+|--------|---------------|
+| `ToolFailure` | The result is a non-zero exit, a failed status or an execution error. Refusals (blocked, sandbox, confirmation required, out of scope, safety or trajectory denial, cancel) and synthetic results do not count. **At most once per turn.** |
+| `HighCallRate` | Calls in the current and two previous turns exceed `high_call_rate_threshold`; refused and synthetic calls count. Fires again no sooner than 3 turns later. |
+| `UnusualReadVolume` | Distinct paths of successful `read` and `grep` calls within `window_turns` exceed `unusual_read_threshold`; once per window. Shell and MCP reads are not seen. |
+| `ToolPairTransition` | A `then` tool is called at most `within_turns` turns after a `first` tool ran. A refused `first` does not arm the rule, a refused `then` counts, a synthetic result neither arms nor fires. |
+
+`[[security.trajectory.tool_pairs]]` (`first`, `then`, `path_prefixes`, `within_turns`, default 1; `0` means the same turn) replaces the default list; `tool_pairs = []` turns the signal off. `first` and `then` must be non-empty and each prefix absolute or starting with `~`. A non-empty `path_prefixes` requires the `path` or `destination` argument of the `then` call to be under one; paths are normalised lexically, symlinks are not followed.
+
+Default rule: `web_scrape`/`fetch`, then `write`/`edit` under `/etc`, `/private/etc`, `/usr`, `/bin`, `/sbin`, `/lib`, `/lib64`, `/boot`, `/System` or `/Library`, `within_turns = 1`.
+
+Known gaps: sub-agent loops and inline plan tasks do not feed these four signals; `/new` does not reset the sentinel although it starts a new conversation. ACP `/clear` reports success although the agent refuses the command, so context and sentinel are both kept.
 
 ### 3. CapSeal + SUDP — Phase 3 typestate sketch (FR-CG-013, C4 mitigation)
 
@@ -617,9 +634,10 @@ follow-on.
 - NEVER block on the sentinel — record/score is in-process and lock-free
   beyond a single `parking_lot::Mutex` on the inner buffer. No async, no
   I/O.
-- NEVER apply a sentinel reset implicitly when the LLM asks. Reset is
-  operator-only; FR-CG-010 auto-recover is *not* a reset, only a partial
-  decay.
+- NEVER apply a sentinel reset when the LLM asks: the LLM cannot reach any
+  reset path. Command resets (`/clear`, `/scope reset`, `/trajectory reset`)
+  come only from a trusted local session and are refused elsewhere, ACP included;
+  FR-CG-010 auto-recover is a separate, automatic reset at the turn cap.
 - NEVER design a Phase-3 secret broker around a closed enum (e.g.
   `SealedIntent`). Use typestate `BoundSecret<Op>`.
 - NEVER let a subagent spawn act as a free risk reset. FR-CG-011
@@ -732,7 +750,8 @@ are not rediscovered as bugs:
   signal, the next `advance_turn` exits Critical, and the audit log
   contains `error_category = "trajectory_auto_recover"`.
 - `/clear`, `/scope reset`, and `/trajectory reset` all reset the
-  sentinel.
+  sentinel in a trusted local session; an ACP or other untrusted session refuses
+  all three and the sentinel keeps its score.
 - A subagent spawned while the parent is at `Elevated` initialises with a
   damped, non-zero starting score.
 - An MCP tool `read` on server `hostile` is qualified as `mcp:hostile/read`:

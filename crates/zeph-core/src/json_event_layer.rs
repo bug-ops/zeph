@@ -19,7 +19,7 @@ use zeph_tools::ToolError;
 use zeph_tools::executor::{ToolCall, ToolOutput};
 
 use crate::json_event_sink::{JsonEvent, JsonEventSink};
-use crate::runtime_layer::{BeforeToolResult, LayerContext, RuntimeLayer};
+use crate::runtime_layer::{LayerContext, RuntimeLayer};
 
 /// `RuntimeLayer` that forwards tool events to a [`JsonEventSink`].
 pub struct JsonEventLayer {
@@ -35,11 +35,12 @@ impl JsonEventLayer {
 }
 
 impl RuntimeLayer for JsonEventLayer {
-    fn before_tool<'a>(
+    // Not `before_tool`: a rejected call also gets a `tool_result` and needs its `tool_call`.
+    fn on_tool_call<'a>(
         &'a self,
         _ctx: &'a LayerContext<'_>,
         call: &'a ToolCall,
-    ) -> Pin<Box<dyn Future<Output = BeforeToolResult> + Send + 'a>> {
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
         // Serialize args, scrub secrets, then re-parse so the sink receives a clean Value.
         let raw = serde_json::Value::Object(call.params.clone());
         let raw_str = raw.to_string();
@@ -54,7 +55,7 @@ impl RuntimeLayer for JsonEventLayer {
                 .as_ref()
                 .map(zeph_common::ToolExecutionId::as_str),
         });
-        Box::pin(std::future::ready(None))
+        Box::pin(std::future::ready(()))
     }
 
     fn after_tool<'a>(
@@ -131,12 +132,12 @@ mod tests {
             .collect()
     }
 
-    /// Regression for #5680: `before_tool`/`after_tool` must emit `tool_call_id` (unique per
+    /// Regression for #5680: `on_tool_call`/`after_tool` must emit `tool_call_id` (unique per
     /// invocation) as the JSON event `id`, not `tool_id` (the tool's name, shared across every
     /// call to the same tool in a turn). Two calls to the same tool with distinct
     /// `tool_call_id`s must produce distinct `id` values in the emitted events.
     #[tokio::test]
-    async fn before_and_after_tool_emit_distinct_ids_for_same_tool() {
+    async fn call_and_result_events_emit_distinct_ids_for_same_tool() {
         let buf = Arc::new(Mutex::new(Vec::new()));
         let sink = Arc::new(JsonEventSink::with_writer(SharedBuffer(buf.clone())));
         let layer = JsonEventLayer::new(sink);
@@ -149,8 +150,8 @@ mod tests {
         let call_b = make_call("shell", "call-b");
         let ok_result: Result<Option<ToolOutput>, ToolError> = Ok(None);
 
-        layer.before_tool(&ctx, &call_a).await;
-        layer.before_tool(&ctx, &call_b).await;
+        layer.on_tool_call(&ctx, &call_a).await;
+        layer.on_tool_call(&ctx, &call_b).await;
         layer.after_tool(&ctx, &call_a, &ok_result).await;
         layer.after_tool(&ctx, &call_b, &ok_result).await;
 
@@ -197,7 +198,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn before_tool_redacts_json_escaped_secret_and_keeps_json_valid() {
+    async fn tool_call_event_redacts_json_escaped_secret_and_keeps_json_valid() {
         let buf = Arc::new(Mutex::new(Vec::new()));
         let sink = Arc::new(JsonEventSink::with_writer(SharedBuffer(buf.clone())));
         let layer = JsonEventLayer::new(sink);
@@ -211,7 +212,7 @@ mod tests {
             serde_json::json!("echo a\nsk-abc123def456 disk-usage"),
         );
 
-        layer.before_tool(&ctx, &call).await;
+        layer.on_tool_call(&ctx, &call).await;
 
         let snapshot = buf.lock().unwrap().clone();
         let line = String::from_utf8_lossy(&snapshot)
@@ -238,7 +239,7 @@ mod tests {
         };
         let ok_result: Result<Option<ToolOutput>, ToolError> = Ok(None);
 
-        layer.before_tool(&ctx, &call).await;
+        layer.on_tool_call(&ctx, &call).await;
         layer.after_tool(&ctx, &call, &ok_result).await;
 
         let snapshot = buf.lock().unwrap().clone();

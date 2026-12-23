@@ -150,6 +150,7 @@ impl MessageAccess for MessageAccessImpl<'_> {
         // Issue #6490 (MemGhost): reset the turn-scoped memory-consent trust tracker on
         // /clear, matching begin_turn's per-turn reset — see agent/mod.rs.
         *self.security.memory_consent_trust.write() = 0;
+        self.security.reset_trajectory();
         self.msg.recompute_non_system_count();
     }
 
@@ -429,6 +430,48 @@ mod tests {
             tool_orchestrator: &mut agent.tool_orchestrator,
             keepalive: agent.runtime.cache_keepalive.shared(),
         }
+    }
+
+    fn raise_trajectory_risk(agent: &mut Agent<MockChannel>) {
+        use crate::agent::trajectory::{RiskLevel, RiskSignal};
+        let security = &mut agent.services.security;
+        let _ = security.trajectory.advance_turn();
+        for _ in 0..6 {
+            security.trajectory.record(RiskSignal::PolicyDeny);
+        }
+        *security.trajectory_risk_slot.write() = security.trajectory.current_risk();
+        security
+            .trajectory_signal_queue
+            .lock()
+            .push(RiskSignal::PolicyDeny);
+        assert!(security.trajectory.current_risk() >= RiskLevel::Critical);
+    }
+
+    fn assert_trajectory_reset(agent: &Agent<MockChannel>) {
+        let security = &agent.services.security;
+        assert!(security.trajectory.score_now().abs() < f32::EPSILON);
+        assert_eq!(
+            *security.trajectory_risk_slot.read(),
+            crate::agent::trajectory::RiskLevel::Calm
+        );
+        assert!(security.trajectory_signal_queue.lock().is_empty());
+    }
+
+    #[test]
+    fn clear_history_resets_trajectory_sentinel() {
+        let mut agent = make_agent();
+        raise_trajectory_risk(&mut agent);
+        access(&mut agent).clear_history();
+        assert_trajectory_reset(&agent);
+    }
+
+    #[test]
+    fn scope_reset_resets_trajectory_sentinel() {
+        let mut agent = make_agent();
+        raise_trajectory_risk(&mut agent);
+        let out = agent.handle_scope_command_as_string("reset");
+        assert!(out.contains("Trajectory sentinel reset."), "{out}");
+        assert_trajectory_reset(&agent);
     }
 
     /// `TranscriptEntry` has no `PartialEq` (see `zeph-commands/src/transcript.rs`) — project

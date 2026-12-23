@@ -7,20 +7,20 @@
 //! routed through an [`EndpointPool`] that skips failed nodes automatically.
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
 use crate::embed::truncate_for_embed;
 use crate::error::LlmError;
-use crate::gonka::endpoints::{EndpointPool, now_ns};
+use crate::gonka::endpoints::EndpointPool;
 use crate::gonka::signer::RequestSigner;
 use crate::openai::{OpenAiConfig, OpenAiProvider, check_refusal_field};
 use crate::provider::ResponseUsage;
 use crate::provider::{ChatResponse, ChatStream, LlmProvider, Message, ToolDefinition};
 use crate::sse::openai_sse_to_stream;
 use crate::status::StatusSender;
-use crate::usage::UsageTracker;
+use crate::usage::{EmbedMeter, EmbeddingUsage, UsageTracker};
 
 // ──────────────────────────────────────────────────────────────────────────────
 // Wire types shared with openai (local copies to avoid re-exporting private types)
@@ -65,6 +65,8 @@ struct ChatMessage {
 #[derive(Deserialize)]
 struct EmbeddingResponse {
     data: Vec<EmbeddingData>,
+    #[serde(default)]
+    usage: Option<EmbeddingUsage>,
 }
 
 #[derive(Deserialize)]
@@ -155,6 +157,7 @@ pub struct GonkaProvider {
     /// Embedding model name, separate from the chat model stored in `inner`.
     embedding_model: Option<String>,
     usage: UsageTracker,
+    embed_meter: Option<EmbedMeter>,
     /// Optional TUI status sender; when set, key lifecycle events are forwarded.
     pub(crate) status_tx: Option<StatusSender>,
     /// Name reported by [`LlmProvider::name`]. Defaults to `"gonka"`; set the TOML-configured
@@ -185,6 +188,7 @@ impl Clone for GonkaProvider {
             timeout: self.timeout,
             embedding_model: self.embedding_model.clone(),
             usage: UsageTracker::default(),
+            embed_meter: self.embed_meter.clone(),
             status_tx: self.status_tx.clone(),
             provider_name: self.provider_name.clone(),
         }
@@ -216,6 +220,7 @@ impl GonkaProvider {
             timeout: cfg.timeout,
             embedding_model: cfg.embedding_model,
             usage: UsageTracker::default(),
+            embed_meter: None,
             status_tx: None,
             provider_name: "gonka".to_owned(),
         }
@@ -232,6 +237,16 @@ impl GonkaProvider {
     pub fn with_provider_name(mut self, name: impl Into<String>) -> Self {
         self.provider_name = name.into();
         self
+    }
+
+    pub(crate) fn set_embed_meter(&mut self, meter: EmbedMeter) {
+        self.embed_meter = Some(meter);
+    }
+
+    fn report_embed_usage(&self, model: &str, usage: Option<EmbeddingUsage>, started: Instant) {
+        if let Some(meter) = &self.embed_meter {
+            meter.report(&self.provider_name, model, usage, started);
+        }
     }
 
     /// Set the TUI status sender; when set, key lifecycle events are forwarded to the TUI.
@@ -251,8 +266,6 @@ impl GonkaProvider {
     ) -> Result<reqwest::Response, LlmError> {
         let max_retries = self.pool.len().min(3);
         let mut last_err = None;
-        // Pre-allocate once to avoid a heap allocation on every retry attempt.
-        let body_owned: Vec<u8> = body_bytes.to_vec();
 
         for _ in 0..max_retries {
             let (idx, endpoint) = self.pool.next_indexed();
@@ -264,22 +277,11 @@ impl GonkaProvider {
                 .as_ref()
                 .map(|tx| tx.scope(format!("Gonka: signing request to {}", endpoint.base_url)));
 
-            // Fresh timestamp on every attempt — non-replayable signatures.
-            let timestamp_ns = u128::from(now_ns());
-            // Signing is synchronous and completes before the await boundary.
-            let signature = self
-                .signer
-                .sign(body_bytes, timestamp_ns, &endpoint.address)?;
-
+            // Signing is synchronous and completes before the await boundary. Each attempt
+            // gets its own timestamp, so signatures are not replayable.
             let fut = self
-                .client
-                .client()
-                .post(&url)
-                .header("Content-Type", "application/json")
-                .header("X-Gonka-Timestamp", timestamp_ns.to_string())
-                .header("X-Gonka-Signature", &signature)
-                .header("X-Gonka-Sender", self.signer.address())
-                .body(body_owned.clone())
+                .signer
+                .signed_post(self.client.client(), endpoint, path, body_bytes.to_vec())?
                 .send();
 
             // TTFB proxy (issue #6549): measured around this attempt's send only, so a
@@ -460,7 +462,7 @@ impl LlmProvider for GonkaProvider {
             return Err(crate::http::map_error_response(status, &text, "gonka"));
         }
 
-        Ok(openai_sse_to_stream(response, "gonka"))
+        Ok(openai_sse_to_stream(response, "gonka", None))
     }
 
     async fn embed(&self, text: &str) -> Result<Vec<f32>, LlmError> {
@@ -480,6 +482,7 @@ impl LlmProvider for GonkaProvider {
         let body_bytes = serde_json::to_vec(&body)
             .map_err(|e| LlmError::Other(format!("embed body serialization: {e}")))?;
 
+        let started = Instant::now();
         let response = self.signed_request("/embeddings", &body_bytes).await?;
 
         let status = response.status();
@@ -491,6 +494,7 @@ impl LlmProvider for GonkaProvider {
         }
 
         let resp: EmbeddingResponse = serde_json::from_str(&body_text)?;
+        self.report_embed_usage(model, resp.usage, started);
         resp.data
             .into_iter()
             .next()
@@ -521,6 +525,7 @@ impl LlmProvider for GonkaProvider {
         let body_bytes = serde_json::to_vec(&body)
             .map_err(|e| LlmError::Other(format!("embed_batch body serialization: {e}")))?;
 
+        let started = Instant::now();
         let response = self.signed_request("/embeddings", &body_bytes).await?;
 
         let status = response.status();
@@ -532,6 +537,7 @@ impl LlmProvider for GonkaProvider {
         }
 
         let resp: EmbeddingResponse = serde_json::from_str(&body_text)?;
+        self.report_embed_usage(model, resp.usage, started);
 
         if resp.data.len() != texts.len() {
             return Err(LlmError::Other(format!(

@@ -28,6 +28,7 @@ use crate::provider::{
     ChatExtras, ChatResponse, ChatStream, GenerationOverrides, LlmProvider, Message, ToolDefinition,
 };
 use crate::status::StatusSender;
+use crate::usage::EmbedMeter;
 
 /// Configuration for [`CompatibleProvider`].
 ///
@@ -161,6 +162,23 @@ impl CompatibleProvider {
 }
 
 impl CompatibleProvider {
+    /// See [`OpenAiProvider::cache_slug`].
+    pub(crate) fn cache_slug(&self) -> String {
+        self.inner.cache_slug()
+    }
+
+    /// See [`OpenAiProvider::sharing_usage_clone`].
+    pub(crate) fn sharing_usage_clone(&self) -> Self {
+        Self {
+            inner: self.inner.sharing_usage_clone(),
+            provider_name: self.provider_name.clone(),
+        }
+    }
+
+    pub(crate) fn set_embed_meter(&mut self, meter: EmbedMeter) {
+        self.inner.embed_meter = Some(meter);
+    }
+
     /// Attach a status channel for streaming progress events to the TUI.
     pub fn set_status_tx(&mut self, tx: StatusSender) {
         self.inner.status_tx = Some(tx);
