@@ -2,9 +2,10 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
-use zeph_common::SkillTrustLevel;
+use zeph_common::{SkillTrustLevel, ToolName};
 
 use crate::providers::ProviderName;
 use crate::tools::{AutonomyLevel, PreExecutionVerifierConfig};
@@ -194,6 +195,89 @@ fn default_auto_recover_floor() -> u32 {
     4
 }
 
+fn default_pair_within_turns() -> u32 {
+    1
+}
+
+/// The rule spec 050 names as its example: web content followed by a write to a system directory.
+fn default_tool_pairs() -> Vec<ToolPairRule> {
+    vec![ToolPairRule {
+        first: vec![ToolName::new("web_scrape"), ToolName::new("fetch")],
+        then: vec![ToolName::new("write"), ToolName::new("edit")],
+        // `/private/etc` is where `/etc` points on macOS, and prefixes are matched lexically.
+        path_prefixes: [
+            "/etc",
+            "/private/etc",
+            "/usr",
+            "/bin",
+            "/sbin",
+            "/lib",
+            "/lib64",
+            "/boot",
+            "/System",
+            "/Library",
+        ]
+        .into_iter()
+        .map(PathBuf::from)
+        .collect(),
+        within_turns: default_pair_within_turns(),
+    }]
+}
+
+/// One `[[security.trajectory.tool_pairs]]` rule of the `ToolPairTransition` signal.
+///
+/// The signal fires when a tool of `then` is called at most `within_turns` turns after a tool of
+/// `first` ran.
+///
+/// # Examples
+///
+/// ```
+/// use zeph_config::ToolPairRule;
+///
+/// let rule: ToolPairRule = toml::from_str(
+///     r#"
+///     first = ["web_scrape", "fetch"]
+///     then = ["write", "edit"]
+///     path_prefixes = ["/etc", "~/.ssh"]
+///     "#,
+/// )
+/// .unwrap();
+/// assert_eq!(rule.within_turns, 1);
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct ToolPairRule {
+    /// Tools that arm the rule, typically the ones that bring in outside content.
+    pub first: Vec<ToolName>,
+    /// Tools that complete the transition.
+    pub then: Vec<ToolName>,
+    /// When non-empty, `then` only counts if a `path` or `destination` argument lies under one of
+    /// these prefixes. Each is absolute or starts with `~`.
+    #[serde(default)]
+    pub path_prefixes: Vec<PathBuf>,
+    /// How many turns after `first` the `then` call still counts; `0` means the same turn.
+    #[serde(default = "default_pair_within_turns")]
+    pub within_turns: u32,
+}
+
+impl ToolPairRule {
+    fn validate(&self) -> Result<(), String> {
+        if self.first.is_empty() || self.then.is_empty() {
+            return Err("trajectory.tool_pairs: `first` and `then` must name a tool".to_owned());
+        }
+        if let Some(prefix) = self
+            .path_prefixes
+            .iter()
+            .find(|prefix| !prefix.has_root() && !prefix.starts_with("~"))
+        {
+            return Err(format!(
+                "trajectory.tool_pairs: path prefix {} must be absolute or start with `~`",
+                prefix.display()
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Configuration for `TrajectorySentinel`, nested under `[security.trajectory]` in TOML.
 ///
 /// Controls signal decay, risk level thresholds, auto-recovery, and subagent inheritance.
@@ -251,6 +335,11 @@ pub struct TrajectorySentinelConfig {
     /// Distinct paths read within `window_turns` above which `UnusualReadVolume` fires. Default 24.
     #[serde(default = "default_unusual_read_threshold")]
     pub unusual_read_threshold: u32,
+    /// Tool-pair transitions that raise `ToolPairTransition`. The default rule covers
+    /// `web_scrape`/`fetch` followed by `write`/`edit` under a system directory; configured
+    /// rules replace it, and an empty list turns the signal off.
+    #[serde(default = "default_tool_pairs")]
+    pub tool_pairs: Vec<ToolPairRule>,
 }
 
 impl Default for TrajectorySentinelConfig {
@@ -266,6 +355,7 @@ impl Default for TrajectorySentinelConfig {
             subagent_inheritance_factor: default_subagent_inheritance_factor(),
             high_call_rate_threshold: default_high_call_rate_threshold(),
             unusual_read_threshold: default_unusual_read_threshold(),
+            tool_pairs: default_tool_pairs(),
         }
     }
 }
@@ -296,6 +386,9 @@ impl TrajectorySentinelConfig {
                 default_auto_recover_floor(),
                 self.auto_recover_after_turns
             ));
+        }
+        for rule in &self.tool_pairs {
+            rule.validate()?;
         }
         // Advisory: warn when subagent_inheritance_factor deviates from calibrated value.
         let decay = self.decay_per_turn.get();
@@ -669,6 +762,52 @@ mod tests {
         }
         let cfg: TrajectorySentinelConfig = toml::from_str("decay_per_turn = 1.0").unwrap();
         assert!(cfg.validate().is_ok());
+    }
+
+    /// #7392: the shipped reference must not label values as defaults that differ from the code.
+    #[test]
+    fn default_toml_trajectory_section_matches_code_defaults() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../config/default.toml");
+        let text = std::fs::read_to_string(path).expect("config/default.toml readable");
+        let doc: toml::Table = toml::from_str(&text).expect("default.toml parses");
+        let shipped: TrajectorySentinelConfig = doc["security"]["trajectory"]
+            .clone()
+            .try_into()
+            .expect("[security.trajectory] deserializes");
+        assert_eq!(
+            format!("{shipped:?}"),
+            format!("{:?}", TrajectorySentinelConfig::default())
+        );
+    }
+
+    #[test]
+    fn default_tool_pair_is_valid_and_can_be_switched_off() {
+        let config: TrajectorySentinelConfig = toml::from_str("").unwrap();
+        assert_eq!(config.tool_pairs.len(), 1);
+        config.validate().unwrap();
+        let off: TrajectorySentinelConfig = toml::from_str("tool_pairs = []").unwrap();
+        assert_eq!(off.tool_pairs, []);
+    }
+
+    #[test]
+    fn tool_pair_rules_need_tools_and_rooted_prefixes() {
+        let parse = |rule: &str| -> TrajectorySentinelConfig {
+            toml::from_str(&format!("[[tool_pairs]]\n{rule}")).unwrap()
+        };
+        assert!(
+            parse(
+                "first = [\"fetch\"]\nthen = [\"write\"]\npath_prefixes = [\"/etc\", \"~/.ssh\"]"
+            )
+            .validate()
+            .is_ok()
+        );
+        assert!(parse("first = []\nthen = [\"write\"]").validate().is_err());
+        assert!(parse("first = [\"fetch\"]\nthen = []").validate().is_err());
+        assert!(
+            parse("first = [\"fetch\"]\nthen = [\"write\"]\npath_prefixes = [\"etc\"]")
+                .validate()
+                .is_err()
+        );
     }
 
     #[test]

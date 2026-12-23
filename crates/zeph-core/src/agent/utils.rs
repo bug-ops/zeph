@@ -14,6 +14,7 @@ use super::{Agent, CODE_CONTEXT_PREFIX};
 use crate::channel::Channel;
 use crate::cost::BudgetExhausted;
 use crate::metrics::{MetricsSnapshot, SecurityEvent};
+use crate::usage_queue::billed_tokens;
 use zeph_common::SecurityEventCategory;
 use zeph_tools::FilterStats;
 
@@ -389,7 +390,7 @@ impl<C: Channel> Agent<C> {
             call.usage.output,
             Some(call.usage),
         );
-        self.usage_record(call, source)
+        self.usage_record(call, source, None)
     }
 
     /// [`Self::record_call`] for the call `provider` just served, started at `started`.
@@ -607,7 +608,8 @@ impl<C: Channel> Agent<C> {
     /// persisted.
     ///
     /// `stream_ttft_ms` is the first-content-token time of a streamed call and takes priority
-    /// over the provider's time-to-first-byte proxy (issue #6549 S1).
+    /// over the provider's time-to-first-byte proxy (issue #6549 S1). Only it yields
+    /// `tokens_per_sec`.
     pub(crate) fn build_usage_record(
         &self,
         input_tokens: u64,
@@ -628,23 +630,24 @@ impl<C: Channel> Agent<C> {
             latency_ms,
             ttft_ms: stream_ttft_ms.or_else(|| self.provider.last_ttft_ms()),
         };
-        self.usage_record(&call, UsageSource::Conversation)
+        self.usage_record(&call, UsageSource::Conversation, stream_ttft_ms)
     }
 
     /// The one place a ledger row is built: priced like the charge for the same counters.
-    fn usage_record(&self, call: &CallUsage, source: UsageSource) -> Option<UsageRecord> {
+    ///
+    /// `first_token_ms` is a measured first-token time. `call.ttft_ms` can be a first-byte
+    /// proxy, which arrives with the whole reply on a non-streaming call, so it never dates the
+    /// start of generation.
+    fn usage_record(
+        &self,
+        call: &CallUsage,
+        source: UsageSource,
+        first_token_ms: Option<u64>,
+    ) -> Option<UsageRecord> {
         let tracker = self.runtime.metrics.cost_tracker.as_ref()?;
         let usage = call.usage;
-        let cache = usage.cache.unwrap_or_default();
-        let total = TokenUsage {
-            input: usage.input,
-            output: usage.output,
-            cache_read: cache.read,
-            cache_write: cache.creation,
-        } + usage.auxiliary.unwrap_or_default();
-        // Generation-window throughput: only derivable once TTFT/TTFB is known and the
-        // remaining window (latency - ttft) is positive.
-        let tokens_per_sec = call.ttft_ms.and_then(|ttft| {
+        let total = billed_tokens(&usage);
+        let tokens_per_sec = first_token_ms.and_then(|ttft| {
             if call.latency_ms <= ttft {
                 return None;
             }
@@ -1503,7 +1506,7 @@ mod tests {
 
         agent.record_call(&call, UsageSource::Planner).await;
         let record = agent
-            .usage_record(&call, UsageSource::Planner)
+            .usage_record(&call, UsageSource::Planner, None)
             .expect("cost tracker enabled");
 
         assert_eq!(record.model_name, "claude-opus-5-5");
@@ -1514,6 +1517,33 @@ mod tests {
             "{} vs {charged}",
             record.cost_cents
         );
+    }
+
+    #[tokio::test]
+    async fn tokens_per_sec_needs_a_measured_first_token() {
+        let (agent, _) = billing_agent(None);
+        let proxied = CallUsage {
+            provider_name: "p".into(),
+            provider_kind: "cloud",
+            model: "gpt-4o".into(),
+            usage: ResponseUsage {
+                input: 10,
+                output: 200,
+                ..ResponseUsage::default()
+            },
+            latency_ms: 50,
+            ttft_ms: Some(49),
+        };
+
+        let record = agent
+            .usage_record(&proxied, UsageSource::Planner, None)
+            .expect("cost tracker enabled");
+        assert_eq!((record.ttft_ms, record.tokens_per_sec), (Some(49), None));
+
+        let streamed = agent
+            .build_usage_record(10, 200, 50, Some(10))
+            .expect("cost tracker enabled");
+        assert_eq!(streamed.tokens_per_sec, Some(5000.0));
     }
 
     #[test]

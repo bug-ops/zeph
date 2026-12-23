@@ -1481,6 +1481,70 @@ async fn cancel_token_none_does_not_cancel() {
     assert!(result.contains("ok"));
 }
 
+/// Regression for #7380: a cancelled sub-agent drops the run future instead of cancelling it.
+#[tokio::test]
+#[cfg(unix)]
+async fn dropping_a_run_kills_the_command() {
+    let dir = tempfile::tempdir().unwrap();
+    let started = dir.path().join("started");
+    let survived = dir.path().join("survived");
+    let script = format!(
+        "touch '{}'; sleep 1; touch '{}'",
+        started.display(),
+        survived.display()
+    );
+    let run = execute_bash(
+        &script,
+        Duration::from_secs(30),
+        None,
+        None,
+        None,
+        &[],
+        None,
+        None,
+    );
+    tokio::select! {
+        _ = run => panic!("the command must still be running"),
+        () = async {
+            while !started.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        } => {}
+    }
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(!survived.exists(), "the abandoned command must be killed");
+}
+
+#[tokio::test]
+#[cfg(unix)]
+async fn finished_run_leaves_its_background_process_running() {
+    let dir = tempfile::tempdir().unwrap();
+    let marker = dir.path().join("marker");
+    let script = format!(
+        "(sleep 0.3; touch '{}') >/dev/null 2>&1 & echo ok",
+        marker.display()
+    );
+    let (envelope, _) = execute_bash(
+        &script,
+        Duration::from_secs(30),
+        None,
+        None,
+        None,
+        &[],
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(envelope.exit_code, 0);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !marker.exists() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the background process must survive the finished run");
+}
+
 #[tokio::test]
 #[cfg(not(target_os = "windows"))]
 async fn cancel_kills_child_process_group() {

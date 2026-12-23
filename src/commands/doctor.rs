@@ -931,6 +931,15 @@ async fn check_mcp_server(
     let check_name = format!("mcp.{}", server.id);
     let start = Instant::now();
 
+    // A probe without the stored token would report a healthy server as failing.
+    if server.oauth.as_ref().is_some_and(|oauth| oauth.enabled) {
+        return CheckResult::ok(
+            &check_name,
+            "skipped: OAuth server, not probed (doctor does not authenticate)",
+            elapsed_ms(start),
+        );
+    }
+
     let transport = build_doctor_transport(server);
     let roots = server
         .roots
@@ -2230,5 +2239,24 @@ mod tests {
             let value = serde_json::to_value(&report.results[0]).unwrap();
             assert!(value.get("fix").is_none());
         }
+    }
+
+    /// #7300: an OAuth server is reported as skipped instead of probed without credentials.
+    #[tokio::test]
+    async fn oauth_mcp_server_is_reported_as_skipped() {
+        let server: zeph_config::McpServerConfig = toml::from_str(
+            "id = \"remote\"\nurl = \"http://127.0.0.1:1/mcp\"\n[oauth]\nenabled = true\n",
+        )
+        .unwrap();
+
+        let result = check_mcp_server(&server, &zeph_config::McpConfig::default(), 1).await;
+
+        assert_eq!(result.status, CheckStatus::Ok);
+        assert_eq!(result.name, "mcp.remote");
+        assert!(
+            result.detail.starts_with("skipped: OAuth server"),
+            "{}",
+            result.detail
+        );
     }
 }

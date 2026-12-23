@@ -7,13 +7,20 @@
 //! only provides the shared low-level primitives (control char stripping,
 //! null byte removal) that multiple crates need.
 
-/// Abstraction for sanitizing untrusted task output before LLM injection.
+/// Abstraction for sanitizing untrusted task output before LLM injection or display.
 ///
 /// `zeph-orchestration` uses this trait to avoid a direct dependency on
 /// `zeph-sanitizer`. Callers in `zeph-core` supply a concrete implementation.
 pub trait OutputSanitizer: Send + Sync {
-    /// Sanitize a raw task output string and return the safe version.
+    /// Sanitize a raw task output string that goes into a model prompt.
+    ///
+    /// Implementors may wrap the text in markers that tell the model it is untrusted data.
     fn sanitize_task_output(&self, text: &str) -> String;
+
+    /// Sanitize a raw task output string that is shown to the user.
+    ///
+    /// Implementors clean the text as for a prompt but add no model-facing markers.
+    fn sanitize_for_display(&self, text: &str) -> String;
 }
 
 /// Passthrough implementation that applies no sanitization.
@@ -23,6 +30,10 @@ pub struct IdentitySanitizer;
 
 impl OutputSanitizer for IdentitySanitizer {
     fn sanitize_task_output(&self, text: &str) -> String {
+        text.to_owned()
+    }
+
+    fn sanitize_for_display(&self, text: &str) -> String {
         text.to_owned()
     }
 }

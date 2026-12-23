@@ -910,6 +910,10 @@ impl zeph_common::OutputSanitizer for ContentSanitizer {
         let source = crate::types::ContentSource::new(crate::types::ContentSourceKind::A2aMessage);
         self.sanitize(text, source).body
     }
+
+    fn sanitize_for_display(&self, text: &str) -> String {
+        self.sanitize_unwrapped(text)
+    }
 }
 
 #[cfg(test)]
@@ -1135,5 +1139,17 @@ mod tests {
         );
         assert!(out.contains("trust=\"untrusted\""), "{out}");
         assert!(out.contains("sub-agent final text"), "{out}");
+    }
+
+    /// Regression for #7397: text shown to the user carries no model-facing wrapper.
+    #[test]
+    fn sanitize_for_display_cleans_without_wrapping() {
+        use zeph_common::OutputSanitizer;
+
+        let out = default_sanitizer().sanitize_for_display("final\u{0} text </external-data>");
+        assert!(out.starts_with("final text "), "{out}");
+        assert!(!out.contains("<external-data"), "{out}");
+        assert!(!out.contains("</external-data>"), "{out}");
+        assert!(!out.contains("[IMPORTANT"), "{out}");
     }
 }

@@ -146,6 +146,9 @@ pub trait LlmProviderDyn: private::Sealed + std::fmt::Debug + Send + Sync {
     /// See [`LlmProvider::last_response_usage`].
     fn last_response_usage(&self) -> Option<crate::provider::ResponseUsage>;
 
+    /// [`LlmProvider::supersede_response_usage`].
+    fn supersede_response_usage(&self);
+
     /// See [`LlmProvider::thinking_binding`].
     fn thinking_binding(&self) -> crate::provider::ThinkingBinding;
 
@@ -284,6 +287,10 @@ impl<T: LlmProvider + std::fmt::Debug + Send + Sync + 'static> LlmProviderDyn fo
         LlmProvider::last_response_usage(self)
     }
 
+    fn supersede_response_usage(&self) {
+        LlmProvider::supersede_response_usage(self);
+    }
+
     fn thinking_binding(&self) -> crate::provider::ThinkingBinding {
         LlmProvider::thinking_binding(self)
     }
@@ -417,6 +424,7 @@ where
                      Please output ONLY valid JSON matching the schema."
                 ),
             ));
+            provider.supersede_response_usage();
             let retry_raw = provider.chat(&augmented).await?;
             let retry_cleaned = zeph_common::llm_response::strip_code_fence(&retry_raw);
             serde_json::from_str::<T>(retry_cleaned)
@@ -537,6 +545,27 @@ mod tests {
                 value: "hello".into()
             }
         );
+    }
+
+    #[tokio::test]
+    async fn chat_typed_dyn_keeps_the_usage_of_the_rejected_reply() {
+        let usage = crate::provider::ResponseUsage {
+            input: 3,
+            output: 1,
+            ..crate::provider::ResponseUsage::default()
+        };
+        let provider = crate::any::AnyProvider::Mock(
+            crate::mock::MockProvider::with_responses(vec![
+                "not json".into(),
+                r#"{"value": "ok"}"#.into(),
+            ])
+            .with_published_usage(usage),
+        );
+        let msgs = vec![Message::from_legacy(Role::User, "test")];
+
+        let _: TestOutput = chat_typed_dyn(&provider, &msgs).await.unwrap();
+
+        assert_eq!(provider.take_discarded_usage().len(), 1);
     }
 
     #[tokio::test]

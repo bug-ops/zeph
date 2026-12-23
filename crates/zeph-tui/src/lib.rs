@@ -62,6 +62,7 @@ pub mod types;
 pub mod widgets;
 
 use std::io;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 pub use app::App;
 pub use channel::TuiChannel;
@@ -112,16 +113,7 @@ pub use types::{ChatMessage, InputMode, MessageRole, PasteState};
 pub async fn run_tui(mut app: App, mut event_rx: mpsc::Receiver<AppEvent>) -> Result<(), TuiError> {
     let original_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        let _ = crossterm::terminal::disable_raw_mode();
-        let _ = crossterm::execute!(
-            io::stdout(),
-            crossterm::terminal::LeaveAlternateScreen,
-            crossterm::event::DisableBracketedPaste,
-            crossterm::event::DisableMouseCapture,
-        );
-        // Disable alternate-scroll mode; write directly to stderr to avoid
-        // interfering with the already-corrupted stdout alternate screen.
-        let _ = std::io::Write::write_all(&mut io::stderr(), b"\x1b[?1007l");
+        leave_terminal_modes();
         original_hook(info);
     }));
 
@@ -315,8 +307,41 @@ impl crossterm::Command for DisableAlternateScroll {
     }
 }
 
+/// Set while the TUI owns the terminal, so a signal handler only undoes what was entered.
+static TERMINAL_ENTERED: AtomicBool = AtomicBool::new(false);
+
+/// Hands the terminal back when the process is about to die without unwinding [`run_tui`];
+/// a no-op when the TUI does not own it.
+///
+/// # Examples
+///
+/// ```
+/// zeph_tui::restore_terminal_on_exit();
+/// ```
+pub fn restore_terminal_on_exit() {
+    if TERMINAL_ENTERED.swap(false, Ordering::SeqCst) {
+        leave_terminal_modes();
+    }
+}
+
+/// Best-effort undo of every mode the TUI enables.
+fn leave_terminal_modes() {
+    let _ = crossterm::terminal::disable_raw_mode();
+    let _ = crossterm::execute!(
+        io::stdout(),
+        crossterm::terminal::LeaveAlternateScreen,
+        crossterm::event::DisableBracketedPaste,
+        crossterm::event::DisableMouseCapture,
+        crossterm::cursor::Show,
+    );
+    // Disable alternate-scroll mode; write directly to stderr to avoid
+    // interfering with an already-corrupted stdout alternate screen.
+    let _ = std::io::Write::write_all(&mut io::stderr(), b"\x1b[?1007l");
+}
+
 fn init_terminal() -> Result<Terminal<CrosstermBackend<io::Stdout>>, TuiError> {
     crossterm::terminal::enable_raw_mode()?;
+    TERMINAL_ENTERED.store(true, Ordering::SeqCst);
     let mut stdout = io::stdout();
     crossterm::execute!(
         stdout,
@@ -329,6 +354,7 @@ fn init_terminal() -> Result<Terminal<CrosstermBackend<io::Stdout>>, TuiError> {
 }
 
 fn restore_terminal(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> Result<(), TuiError> {
+    TERMINAL_ENTERED.store(false, Ordering::SeqCst);
     crossterm::terminal::disable_raw_mode()?;
     crossterm::execute!(
         terminal.backend_mut(),

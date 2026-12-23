@@ -141,6 +141,10 @@ mod tests {
         fn sanitize_task_output(&self, text: &str) -> String {
             format!("<<SANITIZED>>{text}")
         }
+
+        fn sanitize_for_display(&self, text: &str) -> String {
+            text.to_owned()
+        }
     }
 
     #[test]

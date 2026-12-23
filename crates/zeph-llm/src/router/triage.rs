@@ -20,7 +20,7 @@ use crate::provider::{
     ToolDefinition,
 };
 use crate::status::StatusSender;
-use crate::usage::CallUsage;
+use crate::usage::{CallUsage, UsageSink};
 
 use super::state::{MAX_DISCARDED_CALLS, ServedUsage};
 use super::{messages_contain_image, strip_image_parts};
@@ -294,6 +294,18 @@ impl TriageRouter {
         for (_, provider) in &mut self.tier_providers {
             provider.set_status_tx(tx.clone());
         }
+    }
+
+    /// Report the embedding requests of every provider this router can embed with to `sink`.
+    pub(crate) fn with_embed_usage_sink(mut self, sink: &UsageSink) -> Self {
+        let metered = |p: &AnyProvider| p.clone().with_embed_usage_sink(Arc::clone(sink));
+        self.triage_provider = metered(&self.triage_provider);
+        for (_, provider) in &mut self.tier_providers {
+            *provider = metered(provider);
+        }
+        self.dedicated_embed_provider =
+            self.dedicated_embed_provider.map(|p| Arc::new(metered(&p)));
+        self
     }
 
     /// Resolve the provider to use for `embed`/`embed_batch`.

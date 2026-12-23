@@ -217,6 +217,7 @@ impl<C: Channel> Agent<C> {
                 std::sync::Arc::clone(&engine),
                 threshold,
                 self.speculative_dispatch_gate(),
+                tool_defs.iter().collect(),
             );
             let started = std::time::Instant::now();
             let drain_fut = tokio::time::timeout(llm_timeout, drainer.drive().instrument(llm_span));

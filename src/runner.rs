@@ -1565,7 +1565,7 @@ async fn run_session(
 
     let (provider, agent_status_tx, status_rx) = app.build_provider().await?;
     let embed_model = app.embedding_model();
-    let embedding_provider = crate::bootstrap::create_embedding_provider(app.config(), &provider);
+    let embedding_provider = app.create_embedding_provider(&provider);
     let budget_tokens = app.auto_budget_tokens(&provider);
 
     let config = app.config();
@@ -2673,7 +2673,7 @@ async fn run_session(
                         provider = %discovery.embedding_provider,
                         "Using dedicated embed provider for MCP registry"
                     );
-                    p
+                    app.meter_embeddings(p)
                 }
                 Err(e) => {
                     tracing::warn!(
@@ -2695,7 +2695,7 @@ async fn run_session(
     .await;
 
     let index_pool = memory.sqlite().pool().clone();
-    let index_provider = crate::bootstrap::resolve_index_embed_provider(config, provider.clone());
+    let index_provider = app.resolve_index_embed_provider(provider.clone());
     let index_qdrant_ops = app.qdrant_ops().cloned();
     let config_path = app.config_path().to_owned();
     let cache_pool = memory.sqlite().pool().clone();
@@ -3076,11 +3076,7 @@ async fn run_session(
     } else {
         agent
     };
-    let agent = if let Some(ta) = app.build_topology_advisor() {
-        agent.with_topology_advisor(ta)
-    } else {
-        agent
-    };
+    let agent = agent_setup::apply_topology_advisor(agent, app.build_topology_advisor());
     let agent = agent_setup::apply_quarantine_provider(agent, app.build_quarantine_provider()?);
     let agent = agent_setup::apply_guardrail(agent, app.build_guardrail_provider()?);
     let agent = agent.with_notifications(config.notifications.clone());
@@ -3172,7 +3168,7 @@ async fn run_session(
         agent
     };
     let agent = agent_setup::apply_mcp_pruning(agent, config);
-    let agent = agent_setup::apply_mcp_discovery(agent, config);
+    let agent = agent_setup::apply_mcp_discovery(agent, &app);
 
     // Wire LSP context injection hooks when the feature is enabled and configured. Also gated
     // by safe-mode (#6031): LSP hover/diagnostics auto-injection is a customization-adjacent

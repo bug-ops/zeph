@@ -176,6 +176,8 @@ pub(crate) struct ServeAgentDeps {
     pub(crate) recall_limit: usize,
     pub(crate) summarization_threshold: usize,
     pub(crate) session_config: zeph_core::AgentSessionConfig,
+    /// `[orchestration.adaptorch]` advisor, shared by all sessions so they learn one arm table.
+    pub(crate) topology_advisor: Option<Arc<zeph_orchestration::TopologyAdvisor>>,
     pub(crate) session_persistence_config: zeph_config::SessionConfig,
     /// D-13 (spec-068 §8.1, N3): resume-time durable condensation, pre-built once here (where
     /// the full `Config` is still in scope) rather than per-session in
@@ -594,6 +596,7 @@ pub(crate) async fn assemble_serve_deps(
         pii_filter_enabled: config.security.pii_filter.enabled,
         causal_ipi_config: config.security.causal_ipi.clone(),
         causal_provider: app.build_causal_ipi_provider()?,
+        topology_advisor: core.topology_advisor.clone(),
         nli_config: config.security.content_isolation.nli.clone(),
         nli_provider: app.build_nli_provider()?,
         secret_registry: app.secret_registry(),
@@ -939,6 +942,7 @@ mod tests {
             memory,
             budget_tokens: 4096,
             rl_head: None,
+            topology_advisor: None,
         }
     }
 

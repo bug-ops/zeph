@@ -7,7 +7,6 @@
 //! Missing sections and keys are added as `# key = default_value` comments so users can discover
 //! and enable them without hunting through documentation.
 
-use regex::Regex;
 use toml_edit::{Array, DocumentMut, Item, Table, Value};
 
 // ── Submodules: migration steps grouped by subsystem (#4874) ─────────────────────────────────────
@@ -80,7 +79,7 @@ pub use memory::{
     migrate_memory_type_aware_compose_config, migrate_qdrant_api_key, migrate_qdrant_timeout_secs,
 };
 pub use plugins::migrate_plugins_reputation_config;
-pub use security::migrate_security_provider_refs;
+pub use security::{migrate_security_provider_refs, migrate_trajectory_tool_pairs};
 pub use serve::migrate_serve_config;
 pub use session::{
     migrate_acp_auth_clients_config, migrate_acp_ide_mcp_config, migrate_acp_subagents_config,
@@ -107,22 +106,48 @@ pub use tools::{
 /// - Exact bare header: `[name]` on its own line.
 /// - Inline comment: `[name] # remark` — header is active.
 /// - Implicit subtable parent: `[name.foo]` implies `[name]` is active.
+/// - Spaced or quoted keys: `[ name ]` and `["name"]` are the same header as `[name]`.
 /// - Commented header: `# [name]` — returns `false`.
 ///
-/// # Panics
+/// # Examples
 ///
-/// Never panics in practice — [`regex::escape`] always produces a valid pattern.
+/// ```
+/// use zeph_config::migrate::section_header_present;
+///
+/// assert!(section_header_present("[ \"memory\" . graph ]", "memory"));
+/// assert!(!section_header_present("# [memory]", "memory"));
+/// ```
 #[must_use]
 pub fn section_header_present(src: &str, name: &str) -> bool {
-    // Escape the name for use in a regex pattern.
-    let escaped = regex::escape(name);
-    // Matches `[name]` or `[name.anything]`, optionally followed by whitespace/comment.
-    // Applied to trimmed lines after filtering out lines starting with `#`.
-    let pattern = format!(r"^\[{escaped}(?:\.[^\]]+)?\](?:\s*#.*)?$");
-    let re = Regex::new(&pattern).expect("regex::escape always produces a valid pattern");
     src.lines()
-        .filter(|line| !line.trim_start().starts_with('#'))
-        .any(|line| re.is_match(line.trim()))
+        .filter_map(header_keys)
+        .any(|keys| keys.len() >= name.split('.').count() && keys_start_with(&keys, name))
+}
+
+/// Keys of a `[table]` header line, so that `[ a . "b" ]  # note` reads as `a`, `b`.
+///
+/// `None` for every other line, array-of-tables headers and commented headers included.
+fn header_keys(line: &str) -> Option<Vec<toml_edit::Key>> {
+    let body = line.trim().strip_prefix('[')?;
+    if body.starts_with('[') {
+        return None;
+    }
+    // A quoted key may contain `]`, so try each one until the keys before it parse.
+    body.match_indices(']').find_map(|(close, bracket)| {
+        let (keys, tail) = body.split_at_checked(close)?;
+        let rest = tail.strip_prefix(bracket)?.trim_start();
+        if !rest.is_empty() && !rest.starts_with('#') {
+            return None;
+        }
+        toml_edit::Key::parse(keys).ok()
+    })
+}
+
+fn keys_start_with(keys: &[toml_edit::Key], dotted: &str) -> bool {
+    dotted
+        .split('.')
+        .zip(keys)
+        .all(|(part, key)| key.get() == part)
 }
 
 /// Canonical section ordering for top-level keys in the output document.
@@ -396,12 +421,10 @@ fn merge_table_commented(
 /// Header lines are recognised only at bracket depth 0 outside multi-line string values, so a
 /// `[memory]` inside a comment, a string or a multi-line array is never mistaken for the section.
 fn section_span(doc: &str, section: &str) -> Option<std::ops::Range<usize>> {
-    let header = format!("[{section}]");
+    let parts = section.split('.').count();
     let mut lines = top_level_lines(doc);
     let start = lines.find(|(_, line)| {
-        line.trim_start()
-            .strip_prefix(header.as_str())
-            .is_some_and(|rest| rest.trim_start().is_empty() || rest.trim_start().starts_with('#'))
+        header_keys(line).is_some_and(|keys| keys.len() == parts && keys_start_with(&keys, section))
     })?;
     let end = lines
         .find(|(_, line)| line.trim_start().starts_with('['))
@@ -837,10 +860,10 @@ use steps::{
     MigrateSkillTrustRequireCheck, MigrateSkillsRegistry, MigrateSttToProvider,
     MigrateSupervisorConfig, MigrateTelegramAllowedUserIds,
     MigrateTelegramExpandableBlockquoteConfig, MigrateTelemetryConfig,
-    MigrateToolsCompressionConfig, MigrateTraceMetadata, MigrateTuiDelights, MigrateTuiMouse,
-    MigrateTuiPanelSizing, MigrateTuiThemeConfig, MigrateTuiThemeDefaults,
-    MigrateUtilityHighGainTools, MigrateVigilConfig, MigrateWorktreeConfig,
-    MigrateWorktreeGitTimeout, MigrateWorktreeQuotaFields,
+    MigrateToolsCompressionConfig, MigrateTraceMetadata, MigrateTrajectoryToolPairs,
+    MigrateTuiDelights, MigrateTuiMouse, MigrateTuiPanelSizing, MigrateTuiThemeConfig,
+    MigrateTuiThemeDefaults, MigrateUtilityHighGainTools, MigrateVigilConfig,
+    MigrateWorktreeConfig, MigrateWorktreeGitTimeout, MigrateWorktreeQuotaFields,
 };
 
 /// Ordered registry of all sequential migration steps.
@@ -1109,6 +1132,8 @@ pub static MIGRATIONS: std::sync::LazyLock<Vec<Box<dyn Migration + Send + Sync>>
             Box::new(MigrateAcpModelKeys),
             // Step 124 — comment out the former planner_max_tokens default (#7306)
             Box::new(MigratePlannerMaxTokensDefault),
+            // Step 125 — advertise [[security.trajectory.tool_pairs]] (#7390)
+            Box::new(MigrateTrajectoryToolPairs),
         ]
     });
 

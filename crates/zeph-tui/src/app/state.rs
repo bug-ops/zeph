@@ -451,7 +451,7 @@ impl App {
     /// The splash screen is hidden as soon as the first chat message arrives.
     #[must_use]
     pub fn show_splash(&self) -> bool {
-        self.sessions.current().show_splash
+        self.sessions.current().splash_visible()
     }
 
     /// Return `true` when the side panels column is visible.
@@ -1568,7 +1568,7 @@ impl App {
         self.sessions.current_mut().flash.prune(now);
 
         // Detect show_splash rising edge (false → true) → reset shimmer for fresh sweep.
-        let cur_show_splash = self.sessions.current().show_splash;
+        let cur_show_splash = self.sessions.current().splash_visible();
         if cur_show_splash && !self.sessions.current().prev_show_splash {
             self.splash_shimmer.reset();
         }

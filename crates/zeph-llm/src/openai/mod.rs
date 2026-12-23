@@ -32,6 +32,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
 
 use crate::error::LlmError;
 use crate::tool_desc::build_tool_description;
@@ -162,9 +163,34 @@ use crate::provider::{
 use crate::retry::send_with_retry;
 use crate::sse::openai_sse_to_stream;
 use crate::status::StatusSender;
-use crate::usage::UsageTracker;
+use crate::usage::{EmbedMeter, EmbeddingUsage, UsageTracker};
 
 const MAX_RETRIES: u32 = 3;
+
+/// Model cache slug of an OpenAI-shaped endpoint: its sanitized hostname, and its port when the
+/// URL names one, so two servers on one host keep separate lists. Userinfo is left out, because
+/// the slug is a file name.
+pub(crate) fn host_cache_slug(base_url: &str) -> String {
+    let authority = base_url
+        .trim_prefix("https://")
+        .trim_prefix("http://")
+        .split('/')
+        .next()
+        .unwrap_or_default();
+    let host_port = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host_port)| host_port);
+    let slug: String = host_port
+        .chars()
+        .map(|c| if matches!(c, '.' | '-' | ':') { '_' } else { c })
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+        .collect();
+    if slug.is_empty() {
+        "openai".to_string()
+    } else {
+        slug
+    }
+}
 
 /// [`LlmProvider`] backend for the `OpenAI` API (and compatible endpoints).
 ///
@@ -186,7 +212,9 @@ pub struct OpenAiProvider {
     /// Reasoning effort level for `o*` models (`"low"`, `"medium"`, or `"high"`).
     pub(crate) reasoning_effort: Option<String>,
     pub(crate) status_tx: Option<StatusSender>,
-    pub(crate) usage: UsageTracker,
+    /// Shared only with [`Self::sharing_usage_clone`]; a [`Clone`] starts an empty one.
+    pub(crate) usage: Arc<UsageTracker>,
+    pub(crate) embed_meter: Option<EmbedMeter>,
     generation_overrides: Option<GenerationOverrides>,
     /// When `true`, append a compact JSON hint of the tool's output schema to its description.
     forward_output_schema: bool,
@@ -224,6 +252,7 @@ impl fmt::Debug for OpenAiProvider {
             .field("reasoning_effort", &self.reasoning_effort)
             .field("status_tx", &self.status_tx.is_some())
             .field("usage", &self.usage)
+            .field("embed_meter", &self.embed_meter.is_some())
             .field("generation_overrides", &self.generation_overrides)
             .field("forward_output_schema", &self.forward_output_schema)
             .field("output_schema_hint_bytes", &self.output_schema_hint_bytes)
@@ -254,7 +283,8 @@ impl Clone for OpenAiProvider {
             embedding_model: self.embedding_model.clone(),
             reasoning_effort: self.reasoning_effort.clone(),
             status_tx: self.status_tx.clone(),
-            usage: UsageTracker::default(),
+            usage: Arc::default(),
+            embed_meter: self.embed_meter.clone(),
             generation_overrides: self.generation_overrides.clone(),
             forward_output_schema: self.forward_output_schema,
             output_schema_hint_bytes: self.output_schema_hint_bytes,
@@ -285,7 +315,8 @@ impl OpenAiProvider {
             embedding_model: cfg.embedding_model,
             reasoning_effort: cfg.reasoning_effort,
             status_tx: None,
-            usage: UsageTracker::default(),
+            usage: Arc::default(),
+            embed_meter: None,
             generation_overrides: None,
             forward_output_schema: false,
             output_schema_hint_bytes: 1024,
@@ -296,6 +327,14 @@ impl OpenAiProvider {
             provider_name: "openai".to_owned(),
             logprobs_rejected: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    /// A clone that reads and writes this instance's usage, for a stream that reports its
+    /// usage only after the call returned.
+    pub(crate) fn sharing_usage_clone(&self) -> Self {
+        let mut clone = self.clone();
+        clone.usage = Arc::clone(&self.usage);
+        clone
     }
 
     /// Set the name reported by [`LlmProvider::name`].
@@ -524,26 +563,7 @@ impl OpenAiProvider {
     /// path traversal via unusual base URLs.
     #[must_use]
     pub fn cache_slug(&self) -> String {
-        let host = self
-            .base_url
-            .trim_prefix("https://")
-            .trim_prefix("http://")
-            .split('/')
-            .next()
-            .unwrap_or("openai")
-            .split(':')
-            .next()
-            .unwrap_or("openai");
-        let slug: String = host
-            .chars()
-            .map(|c| if c == '.' || c == '-' { '_' } else { c })
-            .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
-            .collect();
-        if slug.is_empty() {
-            "openai".to_string()
-        } else {
-            slug
-        }
+        host_cache_slug(&self.base_url)
     }
 
     /// Fetch the list of available models from GET `{base_url}/models` and cache them.
@@ -556,12 +576,15 @@ impl OpenAiProvider {
         &self,
     ) -> Result<Vec<crate::model_cache::RemoteModelInfo>, LlmError> {
         let url = format!("{}/models", self.base_url);
-        let resp = self
-            .client
-            .get(&url)
-            .bearer_auth(&self.api_key)
-            .send()
-            .await?;
+        let resp = send_with_retry(
+            "OpenAI",
+            MAX_RETRIES,
+            self.client.request_timeout(),
+            self.status_tx.as_ref(),
+            None,
+            || self.client.get(&url).bearer_auth(&self.api_key).send(),
+        )
+        .await?;
 
         if !resp.status().is_success() {
             let status = resp.status();
@@ -595,27 +618,7 @@ impl OpenAiProvider {
     }
 
     fn store_cache_usage(&self, usage: &OpenAiUsage) {
-        let cached = usage
-            .prompt_tokens_details
-            .as_ref()
-            .map_or(0, |d| d.cached_tokens);
-        let reasoning = usage
-            .completion_tokens_details
-            .as_ref()
-            .map_or(0, |d| d.reasoning_tokens);
-        self.usage.record(Some(ResponseUsage::from_openai_counters(
-            usage.prompt_tokens,
-            usage.completion_tokens,
-            cached,
-            reasoning,
-        )));
-        tracing::debug!(
-            prompt_tokens = usage.prompt_tokens,
-            cached_tokens = cached,
-            completion_tokens = usage.completion_tokens,
-            reasoning_tokens = reasoning,
-            "OpenAI API usage"
-        );
+        self.usage.record(Some(usage.into()));
     }
 
     #[tracing::instrument(name = "llm.openai.send_request", skip_all)]
@@ -656,6 +659,7 @@ impl OpenAiProvider {
                 frequency_penalty,
                 presence_penalty,
                 logprobs,
+                stream_options: None,
             };
             self.post_chat_completions(&body).await?
         };
@@ -723,6 +727,9 @@ impl OpenAiProvider {
             frequency_penalty,
             presence_penalty,
             logprobs: false,
+            stream_options: Some(StreamOptions {
+                include_usage: true,
+            }),
         };
 
         let response = self.post_chat_completions(&body).await?;
@@ -744,6 +751,34 @@ impl OpenAiProvider {
             .post(url)
             .bearer_auth(&self.api_key)
             .header("Content-Type", "application/json")
+    }
+
+    /// POSTs `body` to the embeddings endpoint under the shared retry policy.
+    ///
+    /// No usage tracker: an embedding must not clear the usage of the last chat response.
+    async fn post_embeddings<B: serde::Serialize + Sync>(
+        &self,
+        body: &B,
+    ) -> Result<reqwest::Response, LlmError> {
+        send_with_retry(
+            "OpenAI",
+            MAX_RETRIES,
+            self.client.request_timeout(),
+            self.status_tx.as_ref(),
+            None,
+            || {
+                self.openai_post(format!("{}/embeddings", self.base_url))
+                    .json(body)
+                    .send()
+            },
+        )
+        .await
+    }
+
+    fn report_embed_usage(&self, model: &str, usage: Option<EmbeddingUsage>, started: Instant) {
+        if let Some(meter) = &self.embed_meter {
+            meter.report(&self.provider_name, model, usage, started);
+        }
     }
 
     /// POSTs `body` to the chat-completions endpoint under the shared retry policy.
@@ -817,7 +852,11 @@ impl LlmProvider for OpenAiProvider {
     )]
     async fn chat_stream(&self, messages: &[Message]) -> Result<ChatStream, LlmError> {
         let response = self.send_stream_request(messages).await?;
-        Ok(openai_sse_to_stream(response, &self.provider_name))
+        Ok(openai_sse_to_stream(
+            response,
+            &self.provider_name,
+            Some(Arc::clone(&self.usage)),
+        ))
     }
 
     fn supports_streaming(&self) -> bool {
@@ -845,11 +884,8 @@ impl LlmProvider for OpenAiProvider {
             model,
         };
 
-        let response = self
-            .openai_post(format!("{}/embeddings", self.base_url))
-            .json(&body)
-            .send()
-            .await?;
+        let started = Instant::now();
+        let response = self.post_embeddings(&body).await?;
 
         let (status, body_text) = crate::http::read_response_body(response).await?;
 
@@ -862,6 +898,7 @@ impl LlmProvider for OpenAiProvider {
         }
 
         let resp: EmbeddingResponse = serde_json::from_str(&body_text)?;
+        self.report_embed_usage(model, resp.usage, started);
 
         resp.data
             .first()
@@ -896,11 +933,8 @@ impl LlmProvider for OpenAiProvider {
 
         let body = EmbeddingBatchRequest { model, input: refs };
 
-        let response = self
-            .openai_post(format!("{}/embeddings", self.base_url))
-            .json(&body)
-            .send()
-            .await?;
+        let started = Instant::now();
+        let response = self.post_embeddings(&body).await?;
 
         let (status, body_text) = crate::http::read_response_body(response).await?;
 
@@ -913,6 +947,7 @@ impl LlmProvider for OpenAiProvider {
         }
 
         let resp: EmbeddingResponse = serde_json::from_str(&body_text)?;
+        self.report_embed_usage(model, resp.usage, started);
 
         if resp.data.len() != texts.len() {
             return Err(LlmError::Other(format!(
@@ -1035,6 +1070,8 @@ impl LlmProvider for OpenAiProvider {
             frequency_penalty,
             presence_penalty,
             logprobs: false,
+            // Gonka and Cocoon send this value as their request body and do not ask for usage.
+            stream_options: None,
         };
         serde_json::to_value(&body)
             .unwrap_or_else(|e| serde_json::json!({ "serialization_error": e.to_string() }))
@@ -1511,6 +1548,13 @@ struct ChatRequest<'a> {
     presence_penalty: Option<f64>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     logprobs: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stream_options: Option<StreamOptions>,
+}
+
+#[derive(Serialize)]
+struct StreamOptions {
+    include_usage: bool,
 }
 
 #[derive(Serialize)]
@@ -1527,7 +1571,7 @@ struct OpenAiChatResponse {
 }
 
 #[derive(Deserialize)]
-struct OpenAiUsage {
+pub(crate) struct OpenAiUsage {
     #[serde(default)]
     prompt_tokens: u64,
     #[serde(default)]
@@ -1536,6 +1580,32 @@ struct OpenAiUsage {
     prompt_tokens_details: Option<PromptTokensDetails>,
     #[serde(default)]
     completion_tokens_details: Option<CompletionTokensDetails>,
+}
+
+impl From<&OpenAiUsage> for ResponseUsage {
+    fn from(usage: &OpenAiUsage) -> Self {
+        let cached = usage
+            .prompt_tokens_details
+            .as_ref()
+            .map_or(0, |d| d.cached_tokens);
+        let reasoning = usage
+            .completion_tokens_details
+            .as_ref()
+            .map_or(0, |d| d.reasoning_tokens);
+        tracing::debug!(
+            prompt_tokens = usage.prompt_tokens,
+            cached_tokens = cached,
+            completion_tokens = usage.completion_tokens,
+            reasoning_tokens = reasoning,
+            "OpenAI API usage"
+        );
+        Self::from_openai_counters(
+            usage.prompt_tokens,
+            usage.completion_tokens,
+            cached,
+            reasoning,
+        )
+    }
 }
 
 #[derive(Deserialize)]
@@ -1930,6 +2000,8 @@ struct EmbeddingRequest<'a> {
 #[derive(Deserialize)]
 struct EmbeddingResponse {
     data: Vec<EmbeddingData>,
+    #[serde(default)]
+    usage: Option<EmbeddingUsage>,
 }
 
 #[derive(Deserialize)]

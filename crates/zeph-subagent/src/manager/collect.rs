@@ -73,7 +73,9 @@ impl SubAgentManager {
             let status = handle.status_rx.borrow();
             if result.is_err() {
                 SubAgentState::Failed
-            } else if status.state == SubAgentState::Canceled {
+            } else if handle.state == SubAgentState::Canceled
+                || status.state == SubAgentState::Canceled
+            {
                 SubAgentState::Canceled
             } else {
                 SubAgentState::Completed

@@ -150,6 +150,8 @@ impl<C: Channel> Agent<C> {
         let synthetic = format!("[autonomous] Continue working toward: {safe_goal_text}");
         let turn_timeout =
             Duration::from_secs(self.runtime.config.goals.autonomous_turn_timeout_secs);
+        // Here and not at the tick: a tick without a turn must keep a waiting prompt's cancel.
+        self.drop_stale_cancel_permit();
         match tokio::time::timeout(
             turn_timeout,
             self.process_turn(

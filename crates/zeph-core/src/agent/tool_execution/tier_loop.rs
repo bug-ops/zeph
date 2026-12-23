@@ -305,7 +305,7 @@ impl<C: Channel> Agent<C> {
             if let Some(bypass) = build_mage_bypass_tier_data(mage_blocked, &calls) {
                 Some(bypass)
             } else {
-                if mage_escalate && self.confirm_mage_escalation(tool_calls).await? {
+                if mage_escalate && self.confirm_mage_escalation(tool_calls, &cancel).await? {
                     return Ok(false);
                 }
                 self.run_tier_execution_loop(
@@ -1024,15 +1024,10 @@ impl<C: Channel> Agent<C> {
         if self.runtime.config.layers.is_empty() {
             return None;
         }
-        let conv_id_str = self
-            .services
-            .memory
-            .persistence
-            .conversation_id
-            .map(|id| id.0.to_string());
+        let (conv_id_str, turn_number) = self.layer_context_parts();
         let ctx = crate::runtime_layer::LayerContext {
             conversation_id: conv_id_str.as_deref(),
-            turn_number: u32::try_from(self.services.sidequest.turn_counter).unwrap_or(u32::MAX),
+            turn_number,
         };
         let mut sc_result: crate::runtime_layer::BeforeToolResult = None;
         for layer in &self.runtime.config.layers {
@@ -1237,6 +1232,8 @@ impl<C: Channel> Agent<C> {
                 continue;
             }
 
+            self.notify_tool_call(call).await;
+
             if let Some(msg) = pre_hook_blocked.remove(&idx) {
                 self.discard_speculative(call);
                 tier_futs.push((
@@ -1426,13 +1423,15 @@ impl<C: Channel> Agent<C> {
         let mut elicitation_rx = self.services.mcp.elicitation_rx.take();
         let result = loop {
             tokio::select! {
-                results = &mut join_fut => break results,
+                // A canceled elicitation can let the tool finish at once; cancel must still win.
+                biased;
                 () = cancel.cancelled() => {
                     self.services.mcp.elicitation_rx = elicitation_rx;
                     self.cancel_tool_batch(tool_calls, "tool execution cancelled by user")
                         .await?;
                     return Ok(None);
                 }
+                results = &mut join_fut => break results,
                 event = recv_elicitation(&mut elicitation_rx) => {
                     if let Some(ev) = event {
                         self.handle_elicitation_event(ev).await;
@@ -1540,15 +1539,10 @@ impl<C: Channel> Agent<C> {
         // concurrently, bounded by the same `max_parallel` semaphore the tier's tool execution
         // itself already uses, so a tier with many hook-matching calls doesn't serialize N
         // subprocess spawns after already paying for bounded-parallel tool execution (#6128).
-        let conv_id_str = self
-            .services
-            .memory
-            .persistence
-            .conversation_id
-            .map(|id| id.0.to_string());
+        let (conv_id_str, turn_number) = self.layer_context_parts();
         let ctx = crate::runtime_layer::LayerContext {
             conversation_id: conv_id_str.as_deref(),
-            turn_number: u32::try_from(self.services.sidequest.turn_counter).unwrap_or(u32::MAX),
+            turn_number,
         };
         let dispatch = self.mcp_dispatch();
         let mcp: Option<&dyn zeph_subagent::McpDispatch> = dispatch
@@ -3139,6 +3133,73 @@ mod tests {
                 "tombstone must be persisted even when the notification send fails, got {}",
                 matches.len()
             );
+        }
+    }
+
+    mod rejected_call_event_tests {
+        use std::pin::Pin;
+        use std::sync::{Arc, Mutex};
+
+        use zeph_tools::executor::{ToolCall, ToolOutput};
+
+        use super::*;
+        use crate::agent::agent_tests::*;
+        use crate::runtime_layer::{LayerContext, RuntimeLayer};
+
+        #[derive(Default)]
+        struct EventIds {
+            calls: Mutex<Vec<Option<zeph_common::ToolExecutionId>>>,
+            results: Mutex<Vec<Option<zeph_common::ToolExecutionId>>>,
+        }
+
+        impl RuntimeLayer for EventIds {
+            fn on_tool_call<'a>(
+                &'a self,
+                _ctx: &'a LayerContext<'_>,
+                call: &'a ToolCall,
+            ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+                self.calls.lock().unwrap().push(call.tool_call_id.clone());
+                Box::pin(std::future::ready(()))
+            }
+
+            fn after_tool<'a>(
+                &'a self,
+                _ctx: &'a LayerContext<'_>,
+                call: &'a ToolCall,
+                _result: &'a Result<Option<ToolOutput>, zeph_tools::ToolError>,
+            ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+                self.results.lock().unwrap().push(call.tool_call_id.clone());
+                Box::pin(std::future::ready(()))
+            }
+        }
+
+        /// Regression for #7369: a call rejected by a gate is reported before its result.
+        #[tokio::test]
+        async fn rejected_call_is_reported_with_the_id_of_its_result() {
+            let events = Arc::new(EventIds::default());
+            let executor = MockToolExecutor::with_output("shell", "ok");
+            let executed = Arc::clone(&executor.call_count);
+            let mut agent = Agent::new(
+                mock_provider(vec![]),
+                MockChannel::new(vec![]),
+                create_test_registry(),
+                None,
+                5,
+                executor,
+            )
+            .with_runtime_layer(events.clone());
+            agent.tool_orchestrator.max_tool_calls_per_session = Some(0);
+
+            agent
+                .handle_native_tool_calls(None, &[make_tool_req("shell")])
+                .await
+                .unwrap();
+
+            let calls = events.calls.lock().unwrap().clone();
+            assert_eq!(executed.load(std::sync::atomic::Ordering::SeqCst), 0);
+            assert_eq!(calls.len(), 1);
+            assert!(calls[0].is_some());
+            assert_eq!(calls, *events.results.lock().unwrap());
         }
     }
 

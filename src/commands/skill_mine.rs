@@ -13,6 +13,7 @@ use anyhow::Context as _;
 use zeph_core::config::{Config, SecretResolver as _};
 use zeph_core::provider_factory::resolve_named_provider;
 use zeph_core::vault::VaultProvider;
+use zeph_llm::any::AnyProvider;
 use zeph_skills::miner::{GithubToken, MiningConfig, SkillMiner};
 use zeph_skills::registry::SkillRegistry;
 
@@ -32,6 +33,21 @@ pub(crate) struct MineArgs {
     pub output: Option<PathBuf>,
     /// Generate and report without writing to disk.
     pub dry_run: bool,
+}
+
+/// The two providers of a mining run.
+struct MiningProviders {
+    generation: AnyProvider,
+    embedding: AnyProvider,
+}
+
+/// Resolves `[skills.mining]` providers; each empty name falls back to the primary provider.
+fn mining_providers(config: &Config, primary: &AnyProvider) -> MiningProviders {
+    let resolve = |name: &str| resolve_named_provider(config, primary, name);
+    MiningProviders {
+        generation: resolve(config.skills.mining.generation_provider.as_str()),
+        embedding: resolve(config.skills.mining.embedding_provider.as_str()),
+    }
 }
 
 /// Runs the mining pipeline and prints one line per mined skill.
@@ -64,16 +80,10 @@ pub(crate) async fn handle_mine(
 
     let primary = crate::bootstrap::create_provider(&config)
         .map_err(|e| anyhow::anyhow!("failed to create primary provider: {e}"))?;
-    let generation = resolve_named_provider(
-        &config,
-        &primary,
-        config.skills.mining.generation_provider.as_str(),
-    );
-    let embedding = resolve_named_provider(
-        &config,
-        &generation,
-        config.skills.mining.embedding_provider.as_str(),
-    );
+    let MiningProviders {
+        generation,
+        embedding,
+    } = mining_providers(&config, &primary);
 
     let dry_run = args.dry_run;
     let mining_config = mining_config(&config, args)?;
@@ -210,6 +220,25 @@ mod tests {
             output: output.map(PathBuf::from),
             dry_run: true,
         }
+    }
+
+    /// #7273: an empty `embedding_provider` means the primary, not the generation provider.
+    #[test]
+    fn empty_embedding_provider_falls_back_to_primary() {
+        let mut config = Config::default();
+        config.llm.providers = vec![zeph_core::config::ProviderEntry {
+            provider_type: zeph_core::config::ProviderKind::Ollama,
+            name: Some("gen".into()),
+            model: Some("qwen3:8b".into()),
+            ..zeph_core::config::ProviderEntry::default()
+        }];
+        config.skills.mining.generation_provider = zeph_common::ProviderName::new("gen");
+        let primary = AnyProvider::Mock(zeph_llm::mock::MockProvider::default());
+
+        let providers = mining_providers(&config, &primary);
+
+        assert!(matches!(providers.generation, AnyProvider::Ollama(_)));
+        assert!(matches!(providers.embedding, AnyProvider::Mock(_)));
     }
 
     #[test]

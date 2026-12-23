@@ -10,7 +10,9 @@ use zeph_common::money::Cents;
 
 use super::Agent;
 use super::agent_supervisor::TaskClass;
+use super::state::RuntimeOverrides;
 use crate::channel::Channel;
+use crate::config::CandleSource;
 use zeph_llm::provider::LlmProvider as _;
 
 const INSTRUCTIONS_RELOAD_TIMEOUT: Duration = Duration::from_secs(5);
@@ -24,6 +26,15 @@ pub(super) fn reasoning_reset_note(configured_name: &str) -> String {
          '{configured_name}' now uses its configured defaults — re-run /think-tokens or \
          /reasoning-effort to set them for this provider."
     )
+}
+
+/// Whether `entry` loads Candle weights from disk, where no model id can select them.
+pub(super) fn loads_local_weights(entry: &zeph_config::ProviderEntry) -> bool {
+    entry.provider_type == zeph_config::ProviderKind::Candle
+        && entry
+            .candle
+            .as_ref()
+            .is_some_and(|candle| candle.source == CandleSource::Local)
 }
 
 impl<C: Channel> Agent<C> {
@@ -508,15 +519,18 @@ impl<C: Channel> Agent<C> {
         };
         // A model chosen with `/model` differs from the configured one, which this restores.
         let configured_model = entry.effective_model();
-        let model_is_configured = match self.provider.model_identifier() {
-            "" => true,
-            // Candle and Gonka entries without `model` name none, so no difference can be told.
-            model => {
-                configured_model.is_empty()
-                    || self.provider_is_routed()
-                    || model == configured_model
-            }
-        };
+        let model_is_configured = !self.runtime.providers.runtime_overrides.model
+            && match self.provider.model_identifier() {
+                "" => true,
+                // Candle and Gonka entries without `model` name none, and local Candle weights
+                // are identified by their file, so no difference can be told.
+                model => {
+                    configured_model.is_empty()
+                        || self.provider_is_routed()
+                        || loads_local_weights(&entry)
+                        || model == configured_model
+                }
+            };
         if current_name.eq_ignore_ascii_case(name) && model_is_configured {
             return format!("Provider '{current_name}' is already active.");
         }
@@ -566,8 +580,7 @@ impl<C: Channel> Agent<C> {
 
     /// Whether the active provider carries a runtime `/think-tokens` or `/reasoning-effort`.
     pub(super) fn has_reasoning_override(&self) -> bool {
-        self.provider.current_thinking_budget().is_some()
-            || self.provider.current_reasoning_effort().is_some()
+        self.runtime.providers.runtime_overrides.reasoning
     }
 
     /// Make `provider`, built from `entry`, the active provider.
@@ -578,7 +591,13 @@ impl<C: Channel> Agent<C> {
     ) {
         let configured_name = entry.effective_name();
 
-        self.set_provider(provider);
+        let embed_usage = self
+            .runtime
+            .metrics
+            .usage_queue
+            .sink(zeph_memory::UsageSource::Background);
+        self.set_provider(provider.with_embed_usage_sink(embed_usage));
+        self.runtime.providers.runtime_overrides = RuntimeOverrides::default();
         self.runtime.config.model_name = entry.effective_model();
         self.runtime
             .config
@@ -638,6 +657,7 @@ mod tests {
     use crate::agent::tests::agent_tests::{
         MockChannel, MockToolExecutor, QuickTestAgent, create_test_registry, mock_provider,
     };
+    use zeph_commands::ModelAccess as _;
     use zeph_config::{ProviderEntry, ProviderKind};
     use zeph_llm::any::AnyProvider;
     use zeph_llm::claude::ClaudeProvider;
@@ -1010,12 +1030,11 @@ mod tests {
     /// `/think-tokens` override — the newly built provider never carries it forward.
     #[tokio::test]
     async fn provider_switch_shows_reset_notice_when_think_tokens_override_was_active() {
-        let mut claude_provider = AnyProvider::Claude(ClaudeProvider::new(
+        let claude_provider = AnyProvider::Claude(ClaudeProvider::new(
             "key".into(),
             "claude-sonnet-5".into(),
             4096,
         ));
-        claude_provider.set_thinking_budget(Some(8000)).unwrap();
 
         let entry_target = make_entry("ollama2", ProviderKind::Ollama, Some("llama3.2"));
         let snapshot = ollama_snapshot();
@@ -1026,6 +1045,7 @@ mod tests {
         let mut agent = Agent::new(claude_provider, channel, registry, None, 5, executor);
         agent.runtime.providers.provider_pool = vec![entry_target];
         agent.runtime.providers.provider_config_snapshot = Some(snapshot);
+        agent.handle_think_tokens("8000").await;
 
         let out = agent.handle_provider_command_as_string("ollama2").await;
         assert!(out.contains("Switched to provider:"), "unexpected: {out}");
@@ -1039,14 +1059,11 @@ mod tests {
     /// `/reasoning-effort` override — even though `/think-tokens` was never touched.
     #[tokio::test]
     async fn provider_switch_shows_reset_notice_when_reasoning_effort_override_was_active() {
-        let mut claude_provider = AnyProvider::Claude(ClaudeProvider::new(
+        let claude_provider = AnyProvider::Claude(ClaudeProvider::new(
             "key".into(),
             "claude-sonnet-5".into(),
             4096,
         ));
-        claude_provider
-            .apply_reasoning_effort(zeph_llm::any::ReasoningEffort::High)
-            .unwrap();
 
         let entry_target = make_entry("ollama2", ProviderKind::Ollama, Some("llama3.2"));
         let snapshot = ollama_snapshot();
@@ -1057,12 +1074,147 @@ mod tests {
         let mut agent = Agent::new(claude_provider, channel, registry, None, 5, executor);
         agent.runtime.providers.provider_pool = vec![entry_target];
         agent.runtime.providers.provider_config_snapshot = Some(snapshot);
+        agent.handle_reasoning_effort("high").await;
 
         let out = agent.handle_provider_command_as_string("ollama2").await;
         assert!(
             out.contains("thinking / reasoning-effort settings are per-provider"),
             "expected reset notice: {out}"
         );
+    }
+
+    #[tokio::test]
+    async fn provider_switch_ignores_configured_thinking_in_the_reset_notice() {
+        let mut configured = AnyProvider::Claude(ClaudeProvider::new(
+            "key".into(),
+            "claude-sonnet-5".into(),
+            4096,
+        ));
+        configured.set_thinking_budget(Some(8000)).unwrap();
+
+        let mut agent = Agent::new(
+            configured,
+            MockChannel::new(vec![]),
+            create_test_registry(),
+            None,
+            5,
+            MockToolExecutor::no_tools(),
+        );
+        agent.runtime.providers.provider_pool = vec![make_entry(
+            "ollama2",
+            ProviderKind::Ollama,
+            Some("llama3.2"),
+        )];
+        agent.runtime.providers.provider_config_snapshot = Some(ollama_snapshot());
+
+        let out = agent.handle_provider_command_as_string("ollama2").await;
+
+        assert!(out.contains("Switched to provider:"), "unexpected: {out}");
+        assert!(!out.contains("per-provider"), "got: {out}");
+    }
+
+    fn agent_on_entry(entry: ProviderEntry) -> Agent<MockChannel> {
+        let snapshot = ollama_snapshot();
+        let running = crate::provider_factory::build_provider_for_switch(
+            &make_entry("running", ProviderKind::Ollama, Some("qwen3:8b")),
+            &snapshot,
+            None,
+        )
+        .unwrap();
+        let mut agent = Agent::new(
+            running,
+            MockChannel::new(vec![]),
+            create_test_registry(),
+            None,
+            5,
+            MockToolExecutor::no_tools(),
+        );
+        agent.runtime.config.active_provider_name = entry.effective_name();
+        agent.runtime.providers.provider_pool = vec![entry];
+        agent.runtime.providers.provider_config_snapshot = Some(snapshot);
+        agent
+    }
+
+    #[tokio::test]
+    async fn local_candle_entry_refuses_a_model_switch_and_is_not_reloaded() {
+        let entry = ProviderEntry {
+            candle: Some(zeph_config::providers::CandleInlineConfig {
+                source: zeph_config::providers::CandleSource::Local,
+                ..Default::default()
+            }),
+            ..make_entry("local", ProviderKind::Candle, Some("configured-name"))
+        };
+        let mut agent = agent_on_entry(entry);
+
+        let refused = agent.set_model("something-else").await.unwrap_err();
+        let again = agent.handle_provider_command_as_string("local").await;
+
+        assert!(refused.contains("candle.local_path"), "got: {refused}");
+        assert!(again.contains("already active"), "got: {again}");
+    }
+
+    #[tokio::test]
+    async fn provider_restores_an_entry_without_a_model_after_a_model_switch() {
+        let entry = ProviderEntry {
+            base_url: Some("http://127.0.0.1:9".to_owned()),
+            ..make_entry("compat", ProviderKind::Compatible, None)
+        };
+        let mut agent = agent_on_entry(entry);
+        agent.set_model("model-x").await.unwrap();
+
+        let out = agent.handle_provider_command_as_string("compat").await;
+
+        assert!(out.contains("Switched to provider:"), "got: {out}");
+        assert_eq!(agent.provider.model_identifier(), "");
+    }
+
+    /// Serves one embeddings reply that reports usage.
+    fn embeddings_endpoint() -> String {
+        use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+
+        const BODY: &str =
+            r#"{"data":[{"index":0,"embedding":[0.5]}],"usage":{"prompt_tokens":7}}"#;
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let mut reader = BufReader::new(listener.accept().unwrap().0);
+            let mut length = 0;
+            let mut line = String::new();
+            while reader.read_line(&mut line).unwrap() > 2 {
+                if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = value.trim().parse().unwrap();
+                }
+                line.clear();
+            }
+            reader.read_exact(&mut vec![0; length]).unwrap();
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\
+                 connection: close\r\n\r\n{BODY}",
+                BODY.len()
+            );
+            reader.get_mut().write_all(reply.as_bytes()).unwrap();
+        });
+        base_url
+    }
+
+    #[tokio::test]
+    async fn switched_provider_reports_embedding_usage() {
+        let entry = ProviderEntry {
+            base_url: Some(embeddings_endpoint()),
+            embedding_model: Some("text-embedding-3-small".to_owned()),
+            ..make_entry("compat", ProviderKind::Compatible, Some("m"))
+        };
+        let mut agent = agent_on_entry(entry);
+        agent.runtime.config.active_provider_name = "running".to_owned();
+        agent.handle_provider_command_as_string("compat").await;
+
+        agent.provider.embed("hello").await.unwrap();
+
+        let queued = agent.runtime.metrics.usage_queue.take();
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].0, zeph_memory::UsageSource::Background);
+        assert_eq!(queued[0].1.usage.input, 7);
     }
 
     /// No reset notice when no runtime override was ever active on the old provider.

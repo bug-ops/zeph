@@ -478,8 +478,8 @@ Tool execution can be gated by external security or governance policies. Two mec
 ### TrajectorySentinel
 
 One tool call can look harmless while the sequence it belongs to does not. `TrajectorySentinel`
-keeps a risk score for the current agent that rises when security checks fire and fades when the
-following turns are clean. It is always on, and it is advisory until the score reaches `Critical`.
+keeps a risk score for the current agent that rises when security checks fire or tool calls look
+unusual, and fades when the following turns are clean. It is always on, and it is advisory until the score reaches `Critical`.
 
 #### What raises the score
 
@@ -488,14 +488,57 @@ following turns are clean. It is always on, and it is advisory until the score r
 | Injection pattern in a tool output, high confidence (VIGIL) | 2.5 |
 | Sensitive file read followed by a network send | 2.5 |
 | Credential access followed by network egress | 2.0 |
+| Tool-pair transition, such as a web fetch followed by a system file write | 2.0 |
 | Exfiltration guard redacted an outbound URL or image | 2.0 |
 | Policy rule denied a tool call | 1.5 |
 | Call outside the active capability scope | 1.5 |
+| More than `high_call_rate_threshold` tool calls within 3 turns | 1.5 |
+| More than `unusual_read_threshold` distinct paths read within `window_turns` turns | 1.5 |
 | Injection pattern in a tool output, medium confidence (VIGIL) | 1.0 |
 | PII filter redacted a tool output | 0.5 |
+| A tool failed (counted once per turn) | 0.3 |
 
 The score is the sum of the weights in the last `window_turns` turns, each multiplied by
 `decay_per_turn` once per turn of age.
+
+The signals derived from tool calls work as follows:
+
+- A call that a policy, sandbox or confirmation step refused is not a tool failure.
+- Only successful `read` and `grep` calls count as path reads. Reads through the shell or MCP tools
+  are not seen.
+- The call-rate and read-volume signals do not fire again right away: at most once every 3 turns
+  and once every `window_turns` turns.
+
+Because these signals add to the score, a busy or failing session reaches a higher risk level than
+it did in earlier releases. If the policy enforcer is on, raise the two thresholds for workloads
+that legitimately call or read a lot.
+
+#### Tool-pair transitions
+
+A tool-pair rule fires when a `then` tool is called at most `within_turns` turns after a `first`
+tool. One built-in rule covers web content followed by a write to a system directory:
+
+```toml
+[[security.trajectory.tool_pairs]]
+first = ["web_scrape", "fetch"]
+then = ["write", "edit"]
+path_prefixes = ["/etc", "/private/etc", "/usr", "/bin", "/sbin", "/lib", "/lib64", "/boot", "/System", "/Library"]
+within_turns = 1                 # 0 means the same turn
+```
+
+| Key | Meaning |
+|---|---|
+| `first` | Tools that arm the rule. Required. |
+| `then` | Tools that complete the transition. Required. |
+| `path_prefixes` | Optional. Count `then` only if its `path` or `destination` argument is under one of these. Each prefix is absolute or starts with `~`. |
+| `within_turns` | Optional, default `1`. |
+
+Your rules replace the built-in one, so copy it if you want to keep it. To turn the signal off,
+set `tool_pairs = []` in `[security.trajectory]`.
+
+A refused `first` call does not arm a rule, while a refused `then` call still counts. Paths are
+compared as written, case-sensitively, and symlinks are not followed. The built-in rule does not
+see files changed through `bash`, so it is a warning signal and not a sandbox.
 
 #### Risk levels
 
@@ -523,7 +566,9 @@ Trajectory: level=Elevated, score=2.50, turn=4, signals_in_window=1
 Trajectory sentinel reset.
 ```
 
-`/trajectory reset` is refused in ACP sessions.
+`/clear` and `/scope reset` also reset the score. All three commands work only in a trusted local
+session, such as the CLI or TUI. ACP sessions and remote channels such as Telegram, Discord and
+Slack cannot reset the score this way.
 
 #### Configuration
 
@@ -538,7 +583,13 @@ high_at = 4.0                    # must be above elevated_at
 critical_at = 8.0                # must be above high_at
 alert_threshold = 4.0            # score from which the notice is considered
 auto_recover_after_turns = 16    # minimum 4
+subagent_inheritance_factor = 0.5  # share of the score a sub-agent starts with
+high_call_rate_threshold = 12    # tool calls within 3 turns
+unusual_read_threshold = 24      # distinct paths within window_turns
+# tool_pairs: see Tool-pair transitions above
 ```
+
+`zeph migrate-config --in-place` adds the built-in tool-pair rule to your config as a comment.
 
 #### Policy file failures
 

@@ -34,7 +34,7 @@ use crate::metered::MeteredProvider;
 use crate::mock::MockProvider;
 use crate::ollama::OllamaProvider;
 use crate::openai::OpenAiProvider;
-use crate::usage::{CallUsage, UsageSink};
+use crate::usage::{CallUsage, EmbedMeter, UsageSink};
 use schemars::JsonSchema;
 use serde::de::DeserializeOwned;
 use std::sync::Arc;
@@ -237,6 +237,62 @@ impl AnyProvider {
         Self::Masked(Box::new(MaskedProvider::new(self, masker)))
     }
 
+    /// Report every billed embedding request of `self` to `sink`.
+    ///
+    /// Covers the providers routers and wrappers embed with. Chat calls are not affected, so it
+    /// combines with [`Self::metered`] without reporting anything twice. Attach it before the
+    /// provider is cloned: earlier clones keep their previous sink. Backends that are free
+    /// (Ollama, Candle) or whose endpoint reports no usage (Gemini) report nothing.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::sync::Arc;
+    /// use zeph_llm::any::AnyProvider;
+    /// use zeph_llm::ollama::OllamaProvider;
+    ///
+    /// let provider =
+    ///     AnyProvider::Ollama(OllamaProvider::new("http://localhost:11434", "m".into(), "e".into()));
+    /// let _metered = provider.with_embed_usage_sink(Arc::new(|call| println!("{}", call.model)));
+    /// ```
+    #[must_use]
+    pub fn with_embed_usage_sink(self, sink: UsageSink) -> Self {
+        match self {
+            Self::OpenAi(mut p) => {
+                p.embed_meter = Some(EmbedMeter::new(sink, "cloud"));
+                Self::OpenAi(p)
+            }
+            Self::Compatible(mut p) => {
+                p.set_embed_meter(EmbedMeter::new(sink, "local"));
+                Self::Compatible(p)
+            }
+            #[cfg(feature = "gonka")]
+            Self::Gonka(mut p) => {
+                p.set_embed_meter(EmbedMeter::new(sink, "cloud"));
+                Self::Gonka(p)
+            }
+            Self::Cocoon(mut p) => {
+                p.set_embed_meter(EmbedMeter::new(sink, "cloud"));
+                Self::Cocoon(p)
+            }
+            Self::Router(router) => Self::Router(Box::map(router, |router| {
+                router.with_embed_usage_sink(&sink)
+            })),
+            Self::Triage(triage) => Self::Triage(Box::map(triage, |triage| {
+                triage.with_embed_usage_sink(&sink)
+            })),
+            Self::Masked(masked) => Self::Masked(Box::map(masked, |mut masked| {
+                masked.inner = Box::map(masked.inner, |inner| inner.with_embed_usage_sink(sink));
+                masked
+            })),
+            Self::Metered(metered) => Self::Metered(Box::map(metered, |mut metered| {
+                metered.inner = Box::map(metered.inner, |inner| inner.with_embed_usage_sink(sink));
+                metered
+            })),
+            other => other,
+        }
+    }
+
     /// Wrap `self` so every `chat*` call reports its usage to `sink`.
     ///
     /// An existing metering layer is replaced, so a call is never reported twice.
@@ -296,10 +352,46 @@ impl AnyProvider {
         }
     }
 
+    /// The [`ModelCache`](crate::model_cache::ModelCache) slug under which this provider's
+    /// `list_models_remote` stores its list, or `None` when it keeps no list of its own.
+    ///
+    /// Readers of the cache use this so they open the file the provider writes. Compare
+    /// [`writer_slug`](crate::model_cache::writer_slug), which derives the same slug from a
+    /// configuration entry.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use zeph_llm::any::AnyProvider;
+    /// use zeph_llm::claude::ClaudeProvider;
+    ///
+    /// let provider = AnyProvider::Claude(ClaudeProvider::new(
+    ///     "key".into(),
+    ///     "claude-sonnet-5".into(),
+    ///     4096,
+    /// ));
+    /// assert_eq!(provider.model_cache_slug().as_deref(), Some("claude"));
+    /// ```
+    #[must_use]
+    pub fn model_cache_slug(&self) -> Option<String> {
+        match self {
+            Self::Ollama(p) => Some(p.cache_slug()),
+            Self::OpenAi(p) => Some(p.cache_slug()),
+            Self::Compatible(p) => Some(p.cache_slug()),
+            Self::Claude(_) => Some("claude".to_owned()),
+            Self::Gemini(_) => Some("gemini".to_owned()),
+            Self::Masked(p) => p.inner().model_cache_slug(),
+            Self::Metered(p) => p.inner().model_cache_slug(),
+            _ => None,
+        }
+    }
+
     /// A handle that reads the usage a stream opened on `self` reports when it ends.
     pub(crate) fn usage_reader(&self) -> Self {
         match self {
             Self::Claude(p) => Self::Claude(p.sharing_usage_clone()),
+            Self::OpenAi(p) => Self::OpenAi(p.sharing_usage_clone()),
+            Self::Compatible(p) => Self::Compatible(p.sharing_usage_clone()),
             Self::Masked(masked) => {
                 let mut reader = masked.clone();
                 reader.inner = Box::new(masked.inner.usage_reader());

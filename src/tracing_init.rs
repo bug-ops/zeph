@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: 2026 Andrei G <bug-ops>
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+use std::io::IsTerminal as _;
+
 use tracing_appender::non_blocking::WorkerGuard;
 use tracing_appender::rolling::{RollingFileAppender, Rotation};
 use tracing_subscriber::Layer;
@@ -393,7 +395,9 @@ pub(crate) fn init_tracing(
     let has_guard_to_flush = log_guard.is_some() || chrome_guard.is_some();
     #[cfg(not(feature = "profiling"))]
     let has_guard_to_flush = log_guard.is_some();
-    if should_install_sigterm_flush_task(owns_sigterm_elsewhere, has_guard_to_flush) {
+    let owns_terminal = runtime_ctx.tui_mode || std::io::stdin().is_terminal();
+    if should_install_sigterm_flush_task(owns_sigterm_elsewhere, has_guard_to_flush, owns_terminal)
+    {
         spawn_sigterm_flush_task(
             log_guard.clone(),
             #[cfg(feature = "profiling")]
@@ -731,21 +735,24 @@ fn silence_sdk_bodies(filter: tracing_subscriber::EnvFilter) -> tracing_subscrib
 
 /// Decides whether `init_tracing` should call [`spawn_sigterm_flush_task`].
 ///
-/// `true` only when both hold: nothing else on this invocation's path already owns SIGTERM
+/// `true` only when nothing else on this invocation's path already owns SIGTERM
 /// (`owns_sigterm_elsewhere` is `false` — see [`init_tracing`]'s parameter doc, critic finding
-/// C1), and there is at least one guard cell worth flushing (`has_guard_to_flush`) — installing
-/// the task when neither cell holds a guard would needlessly override SIGTERM's default
-/// disposition for no benefit. Extracted as a pure function (critic finding S3) because this gate
-/// is unconditional (not `profiling`-gated) as of #6693, so a mis-wire would silently regress
-/// graceful shutdown in every default/CI build, not just `profiling` builds.
+/// C1), and there is something to do before dying: a guard cell to flush
+/// (`has_guard_to_flush`) or a terminal whose raw mode must be left (`owns_terminal`, #7400).
+/// With neither, installing the task would override SIGTERM's default disposition for no
+/// benefit. Extracted as a pure function (critic finding S3) because this gate is unconditional
+/// (not `profiling`-gated) as of #6693, so a mis-wire would silently regress graceful shutdown
+/// in every default/CI build, not just `profiling` builds.
 fn should_install_sigterm_flush_task(
     owns_sigterm_elsewhere: bool,
     has_guard_to_flush: bool,
+    owns_terminal: bool,
 ) -> bool {
-    !owns_sigterm_elsewhere && has_guard_to_flush
+    !owns_sigterm_elsewhere && (has_guard_to_flush || owns_terminal)
 }
 
-/// Installs a SIGTERM handler that flushes pending log/trace writers and then re-raises SIGTERM.
+/// Installs a SIGTERM handler that restores the terminal, flushes pending log/trace writers and
+/// then re-raises SIGTERM.
 ///
 /// Registering a `tokio::signal::unix::signal` listener replaces SIGTERM's default
 /// terminate-immediately disposition, so once installed, this task becomes responsible for
@@ -798,6 +805,7 @@ fn spawn_sigterm_flush_task(
             return;
         };
         sigterm.recv().await;
+        restore_terminal_before_exit();
         let flushed_something = take_and_flush_guard_cells(
             log_guard_cell.as_ref(),
             #[cfg(feature = "profiling")]
@@ -816,6 +824,16 @@ fn spawn_sigterm_flush_task(
         }
     };
     tokio::spawn(fut); // EXEMPT(#5143): TaskSupervisor is not yet constructed at tracing-init time
+}
+
+/// Dying by signal runs no destructors, so the raw mode and alternate screen are left here.
+#[cfg(unix)]
+fn restore_terminal_before_exit() {
+    #[cfg(feature = "tui")]
+    zeph_tui::restore_terminal_on_exit();
+    if let Err(e) = zeph_channels::restore_terminal_mode() {
+        eprintln!("[zeph] warning: failed to restore the terminal: {e}");
+    }
 }
 
 #[cfg(not(unix))]
@@ -1226,27 +1244,23 @@ mod tests {
     }
 
     /// Verify the full truth table of `should_install_sigterm_flush_task` (critic finding S3):
-    /// the gate is now unconditional (not `profiling`-gated), so a mis-wire here would silently
+    /// the gate is unconditional (not `profiling`-gated), so a mis-wire here would silently
     /// regress graceful shutdown in every default/CI build. The task must be installed if and
-    /// only if nothing else owns SIGTERM AND there is at least one guard cell to flush.
+    /// only if nothing else owns SIGTERM and there is a guard to flush or a terminal to restore.
     #[test]
     fn should_install_sigterm_flush_task_truth_table() {
-        assert!(
-            should_install_sigterm_flush_task(false, true),
-            "must install: nothing else owns SIGTERM, and there is a guard to flush"
-        );
-        assert!(
-            !should_install_sigterm_flush_task(true, true),
-            "must not install: another path (e.g. --daemon) already owns SIGTERM"
-        );
-        assert!(
-            !should_install_sigterm_flush_task(false, false),
-            "must not install: nothing to flush, no need to override SIGTERM's disposition"
-        );
-        assert!(
-            !should_install_sigterm_flush_task(true, false),
-            "must not install: neither condition is met"
-        );
+        for owns_elsewhere in [false, true] {
+            for has_guard in [false, true] {
+                for owns_terminal in [false, true] {
+                    assert_eq!(
+                        should_install_sigterm_flush_task(owns_elsewhere, has_guard, owns_terminal),
+                        !owns_elsewhere && (has_guard || owns_terminal),
+                        "owns_elsewhere={owns_elsewhere} has_guard={has_guard} \
+                         owns_terminal={owns_terminal}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

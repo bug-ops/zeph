@@ -18,6 +18,15 @@ use crate::channel::Channel;
 use zeph_llm::provider::{LlmProvider, Message, MessageMetadata, Role};
 use zeph_memory::UsageSource;
 
+/// What a shutdown tears down besides the agent's own state.
+#[derive(Debug, Clone, Copy)]
+enum ShutdownScope {
+    /// The agent owns the process: shared MCP connections and graph extraction stop too.
+    Process,
+    /// Other agents in this process keep using the MCP manager and the semantic memory.
+    Session,
+}
+
 impl<C: Channel> Agent<C> {
     /// Call the LLM to generate a structured session summary with a configurable timeout.
     ///
@@ -298,15 +307,36 @@ impl<C: Channel> Agent<C> {
     /// A `notify_waiters` on [`Agent::cancel_signal`] (Ctrl+C) received while this runs skips the
     /// remaining LLM work (trace extraction, session summary and digest). State that needs no LLM
     /// call is persisted either way.
+    pub async fn shutdown(&mut self) {
+        self.shutdown_scoped(ShutdownScope::Process).await;
+    }
+
+    /// [`Self::shutdown`] for one agent of a multi-session server: persists the same state but
+    /// leaves the MCP manager and graph extraction, which other sessions share, running.
+    pub async fn shutdown_session(&mut self) {
+        self.shutdown_scoped(ShutdownScope::Session).await;
+    }
+
+    /// Drop a cancel permit left by an earlier `notify_one`, so that it cannot cancel work nobody
+    /// asked to cancel (#7432). Only for self-started work and the shutdown: a user turn whose
+    /// cancel bridge is not registered yet relies on the stored permit.
+    pub(super) fn drop_stale_cancel_permit(&self) {
+        let _ = self
+            .runtime
+            .lifecycle
+            .cancel_signal
+            .notified()
+            .now_or_never();
+    }
+
     #[tracing::instrument(name = "core.agent.shutdown", skip_all, level = "debug")]
     #[expect(
         clippy::too_many_lines,
         reason = "shutdown keeps ordered steps together because they share state and control flow"
     )]
-    pub async fn shutdown(&mut self) {
+    async fn shutdown_scoped(&mut self, scope: ShutdownScope) {
         let cancel_signal = Arc::clone(&self.runtime.lifecycle.cancel_signal);
-        // A permit left by an earlier `notify_one` belongs to a finished turn.
-        let _ = cancel_signal.notified().now_or_never();
+        self.drop_stale_cancel_permit();
         // Created before the first status reaches the screen, so no later Ctrl+C is lost.
         let interrupted = cancel_signal.notified();
 
@@ -328,7 +358,9 @@ impl<C: Channel> Agent<C> {
             mgr.shutdown_all();
         }
 
-        if let Some(ref manager) = self.services.mcp.manager {
+        if matches!(scope, ShutdownScope::Process)
+            && let Some(ref manager) = self.services.mcp.manager
+        {
             manager.shutdown_all_shared().await;
         }
 
@@ -402,7 +434,9 @@ impl<C: Channel> Agent<C> {
         // Signal cooperative cancellation to the graph-extraction background task before the
         // hard abort below. This lets the task exit at a clean checkpoint (e.g. after the
         // community-refresh select arm fires) rather than being cut mid-write.
-        if let Some(memory) = self.services.memory.persistence.memory.as_ref() {
+        if matches!(scope, ShutdownScope::Process)
+            && let Some(memory) = self.services.memory.persistence.memory.as_ref()
+        {
             memory.cancel_graph_extraction();
         }
 
@@ -552,6 +586,131 @@ impl<C: Channel> Agent<C> {
 mod tests {
     use crate::agent::agent_tests::*;
 
+    /// An agent whose model answers after the cancel bridge of the turn has been polled, with a
+    /// cancel permit stored as `session/cancel` leaves it.
+    fn agent_with_stored_cancel_permit(channel: MockChannel) -> crate::agent::Agent<MockChannel> {
+        let mock = zeph_llm::mock::MockProvider::with_responses(vec!["turn answer".to_owned()])
+            .with_delay(200);
+        let agent = crate::agent::Agent::new(
+            zeph_llm::any::AnyProvider::Mock(mock),
+            channel,
+            create_test_registry(),
+            None,
+            5,
+            MockToolExecutor::no_tools(),
+        );
+        agent.runtime.lifecycle.cancel_signal.notify_one();
+        agent
+    }
+
+    async fn run_until_idle(agent: &mut crate::agent::Agent<MockChannel>) -> Vec<String> {
+        let sent = std::sync::Arc::clone(&agent.channel.sent);
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(3), agent.run()).await;
+        sent.lock().unwrap().clone()
+    }
+
+    fn answered(sent: &[String]) -> bool {
+        sent.iter().any(|m| m.contains("turn answer"))
+    }
+
+    /// #7432: the permit of an earlier cancel must not cancel a scheduled task.
+    #[tokio::test]
+    async fn scheduled_turn_runs_despite_a_leftover_cancel_permit() {
+        let mut agent =
+            agent_with_stored_cancel_permit(MockChannel::new(vec![]).blocking_when_empty());
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        agent.runtime.lifecycle.custom_task_rx = Some(rx);
+        tx.send("scheduled prompt".to_owned()).await.unwrap();
+
+        let sent = run_until_idle(&mut agent).await;
+
+        assert!(answered(&sent), "{sent:?}");
+    }
+
+    /// #7432: the same for a `/loop` tick.
+    #[tokio::test]
+    async fn loop_turn_runs_despite_a_leftover_cancel_permit() {
+        let mut agent =
+            agent_with_stored_cancel_permit(MockChannel::new(vec![]).blocking_when_empty());
+        agent.runtime.lifecycle.user_loop = Some(crate::agent::state::LoopState {
+            prompt: "loop prompt".to_owned(),
+            iteration: 0,
+            interval: tokio::time::interval(std::time::Duration::from_hours(1)),
+            cancel_tx: tokio_util::sync::CancellationToken::new(),
+        });
+
+        let sent = run_until_idle(&mut agent).await;
+
+        assert!(answered(&sent), "{sent:?}");
+    }
+
+    /// #7432: the same for an autonomous goal turn.
+    #[tokio::test]
+    async fn autonomous_turn_runs_despite_a_leftover_cancel_permit() {
+        let mut agent =
+            agent_with_stored_cancel_permit(MockChannel::new(vec![]).blocking_when_empty());
+        agent
+            .services
+            .autonomous
+            .start_session(zeph_common::GoalId::new_v4(), "goal", 1);
+
+        let sent = run_until_idle(&mut agent).await;
+
+        assert!(answered(&sent), "{sent:?}");
+    }
+
+    /// A cancel that arrives before the turn of a user message registered its waiter still counts.
+    #[tokio::test]
+    async fn stored_cancel_permit_still_cancels_a_user_turn() {
+        let mut agent = agent_with_stored_cancel_permit(
+            MockChannel::new(vec!["hello".to_owned()]).blocking_when_empty(),
+        );
+
+        let sent = run_until_idle(&mut agent).await;
+
+        assert!(!answered(&sent), "{sent:?}");
+    }
+
+    /// The drop must not swallow a cancel that targets the self-started turn itself.
+    #[tokio::test]
+    async fn cancel_during_a_scheduled_turn_still_cancels_it() {
+        let (mock, started) =
+            zeph_llm::mock::MockProvider::with_responses(vec!["turn answer".to_owned()])
+                .with_delay(60_000)
+                .with_concurrency_tracking();
+        let mut agent = crate::agent::Agent::new(
+            zeph_llm::any::AnyProvider::Mock(mock),
+            MockChannel::new(vec![]).blocking_when_empty(),
+            create_test_registry(),
+            None,
+            5,
+            MockToolExecutor::no_tools(),
+        );
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        agent.runtime.lifecycle.custom_task_rx = Some(rx);
+        tx.send("scheduled prompt".to_owned()).await.unwrap();
+        let signal = std::sync::Arc::clone(&agent.runtime.lifecycle.cancel_signal);
+        let sent = std::sync::Arc::clone(&agent.channel.sent);
+
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::select! {
+                _ = agent.run() => panic!("the loop must stay idle"),
+                () = async {
+                    while started.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    }
+                    signal.notify_waiters();
+                    signal.notify_one();
+                    while !sent.lock().unwrap().iter().any(|m| m.contains("[Cancelled]")) {
+                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    }
+                } => {}
+            }
+        })
+        .await
+        .expect("the scheduled turn must be cancelled");
+    }
+
     fn agent_with_conversation() -> crate::agent::Agent<MockChannel> {
         let provider = mock_provider(vec!["ok".into()]);
         let channel = MockChannel::new(vec![]);
@@ -560,6 +719,47 @@ mod tests {
         let mut agent = crate::agent::Agent::new(provider, channel, registry, None, 5, executor);
         agent.services.memory.persistence.conversation_id = Some(zeph_memory::ConversationId(1));
         agent
+    }
+
+    /// #7336: closing one session of a multi-session server must not stop the MCP manager the
+    /// other sessions use.
+    #[tokio::test]
+    async fn session_shutdown_keeps_the_shared_mcp_manager_running() {
+        let manager = std::sync::Arc::new(zeph_mcp::McpManager::new(
+            vec![],
+            vec![],
+            zeph_mcp::PolicyEnforcer::new(vec![]),
+        ));
+        let entry = zeph_mcp::ServerEntry {
+            id: "late".into(),
+            transport: zeph_mcp::McpTransport::Stdio {
+                command: "nonexistent-mcp-binary".into(),
+                args: Vec::new(),
+                env: std::collections::HashMap::new(),
+            },
+            timeout: std::time::Duration::from_secs(5),
+            trust_level: zeph_mcp::McpTrustLevel::Untrusted,
+            tool_allowlist: None,
+            allow_untrusted_without_allowlist: false,
+            expected_tools: Vec::new(),
+            roots: Vec::new(),
+            tool_metadata: std::collections::HashMap::new(),
+            elicitation_enabled: false,
+            elicitation_timeout_secs: 120,
+            env_isolation: false,
+            media_passthrough: false,
+        };
+        let shutting_down = |result: &Result<_, zeph_mcp::McpError>| {
+            matches!(result, Err(zeph_mcp::McpError::ManagerShuttingDown { .. }))
+        };
+
+        let mut agent = agent_with_conversation();
+        agent.services.mcp.manager = Some(std::sync::Arc::clone(&manager));
+        agent.shutdown_session().await;
+        assert!(!shutting_down(&manager.add_server(&entry).await));
+
+        agent.shutdown().await;
+        assert!(shutting_down(&manager.add_server(&entry).await));
     }
 
     #[tokio::test]

@@ -8,6 +8,10 @@ use zeph_llm::provider::LlmProvider;
 use super::Agent;
 use super::error;
 use super::scheduler_loop::SchedulerLoopEnd;
+use super::subagent_commands::scrub_subagent_text;
+
+/// How many stored plans `/plan list` and `/plan status` look at.
+const STORED_PLANS_SHOWN: u32 = 10;
 
 pub(super) fn format_plan_summary(graph: &zeph_orchestration::TaskGraph) -> String {
     use std::fmt::Write;
@@ -52,7 +56,20 @@ pub(super) fn format_plan_status(graph: &zeph_orchestration::TaskGraph) -> Strin
         GraphStatus::Canceled => "Plan was canceled.",
         _ => "Plan is in an unknown state.",
     };
+    with_rejected_handoffs(base.to_owned(), graph)
+}
 
+/// Whether a stored graph with this status can be continued with `/plan resume`.
+fn is_resumable(status: &str) -> bool {
+    use zeph_orchestration::GraphStatus;
+
+    [GraphStatus::Paused, GraphStatus::Running]
+        .iter()
+        .any(|s| s.to_string() == status)
+}
+
+/// Append the Command-handoff rejections of `graph` to a status message.
+fn with_rejected_handoffs(base: String, graph: &zeph_orchestration::TaskGraph) -> String {
     let rejected: Vec<String> = graph
         .tasks
         .iter()
@@ -63,7 +80,7 @@ pub(super) fn format_plan_status(graph: &zeph_orchestration::TaskGraph) -> Strin
         })
         .collect();
     if rejected.is_empty() {
-        base.to_owned()
+        base
     } else {
         format!(
             "{base}\n\nRejected Command handoff(s):\n{}",
@@ -1070,12 +1087,11 @@ impl<C: crate::channel::Channel> Agent<C> {
             Ok(()) => self.aggregate_and_send(&completed_graph).await?,
             Err(e) => {
                 let results = self.plan_aggregator().concatenate(&completed_graph);
-                self.channel
-                    .send(&format!(
-                        "Plan completed. Budget limit reached: {e}. No summary was made; the \
-                         task results follow.\n\n{results}"
-                    ))
-                    .await?;
+                self.send_task_text(&format!(
+                    "Plan completed. Budget limit reached: {e}. No summary was made; the \
+                     task results follow.\n\n{results}"
+                ))
+                .await?;
             }
         }
 
@@ -1092,6 +1108,21 @@ impl<C: crate::channel::Channel> Agent<C> {
         }
 
         Ok("completed")
+    }
+
+    /// Mask secrets and PII in text built from task output, like other sub-agent text.
+    fn scrub_task_text(&self, text: &str) -> String {
+        scrub_subagent_text(
+            text,
+            self.services.security.secret_registry.as_deref(),
+            &self.services.security.pii_filter,
+        )
+    }
+
+    async fn send_task_text(&mut self, text: &str) -> Result<(), error::AgentError> {
+        let text = self.scrub_task_text(text);
+        self.channel.send(&text).await?;
+        Ok(())
     }
 
     /// The aggregator for a finished plan: its provider has its own usage slot, and task output
@@ -1138,11 +1169,10 @@ impl<C: crate::channel::Channel> Agent<C> {
         .await;
         let Some(aggregation) = aggregation else {
             let results = aggregator.concatenate(completed_graph);
-            self.channel
-                .send(&format!(
-                    "Summary canceled; the task results follow.\n\n{results}"
-                ))
-                .await?;
+            self.send_task_text(&format!(
+                "Summary canceled; the task results follow.\n\n{results}"
+            ))
+            .await?;
             return Ok(());
         };
         match aggregation {
@@ -1155,7 +1185,7 @@ impl<C: crate::channel::Channel> Agent<C> {
                     m.total_tokens = m.prompt_tokens + m.completion_tokens;
                 });
                 self.record_successful_task();
-                self.channel.send(&synthesis).await?;
+                self.send_task_text(&synthesis).await?;
             }
             Err(e) => {
                 tracing::error!(error = %e, "aggregation failed");
@@ -1175,6 +1205,7 @@ impl<C: crate::channel::Channel> Agent<C> {
         completed_graph: zeph_orchestration::TaskGraph,
     ) -> Result<&'static str, error::AgentError> {
         use std::fmt::Write;
+        use zeph_common::sanitize::OutputSanitizer as _;
 
         // M2 (spec-075 FR-D-01, cosmetic): a Mode-2 route_to fallback can persist in
         // TaskStatus::Dormant into a Failed graph (the Abort/retry-exhausted path sets
@@ -1238,20 +1269,24 @@ impl<C: crate::channel::Channel> Agent<C> {
                 )
             };
             for t in &failed_tasks {
-                let err: std::borrow::Cow<str> =
-                    t.result.as_ref().map_or("unknown error".into(), |r| {
-                        if r.output.len() > 500 {
-                            r.output.chars().take(500).collect::<String>().into()
-                        } else {
-                            r.output.as_str().into()
-                        }
-                    });
+                let err = t.result.as_ref().map_or_else(
+                    || "unknown error".to_owned(),
+                    |r| {
+                        let clean = self
+                            .services
+                            .security
+                            .sanitizer
+                            .sanitize_for_display(&r.output);
+                        // Cut after masking: a secret split by the cut would not match.
+                        self.scrub_task_text(&clean).chars().take(500).collect()
+                    },
+                );
                 let _ = writeln!(m, "  - {}: {err}", t.title);
             }
             m.push_str("\nUse `/plan retry` to retry failed tasks.");
             m
         };
-        self.channel.send(&msg).await?;
+        self.send_task_text(&msg).await?;
         self.services.orchestration.pending_graph = Some(completed_graph);
         Ok("failed")
     }
@@ -1304,15 +1339,60 @@ impl<C: crate::channel::Channel> Agent<C> {
         self.record_successful_task();
     }
 
-    /// Plan `goal` through the plan cache or the planner, and bill the model call whether or not
-    /// planning succeeded.
+    /// Embed, classify and plan `goal`. Returns `None` when `cancel` fired first.
+    async fn plan_goal(
+        &mut self,
+        goal: &str,
+        available_agents: &[zeph_subagent::SubAgentDef],
+        cancel: &CancellationToken,
+    ) -> Result<Option<(zeph_orchestration::TaskGraph, Option<Vec<f32>>)>, error::AgentError> {
+        self.init_plan_cache_if_needed().await;
+        let Some(goal_embedding) = cancel
+            .run_until_cancelled(self.goal_embedding_for_cache(goal))
+            .await
+        else {
+            return Ok(None);
+        };
+        tracing::debug!(
+            cache_enabled = self
+                .services
+                .orchestration
+                .orchestration_config
+                .plan_cache
+                .enabled,
+            has_embedding = goal_embedding.is_some(),
+            "plan cache state for goal"
+        );
+
+        let Some(topology_hint) = cancel
+            .run_until_cancelled(self.compute_topology_hint(goal))
+            .await
+        else {
+            return Ok(None);
+        };
+
+        let graph = self
+            .plan_and_bill(
+                goal,
+                goal_embedding.as_deref(),
+                available_agents,
+                topology_hint,
+                cancel,
+            )
+            .await?;
+        Ok(graph.map(|graph| (graph, goal_embedding)))
+    }
+
+    /// Plan `goal` through the plan cache or the planner, and bill the model call whether planning
+    /// succeeded, failed or was canceled. Returns `None` when `cancel` fired first.
     async fn plan_and_bill(
         &mut self,
         goal: &str,
         goal_embedding: Option<&[f32]>,
         available_agents: &[zeph_subagent::SubAgentDef],
         topology_hint: Option<zeph_orchestration::TopologyHint>,
-    ) -> Result<zeph_orchestration::TaskGraph, error::AgentError> {
+        cancel: &CancellationToken,
+    ) -> Result<Option<zeph_orchestration::TaskGraph>, error::AgentError> {
         use zeph_orchestration::{LlmPlanner, Planner as _, plan_with_cache};
 
         let cfg = &self.services.orchestration.orchestration_config;
@@ -1344,25 +1424,28 @@ impl<C: crate::channel::Channel> Agent<C> {
         // fallback to the planner.
         let adapter = capped(self.provider.clone()).with_own_usage_slot();
         let started = std::time::Instant::now();
-        let outcome = if use_cache {
-            plan_with_cache(
-                &planner,
-                self.services.orchestration.plan_cache.as_ref(),
-                &adapter,
-                goal_embedding,
-                &self.services.skill.embedding_model,
-                goal,
-                available_agents,
-                cfg.max_tasks,
-                std::time::Duration::from_secs(cfg.planner_timeout_secs),
-                cfg.verify_predicate_enabled,
-            )
-            .await
-        } else {
-            planner
-                .plan_with_hint(goal, available_agents, topology_hint)
+        let planning = async {
+            if use_cache {
+                plan_with_cache(
+                    &planner,
+                    self.services.orchestration.plan_cache.as_ref(),
+                    &adapter,
+                    goal_embedding,
+                    &self.services.skill.embedding_model,
+                    goal,
+                    available_agents,
+                    cfg.max_tasks,
+                    std::time::Duration::from_secs(cfg.planner_timeout_secs),
+                    cfg.verify_predicate_enabled,
+                )
                 .await
+            } else {
+                planner
+                    .plan_with_hint(goal, available_agents, topology_hint)
+                    .await
+            }
         };
+        let outcome = cancel.run_until_cancelled(planning).await;
         let latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         // A plan-cache adaptation, the planner, both or neither may have been called.
         let calls: Vec<CallUsage> = [&adapter, planner.provider()]
@@ -1375,16 +1458,21 @@ impl<C: crate::channel::Channel> Agent<C> {
             })
             .collect();
         match outcome {
-            Ok((graph, _)) => {
+            Some(Ok((graph, _))) => {
                 self.record_plan_metrics(&graph, &calls).await;
-                Ok(graph)
+                Ok(Some(graph))
             }
-            Err(e) => {
+            unplanned => {
                 for call in &calls {
                     self.record_call(call, zeph_memory::UsageSource::Planner)
                         .await;
                 }
-                Err(error::OrchestrationFailure::PlannerError(e.to_string()).into())
+                match unplanned {
+                    Some(Err(e)) => {
+                        Err(error::OrchestrationFailure::PlannerError(e.to_string()).into())
+                    }
+                    _ => Ok(None),
+                }
             }
         }
     }
@@ -1415,29 +1503,12 @@ impl<C: crate::channel::Channel> Agent<C> {
             .orchestration_config
             .confirm_before_execute;
 
-        self.init_plan_cache_if_needed().await;
-        let goal_embedding = self.goal_embedding_for_cache(goal).await;
-        tracing::debug!(
-            cache_enabled = self
-                .services
-                .orchestration
-                .orchestration_config
-                .plan_cache
-                .enabled,
-            has_embedding = goal_embedding.is_some(),
-            "plan cache state for goal"
-        );
-
-        let topology_hint = self.compute_topology_hint(goal).await;
-
-        let graph = self
-            .plan_and_bill(
-                goal,
-                goal_embedding.as_deref(),
-                &available_agents,
-                topology_hint,
-            )
-            .await?;
+        let cancel = self.start_plan_cancel_scope();
+        let planned = self.plan_goal(goal, &available_agents, &cancel).await;
+        self.services.orchestration.plan_cancel_token = None;
+        let Some((graph, goal_embedding)) = planned? else {
+            return Ok("Planning canceled.".to_owned());
+        };
         self.services.orchestration.pending_goal_embedding = goal_embedding;
 
         let summary = format_plan_summary(&graph);
@@ -1460,14 +1531,96 @@ impl<C: crate::channel::Channel> Agent<C> {
         }
     }
 
-    pub(super) fn handle_plan_status_as_string(&mut self, _graph_id: Option<&str>) -> String {
-        let Some(ref graph) = self.services.orchestration.pending_graph else {
-            return "No active plan.".to_owned();
-        };
-        format_plan_status(graph)
+    /// `/plan status [id]`: the active plan, else what persistence holds.
+    pub(super) async fn handle_plan_status_as_string(&mut self, graph_id: Option<&str>) -> String {
+        if let Some(ref graph) = self.services.orchestration.pending_graph
+            && graph_id.is_none_or(|id| graph.id.to_string() == id)
+        {
+            return format_plan_status(graph);
+        }
+        match graph_id {
+            Some(id) => self.stored_plan_status(id).await,
+            None => self.resumable_plans_status().await,
+        }
     }
 
-    pub(super) fn handle_plan_list_as_string(&mut self) -> String {
+    async fn stored_plan_status(&mut self, id_str: &str) -> String {
+        use zeph_orchestration::{GraphId, GraphStatus};
+
+        let id = match id_str.parse::<GraphId>() {
+            Ok(id) => id,
+            Err(e) => return format!("Invalid graph id '{id_str}': {e}"),
+        };
+        let Some(ref persistence) = self.services.orchestration.graph_persistence else {
+            return format!("Graph '{id_str}' is not the active plan and persistence is disabled.");
+        };
+        let graph = match persistence.load(&id).await {
+            Ok(Some(graph)) => graph,
+            Ok(None) => return format!("Graph '{id_str}' not found in persistence."),
+            Err(e) => return format!("Failed to load graph '{id_str}' from persistence: {e}"),
+        };
+        let mut status = format!(
+            "Stored plan {}: {}\nStatus: {}",
+            graph.id, graph.goal, graph.status
+        );
+        if matches!(graph.status, GraphStatus::Paused | GraphStatus::Running) {
+            status = format!("{status}\nUse `/plan resume {}` to continue.", graph.id);
+        }
+        with_rejected_handoffs(status, &graph)
+    }
+
+    async fn resumable_plans_status(&mut self) -> String {
+        match self.stored_plan_lines(is_resumable).await {
+            Ok(lines) if lines.is_empty() => "No active plan.".to_owned(),
+            Ok(lines) => format!(
+                "No active plan. Stored plans that can be resumed:\n{}\n\
+                 Use `/plan resume <id>` to continue one.",
+                lines.join("\n")
+            ),
+            Err(e) => format!("No active plan. {e}"),
+        }
+    }
+
+    /// One line per stored plan, newest first, leaving out the active one. Resumable and other
+    /// plans are limited separately. Empty when persistence is disabled.
+    async fn stored_plan_lines(
+        &mut self,
+        wanted: impl Fn(&str) -> bool,
+    ) -> Result<Vec<String>, String> {
+        let Some(ref persistence) = self.services.orchestration.graph_persistence else {
+            return Ok(Vec::new());
+        };
+        // A limit in the query would drop older resumable plans before they are filtered.
+        let stored = persistence
+            .list(u32::MAX)
+            .await
+            .map_err(|e| format!("Stored plans could not be read: {e}"))?;
+        let active = self
+            .services
+            .orchestration
+            .pending_graph
+            .as_ref()
+            .map(|g| g.id.to_string());
+        let mut taken = [0, 0];
+        Ok(stored
+            .iter()
+            .filter(|g| Some(&g.id) != active.as_ref() && wanted(&g.status))
+            .filter(|g| {
+                let shown = &mut taken[usize::from(is_resumable(&g.status))];
+                *shown += 1;
+                *shown <= STORED_PLANS_SHOWN
+            })
+            .map(|g| {
+                let goal = g.goal.lines().next().unwrap_or_default();
+                let goal = zeph_common::text::truncate_chars(goal, 80);
+                format!("  - {} [{}] {goal}", g.id, g.status)
+            })
+            .collect())
+    }
+
+    /// `/plan list`: the active plan and the stored ones.
+    pub(super) async fn handle_plan_list_as_string(&mut self) -> String {
+        let mut sections = Vec::new();
         if let Some(ref graph) = self.services.orchestration.pending_graph {
             let summary = format_plan_summary(graph);
             let status_label = match graph.status {
@@ -1477,9 +1630,23 @@ impl<C: crate::channel::Channel> Agent<C> {
                 zeph_orchestration::GraphStatus::Failed => "failed (retryable)",
                 _ => "unknown",
             };
-            format!("{summary}\nStatus: {status_label}")
-        } else {
+            sections.push(format!(
+                "{summary}\nId: {}\nStatus: {status_label}",
+                graph.id
+            ));
+        }
+        match self.stored_plan_lines(|_| true).await {
+            Ok(lines) if lines.is_empty() => {}
+            Ok(lines) => sections.push(format!(
+                "Stored plans (newest first):\n{}",
+                lines.join("\n")
+            )),
+            Err(e) => sections.push(e),
+        }
+        if sections.is_empty() {
             "No recent plans.".to_owned()
+        } else {
+            sections.join("\n\n")
         }
     }
 
@@ -1726,8 +1893,8 @@ impl<C: crate::channel::Channel> Agent<C> {
                 self.handle_plan_confirm().await?;
                 Ok(String::new())
             }
-            PlanCommand::Status(id) => Ok(self.handle_plan_status_as_string(id.as_deref())),
-            PlanCommand::List => Ok(self.handle_plan_list_as_string()),
+            PlanCommand::Status(id) => Ok(self.handle_plan_status_as_string(id.as_deref()).await),
+            PlanCommand::List => Ok(self.handle_plan_list_as_string().await),
             PlanCommand::Cancel(id) => Ok(self.handle_plan_cancel_as_string(id.as_deref())),
             PlanCommand::Resume(id) => Ok(self.handle_plan_resume_as_string(id.as_deref()).await),
             PlanCommand::Retry(id) => self.handle_plan_retry_as_string(id.as_deref()),
@@ -2421,12 +2588,30 @@ mod tests {
         );
     }
 
+    /// A provider that never answers within a test, and the count of its started requests.
+    fn hanging_provider() -> (
+        zeph_llm::any::AnyProvider,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        let (mock, started) = zeph_llm::mock::MockProvider::default()
+            .with_delay(60_000)
+            .with_concurrency_tracking();
+        (zeph_llm::any::AnyProvider::Mock(mock), started)
+    }
+
+    async fn wait_for_request(started: &std::sync::atomic::AtomicUsize) {
+        while started.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+
     /// Plan with a cached template whose adaptation the main provider answers with unusable text,
     /// then the planner answers `planner_reply`; return the spend and the price of the two requests
     /// of the adaptation (its structured parse fails, so it resends) and `planner_requests` of the
     /// planner.
+    /// `planner_reply: None` cancels planning while the planner call is pending.
     async fn spend_after_unusable_adaptation(
-        planner_reply: &str,
+        planner_reply: Option<&str>,
         planner_requests: u64,
     ) -> (f64, f64, bool) {
         use crate::agent::agent_tests::*;
@@ -2458,7 +2643,9 @@ mod tests {
         .with_cost_tracker(crate::cost::CostTracker::new(
             crate::cost::DailyBudget::Limited(zeph_common::money::Cents::new(1000.0)),
         ));
-        agent.services.orchestration.planner_provider = Some(mock(planner_reply, PLANNER_INPUT));
+        let (hanging, requests) = hanging_provider();
+        agent.services.orchestration.planner_provider =
+            Some(planner_reply.map_or(hanging, |reply| mock(reply, PLANNER_INPUT)));
 
         let embedding_model = agent.services.skill.embedding_model.clone();
         let cache = zeph_orchestration::PlanCache::new(
@@ -2482,9 +2669,16 @@ mod tests {
             .unwrap();
         agent.services.orchestration.plan_cache = Some(cache);
 
-        let planned = agent
-            .plan_and_bill("deploy service", Some(&[1.0, 0.0]), &[], None)
-            .await;
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let (planned, ()) = tokio::join!(
+            agent.plan_and_bill("deploy service", Some(&[1.0, 0.0]), &[], None, &cancel),
+            async {
+                if planner_reply.is_none() {
+                    wait_for_request(&requests).await;
+                    cancel.cancel();
+                }
+            }
+        );
 
         let tracker = agent.runtime.metrics.cost_tracker.as_ref().unwrap();
         let both = tracker.price_of(
@@ -2498,14 +2692,16 @@ mod tests {
         (
             tracker.current_spend().as_f64(),
             both.as_f64(),
-            planned.is_ok(),
+            matches!(planned, Ok(Some(_))),
         )
     }
 
     #[tokio::test]
     async fn unusable_plan_cache_adaptation_is_billed_with_the_planner_call() {
         let (spend, both, planned) = Box::pin(spend_after_unusable_adaptation(
-            r#"{"tasks": [{"task_id": "a", "title": "A", "description": "d", "depends_on": []}]}"#,
+            Some(
+                r#"{"tasks": [{"task_id": "a", "title": "A", "description": "d", "depends_on": []}]}"#,
+            ),
             1,
         ))
         .await;
@@ -2517,10 +2713,48 @@ mod tests {
     #[tokio::test]
     async fn unusable_plan_cache_adaptation_is_billed_when_the_planner_fails_too() {
         let (spend, both, planned) =
-            Box::pin(spend_after_unusable_adaptation("still not a plan", 2)).await;
+            Box::pin(spend_after_unusable_adaptation(Some("still not a plan"), 2)).await;
 
         assert!(!planned);
         assert!((spend - both).abs() < 1e-9, "{spend} vs {both}");
+    }
+
+    #[tokio::test]
+    async fn unusable_plan_cache_adaptation_is_billed_when_planning_is_canceled() {
+        let (spend, both, planned) = Box::pin(spend_after_unusable_adaptation(None, 0)).await;
+
+        assert!(!planned);
+        assert!((spend - both).abs() < 1e-9, "{spend} vs {both}");
+    }
+
+    /// Regression for #7396: Ctrl+C ends a pending planner call.
+    #[tokio::test]
+    async fn ctrl_c_cancels_planning() {
+        use crate::agent::agent_tests::*;
+
+        let (provider, requests) = hanging_provider();
+        let mut agent = crate::agent::Agent::new(
+            provider,
+            MockChannel::new(vec![]),
+            create_test_registry(),
+            None,
+            5,
+            MockToolExecutor::no_tools(),
+        );
+        let signal = agent.cancel_signal();
+
+        let (reply, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::join!(agent.handle_plan_goal_as_string("deploy service"), async {
+                wait_for_request(&requests).await;
+                signal.notify_one();
+            })
+        })
+        .await
+        .expect("planning must not wait for the provider");
+
+        assert_eq!(reply.unwrap(), "Planning canceled.");
+        assert!(agent.services.orchestration.pending_graph.is_none());
+        assert!(agent.services.orchestration.plan_cancel_token.is_none());
     }
 
     /// Regression for #7306: a set `planner_max_tokens` caps the planner and the plan-cache
@@ -2554,7 +2788,10 @@ mod tests {
                 .orchestration_config
                 .planner_max_tokens = cap;
 
-            let _ = agent.plan_and_bill("deploy service", None, &[], None).await;
+            let cancel = tokio_util::sync::CancellationToken::new();
+            let _ = agent
+                .plan_and_bill("deploy service", None, &[], None, &cancel)
+                .await;
 
             for slot in [primary, planner] {
                 let applied = slot.lock().unwrap().clone().and_then(|o| o.max_tokens);
@@ -2692,35 +2929,222 @@ mod tests {
         );
     }
 
-    // #6999: the aggregator built in finalize_plan_completed must sanitize task outputs; the
-    // failing provider forces the raw-concatenation fallback, which is sanitized the same way.
-    #[tokio::test]
-    async fn plan_built_aggregator_uses_real_content_sanitizer() {
+    /// Finalize `graph` as completed with `provider` and return everything sent to the user.
+    async fn finalize_completed_plan(
+        provider: zeph_llm::any::AnyProvider,
+        graph: zeph_orchestration::TaskGraph,
+        turn: CancellationToken,
+    ) -> String {
         use crate::agent::agent_tests::*;
         use zeph_orchestration::GraphStatus;
 
-        let channel = MockChannel::new(vec![]);
         let mut agent = crate::agent::Agent::new(
-            mock_provider_failing(),
-            channel,
+            provider,
+            MockChannel::new(vec![]),
             create_test_registry(),
             None,
             5,
             MockToolExecutor::no_tools(),
         );
-        let mut graph = sanitizer_wiring_graph();
+        agent.runtime.lifecycle.cancel_token = turn;
+        let mut graph = graph;
         graph.status = GraphStatus::Completed;
-
         agent
             .finalize_plan_execution(graph, GraphStatus::Completed)
             .await
             .unwrap();
+        agent.channel.sent_messages().join("\n")
+    }
+
+    // #6999: the aggregator built in finalize_plan_completed must sanitize task outputs in the
+    // prompt of the model.
+    #[tokio::test]
+    async fn plan_built_aggregator_uses_real_content_sanitizer() {
+        let (mock, recorded) =
+            zeph_llm::mock::MockProvider::with_responses(vec!["summary".to_owned()])
+                .with_recording();
+
+        Box::pin(finalize_completed_plan(
+            zeph_llm::any::AnyProvider::Mock(mock),
+            sanitizer_wiring_graph(),
+            CancellationToken::new(),
+        ))
+        .await;
+
+        let prompt: String = recorded
+            .lock()
+            .unwrap()
+            .iter()
+            .flatten()
+            .map(|m| m.content.clone())
+            .collect();
+        assert!(
+            prompt.contains("<external-data source=\"a2a_message\""),
+            "aggregated task output must be wrapped as untrusted A2A data: {prompt}"
+        );
+    }
+
+    // #7397: the raw results shown when the summary call fails are sanitized without the
+    // model-facing wrapper.
+    #[tokio::test]
+    async fn plan_results_shown_after_a_failed_summary_have_no_model_wrapper() {
+        use crate::agent::agent_tests::*;
+
+        let mut graph = sanitizer_wiring_graph();
+        if let Some(result) = graph.tasks[0].result.as_mut() {
+            result.output.push_str(" </external-data>");
+        }
+
+        let sent = Box::pin(finalize_completed_plan(
+            mock_provider_failing(),
+            graph,
+            CancellationToken::new(),
+        ))
+        .await;
+
+        assert!(sent.contains("upstream sub-agent output"), "{sent}");
+        assert!(!sent.contains("<external-data"), "{sent}");
+        assert!(!sent.contains("</external-data>"), "{sent}");
+    }
+
+    // #7397: sub-agent text shown to the user is masked on the summary, failed-summary and
+    // canceled-summary paths.
+    #[tokio::test]
+    async fn plan_text_shown_to_the_user_is_scrubbed() {
+        use crate::agent::agent_tests::*;
+        const AWS_KEY: &str = "AKIA1234567890ABCDEF";
+
+        let canceled = CancellationToken::new();
+        canceled.cancel();
+        let answered = mock_provider(vec![format!("summary with {AWS_KEY}")]);
+        for (provider, turn) in [
+            (answered, CancellationToken::new()),
+            (mock_provider_failing(), CancellationToken::new()),
+            (hanging_provider().0, canceled),
+        ] {
+            let mut graph = sanitizer_wiring_graph();
+            if let Some(result) = graph.tasks[0].result.as_mut() {
+                result.output = format!("found {AWS_KEY} upstream");
+            }
+
+            let sent = Box::pin(finalize_completed_plan(provider, graph, turn)).await;
+
+            assert!(!sent.contains(AWS_KEY), "{sent}");
+            assert!(sent.contains("[REDACTED]"), "{sent}");
+        }
+    }
+
+    // #7397: the output of a failed task is cleaned and masked before it is cut to length, so a
+    // secret that straddles the cut does not leak its prefix.
+    #[tokio::test]
+    async fn failed_task_output_shown_to_the_user_is_scrubbed() {
+        use crate::agent::agent_tests::*;
+        use zeph_orchestration::{GraphStatus, TaskStatus};
+        const AWS_KEY: &str = "AKIA1234567890ABCDEF";
+
+        let mut graph = sanitizer_wiring_graph();
+        graph.status = GraphStatus::Failed;
+        graph.tasks[0].status = TaskStatus::Failed;
+        if let Some(result) = graph.tasks[0].result.as_mut() {
+            result.output = format!("\u{1b}[31m {} {AWS_KEY}", "x".repeat(485));
+        }
+        let mut agent = crate::agent::Agent::new(
+            mock_provider(vec![]),
+            MockChannel::new(vec![]),
+            create_test_registry(),
+            None,
+            5,
+            MockToolExecutor::no_tools(),
+        );
+
+        agent
+            .finalize_plan_execution(graph, GraphStatus::Failed)
+            .await
+            .unwrap();
 
         let sent = agent.channel.sent_messages().join("\n");
-        assert!(
-            sent.contains("<external-data source=\"a2a_message\""),
-            "aggregated task output must be wrapped as untrusted A2A data: {sent}"
+        assert!(sent.contains("upstream: "), "{sent}");
+        assert!(!sent.contains("AKIA"), "{sent}");
+        assert!(!sent.contains('\u{1b}'), "{sent}");
+    }
+
+    /// Regression for #7401: newer finished plans must not push a paused one out of view.
+    #[tokio::test]
+    async fn paused_plan_behind_newer_finished_ones_stays_listed() {
+        use crate::agent::agent_tests::*;
+        use zeph_memory::store::graph_store::TaskGraphStore;
+        use zeph_orchestration::{GraphPersistence, GraphStatus};
+
+        let memory = usage_reconciliation_test_memory().await;
+        let persistence =
+            || GraphPersistence::new(TaskGraphStore::new(memory.sqlite().pool().clone()));
+        let mut paused = chain_graph(2);
+        paused.status = GraphStatus::Paused;
+        "2000-01-01T00:00:00Z".clone_into(&mut paused.created_at);
+        persistence().save(&paused).await.unwrap();
+        for _ in 0..=STORED_PLANS_SHOWN {
+            let mut finished = chain_graph(2);
+            finished.status = GraphStatus::Completed;
+            persistence().save(&finished).await.unwrap();
+        }
+
+        let mut agent = crate::agent::Agent::new(
+            mock_provider(vec![]),
+            MockChannel::new(vec![]),
+            create_test_registry(),
+            None,
+            5,
+            MockToolExecutor::no_tools(),
         );
+        agent.services.orchestration.graph_persistence = Some(persistence());
+
+        let id = paused.id.to_string();
+        let status = agent.handle_plan_status_as_string(None).await;
+        assert!(status.contains(&id), "{status}");
+        let listed = agent.handle_plan_list_as_string().await;
+        assert!(listed.contains(&id), "{listed}");
+        assert_eq!(
+            listed.matches("[completed]").count(),
+            usize::try_from(STORED_PLANS_SHOWN).unwrap(),
+            "{listed}"
+        );
+    }
+
+    /// Regression for #7401: a stored paused plan is visible to a fresh agent.
+    #[tokio::test]
+    async fn stored_plan_is_listed_by_an_agent_that_never_planned_it() {
+        use crate::agent::agent_tests::*;
+        use zeph_memory::store::graph_store::TaskGraphStore;
+        use zeph_orchestration::{GraphPersistence, GraphStatus};
+
+        let memory = usage_reconciliation_test_memory().await;
+        let persistence =
+            || GraphPersistence::new(TaskGraphStore::new(memory.sqlite().pool().clone()));
+        let mut graph = chain_graph(2);
+        graph.status = GraphStatus::Paused;
+        persistence().save(&graph).await.unwrap();
+
+        let mut agent = crate::agent::Agent::new(
+            mock_provider(vec![]),
+            MockChannel::new(vec![]),
+            create_test_registry(),
+            None,
+            5,
+            MockToolExecutor::no_tools(),
+        );
+        agent.services.orchestration.graph_persistence = Some(persistence());
+
+        let id = graph.id.to_string();
+        let listed = agent.handle_plan_list_as_string().await;
+        assert!(
+            listed.contains(&format!("{id} [paused] budgeted goal")),
+            "{listed}"
+        );
+        for requested in [None, Some(id.as_str())] {
+            let status = agent.handle_plan_status_as_string(requested).await;
+            assert!(status.contains(&id), "{status}");
+            assert!(status.contains("/plan resume"), "{status}");
+        }
     }
 
     // ── Daily limit during plan execution (issue #7325) ─────────────────────────────

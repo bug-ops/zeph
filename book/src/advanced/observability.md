@@ -81,8 +81,10 @@ Plan paused: the daily limit is reached. Use `/plan retry` and then `/plan confi
 ```
 
 Completed tasks are not run again. If the last task is the one that crosses the limit, the plan
-stays completed and you see the task results without a summary. A sub-agent that is already running
-does not check the limit between its own steps.
+stays completed and you see the task results without a summary.
+
+Running sub-agents check the limit too, before each of their own model calls. A sub-agent that
+reaches it stops, and you see a `daily budget exhausted` message in place of its result.
 
 In `zeph serve`, each session gets its own cost tracker built from `[cost]`, but all sessions of the process share one daily ledger: `max_daily_cents` is a single cap across sessions, reset at UTC midnight and not persisted across restarts. Session spend is tracked per session. No tracker is attached when `enabled = false`.
 
@@ -143,10 +145,10 @@ Each row records:
 - **cost_cents** — total cost in cents, calculated using the same pricing formula as the daily aggregate
 - **latency_ms** — total round-trip time (including retries and backoff)
 - **ttft_ms** — time-to-first-token (true value on streaming paths, time-to-first-byte proxy on non-streaming)
-- **tokens_per_sec** — throughput (output_tokens / latency_ms * 1000)
+- **tokens_per_sec** — generation throughput (output_tokens / (latency_ms - first-token time) * 1000), filled in only for streamed calls where the first token was timed
 - **message_id** — links to conversation message (NULL for calls not tied to a message, such as planner, aggregator, verifier and background work)
 
-Background work is recorded too and counts against `max_daily_cents`: memory and learning tasks, orchestration (planning, inline tasks, verification), compaction, ACP session titles and resume condensation. A call is priced under the model that served it, and a router also bills each discarded attempt that returned usage. Embedding calls are not recorded, and neither are standalone CLI commands that run without an agent, such as `zeph knowledge` and `zeph bench`.
+Background work is recorded too and counts against `max_daily_cents`: memory and learning tasks, orchestration (planning, inline tasks, verification), compaction, ACP session titles and resume condensation. A call is priced under the model that served it, and a router also bills each discarded attempt that returned usage. Embedding calls are recorded for OpenAI, OpenAI-compatible, Gonka and Cocoon providers. Standalone CLI commands that run without an agent, such as `zeph knowledge` and `zeph bench`, are not recorded.
 
 Usage rows are written inline-awaited alongside cost tracking — no separate toggle or config needed. They honor the same `[cost] enabled` gate: when cost tracking is off, usage records are not written.
 

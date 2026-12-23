@@ -20,8 +20,10 @@ pub trait TrackingAccess {
 
     // ----- /scope -----
 
-    /// Handle `/scope [list [task_type]]` and return a user-visible result.
-    fn handle_scope(&self, args: &str) -> String;
+    /// Handle `/scope [list|reset]` and return a user-visible result.
+    ///
+    /// `reset` also clears the trajectory sentinel, so implementors need exclusive access.
+    fn handle_scope(&mut self, args: &str) -> String;
 
     // ----- /goal -----
 

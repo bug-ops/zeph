@@ -731,7 +731,7 @@ available_models = [
 
 The part before the first `:` is the `name` of a `[[llm.providers]]` entry. The rest is the model that entry runs. Any provider kind that `/provider` can switch to works here.
 
-The IDE presents these as selectable options, and a new session starts on the first one. With an empty list, Zeph builds one key per provider entry, the default entry (`default = true`) first, with its configured model; cached model lists add further keys (refresh them with `/model refresh`).
+The IDE presents these as selectable options, and a new session starts on the first one. With an empty list, Zeph builds one key per provider entry, the default entry (`default = true`) first, with its configured model; cached model lists add further keys (refresh them with `/model refresh`). Embedding entries (`embed = true`) are left out, except when that entry is also the default one.
 
 Keys from older releases used the provider type (`claude:...`). `zeph migrate-config --in-place` rewrites them to the name of the first entry of that type.
 

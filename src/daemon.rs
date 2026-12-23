@@ -16,6 +16,22 @@ use zeph_core::agent::Agent;
 use zeph_core::config::Config;
 use zeph_llm::LlmProvider as _;
 
+/// Forwards the status channel to the log: the daemon has no UI, so an unread channel would
+/// hide status updates and one-shot notices such as an OAuth authorization URL.
+async fn log_status_events(mut rx: zeph_llm::status::StatusReceiver) {
+    use zeph_llm::status::{StatusEvent, StatusUpdate};
+
+    while let Some(event) = rx.next_event().await {
+        match event {
+            StatusEvent::Notice(notice) => tracing::info!(%notice, "daemon notice"),
+            StatusEvent::Update(StatusUpdate::Set(status)) => {
+                tracing::debug!(%status, "daemon status");
+            }
+            StatusEvent::Update(StatusUpdate::Clear) => {}
+        }
+    }
+}
+
 /// Build the [`zeph_a2a::types::AgentCard`] for the daemon's A2A server.
 ///
 /// Derives capability flags from runtime-available signals so the served
@@ -535,9 +551,9 @@ pub(crate) async fn run_daemon(
         );
     }
 
-    let (provider, status_tx, _status_rx) = app.build_provider().await?;
+    let (provider, status_tx, status_rx) = app.build_provider().await?;
     let embed_model = app.embedding_model();
-    let embedding_provider = crate::bootstrap::create_embedding_provider(app.config(), &provider);
+    let embedding_provider = app.create_embedding_provider(&provider);
     let budget_tokens = app.auto_budget_tokens(&provider);
 
     // Safe-mode gate (#6031): empty registry with no matching disables skill loading/matching,
@@ -659,6 +675,10 @@ pub(crate) async fn run_daemon(
             },
         });
     }
+
+    task_supervisor.spawn_oneshot(std::sync::Arc::from("daemon_status_log"), move || {
+        log_status_events(status_rx)
+    });
 
     let daemon_runtime_ctx = zeph_core::RuntimeContext {
         tui_mode: false,
@@ -882,7 +902,7 @@ pub(crate) async fn run_daemon(
     // Hoisted out of the composite-executor block below (rather than resolved twice) so it can
     // also be passed to `apply_code_rag_retriever` once the agent exists (#6022: previously the
     // daemon never wired code-RAG retrieval, only the on-demand `search_code` tool).
-    let index_provider = crate::bootstrap::resolve_index_embed_provider(config, provider.clone());
+    let index_provider = app.resolve_index_embed_provider(provider.clone());
     let base_tool: std::sync::Arc<dyn zeph_tools::ErasedToolExecutor> = {
         let base: std::sync::Arc<dyn zeph_tools::ErasedToolExecutor> = std::sync::Arc::new(
             zeph_tools::CompositeExecutor::new(base_executor, mcp_executor),
@@ -1060,7 +1080,7 @@ pub(crate) async fn run_daemon(
                         provider = %discovery.embedding_provider,
                         "Using dedicated embed provider for MCP registry"
                     );
-                    p
+                    app.meter_embeddings(p)
                 }
                 Err(e) => {
                     tracing::warn!(
@@ -1272,6 +1292,7 @@ pub(crate) async fn run_daemon(
     } else {
         agent
     };
+    let agent = agent_setup::apply_topology_advisor(agent, app.build_topology_advisor());
     let agent = agent_setup::apply_quarantine_provider(agent, app.build_quarantine_provider()?);
     let agent = agent_setup::apply_guardrail(agent, app.build_guardrail_provider()?);
     #[cfg(feature = "classifiers")]
@@ -1459,6 +1480,22 @@ mod tests {
 
     fn mock_provider() -> AnyProvider {
         AnyProvider::Mock(MockProvider::default())
+    }
+
+    /// #7386: notices and status updates reach the log, and the drain ends with its senders.
+    #[tokio::test]
+    #[tracing_test::traced_test]
+    async fn status_channel_is_drained_into_the_log() {
+        let (tx, rx) = zeph_llm::status::status_channel(zeph_llm::status::StatusSource::Mcp);
+        tx.urgent_notice("Open https://auth.example/authorize")
+            .unwrap();
+        tx.set("Connecting to MCP server").unwrap();
+        drop(tx);
+
+        log_status_events(rx).await;
+
+        assert!(logs_contain("Open https://auth.example/authorize"));
+        assert!(logs_contain("Connecting to MCP server"));
     }
 
     fn config_with_a2a(advertise_files: bool) -> Config {

@@ -433,9 +433,9 @@ See [TUI Dashboard — Plan View](../advanced/tui.md#plan-view) for the full key
 |---------|-------------|
 | `/plan <goal>` | Decompose goal into a DAG, show confirmation, then execute |
 | `/plan confirm` | Confirm and execute the pending plan |
-| `/plan status` | Show current graph progress |
-| `/plan status <id>` | Show a specific graph by UUID |
-| `/plan list` | List recent graphs from persistence |
+| `/plan status` | Show current graph progress, or the stored plans you can resume when none is active |
+| `/plan status <id>` | Show a specific graph by UUID, active or stored |
+| `/plan list` | List the active plan and stored plans, newest first |
 | `/plan cancel` | Cancel the active graph |
 | `/plan cancel <id>` | Cancel a specific graph by UUID |
 | `/plan resume` | Resume the active paused graph (`ask` failure strategy) |
@@ -445,6 +445,9 @@ See [TUI Dashboard — Plan View](../advanced/tui.md#plan-view) for the full key
 
 > [!NOTE]
 > **Parsing ambiguity:** goals that begin with a reserved subcommand name (`status`, `list`, `cancel`, `confirm`, `resume`, `retry`) are interpreted as that subcommand. Rephrase the goal to avoid collisions — e.g., `/plan write a status report` instead of `/plan status report`.
+
+Stored plans survive a restart. `/plan list` shows up to 10 resumable (paused or running) and 10
+other plans; continue a resumable one with `/plan resume <id>`.
 
 ### Confirmation Flow
 

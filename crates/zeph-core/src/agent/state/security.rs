@@ -82,6 +82,15 @@ pub(crate) struct PiiScrubResult {
 }
 
 impl SecurityState {
+    /// Clear the trajectory sentinel and everything derived from it: the published risk level,
+    /// signals not yet ingested and the alert edge detector.
+    pub(crate) fn reset_trajectory(&mut self) {
+        self.trajectory.reset();
+        *self.trajectory_risk_slot.write() = zeph_tools::RiskLevel::Calm;
+        self.trajectory_signal_queue.lock().clear();
+        self.trajectory_alert_edge = crate::agent::trajectory::AlertEdge::default();
+    }
+
     /// Run regex PII filter and (optionally) NER classifier, merge spans, and redact in one pass.
     ///
     /// Returns a [`PiiScrubResult`] with the scrubbed text and metric side-effects.
@@ -215,11 +224,17 @@ impl SecurityState {
                         .get(ner_span.end)
                         .copied()
                         .unwrap_or(ner_input.len());
-                    if byte_end > byte_start {
+                    // Tokenizer offsets include the space in front of a word.
+                    let Some(raw) = ner_input.get(byte_start..byte_end) else {
+                        continue;
+                    };
+                    let start = byte_start + (raw.len() - raw.trim_start().len());
+                    let end = byte_start + raw.trim_end().len();
+                    if end > start {
                         spans.push(zeph_sanitizer::pii::PiiSpan {
                             label: ner_span.label.clone(),
-                            start: byte_start,
-                            end: byte_end,
+                            start,
+                            end,
                         });
                     }
                 }
@@ -304,5 +319,85 @@ impl SecurityState {
             }
         }
         body
+    }
+}
+
+#[cfg(all(test, feature = "classifiers"))]
+mod tests {
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::Arc;
+
+    use zeph_llm::classifier::{ClassificationResult, ClassifierBackend, NerSpan};
+    use zeph_sanitizer::pii::{PiiFilter, PiiFilterConfig};
+
+    use super::SecurityState;
+
+    /// NER backend that reports the given character ranges as `USERNAME` entities.
+    struct FixedSpans(Vec<(usize, usize)>);
+
+    impl ClassifierBackend for FixedSpans {
+        fn classify<'a>(
+            &'a self,
+            _text: &'a str,
+        ) -> Pin<
+            Box<
+                dyn Future<Output = Result<ClassificationResult, zeph_llm::error::LlmError>>
+                    + Send
+                    + 'a,
+            >,
+        > {
+            Box::pin(async move {
+                Ok(ClassificationResult {
+                    label: "USERNAME".into(),
+                    score: 1.0,
+                    is_positive: true,
+                    spans: self
+                        .0
+                        .iter()
+                        .map(|&(start, end)| NerSpan {
+                            label: "USERNAME".into(),
+                            score: 1.0,
+                            start,
+                            end,
+                        })
+                        .collect(),
+                })
+            })
+        }
+
+        fn backend_name(&self) -> &'static str {
+            "fixed-spans"
+        }
+    }
+
+    async fn scrub(text: &str, spans: Vec<(usize, usize)>) -> String {
+        let mut security = SecurityState {
+            pii_filter: PiiFilter::new(PiiFilterConfig {
+                enabled: true,
+                ..Default::default()
+            }),
+            pii_ner_backend: Some(Arc::new(FixedSpans(spans))),
+            ..Default::default()
+        };
+        security.scrub_pii(text, "read").await.text
+    }
+
+    /// #7370: the space in front of an entity is part of the tokenizer span.
+    #[tokio::test]
+    async fn ner_redaction_keeps_the_whitespace_around_an_entity() {
+        assert_eq!(
+            scrub("the secret word is heliotrope", vec![(18, 29)]).await,
+            "the secret word is [PII:USERNAME]"
+        );
+        assert_eq!(
+            scrub("héllo wörld now", vec![(5, 12)]).await,
+            "héllo [PII:USERNAME] now"
+        );
+    }
+
+    #[tokio::test]
+    async fn whitespace_only_ner_span_redacts_nothing() {
+        assert_eq!(scrub("a   b", vec![(1, 4)]).await, "a   b");
     }
 }

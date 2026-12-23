@@ -72,6 +72,8 @@ pub struct PartialJsonParser {
     /// When `buf.len() > scan_watermark` we re-scan only the tail, rebuilding from the
     /// cached state (H2: avoids O(N²) full-buffer rescan on every push).
     scan_watermark: usize,
+    /// Whether the top-level object has been closed by its `}`.
+    closed: bool,
 }
 
 impl PartialJsonParser {
@@ -84,6 +86,7 @@ impl PartialJsonParser {
             required: Vec::new(),
             known_cache: Map::new(),
             scan_watermark: 0,
+            closed: false,
         }
     }
 
@@ -119,6 +122,16 @@ impl PartialJsonParser {
         self.buf.clear();
         self.known_cache.clear();
         self.scan_watermark = 0;
+        self.closed = false;
+    }
+
+    /// Whether the whole argument object has arrived.
+    ///
+    /// Until then keys may still follow, so a tool with no required key has no earlier point at
+    /// which its arguments are known to be complete.
+    #[must_use]
+    pub fn is_object_closed(&self) -> bool {
+        self.closed
     }
 
     /// Scan `self.buf` and extract fully closed top-level key-value pairs.
@@ -156,6 +169,7 @@ impl PartialJsonParser {
 
             // End of object
             if bytes[i] == b'}' {
+                self.closed = true;
                 self.scan_watermark = i + 1;
                 let missing = self.missing(&known);
                 self.known_cache.clone_from(&known);
@@ -330,8 +344,8 @@ fn read_number(bytes: &[u8], mut i: usize) -> ReadValue {
     if i == start {
         return ReadValue::Malformed;
     }
-    // Must be followed by structural char or end
-    if i < bytes.len() && !matches!(bytes[i], b',' | b'}' | b']' | b' ' | b'\t' | b'\r' | b'\n') {
+    // Only a following structural char ends a number: at the end of the buffer more digits may come.
+    if i >= bytes.len() || !matches!(bytes[i], b',' | b'}' | b']' | b' ' | b'\t' | b'\r' | b'\n') {
         return ReadValue::Incomplete;
     }
     let s = std::str::from_utf8(&bytes[start..i]).unwrap_or("");
@@ -470,20 +484,29 @@ mod tests {
         let mut p = PartialJsonParser::new();
         p.set_required(vec!["x".into()]);
         let mid = p.push(r#"{"x": 42"#);
-        // No closing brace yet; key present but object not closed → ValidPrefix with x known
+        // Nothing ends the number yet: `420` may still be on the way.
         match &mid {
             PrefixState::ValidPrefix {
                 known_leaves,
                 missing_required,
             } => {
-                assert_eq!(missing_required.len(), 0);
-                assert_eq!(known_leaves["x"], 42);
+                assert_eq!(missing_required, &["x".to_owned()]);
+                assert!(known_leaves.is_empty());
             }
-            PrefixState::Incomplete => {} // also acceptable
-            other @ PrefixState::Malformed => panic!("unexpected: {other:?}"),
+            other => panic!("unexpected: {other:?}"),
         }
-        let done = p.push("}");
-        assert_matches!(done, PrefixState::ValidPrefix { .. });
+        assert!(!p.is_object_closed());
+        match p.push("0}") {
+            PrefixState::ValidPrefix {
+                known_leaves,
+                missing_required,
+            } => {
+                assert_eq!(missing_required, [] as [String; 0]);
+                assert_eq!(known_leaves["x"], 420);
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+        assert!(p.is_object_closed());
     }
 
     /// Fixture 5: malformed input returns Malformed.

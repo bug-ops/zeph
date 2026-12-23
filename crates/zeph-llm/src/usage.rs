@@ -116,6 +116,52 @@ pub fn report_call_usage(sink: Option<&UsageSink>, provider: &AnyProvider, start
     }
 }
 
+/// `usage` object of an OpenAI-shaped `/embeddings` response.
+#[derive(Debug, Clone, Copy, serde::Deserialize)]
+pub(crate) struct EmbeddingUsage {
+    #[serde(default)]
+    prompt_tokens: u64,
+}
+
+/// Reports the billed embedding requests of one provider to a [`UsageSink`], apart from the
+/// chat usage slot, which the next chat request owns.
+#[derive(Clone)]
+pub(crate) struct EmbedMeter {
+    sink: UsageSink,
+    provider_kind: &'static str,
+}
+
+impl EmbedMeter {
+    pub(crate) fn new(sink: UsageSink, provider_kind: &'static str) -> Self {
+        Self {
+            sink,
+            provider_kind,
+        }
+    }
+
+    /// Report the request that started at `started`; a response without usage reports nothing.
+    pub(crate) fn report(
+        &self,
+        provider_name: &str,
+        model: &str,
+        usage: Option<EmbeddingUsage>,
+        started: Instant,
+    ) {
+        let Some(usage) = usage else { return };
+        (self.sink)(CallUsage {
+            provider_name: provider_name.to_owned(),
+            provider_kind: self.provider_kind,
+            model: model.to_owned(),
+            usage: ResponseUsage {
+                input: usage.prompt_tokens,
+                ..ResponseUsage::default()
+            },
+            latency_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            ttft_ms: None,
+        });
+    }
+}
+
 /// Cap of the superseded responses a tracker keeps for a caller that never drains them.
 const MAX_SUPERSEDED_RESPONSES: usize = 32;
 

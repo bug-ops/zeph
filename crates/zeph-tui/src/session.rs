@@ -207,6 +207,12 @@ impl SessionSlot {
         }
     }
 
+    /// The splash covers the chat area, so it is visible only while there is nothing to hide:
+    /// any transcript entry, whatever added it, leaves the splash.
+    pub(crate) fn splash_visible(&self) -> bool {
+        self.show_splash && self.messages.is_empty()
+    }
+
     /// Evict oldest messages when the buffer exceeds `MAX_TUI_MESSAGES`.
     ///
     /// Shifts the render cache to match the drained messages, preserving cached renders

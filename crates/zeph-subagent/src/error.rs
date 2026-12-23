@@ -144,6 +144,10 @@ pub enum SubAgentError {
          [agents].max_spawns_per_session in config.toml, or set it to 0 for unlimited"
     )]
     SessionSpawnLimit { spawned: usize, max: usize },
+
+    /// The loop stopped before a model call because the daily cost limit is spent.
+    #[error(transparent)]
+    DailyBudget(#[from] crate::budget::DailyLimitReached),
 }
 
 #[cfg(test)]

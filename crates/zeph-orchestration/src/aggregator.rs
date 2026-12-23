@@ -109,7 +109,8 @@ impl<P: LlmProvider> LlmAggregator<P> {
     ///
     /// This is the text [`Aggregator::aggregate`] falls back to when its call fails: every
     /// completed output is sanitized and cut to the same per-task limit, and skipped tasks are
-    /// listed. Use it when the results must be shown but no further call may be made.
+    /// listed. Use it when the results must be shown but no further call may be made. The text
+    /// is for the user: it has no model-facing data wrapper, so do not put it into a prompt.
     ///
     /// # Examples
     ///
@@ -260,7 +261,7 @@ fn build_fallback(
         if task.status == TaskStatus::Completed {
             if let Some(ref result) = task.result {
                 let truncated = truncate_chars(&result.output, per_task_chars);
-                let cleaned = sanitizer.sanitize_task_output(truncated);
+                let cleaned = sanitizer.sanitize_for_display(truncated);
                 let _ = write!(out, "## {}\n{}\n\n", task.title, cleaned);
             }
         } else if task.status == TaskStatus::Skipped {
@@ -408,6 +409,10 @@ mod tests {
             fn sanitize_task_output(&self, text: &str) -> String {
                 format!("<<SANITIZED>>{text}")
             }
+
+            fn sanitize_for_display(&self, text: &str) -> String {
+                format!("<<DISPLAYED>>{text}")
+            }
         }
 
         #[tokio::test]
@@ -434,7 +439,7 @@ mod tests {
                 .with_sanitizer(Arc::new(MarkingSanitizer));
             let graph = make_graph_with_tasks(&[(TaskStatus::Completed, Some("raw-output"))]);
             let (result, _) = agg.aggregate(&graph).await.unwrap();
-            assert!(result.contains("<<SANITIZED>>raw-output"), "{result}");
+            assert!(result.contains("<<DISPLAYED>>raw-output"), "{result}");
         }
 
         #[tokio::test]
@@ -457,8 +462,8 @@ mod tests {
             let text = agg.concatenate(&graph);
 
             assert!(recorded.lock().unwrap().is_empty());
-            assert!(text.contains("<<SANITIZED>>first-ou\n"), "{text}");
-            assert!(text.contains("<<SANITIZED>>second-o\n"), "{text}");
+            assert!(text.contains("<<DISPLAYED>>first-ou\n"), "{text}");
+            assert!(text.contains("<<DISPLAYED>>second-o\n"), "{text}");
             assert_eq!(text, failing.aggregate(&graph).await.unwrap().0);
         }
 

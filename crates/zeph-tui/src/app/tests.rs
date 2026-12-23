@@ -4051,3 +4051,39 @@ mod poll_pending_theme_tests {
         );
     }
 }
+
+/// #7402: output that arrives before the first user message must not stay behind the splash.
+#[test]
+fn transcript_output_leaves_the_splash() {
+    for event in [
+        AgentEvent::FullMessage("status reply".into()),
+        AgentEvent::Chunk("streamed".into()),
+        AgentEvent::Notice("open this URL".into()),
+        AgentEvent::CommandResult {
+            command_id: "view:skills".into(),
+            output: "skills".into(),
+        },
+    ] {
+        let (mut app, _rx, _tx) = make_app();
+        assert!(app.show_splash());
+        app.handle_agent_event(event);
+        assert!(!app.show_splash());
+    }
+}
+
+/// #7395: a confirmation the agent no longer waits for must not stay on screen.
+#[test]
+fn abandoned_confirm_dialog_is_dismissed_on_tick() {
+    let (mut app, _rx, _tx) = make_app();
+    let (response_tx, response_rx) = tokio::sync::oneshot::channel();
+    app.handle_agent_event(AgentEvent::ConfirmRequest {
+        prompt: "run it?".into(),
+        response_tx,
+    });
+    app.handle_event(crate::event::AppEvent::Tick);
+    assert!(app.confirm_state().is_some());
+
+    drop(response_rx);
+    app.handle_event(crate::event::AppEvent::Tick);
+    assert!(app.confirm_state().is_none());
+}

@@ -18,7 +18,7 @@ use zeph_config::{ServiceSpeed, StreamLimits};
 use crate::claude::StreamUsage;
 use crate::claude::reply::{lenient_transformation, refusal_details, refusal_from_json};
 use crate::error::{ApiErrorDetail, LlmError, check_refusal};
-use crate::openai::check_refusal_field;
+use crate::openai::{OpenAiUsage, check_refusal_field};
 use crate::provider::{ChatStream, StreamChunk, ThinkingBlock, ToolUseRequest};
 use crate::thinking_replay::ThinkingReplay;
 use crate::usage::UsageTracker;
@@ -332,46 +332,58 @@ pub(crate) fn gemini_sse_to_stream(response: reqwest::Response) -> ChatStream {
 ///
 /// A refusal arrives as `delta.refusal` fragments; they are collected and reported as one
 /// [`LlmError::Refused`] naming `provider` when the reply ends.
-pub(crate) fn openai_sse_to_stream(response: reqwest::Response, provider: &str) -> ChatStream {
-    let mut refusal = RefusalDeltas::new(provider);
+///
+/// With a `usage` tracker, the usage chunk of a request that asked for it is recorded there, and
+/// a refusal is reported only after that chunk so a refused reply is still billed.
+pub(crate) fn openai_sse_to_stream(
+    response: reqwest::Response,
+    provider: &str,
+    usage: Option<Arc<UsageTracker>>,
+) -> ChatStream {
+    let mut state = OpenAiStreamState::new(provider);
+    state.usage = usage;
     Box::pin(async_stream::stream! {
         let mut events = std::pin::pin!(response.bytes_stream().eventsource());
         while let Some(event) = events.next().await {
             match event {
                 Ok(event) => {
-                    if let Some(item) = parse_openai_sse_event(&event.data, &mut refusal) {
+                    if let Some(item) = parse_openai_sse_event(&event.data, &mut state) {
                         yield item;
                     }
                 }
                 Err(e) => {
-                    yield Err(refusal
-                        .take()
+                    yield Err(state
+                        .take_refusal()
                         .err()
                         .unwrap_or_else(|| LlmError::SseParse(e.to_string())));
                 }
             }
         }
-        if let Err(refused) = refusal.take() {
+        if let Err(refused) = state.take_refusal() {
             yield Err(refused);
         }
     })
 }
 
-/// Refusal text collected from the deltas of one `OpenAI` stream.
-struct RefusalDeltas {
+/// What one `OpenAI` stream accumulates across its events.
+struct OpenAiStreamState {
     provider: String,
+    /// Refusal text collected from the deltas.
     text: String,
+    /// Receives the usage chunk, when the request asked for one.
+    usage: Option<Arc<UsageTracker>>,
 }
 
-impl RefusalDeltas {
+impl OpenAiStreamState {
     fn new(provider: &str) -> Self {
         Self {
             provider: provider.to_owned(),
             text: String::new(),
+            usage: None,
         }
     }
 
-    fn push(&mut self, fragment: &str) {
+    fn push_refusal(&mut self, fragment: &str) {
         let remaining = ApiErrorDetail::MAX_MESSAGE_CHARS
             .saturating_mul(char::MAX_LEN_UTF8)
             .saturating_sub(self.text.len());
@@ -381,7 +393,7 @@ impl RefusalDeltas {
     }
 
     /// The collected refusal as an error, reported once.
-    fn take(&mut self) -> Result<(), LlmError> {
+    fn take_refusal(&mut self) -> Result<(), LlmError> {
         check_refusal_field(&self.provider, Some(&std::mem::take(&mut self.text)))
     }
 }
@@ -689,20 +701,31 @@ fn append_capped(buf: &mut String, add: &str, cap: usize) {
 
 fn parse_openai_sse_event(
     data: &str,
-    refusal: &mut RefusalDeltas,
+    state: &mut OpenAiStreamState,
 ) -> Option<Result<StreamChunk, LlmError>> {
     if data == "[DONE]" {
-        return refusal.take().err().map(Err);
+        return state.take_refusal().err().map(Err);
     }
 
     match serde_json::from_str::<OpenAiStreamChunk>(data) {
         Ok(chunk) => {
-            let choice = chunk.choices.first()?;
-            if let Some(fragment) = choice.delta.refusal.as_deref() {
-                refusal.push(fragment);
+            // The usage chunk has no choices, so it is read before them.
+            let reported = chunk.usage.is_some();
+            if let (Some(tracker), Some(usage)) = (&state.usage, &chunk.usage) {
+                tracker.record(Some(usage.into()));
             }
+            let Some(choice) = chunk.choices.first() else {
+                return reported
+                    .then(|| state.take_refusal().err().map(Err))
+                    .flatten();
+            };
+            if let Some(fragment) = choice.delta.refusal.as_deref() {
+                state.push_refusal(fragment);
+            }
+            // With usage still to come, the refusal waits for it.
             if choice.finish_reason.is_some()
-                && let Err(refused) = refusal.take()
+                && (state.usage.is_none() || reported)
+                && let Err(refused) = state.take_refusal()
             {
                 return Some(Err(refused));
             }
@@ -730,6 +753,8 @@ fn parse_openai_sse_event(
 #[derive(Deserialize)]
 struct OpenAiStreamChunk {
     choices: Vec<OpenAiStreamChoice>,
+    #[serde(default)]
+    usage: Option<OpenAiUsage>,
 }
 
 #[derive(Deserialize)]
@@ -956,7 +981,7 @@ mod tests {
     }
 
     fn parse_openai(data: &str) -> Option<Result<StreamChunk, LlmError>> {
-        parse_openai_sse_event(data, &mut RefusalDeltas::new("my-openai"))
+        parse_openai_sse_event(data, &mut OpenAiStreamState::new("my-openai"))
     }
 
     fn assert_refused(item: Option<Result<StreamChunk, LlmError>>, expected: &str) {
@@ -973,7 +998,7 @@ mod tests {
 
     #[test]
     fn openai_refusal_deltas_become_one_refused_error() {
-        let mut refusal = RefusalDeltas::new("my-openai");
+        let mut refusal = OpenAiStreamState::new("my-openai");
         for data in [
             r#"{"choices":[{"delta":{"role":"assistant","content":null,"refusal":""}}]}"#,
             r#"{"choices":[{"delta":{"refusal":"I can't "}}]}"#,
@@ -988,7 +1013,7 @@ mod tests {
 
     #[test]
     fn openai_refusal_without_finish_reason_is_reported_at_done() {
-        let mut refusal = RefusalDeltas::new("my-openai");
+        let mut refusal = OpenAiStreamState::new("my-openai");
         let data = r#"{"choices":[{"delta":{"refusal":"no"}}]}"#;
         assert!(parse_openai_sse_event(data, &mut refusal).is_none());
         assert_refused(parse_openai_sse_event("[DONE]", &mut refusal), "no");

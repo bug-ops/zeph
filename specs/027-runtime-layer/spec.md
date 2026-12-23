@@ -82,6 +82,18 @@ pub trait RuntimeLayer: Send + Sync + 'static {
 }
 ```
 
+### `on_tool_call` (#7369)
+
+Default no-op. The other signatures in the sketch above are simplified; `crates/zeph-core/src/runtime_layer.rs` is authoritative.
+
+```rust
+fn on_tool_call<'a>(
+    &'a self,
+    _ctx: &'a LayerContext<'_>,
+    _call: &'a ToolCall,
+) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
+```
+
 ### NoopLayer
 
 `NoopLayer` is the zero-cost default implementation:
@@ -158,6 +170,8 @@ bootstrap based on enabled features. Multiple layers can be composed via a
 - Hook failures are non-fatal — panics in hook implementations are caught via `catch_unwind` and logged; the agent turn continues
 - `before_chat` fires before the LLM call, `after_chat` fires after (not before result is injected into context)
 - `before_tool` fires before executor dispatch, `after_tool` fires after the `Option<ToolOutput>` is resolved
+- `on_tool_call` fires once per model-issued call, built-in context tools excepted, before any gate; every reported call gets an `after_tool`, rejected ones included, unless the turn is canceled first. It is observe-only
+- In `--json` mode `tool_call` is emitted from `on_tool_call`, so a rejected call yields both `tool_call` and `tool_result`
 - NEVER perform blocking I/O in layer hooks — all hooks are called synchronously in the async agent loop
 - `Arc<dyn RuntimeLayer>` is the only storage form — never `Box<dyn RuntimeLayer>` in the agent struct
 

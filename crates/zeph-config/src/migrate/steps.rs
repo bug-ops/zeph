@@ -133,9 +133,10 @@ use super::{
     migrate_skills_registry, migrate_stt_to_provider, migrate_supervisor_config,
     migrate_telegram_allowed_user_ids, migrate_telegram_expandable_blockquote_config,
     migrate_telemetry_config, migrate_tools_compression_config, migrate_trace_metadata,
-    migrate_tui_delights, migrate_tui_mouse, migrate_tui_panel_sizing, migrate_tui_theme_config,
-    migrate_tui_theme_defaults, migrate_utility_high_gain_tools, migrate_vigil_config,
-    migrate_worktree_config, migrate_worktree_git_timeout, migrate_worktree_quota_fields,
+    migrate_trajectory_tool_pairs, migrate_tui_delights, migrate_tui_mouse,
+    migrate_tui_panel_sizing, migrate_tui_theme_config, migrate_tui_theme_defaults,
+    migrate_utility_high_gain_tools, migrate_vigil_config, migrate_worktree_config,
+    migrate_worktree_git_timeout, migrate_worktree_quota_fields,
 };
 
 // ── Wrapper structs for all 73 sequential migration steps ───────────────────────────────────────
@@ -1600,5 +1601,17 @@ impl Migration for MigratePlannerMaxTokensDefault {
 
     fn apply(&self, toml_src: &str) -> Result<MigrationResult, MigrateError> {
         migrate_planner_max_tokens_default(toml_src)
+    }
+}
+
+/// Step 125 — advertise `[[security.trajectory.tool_pairs]]` (#7390).
+pub(super) struct MigrateTrajectoryToolPairs;
+impl Migration for MigrateTrajectoryToolPairs {
+    fn name(&self) -> &'static str {
+        "migrate_trajectory_tool_pairs"
+    }
+
+    fn apply(&self, toml_src: &str) -> Result<MigrationResult, MigrateError> {
+        migrate_trajectory_tool_pairs(toml_src)
     }
 }

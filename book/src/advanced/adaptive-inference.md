@@ -177,7 +177,7 @@ This separates the fallback chain definition (used by all strategies) from the c
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `routing` | `"none"`, `"ema"`, `"thompson"`, `"cascade"`, `"task"`, `"bandit"` | `"none"` | Routing strategy |
+| `routing` | `"none"`, `"ema"`, `"thompson"`, `"cascade"`, `"triage"`, `"bandit"` | `"none"` | Routing strategy |
 | `quality_gate` | float | `0.0` | Cosine similarity threshold for post-selection quality check; `0.0` disables (Thompson/EMA only) |
 | `thompson_state_path` | string? | `~/.zeph/router_thompson_state.json` | Path for Thompson state persistence |
 | `bandit_state_path` | string? | `~/.config/zeph/router_bandit_state.json` | Path for bandit state persistence |

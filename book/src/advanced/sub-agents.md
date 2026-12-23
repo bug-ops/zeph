@@ -80,6 +80,9 @@ The `cancel` command accepts a UUID prefix. If the prefix is ambiguous (matches 
 Cancelled sub-agent a1b2c3d4-...
 ```
 
+Cancelling also ends the model or tool call that is in progress. Sub-agents stop at the
+[daily cost limit](observability.md#plans-at-the-daily-limit) as well.
+
 ### Resuming
 
 Resume a previously completed sub-agent session with `/agent resume`. The agent is re-spawned with its full conversation history loaded from the transcript, so it picks up where it left off:

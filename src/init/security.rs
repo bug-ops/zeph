@@ -485,6 +485,10 @@ pub(super) fn step_trajectory(state: &mut WizardState) -> anyhow::Result<()> {
         .interact_text()?;
     state.trajectory_auto_recover = recover_raw.parse().unwrap_or(16).max(4);
 
+    println!(
+        "Note: by default a web_scrape/fetch followed by a write/edit under a system directory\n\
+         counts as a risky transition; change it with [[security.trajectory.tool_pairs]]."
+    );
     println!();
     Ok(())
 }

@@ -537,6 +537,8 @@ async fn fire_shell_hook<S: BuildHasher>(
     // Capture stdout to parse potential updatedToolOutput JSON.
     cmd.stdout(Stdio::piped());
     cmd.stderr(Stdio::null());
+    // A cancelled sub-agent drops the hook mid-run; the timeout below no longer guards it then.
+    cmd.kill_on_drop(true);
 
     let mut child = cmd.spawn().map_err(|e| HookError::Io {
         command: command.to_owned(),

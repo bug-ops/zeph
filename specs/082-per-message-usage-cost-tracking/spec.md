@@ -95,13 +95,13 @@ SO THAT I can pinpoint the expensive or slow turn instead of only seeing a daily
 - A billed plan-cache adaptation that falls back to the planner is recorded too, also when planning then fails; both rows carry the whole planning latency
 - Cocoon and Gonka copy usage before returning a response decode error
 - The shutdown session digest is recorded as `shutdown_summary`
-- Known limits (unbilled): standalone CLI commands without an agent (`knowledge`, `bench`, `--experiment-run`, #7335); paid embedding calls (#7327); OpenAI streaming requests, which never ask for usage (#7333). The daily cap is enforced only in the main tool loop, not during plan orchestration (#7325)
+- Known limits (unbilled): standalone CLI commands without an agent (`knowledge`, `bench`, `--experiment-run`, #7335); Gonka and Cocoon streamed replies, which do not ask for usage; Gemini streamed replies and embeddings, which record none; a session title call that finishes after the 5 s join at ACP `session/close`; ACP session delete, idle reaping and eviction, which abort the agent loop without a drain; `serve-sessions` agents, which never run the shutdown drain
 
 ## Metering Boundary and Usage Queue (#7292-#7297)
 
-- `AnyProvider::metered(sink)` wraps a provider in `MeteredProvider`, the accounting point for calls of subsystems that keep no books (memory, skills, learning, quality, security checks, session resume, shadow probes, scheduled experiments, ACP session titles). Every `chat*` call, streams included, reports the usage of its own request; a cancelled call is reported too, because it may already be billed. Embedding calls pass through
+- `AnyProvider::metered(sink)` wraps a provider in `MeteredProvider`, the accounting point for calls of subsystems that keep no books (memory, skills, learning, quality, security checks, session resume, shadow probes, scheduled experiments, ACP session titles). Every `chat*` call, streams included, reports the usage of its own request; a cancelled call is reported too, because it may already be billed. Embedding calls pass through: the backend reports them to the sink set with `AnyProvider::with_embed_usage_sink`
 - A metered provider accounts for itself: `CallUsage::from_provider` returns `None` for it, so an explicit billing site never charges the same call twice
-- `UsageQueue` (bounded at 4096 calls, overflow logs a WARN and drops) holds reported calls until an agent drains them through `record_call` at turn end and at shutdown
+- `UsageQueue` (bounded at 4096 calls; on overflow an embedding call is merged into a queued entry of the same source, provider and model, cost-exact but counted as one request, and any other call is dropped with a WARN) holds reported calls until an agent drains them through `record_call` at turn end and at shutdown
 - New sources: `UsageSource::{Orchestration, Background}`. The inline sub-task tool loop records each request; the per-task and whole-plan verifier, predicate evaluation and goal supervisor are `Orchestration`; resume condensation is `Compaction`
 - Attribution rule: a per-session queue (`Agent::with_session_usage_queue`; resume condenser, ACP title, shadow probe) writes rows with that session's conversation id. A process-shared queue (`Agent::with_usage_queue`; providers built once per process) charges each call once, to whichever attached agent drains it first, and the row carries no conversation id. A process that runs one agent (CLI, daemon) attaches the application queue as its session queue
 - A provider with no queue attached is not billed: every agent construction site MUST attach the shared queue
@@ -112,6 +112,13 @@ SO THAT I can pinpoint the expensive or slow turn instead of only seeing a daily
 - A call that resends (structured retry, Claude typed-tool nudge, Claude `schema_enforcement_failed`) is billed once per request: `LlmProvider::supersede_response_usage` keeps the earlier attempt's usage before the resend
 - Known limit (`cascade` strategy only, #7343): a Claude router candidate is borrowed, so concurrent calls on one router share its usage tracker and a failed or late call can read another call's usage; `ema`, `thompson` and `bandit` clone their candidates
 - The ledger and model label follow the `default = true` provider (else the first non-embedding entry), and the CLI row names the entry actually built
+
+## Embedding and Streamed Usage, Close Drain (#7327, #7333, #7336, #7367)
+
+- OpenAI, Compatible, Gonka and Cocoon embedding calls report usage, also through router, triage, masked and metered wrappers; `text-embedding-3-small`, `-3-large` and `-ada-002` are priced by input tokens
+- Streamed OpenAI and Compatible requests send `stream_options.include_usage` and record the trailing usage chunk
+- `tokens_per_sec` needs a measured first token from a streamed call. The first-byte proxy still fills `ttft_ms` but never yields `tokens_per_sec`
+- ACP `session/close` waits up to 5 s for the title call, then ends the agent's input so it drains and bills its usage (`Agent::shutdown_session`, which leaves the MCP manager and graph extraction shared by other sessions running)
 
 ## Keepalive Ping Usage (#6911, spec 091)
 

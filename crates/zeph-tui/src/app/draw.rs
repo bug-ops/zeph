@@ -22,7 +22,7 @@ impl App {
         // Micro-delight state is advanced in tick_delights() (called on AppEvent::Tick).
         // draw() only reads the current state for rendering.
         let now = self.anim_tick();
-        let cur_show_splash = self.sessions.current().show_splash;
+        let cur_show_splash = self.sessions.current().splash_visible();
         let shimmer_enabled =
             self.motion != zeph_config::Motion::Off && self.delights.splash_shimmer;
 

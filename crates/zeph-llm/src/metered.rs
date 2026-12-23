@@ -11,7 +11,8 @@
 //! A metered provider accounts for itself, so [`CallUsage::from_provider`] returns `None` for
 //! it: a call site that bills explicitly can never bill such a call a second time.
 //!
-//! Embedding calls report no usage and pass through unchanged.
+//! Embedding calls pass through this wrapper unchanged: the backend reports them itself, to the
+//! sink set with [`AnyProvider::with_embed_usage_sink`].
 //!
 //! [`CallUsage::from_provider`]: crate::CallUsage::from_provider
 

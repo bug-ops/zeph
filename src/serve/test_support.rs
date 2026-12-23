@@ -177,6 +177,7 @@ impl ServeTestHarness {
             pii_filter_enabled: false,
             causal_ipi_config: zeph_sanitizer::causal_ipi::CausalIpiConfig::default(),
             causal_provider: None,
+            topology_advisor: None,
             nli_config: zeph_sanitizer::nli::NliConfig::default(),
             nli_provider: None,
             secret_registry: None,

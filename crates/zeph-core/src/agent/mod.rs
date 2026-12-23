@@ -532,6 +532,8 @@ impl<C: Channel> Agent<C> {
                         continue;
                     }
                     Some(LoopEvent::ScheduledTask(prompt)) => {
+                        // Before the first await: a cancel that arrives from here on is kept.
+                        self.drop_stale_cancel_permit();
                         origin = turn::TurnOrigin::Injected;
                         let text = format!("{SCHEDULED_TASK_PREFIX}{prompt}");
                         let msg = crate::channel::ChannelMessage {
@@ -545,6 +547,7 @@ impl<C: Channel> Agent<C> {
                         self.resolve_message(msg).await
                     }
                     Some(LoopEvent::TaskInjected(injection)) => {
+                        self.drop_stale_cancel_permit();
                         origin = turn::TurnOrigin::Injected;
                         if let Some(ref mut ls) = self.runtime.lifecycle.user_loop {
                             ls.iteration += 1;
@@ -1798,7 +1801,8 @@ impl<C: Channel> Agent<C> {
         Ok(false)
     }
 
-    /// Run `advance_context_lifecycle` with provider-health gating and a wall-clock timeout.
+    /// Run `advance_context_lifecycle` with provider-health gating, a wall-clock timeout and
+    /// turn cancellation.
     ///
     /// Skips context preparation entirely when providers failed on the previous turn and the
     /// `no_providers_backoff_secs` window has not yet elapsed. When providers are available,
@@ -1824,14 +1828,25 @@ impl<C: Channel> Agent<C> {
         }
 
         let timeout_dur = std::time::Duration::from_secs(prep_timeout_secs);
-        match tokio::time::timeout(timeout_dur, self.advance_context_lifecycle(text, trimmed)).await
-        {
-            Ok(()) => {}
-            Err(_elapsed) => {
+        let cancel = self.runtime.lifecycle.cancel_token.clone();
+        let prepared = cancel
+            .run_until_cancelled(tokio::time::timeout(
+                timeout_dur,
+                self.advance_context_lifecycle(text, trimmed),
+            ))
+            .await;
+        match prepared {
+            Some(Ok(())) => {}
+            Some(Err(_elapsed)) => {
                 tracing::warn!(
                     timeout_secs = prep_timeout_secs,
                     "context preparation timed out; proceeding with degraded context"
                 );
+            }
+            None => {
+                tracing::info!("context preparation canceled");
+                // The dropped future may have left its spinner on.
+                self.channel.clear_status_best_effort().await;
             }
         }
     }
@@ -2281,6 +2296,71 @@ mod tests;
 
 #[cfg(test)]
 pub(crate) use tests::agent_tests;
+
+#[cfg(test)]
+mod context_prep_cancel_tests {
+    use zeph_llm::any::AnyProvider;
+    use zeph_llm::mock::MockProvider;
+    use zeph_skills::matcher::{SkillMatcher, SkillMatcherBackend};
+    use zeph_skills::registry::SkillRegistry;
+
+    use super::Agent;
+    use super::agent_tests::{MockChannel, MockToolExecutor};
+
+    /// Regression for #7398: a pending skill disambiguation call does not delay a cancel.
+    #[tokio::test]
+    async fn cancel_ends_context_preparation_while_disambiguation_is_pending() {
+        let skills = tempfile::tempdir().unwrap();
+        for name in ["skill-a", "skill-b"] {
+            let dir = skills.path().join(name);
+            std::fs::create_dir(&dir).unwrap();
+            std::fs::write(
+                dir.join("SKILL.md"),
+                format!("---\nname: {name}\ndescription: {name}\n---\nbody"),
+            )
+            .unwrap();
+        }
+        let (mock, started) = MockProvider::default()
+            .with_embedding(vec![1.0, 0.0])
+            .with_delay(60_000)
+            .with_concurrency_tracking();
+        let mut agent = Agent::new(
+            AnyProvider::Mock(mock),
+            MockChannel::new(vec![]),
+            SkillRegistry::load(&[skills.path().to_path_buf()]),
+            None,
+            5,
+            MockToolExecutor::no_tools(),
+        );
+        let metas: Vec<_> = {
+            let registry = agent.services.skill.registry.read();
+            registry.all_meta().into_iter().cloned().collect()
+        };
+        let embed = |_: &str| -> zeph_skills::matcher::EmbedFuture {
+            Box::pin(async { Ok(vec![1.0, 0.0]) })
+        };
+        agent.services.skill.matcher = SkillMatcher::new(&metas.iter().collect::<Vec<_>>(), embed)
+            .await
+            .map(SkillMatcherBackend::InMemory);
+        agent.services.skill.disambiguation_threshold = 2.0;
+        agent.services.skill.min_injection_score = -1.0;
+        let cancel = agent.runtime.lifecycle.cancel_token.clone();
+
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::join!(
+                agent.advance_context_lifecycle_guarded("query", "query"),
+                async {
+                    while started.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    }
+                    cancel.cancel();
+                }
+            )
+        })
+        .await
+        .expect("context preparation must not wait for the disambiguation reply");
+    }
+}
 
 #[cfg(test)]
 mod test_stubs {

@@ -51,43 +51,34 @@ pub(crate) fn elicitation_channel() -> (ElicitationSender, ElicitationReceiver) 
 /// The task forwards each [`ElicitationRequest`] to the IDE and returns the response
 /// via the embedded oneshot channel. It terminates cleanly when:
 /// - `elicitation_rx` is dropped (session entry dropped, channel closed).
-/// - `cancel_signal` is notified (session cancelled or reaped).
+///
+/// A cancelled turn drops its `ask_user` future, which withdraws the pending question; the
+/// bridge itself lives as long as the session.
 ///
 /// # Arguments
 ///
 /// - `cx`: ACP connection to the IDE.
 /// - `elicitation_rx`: Receives elicitation requests from the agent loop.
-/// - `cancel_signal`: Session cancel notify — bridge exits on notification.
 pub(crate) fn spawn_elicitation_bridge(
     cx: acp::v1::ConnectionTo<acp::Client>,
     mut elicitation_rx: ElicitationReceiver,
-    cancel_signal: Arc<tokio::sync::Notify>,
 ) -> tokio::task::JoinHandle<()> {
-    // EXEMPT(#5144): returns JoinHandle by contract; per-session lifetime via cancel_signal.
+    // EXEMPT(#5144): returns JoinHandle by contract; aborted with the session entry.
     tokio::spawn(async move {
-        loop {
-            tokio::select! {
-                biased;
-                () = cancel_signal.notified() => {
-                    tracing::debug!("elicitation bridge: session cancelled, exiting");
-                    break;
-                }
-                req = elicitation_rx.recv() => {
-                    let Some(ElicitationRequest { create_req, mut response_tx }) = req else {
-                        // Sender dropped — session entry is gone.
-                        tracing::debug!("elicitation bridge: channel closed, exiting");
-                        break;
-                    };
-                    // A closed receiver means the caller gave up (its deadline fired); stop
-                    // waiting so the next request is not queued behind a dead one.
-                    let result = tokio::select! {
-                        () = response_tx.closed() => continue,
-                        result = send_elicitation(&cx, create_req) => result,
-                    };
-                    let _ = response_tx.send(result);
-                }
-            }
+        while let Some(ElicitationRequest {
+            create_req,
+            mut response_tx,
+        }) = elicitation_rx.recv().await
+        {
+            // A closed receiver means the caller gave up (deadline or cancelled turn); stop
+            // waiting so the next request is not queued behind a dead one.
+            let result = tokio::select! {
+                () = response_tx.closed() => continue,
+                result = send_elicitation(&cx, create_req) => result,
+            };
+            let _ = response_tx.send(result);
         }
+        tracing::debug!("elicitation bridge: channel closed, exiting");
     })
 }
 
@@ -130,7 +121,7 @@ impl ElicitationBridge {
     /// # Errors
     ///
     /// Returns [`AcpError::ChannelClosed`] when the bridge task has exited (session
-    /// cancelled or sender dropped), or [`AcpError::ClientError`] when the IDE returns
+    /// closed or sender dropped), or [`AcpError::ClientError`] when the IDE returns
     /// an error response.
     pub(crate) async fn elicit(
         &self,

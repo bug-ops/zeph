@@ -21,7 +21,7 @@ impl App {
                 self.throbber_state.calc_next();
                 self.wave_tick = self.wave_tick.saturating_add(1);
                 self.tick_delights();
-                self.drop_abandoned_elicitation();
+                self.drop_abandoned_dialogs();
             }
             AppEvent::Resize(_, _) => {
                 self.sessions.current_mut().render_cache.clear();
@@ -41,9 +41,18 @@ impl App {
         }
     }
 
-    /// Close the elicitation dialog once its requester dropped the answer channel, for example
-    /// when an `ask_user` question timed out, so a stale dialog never lingers.
-    fn drop_abandoned_elicitation(&mut self) {
+    /// Close a confirm or elicitation dialog once its requester dropped the answer channel, for
+    /// example when an `ask_user` question timed out or the turn was cancelled, so a stale dialog
+    /// never lingers.
+    fn drop_abandoned_dialogs(&mut self) {
+        if self
+            .confirm_state
+            .as_ref()
+            .and_then(|s| s.response_tx.as_ref())
+            .is_some_and(oneshot::Sender::is_closed)
+        {
+            self.confirm_state = None;
+        }
         let abandoned = self
             .elicitation_state
             .as_ref()

@@ -543,6 +543,11 @@ impl<C: Channel> Agent<C> {
             };
             match rx.try_recv() {
                 Ok(event) => {
+                    // Between turns the token of a canceled turn is still set.
+                    if self.runtime.lifecycle.cancel_token.is_cancelled() {
+                        let fresh = tokio_util::sync::CancellationToken::new();
+                        self.wire_cancel_bridge(&fresh);
+                    }
                     self.handle_elicitation_event(event).await;
                 }
                 Err(tokio::sync::mpsc::error::TryRecvError::Empty) => return,
@@ -619,7 +624,13 @@ impl<C: Channel> Agent<C> {
         self.channel
             .send_status_best_effort("MCP server requesting input…")
             .await;
-        let response = match self.channel.elicit(channel_request).await {
+        let cancel = self.runtime.lifecycle.cancel_token.clone();
+        let answer = tokio::select! {
+            biased;
+            () = cancel.cancelled() => Ok(ElicitationResponse::Cancelled),
+            answer = self.channel.elicit(channel_request) => answer,
+        };
+        let response = match answer {
             Ok(r) => r,
             Err(e) => {
                 tracing::warn!(
@@ -632,6 +643,12 @@ impl<C: Channel> Agent<C> {
             }
         };
         self.channel.clear_status_best_effort().await;
+        // An answer that arrived together with the cancellation must not be accepted.
+        let response = if cancel.is_cancelled() {
+            ElicitationResponse::Cancelled
+        } else {
+            response
+        };
 
         let result = match response {
             ElicitationResponse::Accepted(value) => {

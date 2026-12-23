@@ -3522,6 +3522,7 @@ fn make_agent_loop_args(
         secret_registry: None,
         tool_grants: std::sync::Arc::new(std::sync::Mutex::new(PermissionGrants::default())),
         gates: ToolGates::default(),
+        budget_gate: None,
     }
 }
 
@@ -3687,6 +3688,7 @@ async fn run_agent_loop_publishes_failed_status_on_llm_call_timeout() {
         secret_registry: None,
         tool_grants: std::sync::Arc::new(std::sync::Mutex::new(PermissionGrants::default())),
         gates: ToolGates::default(),
+        budget_gate: None,
     };
 
     let result = run_agent_loop(args).await;
@@ -3854,6 +3856,7 @@ async fn run_agent_loop_finalizes_transcript_anchor_on_llm_error_exit_path() {
         secret_registry: None,
         tool_grants: std::sync::Arc::new(std::sync::Mutex::new(PermissionGrants::default())),
         gates: ToolGates::default(),
+        budget_gate: None,
     };
 
     let result = run_agent_loop(args).await;
@@ -6598,4 +6601,172 @@ mod peer_messaging_integration_tests {
         .expect("send must return well within the timeout, not hang");
         assert_matches!(result, Err(DeliveryError::MailboxFull(_)));
     }
+}
+
+// ── daily limit (#7379) and cancellation (#7380) inside the loop ─────────
+
+/// Allows `calls` model calls, then reports the daily limit as spent.
+struct CallLimitGate(std::sync::atomic::AtomicU32);
+
+impl crate::budget::BudgetGate for CallLimitGate {
+    fn check(&self) -> Result<(), crate::budget::DailyLimitReached> {
+        use std::sync::atomic::Ordering;
+        use zeph_common::money::Cents;
+
+        self.0
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                left.checked_sub(1)
+            })
+            .map(|_| ())
+            .map_err(|_| crate::budget::DailyLimitReached {
+                spent: Cents::new(1.0),
+                limit: Cents::new(1.0),
+            })
+    }
+}
+
+/// Signals when a tool call starts and then never returns from it.
+struct HangingExecutor(Arc<tokio::sync::Notify>);
+
+impl zeph_tools::ToolExecutor for HangingExecutor {
+    fn execute(
+        &self,
+        _response: &str,
+    ) -> impl std::future::Future<Output = Result<Option<ToolOutput>, ToolError>> + Send {
+        std::future::ready(Ok(None))
+    }
+
+    async fn execute_tool_call(&self, _call: &ToolCall) -> Result<Option<ToolOutput>, ToolError> {
+        self.0.notify_one();
+        std::future::pending().await
+    }
+
+    async fn execute_tool_call_confirmed(
+        &self,
+        call: &ToolCall,
+    ) -> Result<Option<ToolOutput>, ToolError> {
+        self.execute_tool_call(call).await
+    }
+
+    fn requires_confirmation(&self, _call: &ToolCall) -> bool {
+        false
+    }
+
+    fn is_tool_speculatable(&self, _tool_id: &str) -> bool {
+        false
+    }
+
+    fn checkpoint_undo(&self, _n: usize) -> zeph_tools::CheckpointActionResult {
+        zeph_tools::CheckpointActionResult::unsupported()
+    }
+
+    fn checkpoint_redo(&self) -> zeph_tools::CheckpointActionResult {
+        zeph_tools::CheckpointActionResult::unsupported()
+    }
+
+    fn checkpoint_list(&self) -> zeph_tools::CheckpointListResult {
+        zeph_tools::CheckpointListResult::default()
+    }
+}
+
+fn shell_call_response() -> zeph_llm::provider::ChatResponse {
+    zeph_llm::provider::ChatResponse::tool_use(
+        None,
+        vec![zeph_llm::provider::ToolUseRequest {
+            id: "call-1".to_owned().into(),
+            name: "shell".into(),
+            input: serde_json::json!({}),
+        }],
+    )
+}
+
+#[tokio::test]
+async fn run_agent_loop_makes_no_model_call_past_the_daily_limit() {
+    let (mock, calls) = MockProvider::default().with_tool_use(vec![
+        shell_call_response(),
+        zeph_llm::provider::ChatResponse::text("done"),
+    ]);
+    let executor = FilteredToolExecutor::new(noop_executor(), ToolPolicy::InheritAll);
+    let mut args = make_agent_loop_args(AnyProvider::Mock(mock), executor, 5);
+    args.budget_gate = Some(Arc::new(CallLimitGate(1.into())));
+    let (status_tx, status_rx) = tokio::sync::watch::channel(SubAgentStatus {
+        state: SubAgentState::Working,
+        last_message: None,
+        turns_used: 0,
+        started_at: std::time::Instant::now(),
+    });
+    args.status_tx = status_tx;
+
+    let result = run_agent_loop(args).await;
+
+    assert!(
+        matches!(result, Err(SubAgentError::DailyBudget(_))),
+        "unexpected outcome: {result:?}"
+    );
+    assert_eq!(*calls.lock().unwrap(), 1);
+    let status = status_rx.borrow().clone();
+    assert_eq!(status.state, SubAgentState::Failed);
+    assert!(
+        status
+            .last_message
+            .is_some_and(|m| m.contains("daily budget exhausted"))
+    );
+}
+
+/// Runs the loop, cancels it once `in_flight` resolves and returns the final status.
+async fn cancel_while_in_flight(
+    provider: AnyProvider,
+    executor: FilteredToolExecutor,
+    in_flight: impl std::future::Future<Output = ()>,
+) -> SubAgentState {
+    let mut args = make_agent_loop_args(provider, executor, 5);
+    let cancel = args.cancel.clone();
+    let (status_tx, status_rx) = tokio::sync::watch::channel(SubAgentStatus {
+        state: SubAgentState::Working,
+        last_message: None,
+        turns_used: 0,
+        started_at: std::time::Instant::now(),
+    });
+    args.status_tx = status_tx;
+    let limit = std::time::Duration::from_secs(10);
+    let run = tokio::spawn(run_agent_loop(args));
+    tokio::time::timeout(limit, in_flight)
+        .await
+        .expect("the call must start");
+    cancel.cancel();
+    tokio::time::timeout(limit, run)
+        .await
+        .expect("a cancelled loop must end without waiting for the call")
+        .unwrap()
+        .unwrap();
+    status_rx.borrow().state
+}
+
+#[tokio::test]
+async fn cancel_ends_the_loop_during_a_tool_call_that_never_returns() {
+    let (mock, _) = MockProvider::default().with_tool_use(vec![shell_call_response()]);
+    let started = Arc::new(tokio::sync::Notify::new());
+    let executor = FilteredToolExecutor::new(
+        Arc::new(HangingExecutor(Arc::clone(&started))),
+        ToolPolicy::InheritAll,
+    );
+
+    let state = cancel_while_in_flight(AnyProvider::Mock(mock), executor, started.notified()).await;
+
+    assert_eq!(state, SubAgentState::Canceled);
+}
+
+#[tokio::test]
+async fn cancel_ends_the_loop_during_a_slow_model_call() {
+    let provider = AnyProvider::Mock(MockProvider::default().with_delay(600_000));
+    let executor = FilteredToolExecutor::new(noop_executor(), ToolPolicy::InheritAll);
+
+    let state = cancel_while_in_flight(
+        provider,
+        executor,
+        tokio::time::sleep(std::time::Duration::from_millis(100)),
+    )
+    .await;
+
+    assert_eq!(state, SubAgentState::Canceled);
 }
