@@ -31,7 +31,10 @@ use zeph_common::native_tools::{FETCH_ID, WEB_SCRAPE_ID, WEB_SCRAPE_OUTPUT_NAME}
 
 use zeph_sanitizer::IpiFilter;
 
-use crate::audit::{AuditEntry, AuditLogger, AuditResult, EgressEvent, chrono_now};
+use crate::audit::{
+    AuditEntry, AuditErrorCategory, AuditErrorDomain, AuditLogger, AuditResult, EgressEvent,
+    chrono_now,
+};
 use crate::config::{EgressConfig, ScrapeConfig};
 use crate::executor::{
     CallAttribution, ClaimSource, ToolCall, ToolError, ToolExecutor, ToolOutput, deserialize_params,
@@ -494,38 +497,20 @@ impl WebScrapeExecutor {
                 error.map_or((None, None, None), |e| {
                     let cat = e.category();
                     (
-                        Some(cat.label().to_owned()),
-                        Some(cat.domain().label().to_owned()),
+                        Some(AuditErrorCategory::from(cat)),
+                        Some(AuditErrorDomain::from(cat.domain())),
                         Some(cat.phase().label().to_owned()),
                     )
                 });
             let entry = AuditEntry {
-                source_kind: None,
-                trust_level: None,
-                timestamp: chrono_now(),
-                tool: tool.into(),
                 command: command.into(),
-                result,
                 duration_ms,
                 error_category,
                 error_domain,
                 error_phase,
                 claim_source: Some(ClaimSource::WebScrape),
-                mcp_server_id: None,
-                injection_flagged: false,
-                embedding_anomalous: false,
-                cross_boundary_mcp_to_acp: false,
-                adversarial_policy_decision: None,
-                exit_code: None,
-                truncated: false,
-                attribution: attribution.clone(),
-                policy_match: None,
                 correlation_id,
-                vigil_risk: None,
-                execution_env: None,
-                resolved_cwd: None,
-                scope_at_definition: None,
-                scope_at_dispatch: None,
+                ..AuditEntry::new(tool.into(), result, attribution.clone())
             };
             logger.log(&entry).await;
         }
@@ -1100,7 +1085,14 @@ fn parse_and_extract(
     extract: &ExtractMode,
     limit: usize,
 ) -> Result<String, ToolError> {
-    let soup = scrape_core::Soup::parse(html);
+    // `Soup::parse` turns a parse failure into an empty document, which reads as "no match".
+    let soup = scrape_core::Soup::parse_with_config(html, scrape_core::SoupConfig::default())
+        .map_err(|e| {
+            ToolError::Execution(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("HTML parse error: {e}"),
+            ))
+        })?;
 
     let tags = soup.find_all(selector).map_err(|e| {
         ToolError::Execution(std::io::Error::new(
@@ -1301,6 +1293,13 @@ mod tests {
         let html = "<html><body></body></html>";
         let result = parse_and_extract(html, "[[[invalid", &ExtractMode::Text, 10);
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn nesting_over_max_depth_errors() {
+        let html = format!("{}x{}", "<div>".repeat(600), "</div>".repeat(600));
+        let result = parse_and_extract(&html, "div", &ExtractMode::Text, 10);
+        assert_matches!(result, Err(ToolError::Execution(e)) if e.to_string().contains("nesting depth"));
     }
 
     #[test]

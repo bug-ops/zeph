@@ -2262,6 +2262,44 @@ impl Message {
     }
 }
 
+/// Whether the last non-`System` message carries tool results, so the next reply answers a tool
+/// exchange.
+///
+/// A model may end such an exchange without text on purpose, and repeating the request would repeat
+/// the tools' effects, so callers treat a blank reply there differently from a failed one. Trailing
+/// `System` messages (the `start_focus` checkpoint) do not end the exchange.
+///
+/// # Examples
+///
+/// ```
+/// use zeph_llm::provider::{Message, MessagePart, Role, ends_with_tool_result};
+///
+/// let result = Message::from_parts(
+///     Role::User,
+///     vec![MessagePart::ToolResult {
+///         tool_use_id: "call-1".into(),
+///         content: "sent".to_owned(),
+///         is_error: false,
+///     }],
+/// );
+/// let checkpoint = Message::from_legacy(Role::System, "focus started");
+///
+/// assert!(ends_with_tool_result(&[result, checkpoint]));
+/// assert!(!ends_with_tool_result(&[Message::from_legacy(Role::User, "hello")]));
+/// ```
+#[must_use]
+pub fn ends_with_tool_result(messages: &[Message]) -> bool {
+    messages
+        .iter()
+        .rev()
+        .find(|m| m.role != Role::System)
+        .is_some_and(|m| {
+            m.parts
+                .iter()
+                .any(|part| matches!(part, MessagePart::ToolResult { .. }))
+        })
+}
+
 /// Core abstraction for all LLM inference backends.
 ///
 /// Every backend — `Ollama`, `Claude`, `OpenAI`, `Gemini`, `Candle` — implements this trait.

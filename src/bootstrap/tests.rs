@@ -1287,3 +1287,56 @@ fn background_subsystem_providers_are_metered() {
         assert!(provider.is_metered(), "{subsystem}");
     }
 }
+
+/// #7346: an unset `topology_provider` must classify on the primary provider, not on whatever
+/// entry comes first in the pool.
+#[test]
+fn topology_advisor_defaults_to_the_primary_provider_not_the_first_entry() {
+    let mut config = Config::load(Path::new("/nonexistent")).unwrap();
+    config.llm.providers = vec![
+        ProviderEntry {
+            embed: true,
+            model: Some("embed-model".into()),
+            ..ollama_entry("embedder")
+        },
+        ProviderEntry {
+            default: true,
+            model: Some("chat-model".into()),
+            ..ollama_entry("chat")
+        },
+    ];
+    config.orchestration.adaptorch.enabled = true;
+    let builder = super::AppBuilder::for_test(config);
+
+    let provider = builder
+        .topology_classify_provider()
+        .expect("the primary provider builds")
+        .billed_by_agent();
+
+    assert_eq!(provider.model_identifier(), "chat-model");
+}
+
+/// The billing exits of the wrapper: only `metered` reports into a queue.
+#[test]
+#[tracing_test::traced_test]
+fn optional_subsystem_provider_states_who_bills_it_and_names_the_config_key() {
+    let mut config = Config::load(Path::new("/nonexistent")).unwrap();
+    config.llm.providers = vec![ollama_entry("local")];
+    config.orchestration.planner_provider = "local".into();
+    config.orchestration.verify_provider = "missing".into();
+    let builder = super::AppBuilder::for_test(config);
+
+    let planner = || builder.build_planner_provider().expect("configured");
+    assert!(!planner().billed_by_agent().is_metered());
+    assert!(
+        planner()
+            .metered(
+                &builder.usage_queue(),
+                zeph_memory::UsageSource::Orchestration
+            )
+            .is_metered()
+    );
+    assert!(builder.build_predicate_provider().is_none());
+    assert!(builder.build_verify_provider().is_none());
+    assert!(logs_contain("orchestration.verify_provider"));
+}

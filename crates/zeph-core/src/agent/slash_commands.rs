@@ -258,10 +258,13 @@ impl<C: crate::channel::Channel> Agent<C> {
             } else {
                 adv.provider.as_str()
             };
+            let policies = adv
+                .policy_count
+                .map_or_else(|| "load failed".to_owned(), |n| n.to_string());
             let _ = writeln!(
                 out,
                 "Adv gate:  enabled (provider={}, policies={}, fail_open={}, timeout_ms={})",
-                provider_display, adv.policy_count, adv.fail_open, adv.timeout_ms
+                provider_display, policies, adv.fail_open, adv.timeout_ms
             );
         }
         append_cost_section(&mut out, metrics.cost_cents, &metrics.provider_breakdown);
@@ -1289,7 +1292,11 @@ impl<C: Channel + Send + 'static> SessionControlAccess for Agent<C> {
     fn session_status<'a>(
         &'a mut self,
     ) -> Pin<Box<dyn Future<Output = Result<String, CommandError>> + Send + 'a>> {
-        Box::pin(async move { Ok(self.handle_status_as_string()) })
+        Box::pin(async move {
+            // Calls made by commands since the last turn are still queued.
+            self.drain_call_usage().await;
+            Ok(self.handle_status_as_string())
+        })
     }
 
     // ----- /guardrail -----

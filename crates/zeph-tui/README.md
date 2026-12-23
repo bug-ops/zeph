@@ -233,7 +233,6 @@ Entries come from three registries in the `command` module — `command_registry
 | `sandbox:status` | Show sandbox backend, denied domains, fail-if-unavailable |
 | `log:status` | Show log file path and recent entries |
 | `config:migrate` | Show config migration diff (missing parameters) |
-| `compaction:status` | Show server-side compaction status |
 | `tafc:status` | Show Think-Augmented Function Calling status |
 | `memory:forgetting-sweep` | Run the forgetting sweep once |
 | `memory:trajectory` / `memory:tree` | Show trajectory / memory-tree statistics |

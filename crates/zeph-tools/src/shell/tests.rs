@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 use super::*;
+use crate::audit::chrono_now;
 use std::assert_matches;
 
 fn default_config() -> ShellConfig {

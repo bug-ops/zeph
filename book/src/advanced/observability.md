@@ -71,6 +71,19 @@ max_daily_cents = 2500   # Daily spending limit in cents (default: 2500 = $25.00
 
 Budget resets at UTC midnight. When `max_daily_cents` is reached, LLM calls are blocked until the next reset.
 
+### Plans at the Daily Limit
+
+A running [plan](../concepts/task-orchestration.md) checks the limit before each step that calls a
+model. If the limit is reached, running tasks are canceled and the plan is paused instead of failed:
+
+```text
+Plan paused: the daily limit is reached. Use `/plan retry` and then `/plan confirm` once budget is available.
+```
+
+Completed tasks are not run again. If the last task is the one that crosses the limit, the plan
+stays completed and you see the task results without a summary. A sub-agent that is already running
+does not check the limit between its own steps.
+
 In `zeph serve`, each session gets its own cost tracker built from `[cost]`, but all sessions of the process share one daily ledger: `max_daily_cents` is a single cap across sessions, reset at UTC midnight and not persisted across restarts. Session spend is tracked per session. No tracker is attached when `enabled = false`.
 
 Current spend is exposed as `cost_spent_cents` in `MetricsSnapshot` and visible in the TUI dashboard.

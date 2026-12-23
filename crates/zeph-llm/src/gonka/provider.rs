@@ -15,7 +15,7 @@ use crate::embed::truncate_for_embed;
 use crate::error::LlmError;
 use crate::gonka::endpoints::{EndpointPool, now_ns};
 use crate::gonka::signer::RequestSigner;
-use crate::openai::{OpenAiConfig, OpenAiProvider};
+use crate::openai::{OpenAiConfig, OpenAiProvider, check_refusal_field};
 use crate::provider::ResponseUsage;
 use crate::provider::{ChatResponse, ChatStream, LlmProvider, Message, ToolDefinition};
 use crate::sse::openai_sse_to_stream;
@@ -58,6 +58,8 @@ struct ChatChoice {
 struct ChatMessage {
     // `None` for a refusal (`content: null`): the reply is billed but is not an answer.
     content: Option<String>,
+    #[serde(default)]
+    refusal: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -336,6 +338,19 @@ impl GonkaProvider {
         self
     }
 
+    /// Record the usage of `resp` and take its answer: a refusal is billed, then reported.
+    fn reply_content(&self, resp: OpenAiChatResponse) -> Result<String, LlmError> {
+        if let Some(ref usage) = resp.usage {
+            self.store_usage(usage);
+        }
+        let empty = || LlmError::EmptyResponse {
+            provider: "gonka".into(),
+        };
+        let message = resp.choices.into_iter().next().ok_or_else(empty)?.message;
+        check_refusal_field(&self.provider_name, message.refusal.as_deref())?;
+        message.content.ok_or_else(empty)
+    }
+
     fn store_usage(&self, usage: &OpenAiUsage) {
         let cached = usage
             .prompt_tokens_details
@@ -421,17 +436,7 @@ impl LlmProvider for GonkaProvider {
             return Err(crate::http::map_error_response(status, &text, "gonka"));
         }
 
-        let resp: OpenAiChatResponse = serde_json::from_str(&text)?;
-        if let Some(ref usage) = resp.usage {
-            self.store_usage(usage);
-        }
-        resp.choices
-            .into_iter()
-            .next()
-            .and_then(|c| c.message.content)
-            .ok_or(LlmError::EmptyResponse {
-                provider: "gonka".into(),
-            })
+        self.reply_content(serde_json::from_str(&text)?)
     }
 
     async fn chat_stream(&self, messages: &[Message]) -> Result<ChatStream, LlmError> {
@@ -606,19 +611,7 @@ impl LlmProvider for GonkaProvider {
             return Err(crate::http::api_failure("gonka", status, &text));
         }
 
-        let resp: OpenAiChatResponse = serde_json::from_str(&text)?;
-        if let Some(ref usage) = resp.usage {
-            self.store_usage(usage);
-        }
-
-        let content = resp
-            .choices
-            .into_iter()
-            .next()
-            .and_then(|c| c.message.content)
-            .ok_or(LlmError::EmptyResponse {
-                provider: "gonka".into(),
-            })?;
+        let content = self.reply_content(serde_json::from_str(&text)?)?;
 
         serde_json::from_str::<T>(&content).map_err(|e| LlmError::StructuredParse(e.to_string()))
     }

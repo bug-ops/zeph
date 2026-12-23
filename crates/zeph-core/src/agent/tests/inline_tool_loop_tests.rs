@@ -779,6 +779,8 @@ async fn elicitation_event_during_tool_execution_is_handled() {
 mod run_inline_timeout {
     use std::time::Duration;
 
+    use crate::agent::scheduler_loop::SchedulerLoopEnd;
+
     use zeph_orchestration::{
         DagScheduler, GraphStatus, RuleBasedRouter, TaskGraph, TaskNode, TaskStatus, TimeoutPolicy,
     };
@@ -866,7 +868,7 @@ mod run_inline_timeout {
 
         assert_eq!(
             status,
-            GraphStatus::Failed,
+            SchedulerLoopEnd::Finished(GraphStatus::Failed),
             "timed-out RunInline task with default Abort strategy fails the graph"
         );
         assert_eq!(scheduler.graph().tasks[0].status, TaskStatus::Failed);
@@ -902,7 +904,7 @@ mod run_inline_timeout {
             .await
             .unwrap();
 
-        assert_eq!(status, GraphStatus::Completed);
+        assert_eq!(status, SchedulerLoopEnd::Finished(GraphStatus::Completed));
         assert_eq!(scheduler.graph().tasks[0].status, TaskStatus::Completed);
     }
 
@@ -952,7 +954,7 @@ mod run_inline_timeout {
 
         assert_eq!(
             status,
-            GraphStatus::Failed,
+            SchedulerLoopEnd::Finished(GraphStatus::Failed),
             "a RunInline task with no override must now be capped by the global default \
              (previously this dispatch path was entirely unbounded)"
         );
@@ -1015,7 +1017,7 @@ mod run_inline_timeout {
 
         assert_eq!(
             status,
-            GraphStatus::Completed,
+            SchedulerLoopEnd::Finished(GraphStatus::Completed),
             "recovery absorbs task 0's timeout; graph continues and completes via task 1"
         );
         assert_eq!(scheduler.graph().tasks[0].status, TaskStatus::Completed);

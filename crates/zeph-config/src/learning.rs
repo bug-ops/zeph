@@ -379,7 +379,7 @@ pub struct LearningConfig {
     #[serde(default)]
     pub trace_extraction_provider: ProviderName,
     /// Provider name from `[[llm.providers]]` for embedding calls during trace extraction.
-    /// Must reference a provider that supports `embed()`. Empty = fall back to the primary provider.
+    /// Must reference a provider that supports `embed()`. Empty = the primary embed provider.
     #[serde(default)]
     pub trace_extraction_embedding_provider: ProviderName,
     /// Maximum user messages to include per extraction session. Default: 200.

@@ -80,6 +80,8 @@ pub(super) enum ClaudeModel {
 pub(super) struct ModelCapabilities {
     /// `Extended` thinking is converted to `effort`; `budget_tokens` is rejected or deprecated.
     pub prefers_effort: bool,
+    /// Accepts `thinking.type = "adaptive"`; other models reject it with HTTP 400.
+    pub adaptive_thinking: bool,
     /// A trailing assistant message (prefill) is rejected regardless of thinking state.
     pub rejects_prefill: bool,
     /// The model thinks even when `thinking` is not configured, so `max_tokens` needs headroom.
@@ -130,6 +132,7 @@ impl ModelCapabilities {
 
     const NONE: Self = Self {
         prefers_effort: false,
+        adaptive_thinking: false,
         rejects_prefill: false,
         thinking_always_on: false,
         forbids_forced_tool_choice: false,
@@ -148,6 +151,7 @@ impl ModelCapabilities {
     /// Opus 4.7 and later share the strict request surface.
     const STRICT: Self = Self {
         prefers_effort: true,
+        adaptive_thinking: true,
         rejects_prefill: true,
         server_compaction: true,
         native_window: Some(WINDOW_1M),
@@ -243,6 +247,7 @@ impl ClaudeModel {
                 ..none
             },
             Self::Sonnet46 => ModelCapabilities {
+                adaptive_thinking: true,
                 rejects_prefill: true,
                 server_compaction: true,
                 needs_interleaved_beta: true,
@@ -251,6 +256,7 @@ impl ClaudeModel {
             },
             Self::Opus46 => ModelCapabilities {
                 prefers_effort: true,
+                adaptive_thinking: true,
                 server_compaction: true,
                 native_window: Some(WINDOW_1M),
                 ..none
@@ -291,6 +297,7 @@ impl ClaudeModel {
             },
             Self::Unknown => ModelCapabilities {
                 prefers_effort: true,
+                adaptive_thinking: true,
                 rejects_prefill: true,
                 forbids_forced_tool_choice: true,
                 ..none
@@ -406,6 +413,25 @@ mod tests {
             ClaudeModel::Unknown,
         ] {
             assert!(!m.capabilities().supports_fast_mode, "{m:?}");
+        }
+    }
+
+    #[test]
+    fn adaptive_thinking_matrix() {
+        for m in [ClaudeModel::Legacy, ClaudeModel::Haiku45] {
+            assert!(!m.capabilities().adaptive_thinking, "{m:?}");
+        }
+        for m in [
+            ClaudeModel::Sonnet46,
+            ClaudeModel::Opus46,
+            ClaudeModel::Opus47,
+            ClaudeModel::Haiku55,
+            ClaudeModel::Sonnet56,
+            ClaudeModel::Fable52,
+            ClaudeModel::Mythos51,
+            ClaudeModel::Unknown,
+        ] {
+            assert!(m.capabilities().adaptive_thinking, "{m:?}");
         }
     }
 

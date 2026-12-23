@@ -21,7 +21,7 @@ use crate::embed::owned_strs;
 use crate::error::LlmError;
 use crate::provider::{
     ChatExtras, ChatResponse, ChatStream, LlmFuture, LlmProvider, Message, ResponseUsage,
-    ToolDefinition,
+    ToolDefinition, ends_with_tool_result,
 };
 use crate::status::StatusReporter;
 use zeph_common::math::cosine_similarity;
@@ -66,6 +66,18 @@ impl RouterProvider {
         }
         outcome.response
     }
+}
+
+/// A text reply with nothing to show and no compaction summary to deliver.
+fn is_blank_reply(response: &ChatResponse) -> bool {
+    matches!(
+        response,
+        ChatResponse::Text {
+            text,
+            compaction: None,
+            ..
+        } if text.trim().is_empty()
+    )
 }
 
 /// Record a provider error during the fallback loop and emit a warning log.
@@ -759,6 +771,7 @@ impl LlmProvider for RouterProvider {
             };
 
             // Bandit routing for tool calls: select a single provider, no quality escalation.
+            // ASSUMPTION: it has no fallback path, so a blank reply is returned to the agent loop.
             if router.strategy == RouterStrategy::Bandit {
                 let query = messages
                     .last()
@@ -797,6 +810,8 @@ impl LlmProvider for RouterProvider {
             // loop surfaces the actionable diagnostic (e.g. `ModelCapabilityMismatch`'s
             // enriched message from #5795) instead of a generic `NoProviders`.
             let mut last_err: Option<LlmError> = None;
+            // After a tool result a model may end the turn without text on purpose.
+            let reply_optional = ends_with_tool_result(&messages);
             for p in &providers {
                 if !p.supports_tool_use() {
                     continue;
@@ -823,6 +838,15 @@ impl LlmProvider for RouterProvider {
                         .await
                         .map(|r| (r, ChatExtras::default()))
                 };
+                let result = result.and_then(|(r, extras)| {
+                    if !reply_optional && is_blank_reply(&r) {
+                        Err(LlmError::EmptyResponse {
+                            provider: p.name().to_owned(),
+                        })
+                    } else {
+                        Ok((r, extras))
+                    }
+                });
                 match result {
                     Ok((r, extras)) => {
                         router.record_availability(

@@ -20,6 +20,8 @@
 use std::path::Path;
 
 use zeph_common::ToolName;
+use zeph_common::error_taxonomy::{ErrorDomain, ToolErrorCategory};
+pub use zeph_common::risk::VigilRiskLevel;
 
 use crate::config::AuditConfig;
 
@@ -113,6 +115,111 @@ enum AuditDestination {
     File(tokio::sync::Mutex<tokio::fs::File>),
 }
 
+/// Why an invocation was refused, failed or altered, as written to `error_category`.
+///
+/// Serializes as [`label`](Self::label), so the JSONL output holds a flat string.
+///
+/// # Examples
+///
+/// ```
+/// use zeph_tools::{AuditErrorCategory, ToolErrorCategory};
+///
+/// assert_eq!(AuditErrorCategory::OutOfScope.label(), "out_of_scope");
+/// let category = AuditErrorCategory::from(ToolErrorCategory::Timeout);
+/// assert_eq!(category.label(), "timeout");
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AuditErrorCategory {
+    /// The tool itself failed; the category comes from the shared error taxonomy.
+    Tool(ToolErrorCategory),
+    /// A pre-execution check refused the call.
+    PreExecutionBlock,
+    /// The tool is outside the active capability scope.
+    OutOfScope,
+    /// An allowed call was denied because the session trajectory reached critical risk.
+    TrajectoryCriticalDowngrade,
+    /// The trajectory sentinel returned to calm on its own.
+    TrajectoryAutoRecover,
+    /// The content firewall withheld a tool output.
+    VigilBlocked,
+    /// The content firewall rewrote a tool output.
+    VigilSanitized,
+    /// An MCP media attachment failed validation.
+    MediaRejected,
+}
+
+impl AuditErrorCategory {
+    /// The string written to the audit log.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Tool(category) => category.label(),
+            Self::PreExecutionBlock => "pre_execution_block",
+            Self::OutOfScope => "out_of_scope",
+            Self::TrajectoryCriticalDowngrade => "trajectory_critical_downgrade",
+            Self::TrajectoryAutoRecover => "trajectory_auto_recover",
+            Self::VigilBlocked => "vigil_blocked",
+            Self::VigilSanitized => "vigil_sanitized",
+            Self::MediaRejected => "media_rejected",
+        }
+    }
+}
+
+impl From<ToolErrorCategory> for AuditErrorCategory {
+    fn from(category: ToolErrorCategory) -> Self {
+        Self::Tool(category)
+    }
+}
+
+impl serde::Serialize for AuditErrorCategory {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.label())
+    }
+}
+
+/// Coarse area of an audit record's failure, as written to `error_domain`.
+///
+/// Serializes as [`label`](Self::label).
+///
+/// # Examples
+///
+/// ```
+/// use zeph_tools::{AuditErrorDomain, ErrorDomain};
+///
+/// assert_eq!(AuditErrorDomain::Security.label(), "security");
+/// assert_eq!(AuditErrorDomain::from(ErrorDomain::Action).label(), "action");
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AuditErrorDomain {
+    /// The recovery domain of a tool failure from the shared error taxonomy.
+    Tool(ErrorDomain),
+    /// A security control produced the record.
+    Security,
+}
+
+impl AuditErrorDomain {
+    /// The string written to the audit log.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Tool(domain) => domain.label(),
+            Self::Security => "security",
+        }
+    }
+}
+
+impl From<ErrorDomain> for AuditErrorDomain {
+    fn from(domain: ErrorDomain) -> Self {
+        Self::Tool(domain)
+    }
+}
+
+impl serde::Serialize for AuditErrorDomain {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.label())
+    }
+}
+
 /// A single tool invocation record written to the audit log.
 ///
 /// Serialized as a flat JSON object (newline-terminated). Optional fields are omitted
@@ -140,12 +247,12 @@ pub struct AuditEntry {
     pub result: AuditResult,
     /// Wall-clock duration from invocation start to completion, in milliseconds.
     pub duration_ms: u64,
-    /// Fine-grained error category label from the taxonomy. `None` for successful executions.
+    /// Fine-grained error category. `None` for successful executions.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub error_category: Option<String>,
+    pub error_category: Option<AuditErrorCategory>,
     /// High-level error domain for recovery dispatch. `None` for successful executions.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub error_domain: Option<String>,
+    pub error_domain: Option<AuditErrorDomain>,
     /// Invocation phase in which the error occurred per arXiv:2601.16280 taxonomy.
     /// `None` for successful executions.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -227,6 +334,65 @@ pub struct AuditEntry {
 }
 
 impl AuditEntry {
+    /// Build a record with only the fields every producer has: what ran, how it ended and who
+    /// asked for it.
+    ///
+    /// The timestamp is the current time; every other field is empty, `false`, zero or `None`.
+    /// Producers set the fields they know with struct update syntax, so a new field does not have
+    /// to be added at every call site.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use zeph_tools::{AuditEntry, AuditResult, CallAttribution, ToolName};
+    ///
+    /// let entry = AuditEntry {
+    ///     command: "ls".to_owned(),
+    ///     ..AuditEntry::new(
+    ///         ToolName::new("shell"),
+    ///         AuditResult::Success,
+    ///         CallAttribution::default(),
+    ///     )
+    /// };
+    /// assert_eq!(entry.duration_ms, 0);
+    /// assert!(entry.error_category.is_none());
+    /// ```
+    #[must_use]
+    pub fn new(
+        tool: ToolName,
+        result: AuditResult,
+        attribution: crate::executor::CallAttribution,
+    ) -> Self {
+        Self {
+            timestamp: chrono_now(),
+            tool,
+            command: String::new(),
+            result,
+            duration_ms: 0,
+            error_category: None,
+            error_domain: None,
+            error_phase: None,
+            claim_source: None,
+            mcp_server_id: None,
+            injection_flagged: false,
+            embedding_anomalous: false,
+            cross_boundary_mcp_to_acp: false,
+            adversarial_policy_decision: None,
+            exit_code: None,
+            truncated: false,
+            policy_match: None,
+            correlation_id: None,
+            vigil_risk: None,
+            execution_env: None,
+            resolved_cwd: None,
+            scope_at_definition: None,
+            scope_at_dispatch: None,
+            attribution,
+            source_kind: None,
+            trust_level: None,
+        }
+    }
+
     /// Build a memory-write audit record (issue #6490, `MemGhost`).
     ///
     /// Reuses [`ClaimSource::Memory`](crate::executor::ClaimSource::Memory) and the existing
@@ -255,32 +421,15 @@ impl AuditEntry {
         trust_level: Option<&str>,
     ) -> Self {
         Self {
-            timestamp: chrono_now(),
-            tool: zeph_common::ToolName::new("memory_write"),
             command: preview.into(),
-            result: AuditResult::Success,
-            duration_ms: 0,
-            error_category: None,
-            error_domain: None,
-            error_phase: None,
             claim_source: Some(crate::executor::ClaimSource::Memory),
-            mcp_server_id: None,
-            injection_flagged: false,
-            embedding_anomalous: false,
-            cross_boundary_mcp_to_acp: false,
-            adversarial_policy_decision: None,
-            exit_code: None,
-            truncated: false,
-            policy_match: None,
-            correlation_id: None,
-            vigil_risk: None,
-            execution_env: None,
-            resolved_cwd: None,
-            scope_at_definition: None,
-            scope_at_dispatch: None,
-            attribution: crate::executor::CallAttribution::for_caller(caller_id),
             source_kind: source_kind.map(str::to_owned),
             trust_level: trust_level.map(str::to_owned),
+            ..Self::new(
+                ToolName::new("memory_write"),
+                AuditResult::Success,
+                crate::executor::CallAttribution::for_caller(caller_id),
+            )
         }
     }
 
@@ -307,56 +456,23 @@ impl AuditEntry {
     #[must_use]
     pub fn pre_execution_block(block: &crate::verifier::PreDispatchBlock) -> Self {
         Self {
-            timestamp: chrono_now(),
-            tool: block.tool.clone(),
             command: block.args_json.clone(),
-            result: AuditResult::Blocked {
-                reason: block.detail(),
-            },
-            duration_ms: 0,
-            error_category: Some("pre_execution_block".to_owned()),
-            error_domain: Some("security".to_owned()),
+            error_category: Some(AuditErrorCategory::PreExecutionBlock),
+            error_domain: Some(AuditErrorDomain::Security),
             error_phase: Some(
                 crate::error_taxonomy::ToolInvocationPhase::Setup
                     .label()
                     .to_owned(),
             ),
-            claim_source: None,
-            mcp_server_id: None,
-            injection_flagged: false,
-            embedding_anomalous: false,
-            cross_boundary_mcp_to_acp: false,
-            adversarial_policy_decision: None,
-            exit_code: None,
-            truncated: false,
-            policy_match: None,
-            correlation_id: None,
-            vigil_risk: None,
-            execution_env: None,
-            resolved_cwd: None,
-            scope_at_definition: None,
-            scope_at_dispatch: None,
-            attribution: block.attribution.clone(),
-            source_kind: None,
-            trust_level: None,
+            ..Self::new(
+                block.tool.clone(),
+                AuditResult::Blocked {
+                    reason: block.detail(),
+                },
+                block.attribution.clone(),
+            )
         }
     }
-}
-
-#[non_exhaustive]
-/// Risk level assigned by the VIGIL pre-sanitizer gate to a flagged tool output.
-///
-/// Emitted in [`AuditEntry::vigil_risk`] when VIGIL fires.
-/// Colocated with `AuditEntry` so the audit JSONL schema is self-contained.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum VigilRiskLevel {
-    /// Reserved for future use: heuristic match below the primary threshold.
-    Low,
-    /// Single-pattern match in non-strict mode.
-    Medium,
-    /// ≥2 distinct pattern categories OR `strict_mode = true`.
-    High,
 }
 
 /// Outcome of a tool invocation, serialized as a tagged JSON object.
@@ -606,8 +722,8 @@ mod tests {
                 reason: "blocked command: sudo".into(),
             },
             duration_ms: 0,
-            error_category: Some("policy_blocked".to_owned()),
-            error_domain: Some("action".to_owned()),
+            error_category: Some(ToolErrorCategory::PolicyBlocked.into()),
+            error_domain: Some(ErrorDomain::Action.into()),
             error_phase: None,
             claim_source: None,
             mcp_server_id: None,
@@ -677,8 +793,8 @@ mod tests {
             command: "sleep 999".into(),
             result: AuditResult::Timeout,
             duration_ms: 30000,
-            error_category: Some("timeout".to_owned()),
-            error_domain: Some("system".to_owned()),
+            error_category: Some(ToolErrorCategory::Timeout.into()),
+            error_domain: Some(ErrorDomain::System.into()),
             error_phase: None,
             claim_source: None,
             mcp_server_id: None,
@@ -1035,5 +1151,62 @@ mod tests {
     #[test]
     fn log_tool_risk_summary_empty_input_does_not_panic() {
         log_tool_risk_summary(&[]);
+    }
+
+    #[test]
+    fn audit_error_category_labels_are_the_logged_strings() {
+        let table = [
+            (AuditErrorCategory::PreExecutionBlock, "pre_execution_block"),
+            (AuditErrorCategory::OutOfScope, "out_of_scope"),
+            (
+                AuditErrorCategory::TrajectoryCriticalDowngrade,
+                "trajectory_critical_downgrade",
+            ),
+            (
+                AuditErrorCategory::TrajectoryAutoRecover,
+                "trajectory_auto_recover",
+            ),
+            (AuditErrorCategory::VigilBlocked, "vigil_blocked"),
+            (AuditErrorCategory::VigilSanitized, "vigil_sanitized"),
+            (AuditErrorCategory::MediaRejected, "media_rejected"),
+            (
+                ToolErrorCategory::PolicyBlocked.into(),
+                ToolErrorCategory::PolicyBlocked.label(),
+            ),
+        ];
+        for (category, label) in table {
+            assert_eq!(category.label(), label);
+            assert_eq!(serde_json::to_value(category).unwrap(), label);
+        }
+        assert_eq!(AuditErrorDomain::Security.label(), "security");
+        assert_eq!(
+            AuditErrorDomain::from(ErrorDomain::System).label(),
+            "system"
+        );
+    }
+
+    #[test]
+    fn new_entry_serializes_only_the_given_fields() {
+        let entry = AuditEntry::new(
+            ToolName::new("shell"),
+            AuditResult::Timeout,
+            crate::CallAttribution::for_caller("alice"),
+        );
+        let json = serde_json::to_value(&entry).unwrap();
+        let object = json.as_object().unwrap();
+        let mut keys: Vec<&str> = object.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            [
+                "caller_id",
+                "command",
+                "duration_ms",
+                "result",
+                "timestamp",
+                "tool"
+            ]
+        );
+        assert_eq!(object["caller_id"], "alice");
     }
 }

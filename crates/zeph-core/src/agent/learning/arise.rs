@@ -35,6 +35,22 @@ impl<C: Channel> Agent<C> {
         )
     }
 
+    /// [`Self::resolve_background_provider`] for embeddings: an empty name is the primary embed
+    /// provider, not the generation provider.
+    pub(crate) fn resolve_background_embed_provider(
+        &self,
+        provider_name: &str,
+    ) -> zeph_llm::any::AnyProvider {
+        if provider_name.is_empty() {
+            self.metered(
+                self.embedding_provider.clone(),
+                zeph_memory::UsageSource::Background,
+            )
+        } else {
+            self.resolve_background_provider(provider_name)
+        }
+    }
+
     fn named_or_primary_provider(&self, provider_name: &str) -> zeph_llm::any::AnyProvider {
         if provider_name.is_empty() {
             return self.provider.clone();
@@ -188,5 +204,36 @@ impl<C: Channel> Agent<C> {
             domain_success_gate: config.domain_success_gate,
         };
         self.try_spawn_learning_task_scoped(status, super::background::arise_trace_task(args));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use zeph_llm::any::AnyProvider;
+    use zeph_llm::mock::MockProvider;
+    use zeph_llm::provider::LlmProvider as _;
+
+    use crate::agent::Agent;
+    use crate::agent::agent_tests::{
+        MockChannel, MockToolExecutor, create_test_registry, mock_provider,
+    };
+
+    #[test]
+    fn empty_embedding_provider_name_resolves_to_the_primary_embed_provider() {
+        let embed = MockProvider::default().with_model_identifier("embed-model");
+        let agent = Agent::new(
+            mock_provider(vec![]),
+            MockChannel::new(vec![]),
+            create_test_registry(),
+            None,
+            5,
+            MockToolExecutor::no_tools(),
+        )
+        .with_embedding_provider(AnyProvider::Mock(embed));
+
+        let resolved = agent.resolve_background_embed_provider("");
+
+        assert_eq!(resolved.model_identifier(), "embed-model");
+        std::assert_matches!(resolved, AnyProvider::Metered(_));
     }
 }

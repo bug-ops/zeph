@@ -6,7 +6,7 @@
 //! This module provides [`CliChannel`], the default channel used when Zeph
 //! runs in CLI mode.  It handles two stdin modes transparently:
 //!
-//! * **TTY** — uses `line_editor::read_line` for readline-style interaction.
+//! * **TTY** — uses `line_editor::read_line_yieldable` for readline-style interaction.
 //! * **Piped** — reads lines from a `BufReader` in a dedicated OS thread.
 //!
 //! Input is always processed in a background task so that [`Channel::recv`] is
@@ -19,9 +19,9 @@ use std::collections::VecDeque;
 use std::io::{BufReader, IsTerminal};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::{Notify, mpsc, watch};
 use zeph_common::path_guard::{PathRejection, classify_relative_path};
 use zeph_core::channel::{
     ASK_USER_COMMAND_NOTICE, ASK_USER_RETRY_HINT, AskUserOutcome, AskUserRequest, AskUserSupport,
@@ -53,14 +53,14 @@ struct StdinCoordination {
     /// bumped [`Self::parked_generation`], and is about to park on `resume`
     /// — i.e. it has genuinely stopped touching stdin. Paired with
     /// `parked_generation` because a bare `Notify` permit can be stored by an
-    /// ack fired with no waiter (e.g. after `ElicitGuard::acquire()` already
+    /// ack fired with no waiter (e.g. after `OwnedElicitGuard::acquire()` already
     /// gave up via [`ACK_HANDSHAKE_TIMEOUT`]) and then be wrongly consumed by
     /// a *later* `acquire()` call that never actually waited for its own
     /// reader parking — `acquire()` must check the generation to reject such
     /// a stale permit (#6404).
     ack: Notify,
     /// Incremented by `run_tty_reader` immediately before each `ack.notify_one()`
-    /// call, i.e. once per genuine park. `ElicitGuard::acquire()` captures the
+    /// call, i.e. once per genuine park. `OwnedElicitGuard::acquire()` captures the
     /// value at entry and only accepts an ack whose observed generation is
     /// strictly greater — defeating stale permits left over from an earlier,
     /// unrelated park (see `ack` doc above).
@@ -78,7 +78,7 @@ impl StdinCoordination {
     }
 }
 
-/// Bound on how long [`ElicitGuard::acquire`] waits for `run_tty_reader`'s ack
+/// Bound on how long [`OwnedElicitGuard::acquire`] waits for `run_tty_reader`'s ack
 /// handshake before proceeding anyway.
 ///
 /// The background reader's `event::poll` cycle is at most 50ms, so a genuine
@@ -91,8 +91,7 @@ impl StdinCoordination {
 /// [`Channel::recv`]: zeph_core::channel::Channel::recv
 const ACK_HANDSHAKE_TIMEOUT: Duration = Duration::from_millis(200);
 
-/// RAII guard granting an `elicit()`/`confirm()` prompt exclusive terminal
-/// access for its lifetime.
+/// RAII guard granting a prompt exclusive terminal access for its lifetime.
 ///
 /// Acquiring sets [`StdinCoordination::elicit_active`], constructs the guard
 /// immediately (so `Drop` is armed even if the caller is cancelled before
@@ -100,21 +99,24 @@ const ACK_HANDSHAKE_TIMEOUT: Duration = Duration::from_millis(200);
 /// stale permit left over from an earlier, unrelated park via
 /// [`StdinCoordination::parked_generation`] — bounded by
 /// [`ACK_HANDSHAKE_TIMEOUT`] so the prompt only proceeds once `run_tty_reader`
-/// has genuinely stopped touching stdin, or the bound is exceeded. Dropping —
-/// on any exit path, including cancellation of the `acquire()` future itself
-/// — clears the flag and wakes the paused background reader via
-/// [`StdinCoordination::resume`].
-struct ElicitGuard<'a> {
-    coord: &'a StdinCoordination,
+/// has genuinely stopped touching stdin, or the bound is exceeded.
+///
+/// Every blocking read holds a clone of the guard, so the flag is cleared and
+/// the paused reader woken only after the last read has returned and restored
+/// the terminal, even when the prompt future was dropped.
+struct OwnedElicitGuard {
+    coord: Arc<StdinCoordination>,
 }
 
-impl<'a> ElicitGuard<'a> {
-    async fn acquire(coord: &'a StdinCoordination) -> Self {
+impl OwnedElicitGuard {
+    async fn acquire(coord: &Arc<StdinCoordination>) -> Arc<Self> {
         let start_generation = coord.parked_generation.load(Ordering::Acquire);
         coord.elicit_active.store(true, Ordering::Release);
-        // Constructed before the ack wait so `Drop` clears `elicit_active`
-        // even if this future is dropped mid-await (#6404 S2).
-        let guard = Self { coord };
+        // Built before the wait so `Drop` clears the flag if this future is dropped mid-await
+        // (#6404 S2).
+        let guard = Arc::new(Self {
+            coord: Arc::clone(coord),
+        });
         wait_for_reader_park(coord, start_generation).await;
         guard
     }
@@ -154,25 +156,6 @@ async fn wait_for_reader_park(coord: &StdinCoordination, start_generation: u64) 
     }
 }
 
-/// [`ElicitGuard`] that owns its coordinator, so it can move into a blocking read and be
-/// released only when that read has really returned.
-struct OwnedElicitGuard {
-    coord: Arc<StdinCoordination>,
-}
-
-impl OwnedElicitGuard {
-    async fn acquire(coord: &Arc<StdinCoordination>) -> Arc<Self> {
-        let start_generation = coord.parked_generation.load(Ordering::Acquire);
-        coord.elicit_active.store(true, Ordering::Release);
-        // Built before the wait so `Drop` clears the flag if this future is dropped mid-await.
-        let guard = Arc::new(Self {
-            coord: Arc::clone(coord),
-        });
-        wait_for_reader_park(coord, start_generation).await;
-        guard
-    }
-}
-
 impl Drop for OwnedElicitGuard {
     fn drop(&mut self) {
         self.coord.elicit_active.store(false, Ordering::Release);
@@ -180,10 +163,83 @@ impl Drop for OwnedElicitGuard {
     }
 }
 
-impl Drop for ElicitGuard<'_> {
-    fn drop(&mut self) {
-        self.coord.elicit_active.store(false, Ordering::Release);
-        self.coord.resume.notify_one();
+/// Run one blocking prompt read that holds `guard`.
+///
+/// `read` must return once its argument reports `true`: the future was dropped (agent timeout,
+/// turn cancel) or `shutdown` was requested. Nobody drops a `confirm` or `elicit` future on
+/// shutdown, so the read has to watch for it itself.
+async fn run_prompt_read(
+    guard: &Arc<OwnedElicitGuard>,
+    shutdown: Option<watch::Receiver<bool>>,
+    read: impl FnOnce(&dyn Fn() -> bool) -> std::io::Result<ReadLineResult> + Send + 'static,
+) -> Result<ReadLineResult, ChannelError> {
+    let abort = Arc::new(AtomicBool::new(false));
+    let _abort_on_drop = AbortOnDrop(Arc::clone(&abort));
+    let held = Arc::clone(guard);
+    // NOTE: raw spawn_blocking is intentional — interactive terminal readline; not an agent
+    // task, so the task_supervisor semaphore does not apply.
+    tokio::task::spawn_blocking(move || {
+        let _held = held;
+        read(&|| abort.load(Ordering::Acquire) || shutdown.as_ref().is_some_and(|rx| *rx.borrow()))
+    })
+    .await
+    .map_err(ChannelError::other)?
+    .map_err(ChannelError::Io)
+}
+
+/// Read one line from the terminal for a prompt, see [`run_prompt_read`].
+async fn read_prompt_line(
+    guard: &Arc<OwnedElicitGuard>,
+    shutdown: Option<watch::Receiver<bool>>,
+    prompt: String,
+) -> Result<ReadLineResult, ChannelError> {
+    run_prompt_read(guard, shutdown, move |should_yield| {
+        line_editor::read_line_yieldable(&prompt, &[], should_yield)
+    })
+    .await
+}
+
+/// Window after a Ctrl+C press in which a second press requests shutdown.
+pub const INTERRUPT_EXIT_WINDOW: Duration = Duration::from_secs(2);
+
+const EXIT_HINT: &str = "Zeph: Press Ctrl+C again within 2 s to exit.";
+
+/// What the earlier Ctrl+C presses at the chat prompt led to.
+#[derive(Debug, Clone, Copy)]
+enum Presses {
+    None,
+    Once(Instant),
+    /// A second press followed within [`INTERRUPT_EXIT_WINDOW`], so shutdown is requested.
+    Exiting,
+}
+
+/// Forwards Ctrl+C presses read as keys by the chat prompt, where the raw-mode terminal raises
+/// no SIGINT.
+struct InterruptRelay {
+    signal: Arc<Notify>,
+    presses: Presses,
+}
+
+impl InterruptRelay {
+    fn new(signal: Arc<Notify>) -> Self {
+        Self {
+            signal,
+            presses: Presses::None,
+        }
+    }
+
+    /// Notify the signal and return the hint to print, unless the session is exiting.
+    fn press(&mut self, now: Instant) -> Option<&'static str> {
+        self.signal.notify_one();
+        let (next, hint) = match self.presses {
+            Presses::Once(last) if now.duration_since(last) >= INTERRUPT_EXIT_WINDOW => {
+                (Presses::Once(now), Some(EXIT_HINT))
+            }
+            Presses::None => (Presses::Once(now), Some(EXIT_HINT)),
+            Presses::Once(_) | Presses::Exiting => (Presses::Exiting, None),
+        };
+        self.presses = next;
+        hint
     }
 }
 
@@ -324,12 +380,16 @@ async fn process_line(
 /// Spawns a `tokio::task::spawn_blocking` per line (using
 /// `line_editor::read_line_yieldable`, which manages crossterm raw mode
 /// internally). Before each read attempt, waits for `coord.elicit_active` to
-/// clear so that an active `elicit()`/`confirm()` prompt has exclusive
-/// terminal access — see [`StdinCoordination`].
+/// clear so that an active prompt has exclusive terminal access — see
+/// [`StdinCoordination`]. The read also yields once the channel is dropped, so
+/// runtime shutdown does not wait for a key press.
+///
+/// Ctrl+C goes to `interrupt` and reading continues; without a signal it ends the input.
 async fn run_tty_reader(
     mut history: Option<InputHistory>,
     tx: mpsc::Sender<ChannelMessage>,
     coord: Arc<StdinCoordination>,
+    mut interrupt: Option<InterruptRelay>,
 ) {
     let mut pending_attachments: Vec<Attachment> = Vec::new();
 
@@ -339,8 +399,8 @@ async fn run_tty_reader(
             // `event::poll`/`event::read()` for the current line (either it
             // never started this iteration, or the prior `spawn_blocking`
             // call already returned `Yielded`) — so acking here is exactly
-            // the "genuinely stopped touching stdin" signal `ElicitGuard::
-            // acquire()` waits for (#6404). The generation bump happens
+            // the "genuinely stopped touching stdin" signal
+            // `OwnedElicitGuard::acquire()` waits for (#6404). The generation bump happens
             // before the notify so a waiter that wakes on this ack always
             // observes a generation newer than the one it captured at entry
             // (#6404 S1 — defeats stale-permit consumption by a later,
@@ -359,8 +419,12 @@ async fn run_tty_reader(
         // raw mode), not a CPU-bound agent task. Routing through task_supervisor's semaphore
         // would starve the UI when 8 agent tasks are in-flight.
         let coord_for_blocking = Arc::clone(&coord);
+        let tx_for_blocking = tx.clone();
         let Ok(Ok(result)) = tokio::task::spawn_blocking(move || {
-            line_editor::read_line_yieldable("You: ", &entries, &coord_for_blocking.elicit_active)
+            line_editor::read_line_yieldable("You: ", &entries, || {
+                coord_for_blocking.elicit_active.load(Ordering::Acquire)
+                    || tx_for_blocking.is_closed()
+            })
         })
         .await
         else {
@@ -369,9 +433,19 @@ async fn run_tty_reader(
         crate::terminal_title::clear_action_required("zeph");
 
         let line = match result {
-            // The wait-loop above will now block until elicit()/confirm() releases the terminal.
+            ReadLineResult::Yielded if tx.is_closed() => break,
+            // The wait-loop above will now block until the prompt releases the terminal.
             ReadLineResult::Yielded => continue,
-            ReadLineResult::Interrupted | ReadLineResult::Eof => break,
+            ReadLineResult::Interrupted => {
+                let Some(relay) = interrupt.as_mut() else {
+                    break;
+                };
+                if let Some(hint) = relay.press(Instant::now()) {
+                    eprintln!("{hint}");
+                }
+                continue;
+            }
+            ReadLineResult::Eof => break,
             ReadLineResult::Line(l) => l,
         };
 
@@ -451,14 +525,18 @@ async fn run_piped_reader(mut history: Option<InputHistory>, tx: mpsc::Sender<Ch
 /// plumbing. This mirrors the existing `spawn_blocking` readline exceptions at
 /// cli.rs:161/463/518. A panic here terminates the process, which is correct behaviour.
 fn spawn_stdin_reader(
-    is_tty: bool,
-    history: Option<InputHistory>,
+    pending: PendingReader,
     tx: mpsc::Sender<ChannelMessage>,
     coord: Arc<StdinCoordination>,
 ) {
+    let PendingReader {
+        history,
+        is_tty,
+        interrupt,
+    } = pending;
     tokio::spawn(async move {
         if is_tty {
-            run_tty_reader(history, tx, coord).await;
+            run_tty_reader(history, tx, coord, interrupt.map(InterruptRelay::new)).await;
         } else {
             run_piped_reader(history, tx).await;
         }
@@ -472,6 +550,7 @@ fn spawn_stdin_reader(
 struct PendingReader {
     history: Option<InputHistory>,
     is_tty: bool,
+    interrupt: Option<Arc<Notify>>,
 }
 
 impl std::fmt::Debug for PendingReader {
@@ -490,7 +569,7 @@ impl std::fmt::Debug for PendingReader {
 /// internal [`mpsc`] channel and are returned on the next `recv()` call.
 ///
 /// The channel automatically detects whether stdin is a TTY:
-/// * **TTY mode** — uses `line_editor::read_line` with crossterm raw-mode for
+/// * **TTY mode** — uses `line_editor::read_line_yieldable` with crossterm raw-mode for
 ///   readline-style editing (cursor movement, history navigation, `Ctrl-C`/`Ctrl-D`).
 /// * **Piped mode** — spawns a dedicated OS thread that reads lines from a
 ///   [`BufReader`] and shuttles them through a tokio channel, avoiding repeated
@@ -522,6 +601,8 @@ pub struct CliChannel {
     /// Shared terminal-access coordination between the background chat-input
     /// reader and `elicit()`/`confirm()` prompts. See [`StdinCoordination`].
     stdin_coord: Arc<StdinCoordination>,
+    /// Ends a pending prompt once it turns `true`.
+    shutdown: Option<watch::Receiver<bool>>,
 }
 
 impl CliChannel {
@@ -540,8 +621,10 @@ impl CliChannel {
             pending: Some(PendingReader {
                 history: None,
                 is_tty,
+                interrupt: None,
             }),
             stdin_coord: Arc::new(StdinCoordination::new()),
+            shutdown: None,
         }
     }
 
@@ -575,9 +658,62 @@ impl CliChannel {
             pending: Some(PendingReader {
                 history: Some(history),
                 is_tty,
+                interrupt: None,
             }),
             stdin_coord: Arc::new(StdinCoordination::new()),
+            shutdown: None,
         }
+    }
+
+    /// End a pending prompt once `shutdown` turns `true`.
+    ///
+    /// The agent awaits `confirm` and `elicit` without watching for shutdown, and the blocking
+    /// terminal read would keep the process alive until a key press. With this signal set,
+    /// `confirm` then answers no, and `elicit` and `ask_user` are cancelled.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use tokio::sync::watch;
+    /// use zeph_channels::CliChannel;
+    ///
+    /// let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    /// let channel = CliChannel::new().with_shutdown_signal(shutdown_rx);
+    /// ```
+    #[must_use]
+    pub fn with_shutdown_signal(mut self, shutdown: watch::Receiver<bool>) -> Self {
+        self.shutdown = Some(shutdown);
+        self
+    }
+
+    /// Report Ctrl+C presses at the chat prompt on `signal` instead of closing input.
+    ///
+    /// The prompt keeps the terminal in raw mode, also while a turn runs, so the press raises
+    /// no SIGINT. With a signal set, every press calls [`Notify::notify_one`], reading goes on,
+    /// and the first press of a pair prints a hint that a second one within
+    /// [`INTERRUPT_EXIT_WINDOW`] exits. Ctrl+C inside `confirm`, `ask_user` or `elicit` still
+    /// declines that prompt and does not notify. Has no effect after the first
+    /// [`Channel::recv`], which starts the reader.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::sync::Arc;
+    ///
+    /// use tokio::sync::Notify;
+    /// use zeph_channels::CliChannel;
+    ///
+    /// let interrupt = Arc::new(Notify::new());
+    /// let channel = CliChannel::new().with_interrupt_signal(Arc::clone(&interrupt));
+    /// ```
+    ///
+    /// [`Channel::recv`]: zeph_core::channel::Channel::recv
+    #[must_use]
+    pub fn with_interrupt_signal(mut self, signal: Arc<Notify>) -> Self {
+        if let Some(pending) = self.pending.as_mut() {
+            pending.interrupt = Some(signal);
+        }
+        self
     }
 
     /// Ensure the background stdin reader is running and return a mutable
@@ -587,12 +723,7 @@ impl CliChannel {
             let (tx, rx) = mpsc::channel(STDIN_CHANNEL_CAPACITY);
             // `pending` is empty only if the reader already ran; `tx` then drops and `rx` is closed.
             if let Some(pending) = self.pending.take() {
-                spawn_stdin_reader(
-                    pending.is_tty,
-                    pending.history,
-                    tx,
-                    Arc::clone(&self.stdin_coord),
-                );
+                spawn_stdin_reader(pending, tx, Arc::clone(&self.stdin_coord));
             }
             rx
         })
@@ -702,21 +833,13 @@ impl Channel for CliChannel {
             tracing::debug!("non-interactive stdin, auto-declining confirmation");
             return Ok(false);
         }
-        let _guard = ElicitGuard::acquire(&self.stdin_coord).await;
+        let guard = OwnedElicitGuard::acquire(&self.stdin_coord).await;
         let prompt = format!("{prompt} [y/N]: ");
-        // NOTE: raw spawn_blocking is intentional — interactive terminal readline; not an agent
-        // task, so the task_supervisor semaphore does not apply.
-        let result = tokio::task::spawn_blocking(move || line_editor::read_line(&prompt, &[]))
-            .await
-            .map_err(ChannelError::other)?
-            .map_err(ChannelError::Io)?;
+        let result = read_prompt_line(&guard, self.shutdown.clone(), prompt).await?;
 
         match result {
             ReadLineResult::Line(line) => Ok(line.trim().eq_ignore_ascii_case("y")),
-            // `read_line` (non-yieldable) never actually returns `Yielded`; folded in here
-            // (rather than a separate `unreachable!()` arm) so a future refactor routing this
-            // call through the yieldable variant degrades to a declined confirmation instead of
-            // panicking.
+            // `Yielded` here means shutdown ended the prompt.
             ReadLineResult::Interrupted | ReadLineResult::Eof | ReadLineResult::Yielded => {
                 Ok(false)
             }
@@ -741,23 +864,11 @@ impl Channel for CliChannel {
             tracing::debug!("non-interactive stdin, declining ask_user");
             return Ok(AskUserOutcome::Declined(DeclineReason::NonInteractive));
         }
-        // Each blocking read holds a clone of this guard, so the chat reader resumes only after
-        // the read has returned and restored the terminal, even when this future is dropped.
         let guard = OwnedElicitGuard::acquire(&self.stdin_coord).await;
         println!("\n{}", crate::ask_user::render_prompt(&request));
         loop {
-            let abort = Arc::new(AtomicBool::new(false));
-            let _abort_on_drop = AbortOnDrop(Arc::clone(&abort));
-            let held = Arc::clone(&guard);
-            // NOTE: raw spawn_blocking is intentional — interactive terminal readline; not an
-            // agent task, so the task_supervisor semaphore does not apply.
-            let result = tokio::task::spawn_blocking(move || {
-                let _held = held;
-                line_editor::read_line_yieldable("> ", &[], &abort)
-            })
-            .await
-            .map_err(ChannelError::other)?
-            .map_err(ChannelError::Io)?;
+            let shutdown = self.shutdown.clone();
+            let result = read_prompt_line(&guard, shutdown, "> ".to_owned()).await?;
             let ReadLineResult::Line(line) = result else {
                 return Ok(AskUserOutcome::Cancelled);
             };
@@ -807,7 +918,7 @@ impl Channel for CliChannel {
             return Ok(ElicitationResponse::Declined);
         }
 
-        let _guard = ElicitGuard::acquire(&self.stdin_coord).await;
+        let guard = OwnedElicitGuard::acquire(&self.stdin_coord).await;
 
         println!(
             "\n[MCP server '{}' is requesting input]",
@@ -819,12 +930,7 @@ impl Channel for CliChannel {
         for field in &request.fields {
             let prompt = build_field_prompt(field);
             let field_name = field.name.clone();
-            // NOTE: raw spawn_blocking is intentional — interactive terminal readline; not an
-            // agent task, so the task_supervisor semaphore does not apply.
-            let result = tokio::task::spawn_blocking(move || line_editor::read_line(&prompt, &[]))
-                .await
-                .map_err(ChannelError::other)?
-                .map_err(ChannelError::Io)?;
+            let result = read_prompt_line(&guard, self.shutdown.clone(), prompt).await?;
 
             match result {
                 ReadLineResult::Line(line) => {
@@ -839,10 +945,7 @@ impl Channel for CliChannel {
                         return Ok(ElicitationResponse::Declined);
                     }
                 }
-                // `read_line` (non-yieldable) never actually returns `Yielded`; folded in here
-                // (rather than a separate `unreachable!()` arm) so a future refactor routing
-                // this call through the yieldable variant degrades to a cancelled elicitation
-                // instead of panicking.
+                // `Yielded` here means shutdown ended the prompt.
                 ReadLineResult::Interrupted | ReadLineResult::Eof | ReadLineResult::Yielded => {
                     return Ok(ElicitationResponse::Cancelled);
                 }
@@ -950,7 +1053,7 @@ mod tests {
         let _ = format!("{ch:?}");
     }
 
-    /// Spawns a task that satisfies a freshly-started `ElicitGuard::acquire()`
+    /// Spawns a task that satisfies a freshly-started `OwnedElicitGuard::acquire()`
     /// call with a genuinely fresh ack (bumps the generation, then notifies),
     /// for tests that only care about flag/resume semantics and don't want to
     /// pay `ACK_HANDSHAKE_TIMEOUT`. Must be called immediately before
@@ -974,7 +1077,7 @@ mod tests {
         // `acquire()` resolves immediately instead of via its timeout
         // fallback — this test is about the flag, not the handshake.
         arm_ack_once(&coord);
-        let _guard = ElicitGuard::acquire(&coord).await;
+        let _guard = OwnedElicitGuard::acquire(&coord).await;
         assert!(coord.elicit_active.load(Ordering::Acquire));
     }
 
@@ -983,7 +1086,7 @@ mod tests {
         let coord = Arc::new(StdinCoordination::new());
         arm_ack_once(&coord);
         {
-            let _guard = ElicitGuard::acquire(&coord).await;
+            let _guard = OwnedElicitGuard::acquire(&coord).await;
             assert!(coord.elicit_active.load(Ordering::Acquire));
         }
         assert!(!coord.elicit_active.load(Ordering::Acquire));
@@ -993,7 +1096,7 @@ mod tests {
     async fn elicit_guard_drop_wakes_a_notified_waiter() {
         let coord = Arc::new(StdinCoordination::new());
         arm_ack_once(&coord);
-        let guard = ElicitGuard::acquire(&coord).await;
+        let guard = OwnedElicitGuard::acquire(&coord).await;
 
         let waiter_coord = Arc::clone(&coord);
         let waiter = tokio::spawn(async move {
@@ -1011,7 +1114,7 @@ mod tests {
     }
 
     /// Regression test for #6404: under the old poll-based approach,
-    /// `ElicitGuard::acquire()` returned as soon as it set `elicit_active`,
+    /// `OwnedElicitGuard::acquire()` returned as soon as it set `elicit_active`,
     /// with no guarantee the background reader had actually stopped touching
     /// stdin — only a ~50ms assumption. This proves `acquire()` now blocks
     /// until the reader's ack genuinely fires, not just until some elapsed
@@ -1035,7 +1138,7 @@ mod tests {
             acking_coord.ack.notify_one();
         });
 
-        let guard = ElicitGuard::acquire(&coord).await;
+        let guard = OwnedElicitGuard::acquire(&coord).await;
         assert!(
             ack_fired.load(Ordering::Acquire),
             "acquire() must not return before observing the reader's ack"
@@ -1050,8 +1153,8 @@ mod tests {
     /// forever (#6404).
     #[tokio::test]
     async fn elicit_guard_acquire_does_not_hang_when_reader_never_acks() {
-        let coord = StdinCoordination::new();
-        let guard = tokio::time::timeout(Duration::from_secs(1), ElicitGuard::acquire(&coord))
+        let coord = Arc::new(StdinCoordination::new());
+        let guard = tokio::time::timeout(Duration::from_secs(1), OwnedElicitGuard::acquire(&coord))
             .await
             .expect("acquire() must not hang indefinitely when no reader ever acks");
         drop(guard);
@@ -1072,9 +1175,10 @@ mod tests {
 
         // First acquire(): nothing acks it, so it must time out and proceed
         // via the fallback path.
-        let guard1 = tokio::time::timeout(Duration::from_secs(1), ElicitGuard::acquire(&coord))
-            .await
-            .expect("first acquire() must not hang");
+        let guard1 =
+            tokio::time::timeout(Duration::from_secs(1), OwnedElicitGuard::acquire(&coord))
+                .await
+                .expect("first acquire() must not hang");
         drop(guard1);
 
         // Simulate the reader "catching up" after the fact: it parks and
@@ -1097,7 +1201,7 @@ mod tests {
             acking_coord.ack.notify_one();
         });
 
-        let guard2 = ElicitGuard::acquire(&coord).await;
+        let guard2 = OwnedElicitGuard::acquire(&coord).await;
         assert!(
             ack_fired.load(Ordering::Acquire),
             "acquire() must not be satisfied by a stale permit left over from an earlier, \
@@ -1109,7 +1213,7 @@ mod tests {
     /// Regression test for #6404 S2 (impl-critic finding): dropping the
     /// `acquire()` future mid-await (task cancellation, a `select!` loser, an
     /// aborted `JoinHandle`) must still clear `elicit_active` via the guard's
-    /// `Drop`. `Drop` only runs once `Self { coord }` has actually been
+    /// `Drop`. `Drop` only runs once the guard has actually been
     /// constructed — regressing the order so the flag is set *before* the
     /// guard exists would strand it `true` forever whenever `acquire()` is
     /// cancelled during the ack wait, permanently parking `run_tty_reader`
@@ -1127,7 +1231,7 @@ mod tests {
         // `yield_now()` branch wins deterministically and acquire()'s future
         // is dropped mid-await.
         tokio::select! {
-            _ = ElicitGuard::acquire(&coord) => {
+            _ = OwnedElicitGuard::acquire(&coord) => {
                 panic!("acquire() must not resolve — nothing ever fires its ack");
             }
             () = tokio::task::yield_now() => {}
@@ -1141,7 +1245,7 @@ mod tests {
 
     /// Mirrors `run_tty_reader`'s wait loop exactly (including the generation
     /// bump and ack fired just before parking), so this test exercises the
-    /// actual consumer-side coordination pattern (not just `ElicitGuard` in
+    /// actual consumer-side coordination pattern (not just `OwnedElicitGuard` in
     /// isolation).
     async fn wait_for_resume(coord: &StdinCoordination) {
         while coord.elicit_active.load(Ordering::Acquire) {
@@ -1155,7 +1259,7 @@ mod tests {
     async fn stdin_coord_wait_loop_blocks_while_guard_held_then_resumes_on_drop() {
         let coord = Arc::new(StdinCoordination::new());
         arm_ack_once(&coord);
-        let guard = ElicitGuard::acquire(&coord).await;
+        let guard = OwnedElicitGuard::acquire(&coord).await;
 
         let waiter_coord = Arc::clone(&coord);
         let waiter = tokio::spawn(async move { wait_for_resume(&waiter_coord).await });
@@ -1336,6 +1440,84 @@ mod tests {
         assert_eq!(history.entries().len(), 0);
     }
 
+    #[tokio::test]
+    async fn interrupt_relay_notifies_every_press_and_hints_until_exit_is_requested() {
+        let signal = Arc::new(Notify::new());
+        let mut relay = InterruptRelay::new(Arc::clone(&signal));
+        let start = Instant::now();
+        let lone = start + INTERRUPT_EXIT_WINDOW;
+        let pair = lone + Duration::from_millis(500);
+        let presses = [
+            (start, Some(EXIT_HINT)),
+            (lone, Some(EXIT_HINT)),
+            (pair, None),
+            (pair + INTERRUPT_EXIT_WINDOW, None),
+        ];
+        for (at, hint) in presses {
+            assert_eq!(relay.press(at), hint);
+            tokio::time::timeout(Duration::from_secs(1), signal.notified())
+                .await
+                .expect("every press notifies, even with no waiter at press time");
+        }
+    }
+
+    #[test]
+    fn interrupt_signal_is_handed_to_the_pending_reader() {
+        let channel = CliChannel::new().with_interrupt_signal(Arc::new(Notify::new()));
+        assert!(channel.pending.is_some_and(|p| p.interrupt.is_some()));
+    }
+
+    /// Polls like the line editor until asked to yield, giving up after two seconds.
+    #[expect(
+        clippy::unnecessary_wraps,
+        reason = "`run_prompt_read` takes a reader that returns `io::Result`"
+    )]
+    fn read_until_yield(should_yield: &dyn Fn() -> bool) -> std::io::Result<ReadLineResult> {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !should_yield() {
+            if Instant::now() >= deadline {
+                return Ok(ReadLineResult::Line(String::new()));
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        Ok(ReadLineResult::Yielded)
+    }
+
+    /// #7331: nobody drops a pending `confirm` on shutdown, so the read must end by itself.
+    #[tokio::test]
+    async fn shutdown_ends_a_pending_prompt_read() {
+        let coord = Arc::new(StdinCoordination::new());
+        let guard = OwnedElicitGuard::acquire(&coord).await;
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let request = async {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            shutdown_tx.send(true).unwrap();
+        };
+        let (result, ()) = tokio::join!(
+            run_prompt_read(&guard, Some(shutdown_rx), read_until_yield),
+            request
+        );
+        assert_matches!(result.unwrap(), ReadLineResult::Yielded);
+    }
+
+    #[tokio::test]
+    async fn dropping_a_pending_prompt_read_releases_the_terminal() {
+        let coord = Arc::new(StdinCoordination::new());
+        let guard = OwnedElicitGuard::acquire(&coord).await;
+        let read = run_prompt_read(&guard, None, read_until_yield);
+        tokio::time::timeout(Duration::from_millis(30), read)
+            .await
+            .expect_err("the read is still pending");
+        drop(guard);
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while coord.elicit_active.load(Ordering::Acquire) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the aborted read releases its guard");
+    }
+
     /// Verify that `recv()` is cancel-safe: dropping the future does not discard
     /// buffered input. This is the regression test for the `tokio::select!` race
     /// that caused stdin input to be silently lost when a reload branch won.
@@ -1348,6 +1530,7 @@ mod tests {
             input_rx: Some(rx),
             pending: None,
             stdin_coord: Arc::new(StdinCoordination::new()),
+            shutdown: None,
         };
 
         // Pre-fill the channel with a message (simulates background reader

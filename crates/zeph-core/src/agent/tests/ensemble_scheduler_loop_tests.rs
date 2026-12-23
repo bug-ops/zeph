@@ -11,6 +11,7 @@
 //! metrics wiring, and the default-off regression at the `Agent::run_scheduler_loop` seam.
 
 use crate::agent::agent_tests::*;
+use crate::agent::scheduler_loop::SchedulerLoopEnd;
 use zeph_config::EnsembleConfig;
 use zeph_llm::LlmError;
 use zeph_llm::any::AnyProvider;
@@ -83,7 +84,7 @@ async fn default_off_regression_never_touches_ensemble_metrics() {
         .await
         .unwrap();
 
-    assert_eq!(status, GraphStatus::Completed);
+    assert_eq!(status, SchedulerLoopEnd::Finished(GraphStatus::Completed));
     let snapshot = metrics_rx.borrow().clone();
     assert_eq!(
         snapshot.orchestration.ensemble_degraded_total, 0,
@@ -162,7 +163,7 @@ async fn full_quorum_ensemble_path_updates_agreement_ratio() {
         .await
         .unwrap();
 
-    assert_eq!(status, GraphStatus::Completed);
+    assert_eq!(status, SchedulerLoopEnd::Finished(GraphStatus::Completed));
     let snapshot = metrics_rx.borrow().clone();
     assert_eq!(
         snapshot.orchestration.ensemble_degraded_total, 0,
@@ -236,7 +237,7 @@ async fn quorum_fallback_increments_degraded_counter_and_uses_single_provider_re
         .await
         .unwrap();
 
-    assert_eq!(status, GraphStatus::Completed);
+    assert_eq!(status, SchedulerLoopEnd::Finished(GraphStatus::Completed));
     let snapshot = metrics_rx.borrow().clone();
     assert_eq!(
         snapshot.orchestration.ensemble_degraded_total, 1,
@@ -326,7 +327,7 @@ async fn bootstrap_shrunk_ensemble_falls_back_before_verify_dispatch() {
         .await
         .unwrap();
 
-    assert_eq!(status, GraphStatus::Completed);
+    assert_eq!(status, SchedulerLoopEnd::Finished(GraphStatus::Completed));
     let snapshot = metrics_rx.borrow().clone();
     assert_eq!(
         snapshot.orchestration.ensemble_degraded_total, 1,

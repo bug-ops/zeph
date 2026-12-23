@@ -185,6 +185,25 @@ provider_persistence = false
 
 Provider preferences are stored in SQLite alongside session metadata. If you switch providers and the session crashes before a successful turn, the previous provider preference is restored on the next session start.
 
+### Switching the Model
+
+`/provider` switches between configured entries. `/model <id>` keeps the active entry and changes
+only its model:
+
+```
+> /model claude-haiku-4-5
+Switched to model: claude-haiku-4-5
+```
+
+- The change lasts for the session and is not saved. `/provider <active name>` restores the model
+  from the config. A Candle or Gonka entry without `model` is the exception: the command answers
+  "already active", so switch to another provider and back.
+- It is rejected when the active provider is a router or a triage provider; use `/provider` there.
+- Like a provider switch, it drops `/think-tokens` and `/reasoning-effort` overrides, and the reply
+  says so.
+
+`/model` alone lists the available models, and `/model refresh` reloads that list.
+
 ### Runtime Thinking Controls
 
 Two channel-agnostic slash commands adjust the active provider's reasoning depth mid-session, taking effect on the very next turn — no restart required:
@@ -203,6 +222,8 @@ reasoning-effort: set to high (provider: claude)
 - On Claude, `Extended` (token budget) and `Adaptive` (effort level) are mutually-exclusive variants of one `thinking` config field — setting one via either command overrides the other, and the confirmation message says so.
 - **Session-only, never persisted.** These overrides live only in the running process's memory — they are not written to `config.toml` or SQLite, and do not survive a restart.
 - **Reset on `/provider` switch.** Switching providers builds a fresh instance from the static config pool; any active `/think-tokens`/`/reasoning-effort` override on the old provider is dropped. The switch confirmation includes a note when this happens, so you know to re-run the command if you want it on the new provider too.
+- Claude models without adaptive thinking (Haiku 4.5 and older generations) do not support
+  `/reasoning-effort`. A configured adaptive setting is ignored for them with a warning.
 - A provider that does not support the given knob returns an explicit message (e.g. `provider 'ollama' does not support a thinking-token budget`) — it never silently no-ops.
 
 The `--reasoning-effort <low|medium|high>` CLI flag sets the same effort level at startup for every configured provider that supports it (see [CLI Reference](../reference/cli.md)).

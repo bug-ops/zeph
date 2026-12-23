@@ -84,8 +84,6 @@ pub enum TuiCommand {
     ViewLog,
     // Config migration
     MigrateConfig,
-    // Server-side compaction
-    ServerCompactionStatus,
     // Compression guidelines
     ViewGuidelines,
     // Think-Augmented Function Calling
@@ -623,13 +621,6 @@ fn build_infra_commands() -> Vec<CommandEntry> {
             command: TuiCommand::MigrateConfig,
         },
         CommandEntry {
-            id: "compaction:status",
-            label: "Show server-side compaction status",
-            category: "context",
-            shortcut: None,
-            command: TuiCommand::ServerCompactionStatus,
-        },
-        CommandEntry {
             id: "tafc:status",
             label: "Show Think-Augmented Function Calling (TAFC) status (/tafc)",
             category: "tools",
@@ -1065,11 +1056,28 @@ fn normalize_separators(s: &str) -> String {
         .collect()
 }
 
+/// Form in which a command id and a typed query are compared: no leading `/`, `:`/`-` as
+/// spaces, lower case.
+fn normalize_id(s: &str) -> String {
+    normalize_separators(s.trim_start_matches('/')).to_lowercase()
+}
+
 /// `true` when `query` is a case-insensitive prefix of `id` after stripping a leading `/` and
 /// treating `:`/`-` as spaces.
 pub(crate) fn query_prefixes_id(query: &str, id: &str) -> bool {
-    let norm = |s: &str| normalize_separators(s.trim_start_matches('/')).to_lowercase();
-    norm(id).starts_with(&norm(query))
+    normalize_id(id).starts_with(&normalize_id(query))
+}
+
+/// `true` when `query` (the autocomplete text after `/`) names a command of
+/// [`ZEPH_COMMANDS_DEDUP`] that runs without arguments. Such a command has no entry under its
+/// own name, so every ranked entry is a different command and the text must be sent as typed.
+pub(crate) fn is_bare_command_without_entry(query: &str) -> bool {
+    let typed = query.trim_end();
+    ZEPH_COMMANDS_DEDUP
+        .iter()
+        // `/subagent` needs a subcommand: its covering entry prefills `/subagent spawn `.
+        .filter(|name| **name != "/subagent")
+        .any(|name| name.strip_prefix('/') == Some(typed))
 }
 
 /// Filter and rank all registered commands by fuzzy match against `query`.
@@ -1079,18 +1087,20 @@ pub(crate) fn query_prefixes_id(query: &str, id: &str) -> bool {
 /// engine and case/normalization settings as the `@` mention picker, but
 /// with `prefer_prefix` enabled since this is short-string autocompletion,
 /// not substring search over file paths), and returns the results sorted by
-/// descending score. An empty query returns all commands in registration
-/// order.
+/// descending score, except that an entry whose `id` equals the query ranks
+/// first (ignoring the leading `/`, case, and the `:`/`-`/space difference),
+/// so that a fully typed command is never displaced by a fuzzy match. An empty
+/// query returns all commands in registration order.
 ///
 /// # Examples
 ///
 /// ```rust
 /// use zeph_tui::command::filter_commands;
 ///
-/// // Exact prefix match
+/// // An exactly typed command ranks first
 /// let results = filter_commands("skill");
-/// assert!(!results.is_empty());
-/// assert_eq!(results[0].id, "skill:list");
+/// assert_eq!(results[0].id, "/skill");
+/// assert!(results.iter().any(|e| e.id == "skill:list"));
 ///
 /// // Empty query returns everything
 /// let all = filter_commands("");
@@ -1135,7 +1145,10 @@ pub fn filter_commands(query: &str) -> Vec<&'static CommandEntry> {
         })
         .collect();
 
-    scored.sort_by_key(|entry| std::cmp::Reverse(entry.1));
+    let exact = normalize_id(query);
+    // Stable sort: ties keep registration order.
+    scored
+        .sort_by_cached_key(|(e, score)| (normalize_id(e.id) != exact, std::cmp::Reverse(*score)));
     scored.into_iter().map(|(e, _)| e).collect()
 }
 
@@ -1154,13 +1167,13 @@ mod tests {
     #[test]
     fn extra_registry_has_correct_command_count() {
         // 24 base (14 + 5 plan + 5 graph) + 5 experiment + 1 log:status + 1 config:migrate
-        // + 1 compaction:status + 1 guidelines:view + 1 tafc:status + 1 lsp:status
-        // + 1 forgetting-sweep + 3 acp + 1 sandbox:status (#3294) = 43
+        // + 1 guidelines:view + 1 tafc:status + 1 lsp:status
+        // + 1 forgetting-sweep + 3 acp + 1 sandbox:status (#3294) = 42
         // + 2 cocoon (#3673)
         // + 2 clipboard (#3685, #5098)
         // + 2 worktree (#4679)
         // + 3 knowledge (#5019, #5020)
-        assert_eq!(extra_command_registry().len(), 52);
+        assert_eq!(extra_command_registry().len(), 51);
     }
 
     #[test]
@@ -1195,10 +1208,31 @@ mod tests {
 
     #[test]
     fn filter_by_id_prefix() {
-        let results = filter_commands("skill");
+        let results = filter_commands("skill l");
         assert!(!results.is_empty());
         // skill:list must be the top-ranked result
         assert_eq!(results[0].id, "skill:list");
+    }
+
+    #[test]
+    fn exact_id_outranks_fuzzy_matches() {
+        for (query, id) in [
+            ("skill", "/skill"),
+            ("status", "/status"),
+            ("skill-list", "skill:list"),
+        ] {
+            assert_eq!(filter_commands(query)[0].id, id, "query {query:?}");
+        }
+    }
+
+    #[test]
+    fn bare_command_without_entry_excludes_subcommand_and_entry_commands() {
+        for typed in ["skills", "skills ", "graph", "scheduler"] {
+            assert!(is_bare_command_without_entry(typed), "typed {typed:?}");
+        }
+        for typed in ["subagent", "skill", "Skills", "skills x", ""] {
+            assert!(!is_bare_command_without_entry(typed), "typed {typed:?}");
+        }
     }
 
     #[test]

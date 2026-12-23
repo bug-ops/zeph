@@ -104,6 +104,50 @@ impl<P: LlmProvider> LlmAggregator<P> {
         self.sanitizer = sanitizer;
         self
     }
+
+    /// Concatenate the task results of `graph` without calling the provider.
+    ///
+    /// This is the text [`Aggregator::aggregate`] falls back to when its call fails: every
+    /// completed output is sanitized and cut to the same per-task limit, and skipped tasks are
+    /// listed. Use it when the results must be shown but no further call may be made.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use zeph_config::OrchestrationConfig;
+    /// use zeph_llm::mock::MockProvider;
+    /// use zeph_orchestration::{LlmAggregator, TaskGraph, TaskNode, TaskResult, TaskStatus};
+    ///
+    /// let mut task = TaskNode::new(0, "lookup", "find the answer");
+    /// task.status = TaskStatus::Completed;
+    /// task.result = Some(TaskResult {
+    ///     output: "forty-two".to_owned(),
+    ///     artifacts: vec![],
+    ///     duration_ms: 1,
+    ///     agent_id: None,
+    ///     agent_def: None,
+    /// });
+    /// let mut graph = TaskGraph::new("answer the question");
+    /// graph.tasks.push(task);
+    ///
+    /// let aggregator =
+    ///     LlmAggregator::new(MockProvider::default(), &OrchestrationConfig::default());
+    /// assert!(aggregator.concatenate(&graph).contains("forty-two"));
+    /// ```
+    #[must_use]
+    pub fn concatenate(&self, graph: &TaskGraph) -> String {
+        build_fallback(graph, &self.sanitizer, self.per_task_chars(graph))
+    }
+
+    /// The character budget divided equally among the completed tasks (S1).
+    fn per_task_chars(&self, graph: &TaskGraph) -> usize {
+        let completed = graph
+            .tasks
+            .iter()
+            .filter(|t| t.status == TaskStatus::Completed && t.result.is_some())
+            .count();
+        self.aggregation_char_budget / completed.max(1)
+    }
 }
 
 impl<P: LlmProvider + Send + Sync> Aggregator for LlmAggregator<P> {
@@ -130,9 +174,7 @@ impl<P: LlmProvider + Send + Sync> Aggregator for LlmAggregator<P> {
             ));
         }
 
-        // S1: divide total budget equally among completed tasks.
-        let num_completed = completed.len().max(1);
-        let per_task = self.aggregation_char_budget / num_completed;
+        let per_task = self.per_task_chars(graph);
 
         // Build task output sections with spotlight wrapping (I1).
         let mut task_sections = String::new();
@@ -393,6 +435,31 @@ mod tests {
             let graph = make_graph_with_tasks(&[(TaskStatus::Completed, Some("raw-output"))]);
             let (result, _) = agg.aggregate(&graph).await.unwrap();
             assert!(result.contains("<<SANITIZED>>raw-output"), "{result}");
+        }
+
+        #[tokio::test]
+        async fn concatenate_matches_the_failed_call_text_without_calling_the_provider() {
+            let config = OrchestrationConfig {
+                aggregator_max_tokens: 4, // 16 chars, so 8 per completed task
+                ..OrchestrationConfig::default()
+            };
+            let (provider, recorded) = MockProvider::default().with_recording();
+            let graph = make_graph_with_tasks(&[
+                (TaskStatus::Completed, Some("first-output-truncated")),
+                (TaskStatus::Completed, Some("second-output-truncated")),
+                (TaskStatus::Skipped, None),
+            ]);
+            let agg =
+                LlmAggregator::new(provider, &config).with_sanitizer(Arc::new(MarkingSanitizer));
+            let failing = LlmAggregator::new(MockProvider::failing(), &config)
+                .with_sanitizer(Arc::new(MarkingSanitizer));
+
+            let text = agg.concatenate(&graph);
+
+            assert!(recorded.lock().unwrap().is_empty());
+            assert!(text.contains("<<SANITIZED>>first-ou\n"), "{text}");
+            assert!(text.contains("<<SANITIZED>>second-o\n"), "{text}");
+            assert_eq!(text, failing.aggregate(&graph).await.unwrap().0);
         }
 
         #[tokio::test]

@@ -345,18 +345,21 @@ pub enum RiskSignal {
     /// E.g. `web_scrape` → `write` to a system path. (C7-d transition)
     ToolPairTransition,
     /// `RiskChainAccumulator` (`zeph-tools`) confirmed an `exfil_read_then_send` multi-step
-    /// chain (signal code 10). Weighted alongside `VigilFlagged(High)` — both are
+    /// chain. Weighted alongside `VigilFlagged(High)` — both are
     /// high-confidence signals, not heuristics (#6602).
     ExfilReadThenSend,
-    /// `RiskChainAccumulator` (`zeph-tools`) confirmed a `cred_then_egress` multi-step chain
-    /// (signal code 11). Weighted alongside `ExfiltrationRedaction`/`ToolPairTransition` (#6602).
+    /// `RiskChainAccumulator` (`zeph-tools`) confirmed a `cred_then_egress` multi-step chain.
+    /// Weighted alongside `ExfiltrationRedaction`/`ToolPairTransition` (#6602).
     CredThenEgress,
 }
 ```
 
-`RiskSignal::from_code` maps codes `10`/`11` (previously unmapped, falling through to the
-lowest-confidence `VigilFlagged(Low)` fallback) to these two variants — see
-[[010-security/spec#RiskChainAccumulator (#4246, #3887)]] for the accumulator that emits them.
+`RiskSignal`, `RiskLevel` and `VigilRiskLevel` are defined once, in `zeph_common::risk`, and
+re-exported by `zeph-tools` and `zeph_core::agent::trajectory` (#7347). Matches on them are
+exhaustive. The signal queue holds `RiskSignal` and the risk slot holds `RiskLevel`; there are no
+numeric signal codes, so a signal cannot be mistaken for another in transit. The two chain
+variants come from the accumulator's typed `ChainPattern` — see
+[[010-security/spec#RiskChainAccumulator (#4246, #3887)]]. Serialized spellings are unchanged.
 
 `NovelTool` (Phase-1 candidate in v1 of this spec) is **dropped from Phase
 1** because of conflict with legitimate first-time MCP server use. It is

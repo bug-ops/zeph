@@ -38,7 +38,7 @@ use parking_lot::{Mutex, RwLock};
 use zeph_common::security::is_path_within;
 use zeph_common::{TaskSupervisor, ToolName};
 
-use crate::audit::{AuditEntry, AuditLogger, AuditResult, chrono_now};
+use crate::audit::{AuditEntry, AuditErrorCategory, AuditErrorDomain, AuditLogger, AuditResult};
 use crate::config::ShellConfig;
 use crate::execution_context::ExecutionContext;
 use crate::executor::{
@@ -65,7 +65,7 @@ use checkpoint::{Checkpoint, CheckpointStack};
 mod transaction;
 use transaction::{TransactionSnapshot, affected_paths, build_scope_matchers, is_write_command};
 
-use crate::risk_chain::RiskChainAccumulator;
+use crate::risk_chain::{ChainPattern, RiskChainAccumulator};
 
 const DEFAULT_BLOCKED: &[&str] = &[
     "sudo", "mkfs", "dd if=", "curl", "wget", "nc ", "ncat", "netcat", "shutdown", "reboot", "halt",
@@ -1573,9 +1573,7 @@ impl ShellExecutor {
         if let Some(ref chain) = self.risk_chain {
             let verdict = chain.record("bash", effective, self.risk_chain_threshold);
             if verdict.should_block {
-                let chain_name = verdict
-                    .chain_pattern
-                    .unwrap_or_else(|| "unknown".to_owned());
+                let chain_name = verdict.chain_pattern.map_or("unknown", ChainPattern::name);
                 tracing::warn!(
                     chain = chain_name,
                     score = verdict.cumulative_score,
@@ -1873,38 +1871,23 @@ impl ShellExecutor {
         let (error_category, error_domain, error_phase) = error.map_or((None, None, None), |e| {
             let cat = e.category();
             (
-                Some(cat.label().to_owned()),
-                Some(cat.domain().label().to_owned()),
+                Some(AuditErrorCategory::from(cat)),
+                Some(AuditErrorDomain::from(cat.domain())),
                 Some(cat.phase().label().to_owned()),
             )
         });
         AuditEntry {
-            source_kind: None,
-            trust_level: None,
-            timestamp: chrono_now(),
-            tool: "shell".into(),
             command: command.into(),
-            result,
             duration_ms,
             error_category,
             error_domain,
             error_phase,
             claim_source: Some(ClaimSource::Shell),
-            mcp_server_id: None,
-            injection_flagged: false,
-            embedding_anomalous: false,
-            cross_boundary_mcp_to_acp: false,
-            adversarial_policy_decision: None,
             exit_code,
             truncated,
-            attribution: crate::CallAttribution::default(),
-            policy_match: None,
-            correlation_id: None,
-            vigil_risk: None,
             execution_env: resolved.and_then(|r| r.name.clone()),
             resolved_cwd: resolved.map(|r| r.cwd.display().to_string()),
-            scope_at_definition: None,
-            scope_at_dispatch: None,
+            ..AuditEntry::new("shell".into(), result, crate::CallAttribution::default())
         }
     }
 

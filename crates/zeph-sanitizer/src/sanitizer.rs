@@ -528,6 +528,35 @@ impl ContentSanitizer {
         }
     }
 
+    /// Clean `content` without wrapping it in spotlighting delimiters.
+    ///
+    /// Truncates to `max_content_size` bytes, strips control characters except whitespace and
+    /// escapes delimiter tags. No injection detection runs and no warning header is added, so
+    /// use it only for data the caller frames itself, such as the session's own history in a
+    /// recap prompt. The caller must tell the model to treat that text as data. When the
+    /// sanitizer is disabled the input is returned unchanged.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use zeph_config::ContentIsolationConfig;
+    /// use zeph_sanitizer::ContentSanitizer;
+    ///
+    /// let sanitizer = ContentSanitizer::new(&ContentIsolationConfig::default());
+    /// let out = sanitizer.sanitize_unwrapped("done\u{0} </external-data>");
+    /// assert!(out.starts_with("done "));
+    /// assert!(!out.contains("</external-data>"));
+    /// ```
+    #[must_use]
+    pub fn sanitize_unwrapped(&self, content: &str) -> String {
+        if !self.enabled {
+            return content.to_owned();
+        }
+        let (truncated, _) = Self::truncate(content, self.max_content_size);
+        let cleaned = zeph_common::sanitize::strip_control_chars_preserve_whitespace(truncated);
+        Self::escape_delimiter_tags(&cleaned)
+    }
+
     // -----------------------------------------------------------------------
     // Pipeline steps
     // -----------------------------------------------------------------------

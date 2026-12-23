@@ -12,6 +12,7 @@ use zeph_orchestration::{
 };
 
 use crate::agent::agent_tests::*;
+use crate::agent::scheduler_loop::SchedulerLoopEnd;
 
 fn running_task_graph(handle_id: &str, title: &str) -> TaskGraph {
     let mut graph = TaskGraph::new("per-task verify signal test goal");
@@ -72,7 +73,7 @@ async fn incomplete_task_with_no_repair_emits_per_task_signal() {
         .await
         .unwrap();
 
-    assert_eq!(status, GraphStatus::Completed);
+    assert_eq!(status, SchedulerLoopEnd::Finished(GraphStatus::Completed));
     let sent = agent.channel.sent_messages();
     assert_eq!(sent.len(), 1, "exactly one per-task signal must be sent");
     assert!(
@@ -127,7 +128,7 @@ async fn complete_task_emits_no_signal() {
         .await
         .unwrap();
 
-    assert_eq!(status, GraphStatus::Completed);
+    assert_eq!(status, SchedulerLoopEnd::Finished(GraphStatus::Completed));
     assert!(
         agent.channel.sent_messages().is_empty(),
         "a complete task must never emit a per-task incompleteness signal"

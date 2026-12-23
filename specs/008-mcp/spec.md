@@ -76,6 +76,19 @@ Config migration step 50 adds these fields. Both live under `[[mcp.servers]]`.
 
 An OAuth server's client identity is Dynamic (DCR, default), pre-registered, or a client metadata document URL. See [[104-mcp-oauth-preregistered-client-cimd/spec]].
 
+### OAuth Startup per Entry Point (#7323)
+
+- The CLI, the daemon and the ACP transports (stdio, HTTP, `serve --acp`) start the deferred OAuth connection; daemon and ACP use one supervised `RunOnce` task (`mcp.oauth_deferred`), stopped before MCP teardown. Never in safe mode or without OAuth servers
+- ACP has no status channel: the authorization URL goes to stderr and ACP stdout stays clean. The browser opens on the host, also for a daemon
+- Under ACP transport `both`, only the stdio transport connects them, so the user is asked to authorize once; HTTP sessions get no OAuth servers and one warning names the skipped ones
+
+### rmcp 3.17 OAuth (#7360)
+
+- The strict callback `iss` default is kept: a server on another origin than its issuer must send `iss`
+- Zeph keeps its own issuer pin ([[104-mcp-oauth-preregistered-client-cimd/spec]]), because it also reads the endpoints again from the issuer
+- Stored tokens that record no issuer are cleared, so those users authorize once more
+- Verified against mock servers only; a live OAuth check is pending
+
 ### OAuth Connection Failure Status (#7304)
 
 - OAuth connections run deferred; `McpManager` publishes each outcome on a watch channel and the agent applies it while idle

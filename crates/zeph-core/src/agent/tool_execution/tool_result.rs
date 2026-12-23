@@ -59,42 +59,24 @@ impl<C: Channel> Agent<C> {
                 zeph_tools::AuditResult::Blocked {
                     reason: "vigil_blocked".into(),
                 },
-                "vigil_blocked",
+                zeph_tools::AuditErrorCategory::VigilBlocked,
             )
         } else {
             (
                 Some(zeph_tools::VigilRiskLevel::Medium),
                 zeph_tools::AuditResult::Success,
-                "vigil_sanitized",
+                zeph_tools::AuditErrorCategory::VigilSanitized,
             )
         };
         let entry = zeph_tools::AuditEntry {
-            source_kind: None,
-            trust_level: None,
-            timestamp: zeph_tools::chrono_now(),
-            tool: tool_name.to_owned().into(),
-            command: String::new(),
-            result: audit_result,
-            duration_ms: 0,
-            error_category: Some(err_cat.to_owned()),
-            error_domain: Some("security".to_owned()),
-            error_phase: None,
-            claim_source: None,
-            mcp_server_id: None,
-            injection_flagged: false,
-            embedding_anomalous: false,
-            cross_boundary_mcp_to_acp: false,
-            adversarial_policy_decision: None,
-            exit_code: None,
-            truncated: false,
-            attribution: zeph_tools::CallAttribution::default(),
-            policy_match: None,
-            correlation_id: None,
+            error_category: Some(err_cat),
+            error_domain: Some(zeph_tools::AuditErrorDomain::Security),
             vigil_risk,
-            execution_env: None,
-            resolved_cwd: None,
-            scope_at_definition: None,
-            scope_at_dispatch: None,
+            ..zeph_tools::AuditEntry::new(
+                tool_name.to_owned().into(),
+                audit_result,
+                zeph_tools::CallAttribution::default(),
+            )
         };
         let logger = std::sync::Arc::clone(logger);
         self.runtime.lifecycle.supervisor.spawn(

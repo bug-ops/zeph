@@ -3,6 +3,8 @@
 
 use std::sync::Arc;
 
+use tokio::sync::{Notify, watch};
+
 use zeph_channels::AnyChannel;
 use zeph_channels::CliChannel;
 use zeph_channels::JsonCliChannel;
@@ -27,6 +29,15 @@ use zeph_core::json_event_sink::JsonEventSink;
 use zeph_tui::TuiChannel;
 
 pub(crate) type CliHistory = (Vec<String>, Box<dyn Fn(&str) + Send>);
+
+/// What ties a CLI channel to the process Ctrl+C handling.
+#[derive(Clone)]
+pub(crate) struct CliSignals {
+    /// Notified for every Ctrl+C read as a key at the chat prompt.
+    pub(crate) interrupt: Arc<Notify>,
+    /// Turns `true` once shutdown is requested, which ends a pending prompt.
+    pub(crate) shutdown: watch::Receiver<bool>,
+}
 
 #[cfg(feature = "tui")]
 #[derive(Debug)]
@@ -198,11 +209,13 @@ pub(crate) struct TuiHandle {
 /// also install a [`zeph_core::json_event_layer::JsonEventLayer`] on the agent.
 /// When `supervisor` is `Some`, it is forwarded to channel adapters that support
 /// supervised task registration (Telegram, Discord, Slack).
+/// A CLI channel is tied to Ctrl+C handling by `cli_signals`.
 pub(crate) async fn create_channel_inner(
     config: &Config,
     history: Option<CliHistory>,
     exec_mode: ExecutionMode,
     supervisor: Option<TaskSupervisor>,
+    cli_signals: CliSignals,
 ) -> anyhow::Result<(AnyChannel, Option<Arc<JsonEventSink>>)> {
     if exec_mode.json {
         let sink = Arc::new(JsonEventSink::new());
@@ -266,12 +279,14 @@ pub(crate) async fn create_channel_inner(
         return Ok((AnyChannel::Telegram(tg), None));
     }
 
-    if let Some((entries, persist_fn)) = history {
-        let cli = CliChannel::with_history(entries, persist_fn);
-        return Ok((AnyChannel::Cli(cli), None));
-    }
-
-    Ok((AnyChannel::Cli(CliChannel::new()), None))
+    let cli = match history {
+        Some((entries, persist_fn)) => CliChannel::with_history(entries, persist_fn),
+        None => CliChannel::new(),
+    };
+    let cli = cli
+        .with_interrupt_signal(cli_signals.interrupt)
+        .with_shutdown_signal(cli_signals.shutdown);
+    Ok((AnyChannel::Cli(cli), None))
 }
 
 #[cfg(feature = "tui")]
@@ -281,6 +296,7 @@ pub(crate) async fn create_channel_with_tui(
     history: Option<CliHistory>,
     exec_mode: ExecutionMode,
     supervisor: Option<TaskSupervisor>,
+    cli_signals: CliSignals,
 ) -> anyhow::Result<(AppChannel, Option<TuiHandle>, Option<Arc<JsonEventSink>>)> {
     if tui_active {
         let (user_tx, user_rx) = tokio::sync::mpsc::channel(32);
@@ -298,13 +314,24 @@ pub(crate) async fn create_channel_with_tui(
         };
         return Ok((AppChannel::Tui(channel), Some(handle), None));
     }
-    let (channel, sink) = create_channel_inner(config, history, exec_mode, supervisor).await?;
+    let (channel, sink) =
+        create_channel_inner(config, history, exec_mode, supervisor, cli_signals).await?;
     Ok((AppChannel::Standard(Box::new(channel)), None, sink))
 }
 
 #[cfg(test)]
 pub(crate) async fn create_channel(config: &Config) -> anyhow::Result<AnyChannel> {
-    let (ch, _sink) = create_channel_inner(config, None, ExecutionMode::default(), None).await?;
+    let (ch, _sink) = create_channel_inner(
+        config,
+        None,
+        ExecutionMode::default(),
+        None,
+        CliSignals {
+            interrupt: Arc::new(Notify::new()),
+            shutdown: watch::channel(false).1,
+        },
+    )
+    .await?;
     Ok(ch)
 }
 

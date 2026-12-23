@@ -434,6 +434,7 @@ async fn run_configured_acp_autostart(cli: &Cli, transport: AcpTransport) -> any
                 None,
                 safe_mode,
                 no_mcp_media,
+                crate::agent_setup::OAuthStartup::Connect,
             ))
             .await
         }
@@ -460,6 +461,7 @@ async fn run_configured_acp_autostart(cli: &Cli, transport: AcpTransport) -> any
                     None,
                     safe_mode,
                     no_mcp_media,
+                    crate::agent_setup::OAuthStartup::LeaveToSibling,
                 ) => result,
             }
         }
@@ -1339,6 +1341,7 @@ async fn run_session(
             cli.acp_auth_token,
             crate::execution_mode::resolve_safe_mode_flag(cli.safe_mode),
             cli.no_mcp_media,
+            crate::agent_setup::OAuthStartup::Connect,
         ))
         .await;
     }
@@ -1619,6 +1622,12 @@ async fn run_session(
     //
     // `channel_opt` is Option so it can be assigned in the tui_active branch here or
     // in the deferred branch after the join. It is always Some before first use.
+    // Shared by the CLI channel and the Ctrl+C handler, which also waits on SIGINT.
+    let (shutdown_tx, shutdown_rx) = AppBuilder::build_shutdown();
+    let cli_signals = crate::channel::CliSignals {
+        interrupt: std::sync::Arc::new(tokio::sync::Notify::new()),
+        shutdown: shutdown_rx.clone(),
+    };
     #[cfg(feature = "tui")]
     let mut channel_opt: Option<AppChannel> = None;
     #[cfg(feature = "tui")]
@@ -1628,8 +1637,15 @@ async fn run_session(
     let mut json_sink: Option<std::sync::Arc<zeph_core::json_event_sink::JsonEventSink>> = None;
     #[cfg(feature = "tui")]
     if tui_active {
-        let (ch, mut th, _sink) =
-            create_channel_with_tui(app.config(), true, None, exec_mode, None).await?;
+        let (ch, mut th, _sink) = create_channel_with_tui(
+            app.config(),
+            true,
+            None,
+            exec_mode,
+            None,
+            cli_signals.clone(),
+        )
+        .await?;
         *early_tui_slot = th.as_mut().map(|h| start_tui_early(h, app.config()));
         channel_opt = Some(ch);
         tui_handle = th;
@@ -1834,6 +1850,7 @@ async fn run_session(
             cli_history,
             exec_mode,
             Some((*supervisor).clone()),
+            cli_signals.clone(),
         )
         .await?;
         channel_opt = Some(ch);
@@ -1848,6 +1865,7 @@ async fn run_session(
         cli_history,
         exec_mode,
         Some((*supervisor).clone()),
+        cli_signals.clone(),
     )
     .await?;
 
@@ -2263,7 +2281,6 @@ async fn run_session(
         println!("{banner}");
     }
 
-    let (shutdown_tx, shutdown_rx) = AppBuilder::build_shutdown();
     let config = app.config();
 
     // Capture the full merged shell state at startup for hot-reload divergence detection.
@@ -2487,8 +2504,8 @@ async fn run_session(
     // Adversarial policy gate fires only for calls that pass declarative policy (CRIT-04).
     // Spec 050: shared trajectory risk slot — written by begin_turn(), read by PolicyGateExecutor.
     let trajectory_risk_slot: zeph_tools::TrajectoryRiskSlot =
-        std::sync::Arc::new(parking_lot::RwLock::new(0u8));
-    // Spec 050: pending risk signal queue — executor layers push signal codes; begin_turn()
+        std::sync::Arc::new(parking_lot::RwLock::new(zeph_tools::RiskLevel::Calm));
+    // Spec 050: pending risk signal queue — executor layers push signals; begin_turn()
     // drains. Created earlier (before `build_tool_setup`) so the same queue could be wired
     // into `RiskChainAccumulator` (#6561); reused here.
     // #5610/#5886: shared TrustGateExecutor wrap, also used by ACP (`src/acp.rs`) and the
@@ -2691,12 +2708,13 @@ async fn run_session(
             // Resolve a dedicated eval (judge) provider so scheduled runs are not self-judged
             // by the subject model — mirrors the interactive `/experiment` command and
             // `--experiment-run` CLI flag, both of which call `app.build_eval_provider()` (#5947).
-            let eval_provider = app
-                .build_eval_provider()
-                .unwrap_or_else(|| provider.clone());
+            let eval_provider = app.build_eval_provider().map_or_else(
+                || app.background_metered(provider.clone()),
+                |ep| ep.metered(&app.usage_queue(), zeph_memory::UsageSource::Background),
+            );
             Some((
                 std::sync::Arc::new(app.background_metered(provider.clone())),
-                std::sync::Arc::new(app.background_metered(eval_provider)),
+                std::sync::Arc::new(eval_provider),
             ))
         } else {
             None
@@ -3006,27 +3024,35 @@ async fn run_session(
     );
     let agent = agent_setup::apply_cost_tracker(agent, config);
     let agent = agent_setup::apply_summary_provider(agent, summary_provider);
-    let probe_provider = app.build_probe_provider();
+    let probe_provider = app
+        .build_probe_provider()
+        .map(crate::bootstrap::UnmeteredProvider::billed_by_agent);
     let agent = if let Some(pp) = probe_provider {
         agent.with_probe_provider(pp)
     } else {
         agent
     };
     let agent = {
-        let compress_provider = app.build_compress_provider();
+        let compress_provider = app
+            .build_compress_provider()
+            .map(crate::bootstrap::UnmeteredProvider::billed_by_agent);
         if let Some(cp) = compress_provider {
             agent.with_compress_provider(cp)
         } else {
             agent
         }
     };
-    let planner_provider = app.build_planner_provider();
+    let planner_provider = app
+        .build_planner_provider()
+        .map(crate::bootstrap::UnmeteredProvider::billed_by_agent);
     let agent = if let Some(pp) = planner_provider {
         agent.with_planner_provider(pp)
     } else {
         agent
     };
-    let verify_provider = app.build_verify_provider();
+    let verify_provider = app
+        .build_verify_provider()
+        .map(crate::bootstrap::UnmeteredProvider::billed_by_agent);
     let agent = if let Some(vp) = verify_provider {
         agent.with_verify_provider(vp)
     } else {
@@ -3034,13 +3060,17 @@ async fn run_session(
     };
     let ensemble_members = app.build_ensemble_members();
     let agent = agent.with_ensemble_members(ensemble_members);
-    let orchestrator_provider = app.build_orchestrator_provider();
+    let orchestrator_provider = app
+        .build_orchestrator_provider()
+        .map(crate::bootstrap::UnmeteredProvider::billed_by_agent);
     let agent = if let Some(op) = orchestrator_provider {
         agent.with_orchestrator_provider(op)
     } else {
         agent
     };
-    let predicate_provider = app.build_predicate_provider();
+    let predicate_provider = app
+        .build_predicate_provider()
+        .map(crate::bootstrap::UnmeteredProvider::billed_by_agent);
     let agent = if let Some(pp) = predicate_provider {
         agent.with_predicate_provider(pp)
     } else {
@@ -3233,7 +3263,9 @@ async fn run_session(
         agent
     };
 
-    let judge_provider = app.build_judge_provider();
+    let judge_provider = app
+        .build_judge_provider()
+        .map(crate::bootstrap::UnmeteredProvider::billed_by_agent);
     let agent = if let Some(jp) = judge_provider {
         agent.with_judge_provider(jp)
     } else {
@@ -3535,7 +3567,7 @@ async fn run_session(
         let baseline = zeph_experiments::ConfigSnapshot::from_config(config);
         let agent = agent.with_experiment(config.experiments.clone(), baseline);
         if let Some(ep) = app.build_eval_provider() {
-            agent.with_eval_provider(ep)
+            agent.with_eval_provider(ep.billed_by_agent())
         } else {
             agent
         }
@@ -4105,7 +4137,11 @@ async fn run_session(
     agent.sync_graph_counts().await;
     agent.init_semantic_index().await;
 
-    let _ctrl_c_supervisor = agent_setup::spawn_ctrl_c_handler(agent.cancel_signal(), shutdown_tx);
+    let _ctrl_c_supervisor = agent_setup::spawn_ctrl_c_handler(
+        agent.cancel_signal(),
+        shutdown_tx,
+        cli_signals.interrupt,
+    );
     early_ctrlc.abort();
     #[cfg(feature = "tui")]
     tui_status!("Loading conversation history...");
@@ -4369,9 +4405,11 @@ async fn run_experiment_session(
 
     let provider_arc = Arc::new(provider);
     // Use a dedicated eval provider when `eval_provider` is configured to avoid self-judge bias.
+    // TODO(#7335): this command has no agent or cost tracker, so neither the subject nor the
+    // judge calls are billed.
     let judge_arc = app
         .build_eval_provider()
-        .map_or_else(|| Arc::clone(&provider_arc), Arc::new);
+        .map_or_else(|| Arc::clone(&provider_arc), |ep| Arc::new(ep.unbilled()));
     let evaluator = Evaluator::new(judge_arc, benchmark, config.experiments.eval_budget_tokens)
         .map_err(|e| anyhow::anyhow!("failed to create evaluator: {e}"))?;
 

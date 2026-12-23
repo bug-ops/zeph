@@ -1286,12 +1286,25 @@ async fn agent_tool_generic_error() {
 
 // -- empty LLM response --
 
-#[tokio::test]
-async fn agent_empty_response_handling() {
-    let provider = empty_provider();
+const EMPTY_REPLY_NOTICE: &str = "The model returned an empty reply. Please try again.";
+
+/// Run one "hello" turn and return the channel output and the persisted message contents.
+async fn run_empty_reply_turn(provider: AnyProvider) -> (Vec<String>, Vec<String>) {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("empty.db");
+    let db_str = db_path.to_str().unwrap();
+    let memory = SemanticMemory::new(
+        db_str,
+        "http://invalid:6334",
+        None,
+        provider.clone(),
+        "test",
+    )
+    .await
+    .unwrap();
+    let cid = memory.sqlite().create_conversation().await.unwrap();
     let outputs = Arc::new(Mutex::new(Vec::new()));
     let channel = MockChannel::new(vec!["hello"], outputs.clone());
-    let executor = MockToolExecutor;
 
     let mut agent = Agent::new(
         provider,
@@ -1299,13 +1312,31 @@ async fn agent_empty_response_handling() {
         SkillRegistry::default(),
         None,
         5,
-        executor,
-    );
+        MockToolExecutor,
+    )
+    .with_memory(std::sync::Arc::new(memory), cid, 50, 5, 100);
     agent.run().await.unwrap();
 
-    // Empty LLM response produces no channel output (native path skips empty text).
-    let collected = outputs.lock().unwrap();
-    assert!(collected.is_empty());
+    let history = SqliteStore::new(db_str)
+        .await
+        .unwrap()
+        .load_history(cid, 50)
+        .await
+        .unwrap();
+    let outputs = outputs.lock().unwrap().clone();
+    (outputs, history.into_iter().map(|m| m.content).collect())
+}
+
+#[tokio::test]
+async fn agent_empty_response_handling() {
+    let (outputs, history) = Box::pin(run_empty_reply_turn(empty_provider())).await;
+
+    assert_eq!(outputs, [EMPTY_REPLY_NOTICE]);
+    assert_eq!(
+        history,
+        ["hello"],
+        "no empty assistant message is persisted"
+    );
 }
 
 // -- LLM provider error --
@@ -2477,24 +2508,14 @@ async fn agent_no_matcher_skips_skill_usage() {
 
 #[tokio::test]
 async fn agent_streaming_empty_response() {
-    let provider = streaming_mock("");
-    let outputs = Arc::new(Mutex::new(Vec::new()));
-    let channel = MockChannel::new(vec!["hello"], outputs.clone());
-    let executor = MockToolExecutor;
+    let (outputs, history) = Box::pin(run_empty_reply_turn(streaming_mock(""))).await;
 
-    let mut agent = Agent::new(
-        provider,
-        channel,
-        SkillRegistry::default(),
-        None,
-        5,
-        executor,
+    assert_eq!(outputs, [EMPTY_REPLY_NOTICE]);
+    assert_eq!(
+        history,
+        ["hello"],
+        "no empty assistant message is persisted"
     );
-    agent.run().await.unwrap();
-
-    // Empty streaming response produces no channel output (native path skips empty text).
-    let collected = outputs.lock().unwrap();
-    assert!(collected.is_empty());
 }
 
 // -- multiple tool error types in sequence (different messages) --
@@ -3960,12 +3981,14 @@ mod self_learning {
     async fn self_reflection_on_empty_response() {
         let (dir, registry) = make_skill_dir();
 
-        // Empty response: native path skips sending to channel, no self-reflection.
+        // Empty response: the user gets a notice and no self-reflection follows.
         let provider = AnyProvider::Mock(MockProvider::with_responses(vec![String::new()]));
 
         let outputs = Arc::new(Mutex::new(Vec::new()));
         let channel = MockChannel::new(vec!["hello"], outputs.clone());
-        let (memory, cid) = make_memory_file(&provider, ":memory:").await;
+        let db_path = dir.path().join("reflection.db");
+        let db_str = db_path.to_str().unwrap();
+        let (memory, cid) = make_memory_file(&provider, db_str).await;
 
         let config = learning_config(true);
 
@@ -3978,9 +4001,15 @@ mod self_learning {
             .with_skill_reload(vec![dir.path().to_path_buf()], rx);
         agent.run().await.unwrap();
 
-        // Empty LLM response produces no channel output (native path skips empty text).
-        let collected = outputs.lock().unwrap();
-        assert!(collected.is_empty());
+        let store = SqliteStore::new(db_str).await.unwrap();
+        let history = store.load_history(cid, 50).await.unwrap();
+        let persisted: Vec<_> = history.iter().map(|m| m.content.as_str()).collect();
+        assert_eq!(
+            persisted,
+            ["hello"],
+            "no empty assistant message is persisted"
+        );
+        assert_eq!(*outputs.lock().unwrap(), [super::EMPTY_REPLY_NOTICE]);
     }
 
     // -- with_learning builder --

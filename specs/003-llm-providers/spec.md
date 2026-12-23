@@ -205,7 +205,7 @@ Live verification against the Claude API passed on 2026-12-22 (HEAD `9fe35592`):
 `RetryPolicy` (`retry.rs`) is the one retry rule: `x-should-retry` wins when present, otherwise `408`, `409`, `429` and `5xx` are retried; a `2xx` is never retried. The delay is `retry-after-ms`, then `retry-after` (seconds or HTTP-date), else `0.5 s * 2^n` capped at 8 s with up to 25% jitter; every wait is capped at 60 s. At most 3 retries.
 
 - **OpenAI, compatible, Gemini, Ollama, Cocoon** use `send_with_retry` under a per-call time budget (`LlmHttp::request_timeout`): a retry starts only if its delay still fits, so wall time is bounded by the time spent before the last attempt plus the budget, and an attempt that used the whole budget is not re-sent. Transport failures are retried only for timeouts and mid-request resets; **connect failures fail fast**
-- **Claude**: the SDK decides and performs the retries, its middleware caps the server delay with `RetryPolicy`, and **connection errors are retried** (approved), so fallback from an unreachable API takes longer
+- **Claude**: the SDK decides and performs the retries and its middleware caps the server delay with `RetryPolicy`. **Connection failures fail fast** as for the other providers (#7352): the middleware marks an `is_connect()` error non-retryable and it maps to `LlmError::Unavailable`; connect timeouts and lost connections stay retryable. Model listing keeps the SDK retry defaults
 - **Exhaustion**: `429` returns `RateLimited`, `503` returns `Unavailable`, any other retryable status (408, 409, other 5xx) returns the response with its body to the caller (approved deviation)
 - **Ollama** posts chat, warmup and the auxiliary endpoints (`/api/show`, `/api/embed`, `/api/tags`) through `send_with_retry`; the auxiliary ones pass no usage tracker, read the body through `crate::http::read_body` and map non-2xx through `map_error_response` (#7139). The former separate transport-retry layer is removed
 - **Not covered**: OpenAI structured output (`chat_typed`, #7284) and Claude model listing. The native Gonka transport keeps its own retry loop. Usage of failed LLM calls is not billed (#7283)
@@ -301,7 +301,7 @@ Bandit returns earlier, and a Cascade router has no CoE.
   the capped body and MUST NOT record usage; `warmup` uses the chat path
 - Retry decisions MUST come from `RetryPolicy`; NEVER add a second backoff rule in a provider
   (Gonka's signed transport excepted)
-- Connect-phase failures MUST NOT be retried outside the Claude path — fail fast to preserve
+- Connect-phase failures MUST NOT be retried in any provider — fail fast to preserve
   `RouterProvider` fallback diagnostics
 - LLM-facing and IP-pinned clients MUST be built with `env_proxies_only()`
 - Claude requests MUST NEVER carry `temperature`, `top_p` or `top_k`
@@ -316,6 +316,7 @@ Bandit returns earlier, and a Cascade router has no CoE.
 | Capability | Models |
 |---|---|
 | `prefers_effort` (`Extended` is converted to adaptive + `effort`, no `budget_tokens`) | Opus46-48, Opus5, Opus55, Opus56, Sonnet5, Sonnet55, Sonnet56, Haiku55, Fable, Mythos, Unknown |
+| `adaptive_thinking` (accepts `thinking.type = "adaptive"`) | Sonnet46, Opus46 and later, Fable, Mythos, Haiku55, Unknown; not Legacy or Haiku45 |
 | `rejects_prefill` | Sonnet46, Opus47+, all 5.x, Fable, Mythos, Haiku55, Unknown (Opus46 only while thinking is on) |
 | `thinking_always_on` (`max_tokens` is floored at 16 000 even without a thinking config) | Opus5, Opus55, Opus56, Sonnet5, Sonnet55, Sonnet56, Haiku55, Fable, Mythos |
 | `forbids_forced_tool_choice` | Opus55, Opus56, Sonnet55, Sonnet56, Fable51, Fable52, Mythos51, Mythos52, Unknown |
@@ -338,6 +339,8 @@ Bandit returns earlier, and a Cascade router has no CoE.
 **Fast mode (`speed`, #7032)**: `[[llm.providers]]` `speed = "standard" | "fast"` (`zeph_config::ServiceSpeed`, default standard, only valid for `type = "claude"`). `ClaudeProvider::with_speed` collapses `Fast` to `Standard` with one WARN when `ModelCapabilities.supports_fast_mode` is false, so the wire `speed: "fast"` member (all five request body structs, `skip_serializing_if` none) can never reach an unsupported model (notably Opus 4.8, whose fast mode is removed 2026-11-30). No beta header is sent. `ResponseUsage.speed` carries the effective speed; `CostTracker::price_of`/`record_usage`/`price_of_auxiliary` take it and use a separate fast price table (Opus 5.5 0.8/4.0/ratio 0.05; Fable 5.2 and Mythos 5.2 1.6/8.0/ratio 0.025; cache write stays 1.25x the doubled input); a model without a fast row bills at the standard price with one WARN. Background cost (`record_background_cost`) and ensemble-member usage take cache, reasoning and speed from the serving provider's `last_response_usage()` and are priced with that provider's kind and `effective_model_identifier()` (router-safe) (#7058). The main-turn `record_cost` is unchanged and prices `auxiliary` with the main provider and `config.model_name`: a CoE shadow call (#6956) is added to the primary snapshot's `auxiliary`, so its tokens are billed at the main model's auxiliary price and speed, not the secondary's (documented limitation); context-token fill stays primary-only. The TUI status bar shows `fast` while the main provider's last call was fast. `usage.speed` is projected from the SDK type into `ResponseSpeed { Standard, Fast, Unknown }` (unknown or absent falls back to the configured speed); a 400 naming `speed` flips a per-provider latch so the request is retried once without `speed` (#7063). Out of scope: CLI flag, `/speed`, Opus 5 beta header.
 
 `Unknown` is conservative: no `budget_tokens` or prefill, `tool_choice: auto`, no implicit thinking parameter, no beta header, no server compaction, no context window.
+
+**Adaptive thinking (#7363)**: `set_thinking(Adaptive)` on a model without `adaptive_thinking` returns `ModelCapabilityMismatch` and changes nothing, and no adaptive thinking or reasoning effort is sent to it. When the config asks for it, the provider factory warns and builds the provider without thinking, for this error only.
 
 ### Context window ceiling
 
@@ -373,6 +376,19 @@ On `preserved_thinking` models (while not latched) the request carries `thinking
 - Adjacent text blocks stay separate blocks on the stream (`ToolSseEvent::TextBlockStart` + `AssistantContentBuilder::begin_text_block`) and non-stream paths, so both produce identical `AssistantContent`.
 - A beta latch flips at most once; the retry it triggers cannot loop
 - NEVER store prefix-guard state in a shared instance atomic: the policy travels per request in `messages[0].metadata.request_policy` and fingerprints are keyed by `ConversationKey`
+
+## Blank Tool-Path Replies (#7334)
+
+- Router `chat_with_tools`: a blank `Text` reply without a compaction summary becomes `LlmError::EmptyResponse` and takes the fallback path, only when the last non-`System` message carries no tool result. Usage is recorded once
+- After a tool result a model may end the turn without text on purpose: the reply passes through, with no second call and no availability penalty
+- Agent loop: an empty reply is never persisted, pushed or cached. It shows a notice asking to try again; after a tool result it shows a neutral line without retry advice, because a retry would repeat the tool's effects. The usage row is still written
+
+## Runtime Model Switch (`/model <id>`, #7326)
+
+- Rebuilds the provider from the active pool entry with the new `model`, through the same path as `/provider`; the model is not persisted
+- Rejected with a pointer to `/provider` when the active provider is a router or triage, or when no pool entry or snapshot exists. On failure nothing changes
+- Thinking and reasoning-effort settings are per provider: the reply carries the same reset note as `/provider`
+- `/provider <active name>` restores the configured model. Exception: an entry without a configured model (candle, gonka) answers "already active"
 
 ## Tool-Call ID Uniqueness (OpenAI/Compatible) (#6506, #6501)
 

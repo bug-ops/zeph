@@ -7,6 +7,7 @@ use zeph_llm::provider::LlmProvider;
 
 use super::Agent;
 use super::error;
+use super::scheduler_loop::SchedulerLoopEnd;
 
 pub(super) fn format_plan_summary(graph: &zeph_orchestration::TaskGraph) -> String {
     use std::fmt::Write;
@@ -68,6 +69,30 @@ pub(super) fn format_plan_status(graph: &zeph_orchestration::TaskGraph) -> Strin
             "{base}\n\nRejected Command handoff(s):\n{}",
             rejected.join("\n")
         )
+    }
+}
+
+/// Turn a graph whose run the daily limit stopped into a paused one that continues where it
+/// stopped. `interrupted` names the tasks that were ready or running at the stop.
+pub(super) fn pause_budget_stopped_graph(
+    graph: &mut zeph_orchestration::TaskGraph,
+    interrupted: &[zeph_orchestration::TaskId],
+) {
+    use zeph_orchestration::{GraphStatus, TaskStatus};
+
+    graph.status = GraphStatus::Paused;
+    graph.finished_at = None;
+    for task in &mut graph.tasks {
+        if task.status == TaskStatus::Canceled {
+            // A task that was runnable stays `Ready`: a `Pending` `route_to` target is parked
+            // again on resume and then skipped.
+            task.status = if interrupted.contains(&task.id) {
+                TaskStatus::Ready
+            } else {
+                TaskStatus::Pending
+            };
+            task.assigned_agent = None;
+        }
     }
 }
 
@@ -459,8 +484,7 @@ impl<C: crate::channel::Channel> Agent<C> {
             ))
             .await?;
 
-        let plan_token = CancellationToken::new();
-        self.services.orchestration.plan_cancel_token = Some(plan_token.clone());
+        let plan_token = self.start_plan_cancel_scope();
 
         let scheduler_result = self
             .run_scheduler_loop(&mut scheduler, task_count, plan_token)
@@ -471,12 +495,21 @@ impl<C: crate::channel::Channel> Agent<C> {
             mgr.release_reservation(reserved);
         }
 
+        // `None` when the run was not stopped by the daily limit.
+        let interrupted = match &scheduler_result {
+            Ok(SchedulerLoopEnd::BudgetExhausted { interrupted }) => Some(interrupted.clone()),
+            _ => None,
+        };
+
         // P2 durable: snapshot budget before defensive save (scheduler still alive here).
         let budget_snap = self.take_durable_budget_snapshot(&scheduler);
         // Defensive save before `?` so a scheduler error still commits the last in-flight state.
         if let Some(ref persistence) = self.services.orchestration.graph_persistence {
-            super::scheduler_loop::save_graph_snapshot(persistence, scheduler.graph().clone())
-                .await;
+            let mut graph = scheduler.graph().clone();
+            if let Some(ref interrupted) = interrupted {
+                pause_budget_stopped_graph(&mut graph, interrupted);
+            }
+            super::scheduler_loop::save_graph_snapshot(persistence, graph).await;
         }
         // Journal and capture next generation before consuming the scheduler.
         let next_generation = if let Some(snap) = budget_snap {
@@ -485,13 +518,19 @@ impl<C: crate::channel::Channel> Agent<C> {
             None
         };
 
-        let final_status = scheduler_result?;
+        let final_status = match scheduler_result? {
+            SchedulerLoopEnd::Finished(status) => status,
+            SchedulerLoopEnd::BudgetExhausted { .. } => zeph_orchestration::GraphStatus::Paused,
+        };
 
         let extra_task_outputs = self
             .run_whole_plan_verify(&mut scheduler, final_status)
             .await;
 
         let mut completed_graph = scheduler.into_graph();
+        if let Some(ref interrupted) = interrupted {
+            pause_budget_stopped_graph(&mut completed_graph, interrupted);
+        }
         // Persist the incremented generation so the next pause uses a fresh ExecutionId.
         if let Some(gn) = next_generation {
             completed_graph.durable_save_generation = gn;
@@ -528,9 +567,12 @@ impl<C: crate::channel::Channel> Agent<C> {
             }
         }
 
-        let result_label = self
-            .finalize_plan_execution(completed_graph, final_status)
-            .await?;
+        let result_label = if interrupted.is_some() {
+            self.finalize_plan_budget_stopped(completed_graph).await?
+        } else {
+            self.finalize_plan_execution(completed_graph, final_status)
+                .await?
+        };
 
         let now = std::time::Instant::now();
         self.update_metrics(|m| {
@@ -542,13 +584,22 @@ impl<C: crate::channel::Channel> Agent<C> {
         Ok(())
     }
 
+    /// The token a confirmed plan runs under. Ctrl+C reaches it the same way it reaches a turn
+    /// (#7342), and `/plan cancel` through `plan_cancel_token`.
+    fn start_plan_cancel_scope(&mut self) -> CancellationToken {
+        let token = CancellationToken::new();
+        self.wire_cancel_bridge(&token);
+        self.services.orchestration.plan_cancel_token = Some(token.clone());
+        token
+    }
+
     pub(super) async fn run_whole_plan_verify(
         &mut self,
         scheduler: &mut zeph_orchestration::DagScheduler,
         final_status: zeph_orchestration::GraphStatus,
     ) -> Option<Vec<zeph_orchestration::TaskNode>> {
         use tracing::Instrument as _;
-        use zeph_orchestration::{GraphStatus, PlanVerifier};
+        use zeph_orchestration::GraphStatus;
 
         if final_status != GraphStatus::Completed
             || !self
@@ -571,7 +622,7 @@ impl<C: crate::channel::Channel> Agent<C> {
         let goal = scheduler.graph().goal.clone();
         let truncated_output = collect_and_truncate_task_outputs(scheduler.graph(), max_tokens);
 
-        if truncated_output.is_empty() {
+        if truncated_output.is_empty() || self.enforce_daily_budget().await.is_err() {
             return None;
         }
 
@@ -590,27 +641,12 @@ impl<C: crate::channel::Channel> Agent<C> {
             );
         }
 
-        let verify_provider = self
-            .services
-            .orchestration
-            .verify_provider
-            .as_ref()
-            .or(self.services.orchestration.orchestrator_provider.as_ref())
-            .unwrap_or(&self.provider)
-            .clone();
-        let verify_provider =
-            self.metered(verify_provider, zeph_memory::UsageSource::Orchestration);
-        let verifier_sanitizer: std::sync::Arc<dyn zeph_common::OutputSanitizer> =
-            std::sync::Arc::new(self.services.security.sanitizer.clone());
-        let mut verifier = PlanVerifier::new(
-            verify_provider,
-            verifier_sanitizer,
-            &self.services.orchestration.orchestration_config,
-        );
-        let result = verifier
+        let cancel = self.runtime.lifecycle.cancel_token.clone();
+        let mut verifier = self.whole_plan_verifier();
+        let verification = verifier
             .verify_plan(&goal, &truncated_output, tool_trace.as_deref())
-            .instrument(tracing::info_span!("core.plan.whole_plan_verify"))
-            .await;
+            .instrument(tracing::info_span!("core.plan.whole_plan_verify"));
+        let result = cancel.run_until_cancelled(verification).await?;
 
         tracing::debug!(
             complete = result.complete,
@@ -635,13 +671,15 @@ impl<C: crate::channel::Channel> Agent<C> {
             return None;
         }
 
+        if self.enforce_daily_budget().await.is_err() {
+            self.signal_plan_incomplete(&result).await;
+            return None;
+        }
         scheduler.record_whole_plan_replan();
 
         let next_id = u32::try_from(scheduler.graph().tasks.len()).unwrap_or(u32::MAX);
-        let gap_tasks = match verifier
-            .replan_from_plan(&goal, &result.gaps, next_id, max_tasks)
-            .await
-        {
+        let replan = verifier.replan_from_plan(&goal, &result.gaps, next_id, max_tasks);
+        let gap_tasks = match cancel.run_until_cancelled(replan).await? {
             Ok(tasks) => tasks,
             Err(e) => {
                 tracing::warn!(error = %e, "whole-plan replan_from_plan failed (fail-open)");
@@ -663,6 +701,27 @@ impl<C: crate::channel::Channel> Agent<C> {
         repaired
     }
 
+    /// The verifier for the whole-plan check, billed as orchestration.
+    fn whole_plan_verifier(&self) -> zeph_orchestration::PlanVerifier<zeph_llm::any::AnyProvider> {
+        let verify_provider = self
+            .services
+            .orchestration
+            .verify_provider
+            .as_ref()
+            .or(self.services.orchestration.orchestrator_provider.as_ref())
+            .unwrap_or(&self.provider)
+            .clone();
+        let verify_provider =
+            self.metered(verify_provider, zeph_memory::UsageSource::Orchestration);
+        let verifier_sanitizer: std::sync::Arc<dyn zeph_common::OutputSanitizer> =
+            std::sync::Arc::new(self.services.security.sanitizer.clone());
+        zeph_orchestration::PlanVerifier::new(
+            verify_provider,
+            verifier_sanitizer,
+            &self.services.orchestration.orchestration_config,
+        )
+    }
+
     /// #6265: emit a persistent, user-visible signal when whole-plan verification judged
     /// the plan's output incomplete and no successful replan resolved it. Fail-open —
     /// matches the surrounding `tracing::warn!` convention for verify-path hiccups.
@@ -678,6 +737,15 @@ impl<C: crate::channel::Channel> Agent<C> {
                 error = %e,
                 "failed to send whole-plan verification-incompleteness signal"
             );
+        }
+    }
+
+    /// The repair tasks the daily limit cut off are dropped, so say the output may lack them.
+    async fn signal_repair_stopped(&mut self) {
+        let msg = "Note: the daily limit stopped the plan repair; the plan output may be \
+                   incomplete.";
+        if let Err(e) = self.channel.send(msg).await {
+            tracing::warn!(error = %e, "failed to send the stopped-repair signal");
         }
     }
 
@@ -863,15 +931,17 @@ impl<C: crate::channel::Channel> Agent<C> {
         };
 
         let partial_task_count = partial_scheduler.graph().tasks.len();
-        let cancel_token = CancellationToken::new();
-        if let Err(e) = self
+        let cancel_token = self.runtime.lifecycle.cancel_token.child_token();
+        match self
             .run_scheduler_loop(&mut partial_scheduler, partial_task_count, cancel_token)
             .await
         {
-            tracing::warn!(
+            Ok(SchedulerLoopEnd::Finished(_)) => {}
+            Ok(SchedulerLoopEnd::BudgetExhausted { .. }) => self.signal_repair_stopped().await,
+            Err(e) => tracing::warn!(
                 error = %e,
                 "whole-plan replan: partial DAG run failed (fail-open)"
-            );
+            ),
         }
 
         let completed: Vec<_> = partial_scheduler
@@ -948,13 +1018,26 @@ impl<C: crate::channel::Channel> Agent<C> {
         Ok(result_label)
     }
 
+    /// Keep a plan the daily limit stopped as the pending graph. The advisor verdict is left in
+    /// place, so the outcome is recorded once the plan finishes.
+    async fn finalize_plan_budget_stopped(
+        &mut self,
+        graph: zeph_orchestration::TaskGraph,
+    ) -> Result<&'static str, error::AgentError> {
+        self.channel
+            .send(
+                "Plan paused: the daily limit is reached. Use `/plan retry` and then \
+                 `/plan confirm` once budget is available.",
+            )
+            .await?;
+        self.services.orchestration.pending_graph = Some(graph);
+        Ok("paused")
+    }
+
     async fn finalize_plan_completed(
         &mut self,
         completed_graph: zeph_orchestration::TaskGraph,
     ) -> Result<&'static str, error::AgentError> {
-        use tracing::Instrument as _;
-        use zeph_orchestration::{Aggregator, LlmAggregator};
-
         let completed_count = completed_graph
             .tasks
             .iter()
@@ -983,7 +1066,38 @@ impl<C: crate::channel::Channel> Agent<C> {
             m.orchestration.tasks_failed += rerouted_failed_count;
         });
 
-        let aggregator_provider = self
+        match self.enforce_daily_budget().await {
+            Ok(()) => self.aggregate_and_send(&completed_graph).await?,
+            Err(e) => {
+                let results = self.plan_aggregator().concatenate(&completed_graph);
+                self.channel
+                    .send(&format!(
+                        "Plan completed. Budget limit reached: {e}. No summary was made; the \
+                         task results follow.\n\n{results}"
+                    ))
+                    .await?;
+            }
+        }
+
+        if let Some(ref cache) = self.services.orchestration.plan_cache
+            && let Some(embedding) = self.services.orchestration.pending_goal_embedding.take()
+        {
+            let embed_model = self.services.skill.embedding_model.clone();
+            if let Err(e) = cache
+                .cache_plan(&completed_graph, &embedding, &embed_model)
+                .await
+            {
+                tracing::warn!(error = %e, "plan cache: failed to cache completed plan");
+            }
+        }
+
+        Ok("completed")
+    }
+
+    /// The aggregator for a finished plan: its provider has its own usage slot, and task output
+    /// is sanitized (SEC-ORCH-01).
+    fn plan_aggregator(&self) -> zeph_orchestration::LlmAggregator<zeph_llm::any::AnyProvider> {
+        let provider = self
             .services
             .orchestration
             .orchestrator_provider
@@ -991,18 +1105,30 @@ impl<C: crate::channel::Channel> Agent<C> {
             .unwrap_or(&self.provider)
             .clone()
             .with_own_usage_slot();
-        let aggregator_sanitizer: std::sync::Arc<dyn zeph_common::OutputSanitizer> =
-            std::sync::Arc::new(self.services.security.sanitizer.clone());
-        let aggregator = LlmAggregator::new(
-            aggregator_provider,
+        zeph_orchestration::LlmAggregator::new(
+            provider,
             &self.services.orchestration.orchestration_config,
         )
-        .with_sanitizer(aggregator_sanitizer);
+        .with_sanitizer(std::sync::Arc::new(
+            self.services.security.sanitizer.clone(),
+        ))
+    }
+
+    /// Synthesize the task results into the plan's answer, bill the call and send the answer.
+    async fn aggregate_and_send(
+        &mut self,
+        completed_graph: &zeph_orchestration::TaskGraph,
+    ) -> Result<(), error::AgentError> {
+        use tracing::Instrument as _;
+        use zeph_orchestration::Aggregator as _;
+
+        let aggregator = self.plan_aggregator();
         let aggregator_call_start = std::time::Instant::now();
-        let aggregation = aggregator
-            .aggregate(&completed_graph)
-            .instrument(tracing::info_span!("core.plan.finalize_completed"))
-            .await;
+        let call = aggregator
+            .aggregate(completed_graph)
+            .instrument(tracing::info_span!("core.plan.finalize_completed"));
+        let cancel = self.runtime.lifecycle.cancel_token.clone();
+        let aggregation = cancel.run_until_cancelled(call).await;
         // Whatever the outcome: a failed aggregation that reached the model is billed too.
         self.record_provider_call(
             aggregator.provider(),
@@ -1010,6 +1136,15 @@ impl<C: crate::channel::Channel> Agent<C> {
             aggregator_call_start,
         )
         .await;
+        let Some(aggregation) = aggregation else {
+            let results = aggregator.concatenate(completed_graph);
+            self.channel
+                .send(&format!(
+                    "Summary canceled; the task results follow.\n\n{results}"
+                ))
+                .await?;
+            return Ok(());
+        };
         match aggregation {
             Ok((synthesis, aggregator_usage)) => {
                 let (aggr_prompt, aggr_completion) = aggregator_usage.unwrap_or((0, 0));
@@ -1032,20 +1167,7 @@ impl<C: crate::channel::Channel> Agent<C> {
                     .await?;
             }
         }
-
-        if let Some(ref cache) = self.services.orchestration.plan_cache
-            && let Some(embedding) = self.services.orchestration.pending_goal_embedding.take()
-        {
-            let embed_model = self.services.skill.embedding_model.clone();
-            if let Err(e) = cache
-                .cache_plan(&completed_graph, &embedding, &embed_model)
-                .await
-            {
-                tracing::warn!(error = %e, "plan cache: failed to cache completed plan");
-            }
-        }
-
-        Ok("completed")
+        Ok(())
     }
 
     async fn finalize_plan_failed(
@@ -1275,6 +1397,10 @@ impl<C: crate::channel::Channel> Agent<C> {
             return Ok("A plan is already pending confirmation. \
                  Use /plan confirm to execute it or /plan cancel to discard."
                 .to_owned());
+        }
+
+        if let Err(e) = self.enforce_daily_budget().await {
+            return Ok(format!("Budget limit reached: {e}"));
         }
 
         let available_agents = self
@@ -1568,11 +1694,12 @@ impl<C: crate::channel::Channel> Agent<C> {
             "retrying failed tasks in graph"
         );
 
-        let msg = format!(
-            "Retrying {failed_count} failed task(s) in plan: {}\n\
-             Use `/plan confirm` to execute.",
-            graph.goal
-        );
+        let action = if failed_count == 0 {
+            "The plan continues where it stopped".to_owned()
+        } else {
+            format!("Retrying {failed_count} failed task(s) in plan")
+        };
+        let msg = format!("{action}: {}\nUse `/plan confirm` to execute.", graph.goal);
         self.services.orchestration.pending_graph = Some(graph);
         Ok(msg)
     }
@@ -2594,5 +2721,791 @@ mod tests {
             sent.contains("<external-data source=\"a2a_message\""),
             "aggregated task output must be wrapped as untrusted A2A data: {sent}"
         );
+    }
+
+    // ── Daily limit during plan execution (issue #7325) ─────────────────────────────
+
+    const CENT_PER_CALL_MODEL: &str = "cent-per-call";
+
+    /// A tracker under which every `cent_per_call_provider` response costs one cent.
+    fn cent_tracker(limit: f64) -> crate::cost::CostTracker {
+        use zeph_common::money::{Cents, CentsPer1k};
+        let free = CentsPer1k::new(0.0);
+        let price = crate::cost::ModelPricing {
+            prompt_cents_per_1k: CentsPer1k::new(100.0),
+            completion_cents_per_1k: free,
+            cache_read_cents_per_1k: free,
+            cache_write_cents_per_1k: free,
+        };
+        crate::cost::CostTracker::new(crate::cost::DailyBudget::Limited(Cents::new(limit)))
+            .with_pricing(CENT_PER_CALL_MODEL, price)
+    }
+
+    fn cent_per_call_provider(
+        responses: Vec<zeph_llm::provider::ChatResponse>,
+    ) -> (
+        zeph_llm::any::AnyProvider,
+        std::sync::Arc<std::sync::Mutex<u32>>,
+    ) {
+        let (mock, calls) = zeph_llm::mock::MockProvider::default()
+            .with_model_identifier(CENT_PER_CALL_MODEL)
+            .with_response_usage(zeph_llm::provider::ResponseUsage {
+                input: 10,
+                ..zeph_llm::provider::ResponseUsage::default()
+            })
+            .with_tool_use(responses);
+        (zeph_llm::any::AnyProvider::Mock(mock), calls)
+    }
+
+    fn tool_call(id: &str, name: &str) -> zeph_llm::provider::ToolUseRequest {
+        zeph_llm::provider::ToolUseRequest {
+            id: id.to_owned().into(),
+            name: name.into(),
+            input: serde_json::json!({}),
+        }
+    }
+
+    fn text(reply: &str) -> zeph_llm::provider::ChatResponse {
+        zeph_llm::provider::ChatResponse::text(reply)
+    }
+
+    fn chain_graph(len: u32) -> zeph_orchestration::TaskGraph {
+        let mut graph = zeph_orchestration::TaskGraph::new("budgeted goal");
+        for id in 0..len {
+            let mut node = zeph_orchestration::TaskNode::new(id, format!("t{id}"), "work");
+            if id > 0 {
+                node.depends_on = vec![zeph_orchestration::TaskId(id - 1)];
+            }
+            graph.tasks.push(node);
+        }
+        graph
+    }
+
+    type BudgetedAgent = crate::agent::Agent<crate::agent::agent_tests::MockChannel>;
+
+    fn budgeted_agent(
+        provider: zeph_llm::any::AnyProvider,
+        limit: f64,
+        executor: crate::agent::agent_tests::MockToolExecutor,
+    ) -> BudgetedAgent {
+        use crate::agent::agent_tests::{MockChannel, create_test_registry};
+        let mut agent = crate::agent::Agent::new(
+            provider,
+            MockChannel::new(vec![]),
+            create_test_registry(),
+            None,
+            5,
+            executor,
+        )
+        .with_cost_tracker(cent_tracker(limit));
+        // Plan execution requires a manager; without definitions every task runs inline.
+        agent.services.orchestration.subagent_manager =
+            Some(zeph_subagent::SubAgentManager::new(2));
+        agent
+    }
+
+    fn pending(agent: &BudgetedAgent) -> &zeph_orchestration::TaskGraph {
+        agent
+            .services
+            .orchestration
+            .pending_graph
+            .as_ref()
+            .expect("the stopped plan must stay pending")
+    }
+
+    #[tokio::test]
+    async fn budget_stop_inside_an_inline_task_resumes_only_unfinished_tasks() {
+        use crate::agent::agent_tests::MockToolExecutor;
+        use zeph_orchestration::{GraphStatus, TaskStatus};
+
+        let (provider, calls) = cent_per_call_provider(vec![
+            text("first done"),
+            zeph_llm::provider::ChatResponse::tool_use(None, vec![tool_call("c1", "read")]),
+            text("second done"),
+            text("third done"),
+        ]);
+        let mut agent = budgeted_agent(provider, 2.0, MockToolExecutor::no_tools());
+        let memory = usage_reconciliation_test_memory().await;
+        let store =
+            || zeph_memory::store::graph_store::TaskGraphStore::new(memory.sqlite().pool().clone());
+        agent.services.orchestration.graph_persistence =
+            Some(zeph_orchestration::GraphPersistence::new(store()));
+        let graph = chain_graph(3);
+        let graph_id = graph.id.clone();
+        agent.services.orchestration.pending_graph = Some(graph);
+
+        agent.handle_plan_confirm().await.unwrap();
+
+        assert_eq!(*calls.lock().unwrap(), 2, "no request past the limit");
+        let saved = zeph_orchestration::GraphPersistence::new(store())
+            .load(&graph_id)
+            .await
+            .unwrap()
+            .expect("the stopped plan must be saved");
+        for graph in [pending(&agent), &saved] {
+            assert_eq!(graph.status, GraphStatus::Paused);
+            assert!(graph.finished_at.is_none());
+            assert_eq!(graph.tasks[0].status, TaskStatus::Completed);
+            assert_eq!(graph.tasks[1].status, TaskStatus::Ready);
+            assert_eq!(graph.tasks[1].retry_count, 0, "a stop is not a failure");
+            assert_eq!(graph.tasks[2].status, TaskStatus::Pending);
+        }
+
+        agent.runtime.metrics.cost_tracker = Some(std::sync::Arc::new(cent_tracker(100.0)));
+        let retry = agent.handle_plan_retry_as_string(None).unwrap();
+        assert!(retry.contains("continues where it stopped"), "got: {retry}");
+        agent.handle_plan_confirm().await.unwrap();
+
+        assert_eq!(
+            *calls.lock().unwrap(),
+            4,
+            "the finished task is not run again"
+        );
+        assert!(agent.services.orchestration.pending_graph.is_none());
+    }
+
+    /// A `read` that succeeds and a blocked `write` turn the inline task into a failed one.
+    fn failing_tool_round() -> (
+        zeph_llm::provider::ChatResponse,
+        crate::agent::agent_tests::MockToolExecutor,
+    ) {
+        let response = zeph_llm::provider::ChatResponse::tool_use(
+            None,
+            vec![tool_call("c1", "read"), tool_call("c2", "write")],
+        );
+        let executor = crate::agent::agent_tests::MockToolExecutor::new(vec![
+            Ok(Some(zeph_tools::executor::ToolOutput {
+                tool_name: "read".into(),
+                summary: "file contents".into(),
+                blocks_executed: 1,
+                ..Default::default()
+            })),
+            Err(zeph_tools::executor::ToolError::Blocked {
+                command: "write".into(),
+            }),
+        ]);
+        (response, executor)
+    }
+
+    #[tokio::test]
+    async fn budget_stop_keeps_an_activated_route_to_fallback_runnable() {
+        use zeph_orchestration::{GraphStatus, RecoveryAction, TaskId, TaskNode, TaskStatus};
+
+        let (failing, executor) = failing_tool_round();
+        let (provider, calls) = cent_per_call_provider(vec![
+            failing,
+            text("tried"),
+            text("fallback done"),
+            text("after done"),
+        ]);
+        let mut agent = budgeted_agent(provider, 2.0, executor);
+        let mut graph = zeph_orchestration::TaskGraph::new("goal with a fallback");
+        let mut main = TaskNode::new(0, "main", "work");
+        main.recovery = Some(RecoveryAction {
+            state_injection: None,
+            route_to: Some(TaskId(1)),
+        });
+        let mut after = TaskNode::new(2, "after", "work");
+        after.depends_on = vec![TaskId(1)];
+        graph.tasks = vec![main, TaskNode::new(1, "fallback", "work"), after];
+        agent.services.orchestration.pending_graph = Some(graph);
+
+        agent.handle_plan_confirm().await.unwrap();
+
+        assert_eq!(*calls.lock().unwrap(), 2);
+        assert_eq!(pending(&agent).status, GraphStatus::Paused);
+        assert_eq!(pending(&agent).tasks[1].status, TaskStatus::Ready);
+
+        agent.runtime.metrics.cost_tracker = Some(std::sync::Arc::new(cent_tracker(100.0)));
+        agent.handle_plan_confirm().await.unwrap();
+
+        assert_eq!(
+            *calls.lock().unwrap(),
+            4,
+            "the fallback and its dependent run"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_plan_stays_failed_when_the_limit_is_also_reached() {
+        let (failing, executor) = failing_tool_round();
+        let (provider, _calls) = cent_per_call_provider(vec![failing, text("tried")]);
+        let mut agent = budgeted_agent(provider, 2.0, executor);
+        agent.services.orchestration.pending_graph = Some(chain_graph(2));
+
+        agent.handle_plan_confirm().await.unwrap();
+
+        assert_eq!(
+            pending(&agent).status,
+            zeph_orchestration::GraphStatus::Failed
+        );
+    }
+
+    fn spent_tracker(limit: f64) -> crate::cost::CostTracker {
+        let tracker = cent_tracker(limit);
+        let usage = zeph_llm::provider::TokenUsage {
+            input: 10,
+            ..zeph_llm::provider::TokenUsage::default()
+        };
+        tracker.record_usage(
+            "mock",
+            "cloud",
+            CENT_PER_CALL_MODEL,
+            usage,
+            zeph_config::ServiceSpeed::default(),
+        );
+        tracker
+    }
+
+    type RecordedCalls = std::sync::Arc<std::sync::Mutex<Vec<Vec<zeph_llm::provider::Message>>>>;
+
+    /// A verifier that bills one cent per call and always answers `verdict`.
+    fn cent_verifier(verdict: &str) -> (zeph_llm::any::AnyProvider, RecordedCalls) {
+        let mut mock = zeph_llm::mock::MockProvider::default()
+            .with_model_identifier(CENT_PER_CALL_MODEL)
+            .with_response_usage(zeph_llm::provider::ResponseUsage {
+                input: 10,
+                ..zeph_llm::provider::ResponseUsage::default()
+            });
+        verdict.clone_into(&mut mock.default_response);
+        let (mock, calls) = mock.with_recording();
+        (zeph_llm::any::AnyProvider::Mock(mock), calls)
+    }
+
+    const INCOMPLETE: &str = r#"{"complete": false, "confidence": 0.1,
+        "gaps": [{"description": "missing", "severity": "critical"}]}"#;
+
+    fn with_verifier(agent: &mut BudgetedAgent, verifier: zeph_llm::any::AnyProvider) {
+        agent
+            .services
+            .orchestration
+            .orchestration_config
+            .verify_completeness = true;
+        agent.services.orchestration.verify_provider = Some(verifier);
+    }
+
+    fn sent(agent: &BudgetedAgent) -> String {
+        agent.channel.sent.lock().unwrap().join("\n")
+    }
+
+    #[tokio::test]
+    async fn no_verification_after_the_last_task_crosses_the_limit() {
+        use crate::agent::agent_tests::MockToolExecutor;
+
+        let (provider, _) = cent_per_call_provider(vec![text("only done")]);
+        let (verifier, verify_calls) = cent_verifier(INCOMPLETE);
+        let mut agent = budgeted_agent(provider, 1.0, MockToolExecutor::no_tools());
+        with_verifier(&mut agent, verifier);
+        agent.services.orchestration.pending_graph = Some(chain_graph(1));
+
+        agent.handle_plan_confirm().await.unwrap();
+
+        assert!(verify_calls.lock().unwrap().is_empty());
+        assert!(agent.services.orchestration.pending_graph.is_none());
+        assert!(sent(&agent).contains("Plan completed."), "{}", sent(&agent));
+    }
+
+    #[tokio::test]
+    async fn a_plan_completed_at_the_limit_sends_the_task_results() {
+        use crate::agent::agent_tests::MockToolExecutor;
+
+        let (provider, calls) =
+            cent_per_call_provider(vec![text("first done"), text("second done")]);
+        let mut agent = budgeted_agent(provider, 2.0, MockToolExecutor::no_tools());
+        agent.services.orchestration.pending_graph = Some(chain_graph(2));
+
+        agent.handle_plan_confirm().await.unwrap();
+
+        assert_eq!(*calls.lock().unwrap(), 2, "no aggregation call");
+        let message = agent
+            .channel
+            .sent
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|m| m.starts_with("Plan completed. Budget limit reached"))
+            .cloned()
+            .expect("budget message");
+        assert!(message.contains("No summary was made"), "{message}");
+        assert!(message.contains("first done"), "{message}");
+        assert!(message.contains("second done"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn no_task_replan_once_verification_crosses_the_limit() {
+        use crate::agent::agent_tests::MockToolExecutor;
+        use zeph_orchestration::{GraphStatus, TaskStatus};
+
+        let (provider, calls) = cent_per_call_provider(vec![text("first done"), text("unused")]);
+        let (verifier, verify_calls) = cent_verifier(INCOMPLETE);
+        let mut agent = budgeted_agent(provider, 2.0, MockToolExecutor::no_tools());
+        with_verifier(&mut agent, verifier);
+        agent.services.orchestration.pending_graph = Some(chain_graph(2));
+
+        agent.handle_plan_confirm().await.unwrap();
+
+        assert_eq!(*calls.lock().unwrap(), 1);
+        assert_eq!(verify_calls.lock().unwrap().len(), 1, "no replan call");
+        assert!(sent(&agent).contains("unresolved gap"), "{}", sent(&agent));
+        assert_eq!(pending(&agent).status, GraphStatus::Paused);
+        assert_eq!(pending(&agent).tasks[1].status, TaskStatus::Ready);
+    }
+
+    #[tokio::test]
+    async fn no_plan_replan_once_whole_plan_verification_crosses_the_limit() {
+        use crate::agent::agent_tests::MockToolExecutor;
+        use zeph_orchestration::{DagScheduler, GraphStatus, RuleBasedRouter, TaskStatus};
+
+        let (provider, _) = cent_per_call_provider(vec![]);
+        let (verifier, verify_calls) = cent_verifier(INCOMPLETE);
+        let mut agent = budgeted_agent(provider, 1.0, MockToolExecutor::no_tools());
+        with_verifier(&mut agent, verifier);
+        let mut graph = chain_graph(1);
+        graph.status = GraphStatus::Running;
+        graph.tasks[0].status = TaskStatus::Completed;
+        graph.tasks[0].result = Some(zeph_orchestration::TaskResult {
+            output: "output".to_owned(),
+            artifacts: vec![],
+            duration_ms: 1,
+            agent_id: None,
+            agent_def: None,
+        });
+        let mut scheduler = DagScheduler::resume_from(
+            graph,
+            &agent.services.orchestration.orchestration_config,
+            Box::new(RuleBasedRouter),
+            vec![],
+            None,
+        )
+        .unwrap();
+        let replans_left = scheduler.max_replans_remaining();
+
+        let extra = agent
+            .run_whole_plan_verify(&mut scheduler, GraphStatus::Completed)
+            .await;
+
+        assert!(extra.is_none());
+        assert_eq!(verify_calls.lock().unwrap().len(), 1, "no replan call");
+        assert_eq!(scheduler.max_replans_remaining(), replans_left);
+    }
+
+    /// Stop `graph` on an already spent limit, raise it and confirm again, returning the number
+    /// of task requests made after the limit was raised.
+    async fn stop_then_confirm(graph: zeph_orchestration::TaskGraph) -> u32 {
+        use crate::agent::agent_tests::MockToolExecutor;
+
+        let (provider, calls) = cent_per_call_provider(vec![text("one"), text("two")]);
+        let mut agent = budgeted_agent(provider, 100.0, MockToolExecutor::no_tools());
+        agent.runtime.metrics.cost_tracker = Some(std::sync::Arc::new(spent_tracker(1.0)));
+        agent.services.orchestration.pending_graph = Some(graph);
+
+        Box::pin(agent.handle_plan_confirm()).await.unwrap();
+        assert_eq!(*calls.lock().unwrap(), 0);
+
+        agent.runtime.metrics.cost_tracker = Some(std::sync::Arc::new(cent_tracker(100.0)));
+        Box::pin(agent.handle_plan_confirm()).await.unwrap();
+        *calls.lock().unwrap()
+    }
+
+    /// Task 0 with task 1 as its `route_to` fallback, task 1 also marked as a `goto` target.
+    fn fallback_graph() -> zeph_orchestration::TaskGraph {
+        use zeph_orchestration::{RecoveryAction, TaskGraph, TaskId, TaskNode};
+
+        let mut graph = TaskGraph::new("goal with a fallback");
+        let mut main = TaskNode::new(0, "main", "work");
+        main.recovery = Some(RecoveryAction {
+            state_injection: None,
+            route_to: Some(TaskId(1)),
+        });
+        let mut fallback = TaskNode::new(1, "fallback", "work");
+        fallback.commanded_from = Some(TaskId(0));
+        graph.tasks = vec![main, fallback];
+        graph
+    }
+
+    #[tokio::test]
+    async fn budget_stop_keeps_an_activated_goto_target_runnable() {
+        use zeph_orchestration::{GraphStatus, TaskStatus};
+
+        let mut graph = fallback_graph();
+        graph.status = GraphStatus::Paused;
+        graph.tasks[0].status = TaskStatus::Completed;
+        graph.tasks[1].status = TaskStatus::Ready;
+
+        assert_eq!(Box::pin(stop_then_confirm(graph)).await, 1);
+    }
+
+    #[tokio::test]
+    async fn budget_stop_does_not_activate_a_parked_fallback() {
+        assert_eq!(
+            Box::pin(stop_then_confirm(fallback_graph())).await,
+            1,
+            "only the main task runs"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_new_plan_is_not_planned_on_a_spent_limit() {
+        use crate::agent::agent_tests::MockToolExecutor;
+
+        let (provider, calls) = cent_verifier("unused");
+        let mut agent = budgeted_agent(provider, 100.0, MockToolExecutor::no_tools());
+        agent.runtime.metrics.cost_tracker = Some(std::sync::Arc::new(spent_tracker(1.0)));
+
+        let reply = Box::pin(agent.handle_plan_goal_as_string("do it"))
+            .await
+            .unwrap();
+
+        assert!(reply.starts_with("Budget limit reached"), "got: {reply}");
+        assert!(calls.lock().unwrap().is_empty());
+        assert!(agent.services.orchestration.pending_graph.is_none());
+    }
+
+    /// Confirm a plan whose first task has a predicate, on a limit that task's own call spends.
+    async fn confirm_with_predicate(tasks: u32) -> (BudgetedAgent, RecordedCalls) {
+        use crate::agent::agent_tests::MockToolExecutor;
+        use zeph_orchestration::VerifyPredicate;
+
+        let (provider, _) = cent_per_call_provider(vec![text("first done")]);
+        let (judge, judge_calls) =
+            cent_verifier(r#"{"passed": true, "confidence": 0.9, "reason": "met"}"#);
+        let mut agent = budgeted_agent(provider, 1.0, MockToolExecutor::no_tools());
+        agent
+            .services
+            .orchestration
+            .orchestration_config
+            .verify_predicate_enabled = true;
+        agent.services.orchestration.predicate_provider = Some(judge);
+        let mut graph = chain_graph(tasks);
+        graph.tasks[0].verify_predicate = Some(VerifyPredicate::Natural("done".to_owned()));
+        agent.services.orchestration.pending_graph = Some(graph);
+
+        Box::pin(agent.handle_plan_confirm()).await.unwrap();
+        (agent, judge_calls)
+    }
+
+    #[tokio::test]
+    async fn a_predicate_refused_by_the_limit_is_evaluated_after_resume() {
+        use zeph_orchestration::GraphStatus;
+
+        let (mut agent, judge_calls) = Box::pin(confirm_with_predicate(2)).await;
+
+        assert!(judge_calls.lock().unwrap().is_empty());
+        assert_eq!(pending(&agent).status, GraphStatus::Paused);
+        assert!(pending(&agent).tasks[0].predicate_outcome.is_none());
+
+        agent.runtime.metrics.cost_tracker = Some(std::sync::Arc::new(cent_tracker(100.0)));
+        Box::pin(agent.handle_plan_confirm()).await.unwrap();
+
+        assert_eq!(judge_calls.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_predicate_of_the_last_task_is_skipped_without_changing_the_outcome() {
+        let (agent, judge_calls) = Box::pin(confirm_with_predicate(1)).await;
+
+        assert!(judge_calls.lock().unwrap().is_empty());
+        assert!(agent.services.orchestration.pending_graph.is_none());
+        assert!(sent(&agent).contains("Plan completed."), "{}", sent(&agent));
+    }
+
+    /// A sub-agent tool call that returns only once released, so its task is still running at
+    /// the stop.
+    #[derive(Default)]
+    struct HeldExecutor(std::sync::Arc<tokio::sync::Notify>);
+
+    impl zeph_tools::executor::ToolExecutor for HeldExecutor {
+        fn execute(
+            &self,
+            _response: &str,
+        ) -> impl std::future::Future<
+            Output = Result<
+                Option<zeph_tools::executor::ToolOutput>,
+                zeph_tools::executor::ToolError,
+            >,
+        > + Send {
+            std::future::ready(Ok(None))
+        }
+
+        async fn execute_tool_call(
+            &self,
+            _call: &zeph_tools::executor::ToolCall,
+        ) -> Result<Option<zeph_tools::executor::ToolOutput>, zeph_tools::executor::ToolError>
+        {
+            self.0.notified().await;
+            Ok(None)
+        }
+
+        fn tool_definitions(&self) -> Vec<zeph_tools::registry::ToolDef> {
+            vec![zeph_tools::registry::ToolDef {
+                id: "hang".into(),
+                description: "never returns".into(),
+                schema: schemars::Schema::default(),
+                invocation: zeph_tools::registry::InvocationHint::ToolCall,
+                output_schema: None,
+                server_id: None,
+            }]
+        }
+
+        zeph_tools::tool_executor_no_inner_defaults!();
+    }
+
+    /// Two sub-agents run at once, one is held, and the other's verification spends the limit, so
+    /// the third spawn is refused.
+    #[tokio::test]
+    async fn budget_stop_on_spawn_cancels_running_sub_agents_and_resumes_them() {
+        use crate::agent::agent_tests::{MockChannel, create_test_registry};
+        use zeph_orchestration::{GraphStatus, TaskGraph, TaskNode, TaskStatus};
+        use zeph_subagent::{SubAgentDef, SubAgentManager, SubAgentState};
+
+        let (mock, _) = zeph_llm::mock::MockProvider::default().with_tool_use(vec![
+            zeph_llm::provider::ChatResponse::tool_use(None, vec![tool_call("c1", "hang")]),
+            text("done"),
+        ]);
+        let (verifier, verify_calls) =
+            cent_verifier(r#"{"complete": true, "gaps": [], "confidence": 0.9}"#);
+        let executor = HeldExecutor::default();
+        let release = std::sync::Arc::clone(&executor.0);
+        let mut agent = crate::agent::Agent::new(
+            zeph_llm::any::AnyProvider::Mock(mock),
+            MockChannel::new(vec![]),
+            create_test_registry(),
+            None,
+            5,
+            executor,
+        )
+        .with_cost_tracker(cent_tracker(1.0));
+        let mut manager = SubAgentManager::new(4);
+        manager.definitions_mut().push(
+            SubAgentDef::parse("---\nname: worker\ndescription: A worker\n---\n\nDo things.\n")
+                .unwrap(),
+        );
+        agent.services.orchestration.subagent_manager = Some(manager);
+        agent
+            .services
+            .orchestration
+            .orchestration_config
+            .max_parallel = 2;
+        agent
+            .services
+            .orchestration
+            .orchestration_config
+            .verify_completeness = true;
+        agent.services.orchestration.verify_provider = Some(verifier);
+        let mut graph = TaskGraph::new("parallel goal");
+        graph.tasks = (0..3)
+            .map(|id| TaskNode::new(id, format!("t{id}"), "work"))
+            .collect();
+        agent.services.orchestration.pending_graph = Some(graph);
+
+        tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            Box::pin(agent.handle_plan_confirm()),
+        )
+        .await
+        .expect("the stop must not wait for the held sub-agent")
+        .unwrap();
+
+        assert_eq!(verify_calls.lock().unwrap().len(), 1);
+        let states: Vec<_> = agent
+            .services
+            .orchestration
+            .subagent_manager
+            .as_ref()
+            .unwrap()
+            .statuses()
+            .into_iter()
+            .map(|(_, status)| status.state)
+            .collect();
+        assert_eq!(states, [SubAgentState::Canceled]);
+        let graph = agent.services.orchestration.pending_graph.as_ref().unwrap();
+        assert_eq!(graph.status, GraphStatus::Paused);
+        let mut statuses: Vec<_> = graph.tasks.iter().map(|t| t.status).collect();
+        statuses.sort_by_key(|status| *status == TaskStatus::Ready);
+        assert_eq!(
+            statuses,
+            [TaskStatus::Completed, TaskStatus::Ready, TaskStatus::Ready]
+        );
+
+        // A canceled sub-agent stops only once its tool call returns, and the next run waits for it.
+        release.notify_one();
+        agent.runtime.metrics.cost_tracker = Some(std::sync::Arc::new(cent_tracker(100.0)));
+        tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            Box::pin(agent.handle_plan_confirm()),
+        )
+        .await
+        .expect("the resumed plan must finish")
+        .unwrap();
+
+        assert!(agent.services.orchestration.pending_graph.is_none());
+        assert_eq!(
+            verify_calls.lock().unwrap().len(),
+            4,
+            "one per task, then the whole plan"
+        );
+    }
+
+    /// Answers its first tool-loop calls with `replies`, then never in time.
+    fn stalling_provider(
+        replies: Vec<zeph_llm::provider::ChatResponse>,
+    ) -> zeph_llm::any::AnyProvider {
+        let (mock, _) = zeph_llm::mock::MockProvider::default()
+            .with_delay(60_000)
+            .with_tool_use(replies);
+        zeph_llm::any::AnyProvider::Mock(mock)
+    }
+
+    /// Run `/plan confirm` and press Ctrl+C once it waits on a call that never returns.
+    async fn confirm_then_interrupt(agent: &mut BudgetedAgent) {
+        let signal = agent.cancel_signal();
+        let press = async {
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            signal.notify_waiters();
+        };
+        let (confirmed, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::join!(Box::pin(agent.handle_plan_confirm()), press)
+        })
+        .await
+        .expect("Ctrl+C must stop the plan");
+        confirmed.unwrap();
+    }
+
+    fn interruptible_agent(provider: zeph_llm::any::AnyProvider) -> BudgetedAgent {
+        budgeted_agent(
+            provider,
+            100.0,
+            crate::agent::agent_tests::MockToolExecutor::no_tools(),
+        )
+    }
+
+    #[tokio::test]
+    async fn ctrl_c_during_a_task_cancels_the_plan() {
+        let mut agent = interruptible_agent(stalling_provider(vec![]));
+        agent.services.orchestration.pending_graph = Some(chain_graph(2));
+
+        confirm_then_interrupt(&mut agent).await;
+
+        assert!(
+            sent(&agent).contains("Plan canceled. 0/2"),
+            "{}",
+            sent(&agent)
+        );
+        assert!(agent.services.orchestration.pending_graph.is_none());
+    }
+
+    #[tokio::test]
+    async fn ctrl_c_during_task_verification_cancels_the_plan() {
+        let mut agent = interruptible_agent(stalling_provider(vec![text("first done")]));
+        with_verifier(&mut agent, stalling_provider(vec![]));
+        agent.services.orchestration.pending_graph = Some(chain_graph(2));
+
+        confirm_then_interrupt(&mut agent).await;
+
+        assert!(
+            sent(&agent).contains("Plan canceled. 1/2"),
+            "{}",
+            sent(&agent)
+        );
+    }
+
+    #[tokio::test]
+    async fn ctrl_c_during_the_summary_sends_the_task_results() {
+        let mut agent = interruptible_agent(stalling_provider(vec![text("first done")]));
+        agent.services.orchestration.orchestrator_provider = Some(stalling_provider(vec![]));
+        agent.services.orchestration.pending_graph = Some(chain_graph(1));
+
+        confirm_then_interrupt(&mut agent).await;
+
+        let sent = sent(&agent);
+        assert!(sent.contains("Summary canceled"), "{sent}");
+        assert!(sent.contains("first done"), "{sent}");
+    }
+
+    #[tokio::test]
+    async fn ctrl_c_during_a_whole_plan_replan_cancels_its_tasks() {
+        let (mock, verify_calls) = zeph_llm::mock::MockProvider::with_responses(vec![
+            r#"{"complete": true, "confidence": 0.9, "gaps": []}"#.to_owned(),
+            INCOMPLETE.to_owned(),
+            r#"{"tasks": [{"title": "repair", "description": "close the gap"}]}"#.to_owned(),
+        ])
+        .with_recording();
+        let mut agent = interruptible_agent(stalling_provider(vec![text("first done")]));
+        with_verifier(&mut agent, zeph_llm::any::AnyProvider::Mock(mock));
+        agent.services.orchestration.pending_graph = Some(chain_graph(1));
+
+        confirm_then_interrupt(&mut agent).await;
+
+        assert_eq!(
+            verify_calls.lock().unwrap().len(),
+            3,
+            "the replan must have started"
+        );
+        assert!(
+            sent(&agent).contains("Summary canceled"),
+            "{}",
+            sent(&agent)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_task_that_finished_in_the_stopping_batch_is_not_run_again() {
+        use zeph_orchestration::{GraphStatus, TaskGraph, TaskNode, TaskStatus};
+
+        let (provider, calls) = cent_per_call_provider(vec![text("one done"), text("unused")]);
+        let mut agent = budgeted_agent(
+            provider,
+            1.0,
+            crate::agent::agent_tests::MockToolExecutor::no_tools(),
+        );
+        let mut graph = TaskGraph::new("independent goal");
+        graph.tasks = (0..2)
+            .map(|id| TaskNode::new(id, format!("t{id}"), "work"))
+            .collect();
+        agent.services.orchestration.pending_graph = Some(graph);
+
+        agent.handle_plan_confirm().await.unwrap();
+
+        assert_eq!(*calls.lock().unwrap(), 1);
+        assert_eq!(pending(&agent).status, GraphStatus::Paused);
+        assert_eq!(pending(&agent).tasks[0].status, TaskStatus::Completed);
+        assert_eq!(pending(&agent).tasks[1].status, TaskStatus::Ready);
+    }
+
+    #[tokio::test]
+    async fn a_repair_cut_off_by_the_limit_is_reported() {
+        let (verifier, verify_calls) = zeph_llm::mock::MockProvider::with_responses(vec![
+            r#"{"complete": true, "confidence": 0.9, "gaps": []}"#.to_owned(),
+            INCOMPLETE.to_owned(),
+            r#"{"tasks": [{"title": "a", "description": "a"}, {"title": "b", "description": "b"}]}"#
+                .to_owned(),
+        ])
+        .with_model_identifier(CENT_PER_CALL_MODEL)
+        .with_response_usage(zeph_llm::provider::ResponseUsage {
+            input: 10,
+            ..zeph_llm::provider::ResponseUsage::default()
+        })
+        .with_recording();
+        // Task, two verifications, the replan and the first repair task spend the limit.
+        let (provider, calls) = cent_per_call_provider(vec![
+            text("first done"),
+            text("repair a done"),
+            text("unused"),
+        ]);
+        let mut agent = budgeted_agent(
+            provider,
+            5.0,
+            crate::agent::agent_tests::MockToolExecutor::no_tools(),
+        );
+        with_verifier(&mut agent, zeph_llm::any::AnyProvider::Mock(verifier));
+        agent.services.orchestration.pending_graph = Some(chain_graph(1));
+
+        agent.handle_plan_confirm().await.unwrap();
+
+        assert_eq!(verify_calls.lock().unwrap().len(), 3);
+        assert_eq!(*calls.lock().unwrap(), 2);
+        let sent = sent(&agent);
+        assert!(sent.contains("stopped the plan repair"), "{sent}");
+        assert!(sent.contains("repair a done"), "{sent}");
     }
 }

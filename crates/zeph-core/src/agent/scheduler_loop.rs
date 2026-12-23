@@ -63,6 +63,41 @@ pub(super) struct InlineLoopOutcome {
     pub(super) tool_trace: Vec<zeph_orchestration::ToolCallSummary>,
 }
 
+/// How [`Agent::run_scheduler_loop`] ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum SchedulerLoopEnd {
+    /// The scheduler reached a final status, including a pause asked for by a failure strategy.
+    Finished(zeph_orchestration::GraphStatus),
+    /// The daily limit stopped the run before an LLM call; the plan can continue later.
+    BudgetExhausted {
+        /// Tasks that were ready or running when the run stopped, read before canceling them.
+        interrupted: Vec<zeph_orchestration::TaskId>,
+    },
+}
+
+/// Why [`Agent::run_inline_tool_loop`] returned no outcome.
+#[derive(Debug, thiserror::Error)]
+pub(super) enum InlineLoopStop {
+    /// An LLM call failed; the task fails.
+    #[error(transparent)]
+    Llm(#[from] zeph_llm::LlmError),
+    /// The daily limit was reached between iterations; the task is not failed.
+    #[error("daily budget exhausted")]
+    BudgetExhausted,
+}
+
+/// Whether handling `action` makes a billed LLM call.
+fn calls_llm(action: &zeph_orchestration::SchedulerAction) -> bool {
+    use zeph_orchestration::SchedulerAction;
+    matches!(
+        action,
+        SchedulerAction::Spawn { .. }
+            | SchedulerAction::RunInline { .. }
+            | SchedulerAction::Verify { .. }
+            | SchedulerAction::VerifyPredicate { .. }
+    )
+}
+
 /// Returns the BFS depth to pass to `lookahead_tools` for a given fidelity configuration.
 ///
 /// When fidelity is disabled (`None` or `enabled = false`) returns `0` so the BFS
@@ -706,6 +741,60 @@ impl<C: crate::channel::Channel> Agent<C> {
         None
     }
 
+    /// #6380/#6397: a task whose every real (or every write-type) tool call failed, including
+    /// `policy_blocked` denials, must not remain `Completed`. Always on, never gated on
+    /// `verify_completeness`, with the same trace resolution as `SchedulerAction::Verify`.
+    ///
+    /// Returns the status when the correction ends the graph.
+    fn apply_tool_outcome_check(
+        &mut self,
+        scheduler: &mut zeph_orchestration::DagScheduler,
+        task_id: zeph_orchestration::TaskId,
+        tool_trace: Option<Vec<zeph_orchestration::ToolCallSummary>>,
+    ) -> Option<zeph_orchestration::GraphStatus> {
+        let task = scheduler.graph().tasks.get(task_id.index()).cloned()?;
+        let tool_trace = tool_trace.or_else(|| self.build_tool_trace_for_task(&task));
+        if !scheduler
+            .correct_completed_to_failed_if_all_tool_calls_failed(task_id, tool_trace.as_deref())
+        {
+            return None;
+        }
+        // #6396: propagate to dependents and graph status, as the RunInline path does.
+        let actions = scheduler.propagate_corrected_task_failure(task_id);
+        self.cancel_agents_from_actions(actions)
+    }
+
+    /// Apply the completions still queued at a budget stop, so finished tasks are not run again.
+    ///
+    /// Nothing new is started: `cancel_all` then takes back what this tick dispatched. Returns
+    /// the status when the completions end the graph.
+    fn settle_queued_completions(
+        &mut self,
+        scheduler: &mut zeph_orchestration::DagScheduler,
+    ) -> Option<zeph_orchestration::GraphStatus> {
+        use zeph_orchestration::SchedulerAction;
+        let mut rest = Vec::new();
+        for action in scheduler.tick() {
+            match action {
+                SchedulerAction::CheckToolOutcome {
+                    task_id,
+                    tool_trace,
+                } => {
+                    let ended = self.apply_tool_outcome_check(scheduler, task_id, tool_trace);
+                    if ended.is_some() {
+                        return ended;
+                    }
+                }
+                SchedulerAction::Verify { task_id, .. }
+                | SchedulerAction::VerifyPredicate { task_id, .. } => {
+                    tracing::warn!(%task_id, "daily limit reached, verification skipped");
+                }
+                other => rest.push(other),
+            }
+        }
+        self.cancel_agents_from_actions(rest)
+    }
+
     /// Handle a `SchedulerAction::Spawn` — attempt to spawn a sub-agent for the given task.
     ///
     /// Returns `(spawn_success, concurrency_fail, done_status)`.
@@ -784,6 +873,7 @@ impl<C: crate::channel::Channel> Agent<C> {
             move |handle_id: String, result: Result<String, zeph_subagent::SubAgentError>| {
                 let tx = event_tx;
                 let sup = task_supervisor.clone();
+                let task_handle = handle_id.clone();
                 let send_event = async move {
                     // spec-080 (#6363), NFR-PERF-01: the produce-side parse, sanitizer
                     // scan, and cross-thread-store write all execute here, inside the
@@ -819,10 +909,7 @@ impl<C: crate::channel::Channel> Agent<C> {
                         );
                     }
                 };
-                drop(sup.spawn_oneshot(
-                    std::sync::Arc::from("agent.scheduler.task_event_send"),
-                    move || send_event,
-                ));
+                spawn_task_event_send(&sup, &task_handle, send_event);
             }
         };
 
@@ -891,6 +978,9 @@ impl<C: crate::channel::Channel> Agent<C> {
     ///
     /// Sends a status update, registers the spawn with the scheduler, runs the inline tool
     /// loop (or cancels on token fire), and posts the completion event back to the scheduler.
+    ///
+    /// Returns `false` when the daily limit stopped the loop: no event is sent, so the task's
+    /// failure strategy does not run.
     pub(super) async fn handle_run_inline_action(
         &mut self,
         scheduler: &mut zeph_orchestration::DagScheduler,
@@ -899,7 +989,7 @@ impl<C: crate::channel::Channel> Agent<C> {
         spawn_counter: usize,
         task_count: usize,
         cancel_token: &CancellationToken,
-    ) {
+    ) -> bool {
         let task = scheduler.graph().tasks.get(task_id.index());
         let task_title = task.map_or("unknown", |t| t.title.as_str());
         let network_denied = network_denied_for_task(task);
@@ -987,30 +1077,33 @@ impl<C: crate::channel::Channel> Agent<C> {
                         // Live borrow, not a clone: RunInline runs synchronously in this
                         // stack frame, so the current graph state is always reachable —
                         // no staleness risk here, unlike the spawn path's snapshot.
-                        determine_task_outcome(
-                            text,
-                            &handoff_ctx,
-                            graph_id,
-                            Some(scheduler.graph()),
-                            task_id,
-                            Some(tool_trace),
+                        Some(
+                            determine_task_outcome(
+                                text,
+                                &handoff_ctx,
+                                graph_id,
+                                Some(scheduler.graph()),
+                                task_id,
+                                Some(tool_trace),
+                            )
+                            .await,
                         )
-                        .await
                     }
-                    Err(e) => zeph_orchestration::TaskOutcome::Failed {
+                    Err(InlineLoopStop::Llm(e)) => Some(zeph_orchestration::TaskOutcome::Failed {
                         error: e.to_string(),
-                    },
+                    }),
+                    Err(InlineLoopStop::BudgetExhausted) => None,
                 }
             }
             () = cancel_token.cancelled() => {
-                zeph_orchestration::TaskOutcome::Failed {
+                Some(zeph_orchestration::TaskOutcome::Failed {
                     error: "canceled".to_string(),
-                }
+                })
             }
             () = tokio::time::sleep(effective_run_timeout) => {
-                zeph_orchestration::TaskOutcome::Failed {
+                Some(zeph_orchestration::TaskOutcome::Failed {
                     error: format!("RunInline task exceeded run_timeout ({effective_run_timeout:?})"),
-                }
+                })
             }
         };
         // Restore prior env (supports nested RunInline, though unusual in practice).
@@ -1019,6 +1112,9 @@ impl<C: crate::channel::Channel> Agent<C> {
             self.tool_executor = prev;
         }
 
+        let Some(outcome) = outcome else {
+            return false;
+        };
         let event = zeph_orchestration::TaskEvent {
             task_id,
             agent_handle_id: handle_id,
@@ -1027,6 +1123,7 @@ impl<C: crate::channel::Channel> Agent<C> {
         if let Err(e) = event_tx.send(event).await {
             tracing::warn!(%task_id, error = %e, "inline task event send failed");
         }
+        true
     }
 
     // SAFETY(too_many_lines): sequential scheduler event loop with 4 tokio::select! branches
@@ -1041,7 +1138,12 @@ impl<C: crate::channel::Channel> Agent<C> {
         clippy::too_many_lines,
         reason = "run_scheduler_loop keeps ordered steps together because they share state and control flow"
     )]
-    /// Drive the [`DagScheduler`] tick loop until it emits `SchedulerAction::Done`.
+    /// Drive the [`DagScheduler`] tick loop until it emits `SchedulerAction::Done` or the
+    /// daily limit refuses the next LLM call.
+    ///
+    /// The budget is checked before every LLM-calling action while the graph is `Running`.
+    /// On a budget stop the running tasks are canceled and [`SchedulerLoopEnd::BudgetExhausted`]
+    /// is returned.
     ///
     /// Each iteration yields at `wait_event()`, during which `channel.recv()` is polled
     /// concurrently via `tokio::select!`. If the user sends `/plan cancel`, all running
@@ -1050,6 +1152,9 @@ impl<C: crate::channel::Channel> Agent<C> {
     /// and the loop exits with [`GraphStatus::Failed`].
     /// Other messages received during execution are queued in `message_queue` and
     /// processed after the plan completes.
+    ///
+    /// Firing `cancel_token` (Ctrl+C) interrupts the LLM call in flight, starts no further one,
+    /// and cancels the running tasks.
     ///
     /// # Known limitations
     ///
@@ -1061,7 +1166,7 @@ impl<C: crate::channel::Channel> Agent<C> {
         scheduler: &mut zeph_orchestration::DagScheduler,
         task_count: usize,
         cancel_token: CancellationToken,
-    ) -> Result<zeph_orchestration::GraphStatus, error::AgentError> {
+    ) -> Result<SchedulerLoopEnd, error::AgentError> {
         use zeph_orchestration::{
             EnsembleAttempt, EnsembleTracker, EnsembleVerifier, PlanVerifier, SchedulerAction,
         };
@@ -1082,7 +1187,7 @@ impl<C: crate::channel::Channel> Agent<C> {
         let mut in_flight_predicate_evals: std::collections::HashSet<zeph_orchestration::TaskId> =
             std::collections::HashSet::new();
 
-        let final_status = 'tick: loop {
+        let loop_end = 'tick: loop {
             let actions = scheduler.tick();
 
             // Update lookahead cache so prepare_context can read PAACE hints between ticks.
@@ -1101,8 +1206,32 @@ impl<C: crate::channel::Channel> Agent<C> {
             // of leaking (issue #6288: an unconditional `break 'tick` here would bypass the
             // per-tick reap entirely on the terminating tick).
             let mut done_status: Option<zeph_orchestration::GraphStatus> = None;
+            let mut budget_stop = false;
 
             'actions: for action in actions {
+                if calls_llm(&action) {
+                    // No call starts after a cancel; the other actions still settle the graph.
+                    if cancel_token.is_cancelled() {
+                        continue;
+                    }
+                    let running =
+                        scheduler.graph().status == zeph_orchestration::GraphStatus::Running;
+                    let verified_task = match &action {
+                        SchedulerAction::Verify { task_id, .. }
+                        | SchedulerAction::VerifyPredicate { task_id, .. } => Some(*task_id),
+                        _ => None,
+                    };
+                    // An ended graph keeps its status, but its verification is still held back.
+                    if (running || verified_task.is_some())
+                        && (budget_stop || self.enforce_daily_budget().await.is_err())
+                    {
+                        budget_stop |= running;
+                        if let Some(task_id) = verified_task {
+                            tracing::warn!(%task_id, "daily limit reached, verification skipped");
+                        }
+                        continue;
+                    }
+                }
                 match action {
                     SchedulerAction::Spawn {
                         task_id,
@@ -1150,15 +1279,16 @@ impl<C: crate::channel::Channel> Agent<C> {
                         let prompt =
                             append_shared_state_block(prompt, &handoff_ctx, graph_id).await;
                         spawn_counter += 1;
-                        self.handle_run_inline_action(
-                            scheduler,
-                            task_id,
-                            prompt,
-                            spawn_counter,
-                            task_count,
-                            &cancel_token,
-                        )
-                        .await;
+                        budget_stop |= !self
+                            .handle_run_inline_action(
+                                scheduler,
+                                task_id,
+                                prompt,
+                                spawn_counter,
+                                task_count,
+                                &cancel_token,
+                            )
+                            .await;
                     }
                     SchedulerAction::Done { status } => {
                         done_status = Some(status);
@@ -1207,9 +1337,12 @@ impl<C: crate::channel::Channel> Agent<C> {
                             sanitizer,
                             timeout_secs,
                         );
-                        let outcome = evaluator
-                            .evaluate(&predicate, &output, prior_reason.as_deref())
-                            .await;
+                        let evaluation =
+                            evaluator.evaluate(&predicate, &output, prior_reason.as_deref());
+                        let Some(outcome) = cancel_token.run_until_cancelled(evaluation).await
+                        else {
+                            continue;
+                        };
 
                         tracing::debug!(
                             task_id = %task_id,
@@ -1234,33 +1367,11 @@ impl<C: crate::channel::Channel> Agent<C> {
                         task_id,
                         tool_trace,
                     } => {
-                        // #6380/#6397: deterministic, always-on check (never gated on
-                        // verify_completeness) — a task whose every real (or every
-                        // write-type) tool call failed, including policy_blocked denials,
-                        // must not remain Completed. Same trace-resolution contract as
-                        // SchedulerAction::Verify below.
-                        let task = scheduler.graph().tasks.get(task_id.index()).cloned();
-                        if let Some(task) = task {
-                            let resolved_tool_trace: Option<
-                                Vec<zeph_orchestration::ToolCallSummary>,
-                            > = tool_trace.or_else(|| self.build_tool_trace_for_task(&task));
-                            let corrected = scheduler
-                                .correct_completed_to_failed_if_all_tool_calls_failed(
-                                    task_id,
-                                    resolved_tool_trace.as_deref(),
-                                );
-                            // #6396: propagate the correction to dependents/graph status —
-                            // parity with the RunInline path's handle_failed_outcome.
-                            if corrected {
-                                let propagation_actions =
-                                    scheduler.propagate_corrected_task_failure(task_id);
-                                if let Some(s) =
-                                    self.cancel_agents_from_actions(propagation_actions)
-                                {
-                                    done_status = Some(s);
-                                    break 'actions;
-                                }
-                            }
+                        if let Some(s) =
+                            self.apply_tool_outcome_check(scheduler, task_id, tool_trace)
+                        {
+                            done_status = Some(s);
+                            break 'actions;
                         }
                     }
                     SchedulerAction::Verify {
@@ -1354,16 +1465,18 @@ impl<C: crate::channel::Channel> Agent<C> {
                                     )
                                 });
 
-                                let attempt = ev
-                                    .verify(
-                                        &task,
-                                        &output,
-                                        resolved_tool_trace.as_deref(),
-                                        &ensemble_sanitizer,
-                                    )
-                                    .await;
+                                let ballot = ev.verify(
+                                    &task,
+                                    &output,
+                                    resolved_tool_trace.as_deref(),
+                                    &ensemble_sanitizer,
+                                );
+                                let attempt = cancel_token.run_until_cancelled(ballot).await;
                                 // Every member call is billed, whether or not it made a ballot.
                                 self.drain_call_usage().await;
+                                let Some(attempt) = attempt else {
+                                    continue;
+                                };
                                 match attempt {
                                     EnsembleAttempt::Merged { result, outcome } => {
                                         tracing::debug!(
@@ -1398,15 +1511,27 @@ impl<C: crate::channel::Channel> Agent<C> {
                                             "ensemble quorum not met — falling back to \
                                              single-provider verify"
                                         );
-                                        verifier
-                                            .verify(&task, &output, resolved_tool_trace.as_deref())
-                                            .await
+                                        let call = verifier.verify(
+                                            &task,
+                                            &output,
+                                            resolved_tool_trace.as_deref(),
+                                        );
+                                        let Some(result) =
+                                            cancel_token.run_until_cancelled(call).await
+                                        else {
+                                            continue;
+                                        };
+                                        result
                                     }
                                 }
                             } else {
-                                verifier
-                                    .verify(&task, &output, resolved_tool_trace.as_deref())
-                                    .await
+                                let call =
+                                    verifier.verify(&task, &output, resolved_tool_trace.as_deref());
+                                let Some(result) = cancel_token.run_until_cancelled(call).await
+                                else {
+                                    continue;
+                                };
+                                result
                             };
 
                             tracing::debug!(
@@ -1427,14 +1552,24 @@ impl<C: crate::channel::Channel> Agent<C> {
                                     )
                                 });
 
-                            let repaired = if should_replan {
+                            let repaired = if should_replan
+                                && self.enforce_daily_budget().await.is_ok()
+                            {
                                 let max_tasks_u32 =
                                     self.services.orchestration.orchestration_config.max_tasks;
                                 let max_tasks = max_tasks_u32 as usize;
-                                match verifier
-                                    .replan(&task, &result.gaps, scheduler.graph(), max_tasks_u32)
-                                    .await
-                                {
+                                let replan = verifier.replan(
+                                    &task,
+                                    &result.gaps,
+                                    scheduler.graph(),
+                                    max_tasks_u32,
+                                );
+                                let Some(replanned) =
+                                    cancel_token.run_until_cancelled(replan).await
+                                else {
+                                    continue;
+                                };
+                                match replanned {
                                     Ok(new_tasks) if !new_tasks.is_empty() => {
                                         match scheduler.inject_tasks(task_id, new_tasks, max_tasks)
                                         {
@@ -1495,7 +1630,29 @@ impl<C: crate::channel::Channel> Agent<C> {
             self.collect_finished_subagents().await;
 
             if let Some(status) = done_status {
-                break 'tick status;
+                break 'tick SchedulerLoopEnd::Finished(status);
+            }
+
+            if budget_stop {
+                if let Some(status) = self.settle_queued_completions(scheduler) {
+                    break 'tick SchedulerLoopEnd::Finished(status);
+                }
+                let interrupted = scheduler
+                    .graph()
+                    .tasks
+                    .iter()
+                    .filter(|t| {
+                        matches!(
+                            t.status,
+                            zeph_orchestration::TaskStatus::Ready
+                                | zeph_orchestration::TaskStatus::Running
+                        )
+                    })
+                    .map(|t| t.id)
+                    .collect();
+                let cancel_actions = scheduler.cancel_all();
+                self.cancel_agents_from_actions(cancel_actions);
+                break 'tick SchedulerLoopEnd::BudgetExhausted { interrupted };
             }
 
             scheduler.record_batch_backoff(any_spawn_success, any_concurrency_failure);
@@ -1521,9 +1678,9 @@ impl<C: crate::channel::Channel> Agent<C> {
                 () = cancel_token.cancelled() => {
                     let cancel_actions = scheduler.cancel_all();
                     if let Some(s) = self.cancel_agents_from_actions(cancel_actions) {
-                        break 'tick s;
+                        break 'tick SchedulerLoopEnd::Finished(s);
                     }
-                    break 'tick zeph_orchestration::GraphStatus::Canceled;
+                    break 'tick SchedulerLoopEnd::Finished(zeph_orchestration::GraphStatus::Canceled);
                 }
                 () = scheduler.wait_event() => {}
                 result = async {
@@ -1538,9 +1695,9 @@ impl<C: crate::channel::Channel> Agent<C> {
                             self.channel.send_status_best_effort("Canceling plan...").await;
                             let cancel_actions = scheduler.cancel_all();
                             if let Some(s) = self.cancel_agents_from_actions(cancel_actions) {
-                                break 'tick s;
+                                break 'tick SchedulerLoopEnd::Finished(s);
                             }
-                            break 'tick zeph_orchestration::GraphStatus::Canceled;
+                            break 'tick SchedulerLoopEnd::Finished(zeph_orchestration::GraphStatus::Canceled);
                         }
                         self.enqueue_or_merge(msg.text, vec![], msg.attachments);
                     } else {
@@ -1548,7 +1705,7 @@ impl<C: crate::channel::Channel> Agent<C> {
                         let natural_done = self.cancel_agents_from_actions(drain_actions);
 
                         if let Some(status) = natural_done {
-                            break 'tick status;
+                            break 'tick SchedulerLoopEnd::Finished(status);
                         }
 
                         if scheduler.has_running_tasks() {
@@ -1576,7 +1733,7 @@ impl<C: crate::channel::Channel> Agent<C> {
                             "scheduler channel closed, canceling running sub-agents"
                         );
                         self.cancel_agents_from_actions(cancel_actions);
-                        break 'tick shutdown_status;
+                        break 'tick SchedulerLoopEnd::Finished(shutdown_status);
                     }
                 }
                 () = shutdown_signal(&mut self.runtime.lifecycle.shutdown) => {
@@ -1587,9 +1744,9 @@ impl<C: crate::channel::Channel> Agent<C> {
                         .count();
                     tracing::warn!(sub_agents = n, "shutdown signal received, canceling running sub-agents");
                     if let Some(s) = self.cancel_agents_from_actions(cancel_actions) {
-                        break 'tick s;
+                        break 'tick SchedulerLoopEnd::Finished(s);
                     }
-                    break 'tick zeph_orchestration::GraphStatus::Canceled;
+                    break 'tick SchedulerLoopEnd::Finished(zeph_orchestration::GraphStatus::Canceled);
                 }
             }
         };
@@ -1609,7 +1766,7 @@ impl<C: crate::channel::Channel> Agent<C> {
         // Clear lookahead cache so stale hints are never seen after plan completion.
         self.services.orchestration.cached_lookahead = Vec::new();
 
-        Ok(final_status)
+        Ok(loop_end)
     }
 
     /// Run a tool-aware LLM loop for an inline scheduled task.
@@ -1624,6 +1781,8 @@ impl<C: crate::channel::Channel> Agent<C> {
     ///
     /// `task_allowlist` is the planner-emitted per-task allowlist (normalized tool ids); tools
     /// outside it are neither offered to the model nor dispatched.
+    ///
+    /// The daily limit is checked before every iteration.
     #[expect(
         clippy::too_many_lines,
         reason = "run_inline_tool_loop keeps ordered steps together because they share state and control flow"
@@ -1633,7 +1792,7 @@ impl<C: crate::channel::Channel> Agent<C> {
         prompt: &str,
         max_iterations: usize,
         task_allowlist: Option<&std::collections::HashSet<String>>,
-    ) -> Result<InlineLoopOutcome, zeph_llm::LlmError> {
+    ) -> Result<InlineLoopOutcome, InlineLoopStop> {
         use zeph_llm::provider::{ChatResponse, Message, MessagePart, Role, ToolDefinition};
         use zeph_orchestration::ToolCallSummary;
         use zeph_tools::executor::ToolCall;
@@ -1669,6 +1828,9 @@ impl<C: crate::channel::Channel> Agent<C> {
         let mut tool_trace: Vec<ToolCallSummary> = Vec::new();
 
         for iteration in 0..max_iterations {
+            if self.enforce_daily_budget().await.is_err() {
+                return Err(InlineLoopStop::BudgetExhausted);
+            }
             // PAAC secret masking (#5437) is structural at the provider boundary — this loop is
             // explicitly stripped of interactive-session machinery (sanitizer, PII scrub), but
             // `self.provider` still masks registered secrets transparently before dispatch.
@@ -2041,8 +2203,24 @@ fn redacted(mut msg: Message, redact: bool) -> Message {
     msg
 }
 
+/// Deliver a sub-agent's [`zeph_orchestration::TaskEvent`] off its completion callback.
+///
+/// The name carries the handle id because `TaskSupervisor` aborts a live task when another
+/// one registers under the same name, which would lose that task's event.
+fn spawn_task_event_send(
+    supervisor: &zeph_common::TaskSupervisor,
+    handle_id: &str,
+    send: impl std::future::Future<Output = ()> + Send + 'static,
+) {
+    drop(supervisor.spawn_oneshot(
+        std::sync::Arc::from(format!("agent.scheduler.task_event_send.{handle_id}")),
+        move || send,
+    ));
+}
+
 #[cfg(test)]
 mod tests {
+    use super::SchedulerLoopEnd;
     use super::{
         CommandHandoffContext, SHARED_STATE_MAX_ROWS, StoreListOrder, append_shared_state_block,
         determine_task_outcome, lookahead_effective_depth, network_denied_for_task,
@@ -3447,7 +3625,7 @@ mod tests {
         .expect("run_scheduler_loop must not hang")
         .unwrap();
 
-        assert_eq!(status, GraphStatus::Completed);
+        assert_eq!(status, SchedulerLoopEnd::Finished(GraphStatus::Completed));
         assert!(
             agent
                 .services
@@ -3554,7 +3732,7 @@ mod tests {
         .await
         .expect("run_scheduler_loop must not hang")
         .unwrap();
-        assert_eq!(status, GraphStatus::Completed);
+        assert_eq!(status, SchedulerLoopEnd::Finished(GraphStatus::Completed));
 
         // A plain-text first turn triggers `handle_no_tool_response`'s one-time nudge
         // (zeph-subagent's `agent_loop.rs`), so the mock provider is called twice before
@@ -3649,7 +3827,7 @@ mod tests {
         .expect("run_scheduler_loop must not hang")
         .unwrap();
 
-        assert_eq!(status, GraphStatus::Failed);
+        assert_eq!(status, SchedulerLoopEnd::Finished(GraphStatus::Failed));
         assert_eq!(scheduler.graph().tasks[0].status, TaskStatus::Failed);
         assert!(
             agent
@@ -3666,6 +3844,28 @@ mod tests {
             recorded_tools.lock().unwrap().is_empty(),
             "the LLM must not be called"
         );
+    }
+
+    /// Two sub-agents finishing back to back must not abort each other's event delivery.
+    #[tokio::test]
+    async fn task_event_sends_do_not_abort_each_other() {
+        let supervisor =
+            zeph_common::TaskSupervisor::new(tokio_util::sync::CancellationToken::new());
+        let (tx, mut rx) = tokio::sync::mpsc::channel(2);
+        for id in ["first", "second"] {
+            let tx = tx.clone();
+            super::spawn_task_event_send(&supervisor, id, async move {
+                let _ = tx.send(id).await;
+            });
+        }
+        drop(tx);
+
+        let mut delivered = Vec::new();
+        while let Some(id) = rx.recv().await {
+            delivered.push(id);
+        }
+        delivered.sort_unstable();
+        assert_eq!(delivered, ["first", "second"]);
     }
 
     /// Regression test for issue #6288: `collect_finished_subagents()` must be a no-op (not
@@ -4087,7 +4287,7 @@ mod tests {
         // Completed (the previously-documented S1 limitation this issue closes).
         assert_eq!(
             status,
-            GraphStatus::Failed,
+            SchedulerLoopEnd::Finished(GraphStatus::Failed),
             "GraphStatus must be recomputed to Failed once the spawn-path correction lands \
              (issue #6396)"
         );
@@ -4194,7 +4394,7 @@ mod tests {
         );
         assert_eq!(
             status,
-            GraphStatus::Failed,
+            SchedulerLoopEnd::Finished(GraphStatus::Failed),
             "GraphStatus must also reflect the correction (#6396)"
         );
     }
@@ -4287,7 +4487,7 @@ mod tests {
         );
         assert_eq!(
             status,
-            GraphStatus::Failed,
+            SchedulerLoopEnd::Finished(GraphStatus::Failed),
             "GraphStatus must reflect the correction on the RunInline path too (#6396)"
         );
     }
@@ -4359,7 +4559,7 @@ mod tests {
             TaskStatus::Completed,
             "a genuinely successful tool call must not be corrected away from Completed"
         );
-        assert_eq!(status, GraphStatus::Completed);
+        assert_eq!(status, SchedulerLoopEnd::Finished(GraphStatus::Completed));
     }
 
     #[test]
@@ -4792,5 +4992,56 @@ mod tests {
             "{}",
             run.result_content
         );
+    }
+
+    #[cfg(feature = "scheduler")]
+    #[tracing_test::traced_test]
+    #[test]
+    fn settling_queued_completions_warns_about_the_skipped_verification() {
+        use crate::agent::agent_tests::*;
+        use zeph_orchestration::{
+            DagScheduler, GraphStatus, RuleBasedRouter, TaskEvent, TaskGraph, TaskId, TaskNode,
+            TaskOutcome, TaskStatus,
+        };
+
+        let mut graph = TaskGraph::new("goal");
+        let mut node = TaskNode::new(0, "task-0", "produce output");
+        node.status = TaskStatus::Running;
+        node.assigned_agent = Some("handle-1".to_owned());
+        graph.tasks.push(node);
+        graph.status = GraphStatus::Running;
+        let config = crate::config::OrchestrationConfig {
+            enabled: true,
+            verify_completeness: true,
+            ..crate::config::OrchestrationConfig::default()
+        };
+        let mut scheduler =
+            DagScheduler::resume_from(graph, &config, Box::new(RuleBasedRouter), vec![], None)
+                .unwrap();
+        scheduler
+            .event_sender()
+            .try_send(TaskEvent {
+                task_id: TaskId(0),
+                agent_handle_id: "handle-1".to_owned(),
+                outcome: TaskOutcome::Completed {
+                    output: "done".into(),
+                    artifacts: vec![],
+                    tool_trace: None,
+                },
+            })
+            .unwrap();
+        let mut agent = crate::agent::Agent::new(
+            mock_provider(vec![]),
+            MockChannel::new(vec![]),
+            create_test_registry(),
+            None,
+            5,
+            MockToolExecutor::no_tools(),
+        );
+
+        agent.settle_queued_completions(&mut scheduler);
+
+        assert!(logs_contain("daily limit reached, verification skipped"));
+        assert!(logs_contain("task_id=0"));
     }
 }

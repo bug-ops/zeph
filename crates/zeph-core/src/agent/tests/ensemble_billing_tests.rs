@@ -9,6 +9,7 @@
 use std::sync::Arc;
 
 use crate::agent::agent_tests::*;
+use crate::agent::scheduler_loop::SchedulerLoopEnd;
 use crate::cost::{CostTracker, DailyBudget};
 use zeph_common::money::Cents;
 use zeph_config::EnsembleConfig;
@@ -127,7 +128,7 @@ async fn run_scheduler_loop_full_quorum_records_serving_model_cache_tokens_and_c
         )
         .await
         .unwrap();
-    assert_eq!(status, GraphStatus::Completed);
+    assert_eq!(status, SchedulerLoopEnd::Finished(GraphStatus::Completed));
 
     let source = zeph_memory::UsageSource::EnsembleMember.as_str();
     let rows: Vec<(String, String, i64, i64, f64)> =

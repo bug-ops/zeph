@@ -1070,10 +1070,12 @@ auto_recover_after_turns = 16
 subagent_inheritance_factor = 0.5
 
 [security.capability_scopes]
-# Strictness for tool-id pattern matching: "Strict", "Permissive", or "ProvisionalForDynamicNamespaces" (default)
-# pattern_strictness = "ProvisionalForDynamicNamespaces"
 # Name of the scope to use when no task type is specified
 # default_scope = "general"
+#
+# Zero-match tool-id globs: fatal ("strict"), warnings ("permissive"), or fatal only for the
+# builtin: and skill: namespaces ("provisional_for_dynamic_namespaces", default).
+# pattern_strictness = "provisional_for_dynamic_namespaces"
 
 # Example scope: enable all tools for the default task type
 # [security.capability_scopes.general]

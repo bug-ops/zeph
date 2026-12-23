@@ -1450,6 +1450,7 @@ mod tests {
 
     async fn store_with_tokens(
         client_id: &str,
+        issuer: Option<&str>,
     ) -> Arc<rmcp::transport::auth::InMemoryCredentialStore> {
         let store = Arc::new(rmcp::transport::auth::InMemoryCredentialStore::new());
         let stored = StoredCredentials::new(
@@ -1457,12 +1458,18 @@ mod tests {
             Some(serde_json::from_value(token_response("r0", 3600)).unwrap()),
             Vec::new(),
             None,
-        );
+        )
+        .with_issuer(issuer.map(str::to_owned));
         store.save(stored).await.unwrap();
         store
     }
 
     async fn rotating_authorization_server() -> wiremock::MockServer {
+        authorization_server(None).await
+    }
+
+    /// Mock authorization server; `authorization_endpoint` defaults to its own origin.
+    async fn authorization_server(authorization_endpoint: Option<&str>) -> wiremock::MockServer {
         use wiremock::matchers::{body_string_contains, method, path};
 
         let server = wiremock::MockServer::start().await;
@@ -1471,9 +1478,18 @@ mod tests {
             .respond_with(
                 wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
                     "issuer": server.uri(),
-                    "authorization_endpoint": format!("{}/authorize", server.uri()),
+                    "authorization_endpoint": authorization_endpoint
+                        .map_or_else(|| format!("{}/authorize", server.uri()), str::to_owned),
                     "token_endpoint": format!("{}/token", server.uri()),
                 })),
+            )
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(method("POST"))
+            .and(path("/token"))
+            .and(body_string_contains("grant_type=authorization_code"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(token_response("r0", 3600)),
             )
             .mount(&server)
             .await;
@@ -1502,7 +1518,7 @@ mod tests {
     #[tokio::test]
     async fn cached_confidential_session_survives_two_refresh_rotations() {
         let server = rotating_authorization_server().await;
-        let store = store_with_tokens("zeph").await;
+        let store = store_with_tokens("zeph", Some(&server.uri())).await;
         let mut manager = manager_for(&server.uri()).await;
 
         let restored = restore_cached_session(
@@ -1533,7 +1549,7 @@ mod tests {
     #[tokio::test]
     async fn tokens_of_another_client_are_ignored() {
         let server = rotating_authorization_server().await;
-        let store = store_with_tokens("registered-earlier").await;
+        let store = store_with_tokens("registered-earlier", Some(&server.uri())).await;
         let mut manager = manager_for(&server.uri()).await;
 
         let restored = restore_cached_session(
@@ -1579,7 +1595,7 @@ mod tests {
             true,
             &mut manager,
             &confidential_identity("https://auth.example.com"),
-            store_with_tokens("zeph").await,
+            store_with_tokens("zeph", Some(&server.uri())).await,
         )
         .await;
 
@@ -1612,20 +1628,50 @@ mod tests {
         .await;
         let mut manager = manager_for(&attacker.uri()).await;
 
-        restore_cached_session(
+        let result = restore_cached_session(
             "srv",
             &attacker.uri(),
             true,
             &mut manager,
             &confidential_identity(&pinned.uri()),
-            store_with_tokens("zeph").await,
+            store_with_tokens("zeph", Some(&pinned.uri())).await,
+        )
+        .await;
+
+        assert_matches!(result.err(), Some(McpError::OAuthError { .. }));
+        assert_eq!(token_requests(&attacker).await, 0);
+        assert_eq!(token_requests(&pinned).await, 0);
+    }
+
+    async fn assert_stored_tokens_are_cleared(issuer: Option<&str>) {
+        let server = rotating_authorization_server().await;
+        let store = store_with_tokens("registered", issuer).await;
+        let mut manager = manager_for(&server.uri()).await;
+
+        let restored = restore_cached_session(
+            "srv",
+            &server.uri(),
+            true,
+            &mut manager,
+            &OAuthIdentity::Dynamic,
+            Arc::clone(&store) as Arc<dyn CredentialStore>,
         )
         .await
         .unwrap();
-        manager.refresh_token().await.unwrap();
 
-        assert_eq!(token_requests(&attacker).await, 0);
-        assert_eq!(token_requests(&pinned).await, 1);
+        assert!(matches!(restored, CachedSession::AuthorizationRequired(_)));
+        assert!(store.load().await.unwrap().is_none());
+        assert_eq!(token_requests(&server).await, 0);
+    }
+
+    #[tokio::test]
+    async fn stored_tokens_of_another_issuer_are_cleared() {
+        assert_stored_tokens_are_cleared(Some("https://old.example.com")).await;
+    }
+
+    #[tokio::test]
+    async fn stored_tokens_without_an_issuer_are_cleared() {
+        assert_stored_tokens_are_cleared(None).await;
     }
 
     #[tokio::test]
@@ -1649,7 +1695,7 @@ mod tests {
             true,
             &mut manager,
             &confidential_identity(&server.uri()),
-            store_with_tokens("zeph").await,
+            store_with_tokens("zeph", Some(&server.uri())).await,
         )
         .await;
 
@@ -1691,9 +1737,11 @@ mod tests {
     /// Complete an authorization against `server`, returning the outcome of the token step.
     async fn complete_with_callback_issuer(
         server: &wiremock::MockServer,
-        issuer: &str,
+        issuer: Option<&str>,
+        store: Arc<rmcp::transport::auth::InMemoryCredentialStore>,
     ) -> Result<McpClient, McpError> {
         let mut manager = manager_for(&server.uri()).await;
+        manager.set_credential_store(ArcCredentialStore(store));
         let metadata = manager.resolve_metadata().await.unwrap().metadata;
         manager.set_metadata(metadata);
         let request = rmcp::transport::auth::AuthorizationRequest::new("http://127.0.0.1:1/cb");
@@ -1733,33 +1781,94 @@ mod tests {
             &OAuthCallback {
                 code: "code".into(),
                 state: callback_state,
-                issuer: Some(issuer.into()),
+                issuer: issuer.map(str::to_owned),
             },
         )
         .await
+    }
+
+    /// Run the token step, returning the stored credentials when the code was exchanged.
+    async fn exchange(
+        server: &wiremock::MockServer,
+        issuer: Option<&str>,
+    ) -> (Result<McpClient, McpError>, Option<StoredCredentials>) {
+        let store = Arc::new(rmcp::transport::auth::InMemoryCredentialStore::new());
+        let result = Box::pin(complete_with_callback_issuer(
+            server,
+            issuer,
+            Arc::clone(&store),
+        ))
+        .await;
+        (result, store.load().await.unwrap())
+    }
+
+    fn assert_refused_for_issuer(result: Result<McpClient, McpError>) {
+        assert_matches!(
+            result.err(),
+            Some(McpError::OAuthError { message, .. }) if message.contains("issuer")
+        );
     }
 
     #[tokio::test]
     async fn callback_from_another_issuer_never_reaches_the_token_endpoint() {
         let server = rotating_authorization_server().await;
 
-        let result = Box::pin(complete_with_callback_issuer(
-            &server,
-            "https://evil.example.com",
-        ))
-        .await;
+        let (result, stored) = exchange(&server, Some("https://evil.example.com")).await;
 
-        assert_matches!(result.err(), Some(McpError::OAuthError { .. }));
+        assert_refused_for_issuer(result);
+        assert!(stored.is_none());
         assert_eq!(token_requests(&server).await, 0);
     }
 
     #[tokio::test]
-    async fn callback_from_the_pinned_issuer_exchanges_the_code() {
+    async fn exchanged_tokens_record_the_issuer_and_survive_a_restart() {
         let server = rotating_authorization_server().await;
 
-        let result = Box::pin(complete_with_callback_issuer(&server, &server.uri())).await;
+        let (result, stored) = exchange(&server, Some(&server.uri())).await;
 
         assert!(result.is_err(), "the mock is not an MCP server");
+        assert_eq!(token_requests(&server).await, 1);
+        let stored = stored.unwrap();
+        assert_eq!(stored.issuer.as_deref(), Some(server.uri().as_str()));
+        let store = Arc::new(rmcp::transport::auth::InMemoryCredentialStore::new());
+        store.save(stored).await.unwrap();
+        let mut manager = manager_for(&server.uri()).await;
+        let restored = restore_cached_session(
+            "srv",
+            &server.uri(),
+            true,
+            &mut manager,
+            &confidential_identity(&server.uri()),
+            store,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(restored, CachedSession::Restored));
+    }
+
+    #[tokio::test]
+    async fn callback_without_issuer_is_accepted_from_a_same_origin_authorization_endpoint() {
+        let server = rotating_authorization_server().await;
+
+        let (_, stored) = exchange(&server, None).await;
+
+        assert!(stored.is_some());
+        assert_eq!(token_requests(&server).await, 1);
+    }
+
+    #[tokio::test]
+    async fn cross_origin_authorization_endpoint_requires_the_callback_issuer() {
+        let server = authorization_server(Some("https://login.example.com/authorize")).await;
+
+        let (result, stored) = exchange(&server, None).await;
+
+        assert_refused_for_issuer(result);
+        assert!(stored.is_none());
+        assert_eq!(token_requests(&server).await, 0);
+
+        let (_, stored) = exchange(&server, Some(&server.uri())).await;
+
+        assert!(stored.is_some());
         assert_eq!(token_requests(&server).await, 1);
     }
 

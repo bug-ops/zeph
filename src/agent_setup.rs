@@ -821,6 +821,7 @@ async fn build_compressed_executor<
     (zeph_tools::DynExecutor(Arc::new(inner)), None)
 }
 
+use zeph_channels::cli::INTERRUPT_EXIT_WINDOW;
 use zeph_core::agent::Agent;
 use zeph_core::config::IndexConfig;
 use zeph_core::cost::{CostTracker, DailyBudget, DailyLedger};
@@ -838,8 +839,9 @@ pub(crate) type CodeIndexerSetup = (
 
 /// Turn Ctrl+C presses into cancellation and shutdown requests until `next_press` fails.
 ///
-/// A press cancels the current operation, and a second press within 2s requests shutdown. Later
-/// presses cancel again, so the LLM work of [`Agent::shutdown`] stays interruptible.
+/// A press cancels the current operation, and a second press within
+/// [`INTERRUPT_EXIT_WINDOW`] requests shutdown. Later presses cancel again, so the LLM work of
+/// [`Agent::shutdown`] stays interruptible.
 async fn handle_ctrl_c<F>(
     mut next_press: impl FnMut() -> F,
     cancel_signal: std::sync::Arc<tokio::sync::Notify>,
@@ -852,8 +854,7 @@ async fn handle_ctrl_c<F>(
     while next_press().await.is_ok() {
         let now = tokio::time::Instant::now();
         if !shutting_down
-            && last_ctrl_c
-                .is_some_and(|prev| now.duration_since(prev) < std::time::Duration::from_secs(2))
+            && last_ctrl_c.is_some_and(|prev| now.duration_since(prev) < INTERRUPT_EXIT_WINDOW)
         {
             tracing::info!("received second ctrl-c, shutting down");
             let _ = shutdown_tx.send(true);
@@ -866,16 +867,35 @@ async fn handle_ctrl_c<F>(
     }
 }
 
-/// Spawn [`handle_ctrl_c`] on the process SIGINT under a supervisor of its own.
+/// Wait for the next Ctrl+C: `sigint`, or a key press the CLI prompt reports on `prompt_presses`,
+/// where the raw-mode terminal raises no SIGINT.
+async fn next_ctrl_c(
+    sigint: impl Future<Output = std::io::Result<()>>,
+    prompt_presses: std::sync::Arc<tokio::sync::Notify>,
+) -> std::io::Result<()> {
+    tokio::select! {
+        result = sigint => result,
+        () = prompt_presses.notified() => Ok(()),
+    }
+}
+
+/// Spawn [`handle_ctrl_c`] on [`next_ctrl_c`] under a supervisor of its own.
 ///
 /// The session supervisor cannot own it: the shutdown this handler requests cancels that
 /// supervisor's token, which would drop the handler before it can interrupt the shutdown.
 pub(crate) fn spawn_ctrl_c_handler(
     cancel_signal: std::sync::Arc<tokio::sync::Notify>,
     shutdown_tx: tokio::sync::watch::Sender<bool>,
+    prompt_presses: std::sync::Arc<tokio::sync::Notify>,
 ) -> zeph_common::TaskSupervisor {
     let supervisor = zeph_common::TaskSupervisor::new(tokio_util::sync::CancellationToken::new());
-    let fut = handle_ctrl_c(tokio::signal::ctrl_c, cancel_signal, shutdown_tx);
+    let next_press = move || {
+        next_ctrl_c(
+            tokio::signal::ctrl_c(),
+            std::sync::Arc::clone(&prompt_presses),
+        )
+    };
+    let fut = handle_ctrl_c(next_press, cancel_signal, shutdown_tx);
     let cell = std::sync::Arc::new(parking_lot::Mutex::new(Some(fut)));
     supervisor.spawn(zeph_common::TaskDescriptor {
         name: "ctrl_c_handler",
@@ -2255,13 +2275,32 @@ pub(crate) struct PolicyGatePieces {
     pub(crate) policy_configured: bool,
 }
 
+/// Reads the adversarial policy file, refusing paths that resolve outside the project root.
+async fn load_adversarial_policies(path: String) -> std::io::Result<Vec<String>> {
+    // SEC-01: canonicalize + boundary check matching load_policy_file() in policy.rs — prevents
+    // symlink attacks exfiltrating arbitrary files via the policy LLM.
+    tokio::task::spawn_blocking(move || {
+        let canonical = std::fs::canonicalize(&path)?;
+        let canonical_base = std::env::current_dir().and_then(std::fs::canonicalize)?;
+        if !canonical.starts_with(&canonical_base) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "adversarial policy file escapes project root",
+            ));
+        }
+        let content = std::fs::read_to_string(&canonical)?;
+        Ok(zeph_tools::parse_policy_lines(&content))
+    })
+    .await
+    .unwrap_or_else(|e| Err(std::io::Error::other(e)))
+}
+
 /// Builds the adversarial-policy validator/LLM-client pair (and the `/adversarial-policy`
 /// status snapshot), or `(None, None, None)` when `[tools.adversarial_policy]` is disabled —
 /// extracted from [`build_policy_gate_pieces`] to stay under clippy's `too_many_lines`.
 ///
-/// Fail-open behavior preserved exactly: a missing/malformed policy file degrades to an empty
-/// policy list (the gate becomes a warned no-op), and provider resolution falls back to
-/// `default_provider` with a warning.
+/// A policy file that cannot be loaded yields a validator that fails every check (honouring
+/// `fail_open`); provider resolution falls back to `default_provider` with a warning.
 async fn build_adversarial_gate_pieces(
     config: &Config,
     default_provider: &zeph_llm::any::AnyProvider,
@@ -2276,46 +2315,28 @@ async fn build_adversarial_gate_pieces(
     }
 
     let adv_cfg = &config.tools.adversarial_policy;
-    let policies: Vec<String> = if let Some(ref path) = adv_cfg.policy_file {
-        // SEC-01: canonicalize + boundary check matching load_policy_file() in
-        // policy.rs — prevents symlink attacks exfiltrating arbitrary files via the
-        // policy LLM.
-        let path_owned = path.clone();
-        let load_result =
-            tokio::task::spawn_blocking(move || -> Result<Vec<String>, std::io::Error> {
-                let p = std::path::Path::new(&path_owned);
-                let canonical = std::fs::canonicalize(p)?;
-                let canonical_base = std::env::current_dir().and_then(std::fs::canonicalize)?;
-                if !canonical.starts_with(&canonical_base) {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::PermissionDenied,
-                        "adversarial policy file escapes project root",
-                    ));
-                }
-                let content = std::fs::read_to_string(&canonical)?;
-                Ok(zeph_tools::parse_policy_lines(&content))
-            })
-            .await
-            .unwrap_or_else(|e| Err(std::io::Error::other(e)));
-        match load_result {
-            Ok(lines) => lines,
+    // `None` means a configured policy file failed to load, which must not look like "no policies".
+    let policies: Option<Vec<String>> = match adv_cfg.policy_file {
+        Some(ref path) => match load_adversarial_policies(path.clone()).await {
+            Ok(lines) => Some(lines),
             Err(e) => {
                 tracing::error!(
                     path = %path,
-                    "adversarial policy: failed to load policy file: {e}"
+                    fail_open = adv_cfg.fail_open,
+                    "adversarial policy: failed to load policy file, tool calls will be {}: {e}",
+                    if adv_cfg.fail_open { "allowed" } else { "denied" }
                 );
-                vec![]
+                None
             }
-        }
-    } else {
-        vec![]
+        },
+        None => Some(Vec::new()),
     };
 
-    if policies.is_empty() {
+    if policies.as_ref().is_some_and(Vec::is_empty) {
         tracing::warn!("adversarial policy enabled but no policies loaded; gate is a no-op");
     }
 
-    let policy_count = policies.len();
+    let policy_count = policies.as_ref().map(Vec::len);
 
     // Resolve the policy provider before the timeout: when `timeout_ms` is unset, the
     // effective timeout is scaled by the resolved provider's kind (local vs cloud) —
@@ -2346,12 +2367,14 @@ async fn build_adversarial_gate_pieces(
             policy_provider.provider_kind_str(),
         )
     });
-    let validator = Arc::new(zeph_tools::PolicyValidator::new(
-        policies,
-        std::time::Duration::from_millis(timeout_ms),
-        adv_cfg.fail_open,
-        adv_cfg.exempt_tools.clone(),
-    ));
+    let timeout = std::time::Duration::from_millis(timeout_ms);
+    let exempt_tools = adv_cfg.exempt_tools.clone();
+    let validator = Arc::new(match policies {
+        Some(policies) => {
+            zeph_tools::PolicyValidator::new(policies, timeout, adv_cfg.fail_open, exempt_tools)
+        }
+        None => zeph_tools::PolicyValidator::load_failed(timeout, adv_cfg.fail_open, exempt_tools),
+    });
 
     let info = zeph_core::AdversarialPolicyInfo {
         provider: resolved_provider_name,
@@ -2374,8 +2397,8 @@ async fn build_adversarial_gate_pieces(
 /// only needs to land once.
 ///
 /// Fail-open/fail-closed behavior is preserved exactly:
-/// - a missing/malformed adversarial policy file degrades to an empty policy list (the gate
-///   becomes a warned no-op), not a hard error;
+/// - an adversarial policy file that fails to load is not a startup error: every non-exempt call
+///   is then denied, unless `fail_open` allows it (#7365);
 /// - adversarial policy-provider resolution falls back to `default_provider` with a warning;
 /// - `PolicyEnforcer::compile` failure disables declarative policy enforcement (fail-open),
 ///   logged via `tracing::error!`.
@@ -3304,6 +3327,72 @@ pub(crate) fn start_mcp_tool_refresh(
     rx
 }
 
+/// Name of the supervised task that authorizes and connects the OAuth MCP servers.
+#[cfg(any(feature = "a2a", feature = "acp"))]
+pub(crate) const MCP_OAUTH_TASK: &str = "mcp.oauth_deferred";
+
+/// Which part of a process runs the OAuth MCP handshakes of a long-lived entry point.
+#[cfg(any(feature = "a2a", feature = "acp"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OAuthStartup {
+    /// This entry point connects the OAuth servers.
+    Connect,
+    /// A sibling transport of the same process connects them (ACP `both`), since a second
+    /// handshake would ask the user to authorize again.
+    #[cfg_attr(
+        not(any(test, feature = "acp-http")),
+        expect(
+            dead_code,
+            reason = "only the ACP HTTP transport has a sibling transport"
+        )
+    )]
+    LeaveToSibling,
+}
+
+/// Connect the OAuth MCP servers in the background, which `McpManager::connect_all` skips.
+///
+/// Spawns [`MCP_OAUTH_TASK`] on `supervisor`; abort it before the manager is torn down. Call it
+/// after [`start_mcp_tool_refresh`], so that the tools found later reach the subscribers. Does
+/// nothing in safe mode or when no OAuth server is configured.
+#[cfg(any(feature = "a2a", feature = "acp"))]
+pub(crate) fn start_mcp_oauth_connect(
+    manager: &std::sync::Arc<zeph_mcp::McpManager>,
+    supervisor: &zeph_common::TaskSupervisor,
+    config: &Config,
+    startup: OAuthStartup,
+) {
+    if config.cli.safe_mode || !manager.has_oauth_servers() {
+        return;
+    }
+    match startup {
+        OAuthStartup::LeaveToSibling => {
+            let servers: Vec<String> = config
+                .mcp
+                .servers
+                .iter()
+                .filter(|s| s.oauth.as_ref().is_some_and(|o| o.enabled))
+                .map(|s| s.id.to_string())
+                .collect();
+            tracing::warn!(
+                ?servers,
+                "this transport does not get the OAuth MCP servers: only the stdio transport \
+                 of this process connects them"
+            );
+        }
+        OAuthStartup::Connect => {
+            let manager = std::sync::Arc::clone(manager);
+            supervisor.spawn(zeph_common::TaskDescriptor {
+                name: MCP_OAUTH_TASK,
+                restart: zeph_common::RestartPolicy::RunOnce,
+                factory: move || {
+                    let manager = std::sync::Arc::clone(&manager);
+                    async move { manager.connect_oauth_deferred().await }
+                },
+            });
+        }
+    }
+}
+
 /// Test support (#7111, #7126): drive `agent` through one plain-text turn and return the MCP tool
 /// count it reported.
 ///
@@ -3466,6 +3555,36 @@ mod tests {
         };
 
         tokio::join!(handler, user);
+    }
+
+    /// #7342: a key press at the CLI prompt follows the same rule as SIGINT.
+    #[tokio::test]
+    async fn prompt_presses_cancel_and_then_shut_down() {
+        let prompt = Arc::new(tokio::sync::Notify::new());
+        let cancel = Arc::new(tokio::sync::Notify::new());
+        let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
+        let source = Arc::clone(&prompt);
+        let handler = handle_ctrl_c(
+            move || next_ctrl_c(std::future::pending(), Arc::clone(&source)),
+            Arc::clone(&cancel),
+            shutdown_tx,
+        );
+        let user = async {
+            let first = cancel.notified();
+            prompt.notify_one();
+            first.await;
+            assert!(!*shutdown_rx.borrow(), "one press only cancels");
+
+            prompt.notify_one();
+            shutdown_rx.wait_for(|stop| *stop).await.unwrap();
+        };
+
+        tokio::select! {
+            () = handler => panic!("the handler has no reason to stop"),
+            done = tokio::time::timeout(std::time::Duration::from_secs(1), user) => {
+                done.expect("both presses are handled");
+            }
+        }
     }
 
     /// #5951 regression: `build_quality_pipeline` is the single shared helper every entry point
@@ -3633,8 +3752,8 @@ mod tests {
         );
         assert_eq!(
             *trajectory_signal_queue.lock(),
-            vec![10u8],
-            "expected the exfil_read_then_send signal code (10) to be pushed into the shared \
+            vec![zeph_tools::RiskSignal::ExfilReadThenSend],
+            "expected the exfil_read_then_send signal to be pushed into the shared \
              trajectory signal queue (#6561), proving build_tool_setup wires \
              RiskChainAccumulator::new with Some(queue) as the signal_queue argument, not None"
         );
@@ -4052,6 +4171,75 @@ mod tests {
              inner executor is a nested composite (mirrors acp.rs/daemon.rs wiring), got \
              {result:?}"
         );
+    }
+
+    #[derive(Default)]
+    struct CountingPolicyLlm(std::sync::atomic::AtomicUsize);
+
+    impl zeph_tools::PolicyLlmClient for CountingPolicyLlm {
+        fn chat<'a>(
+            &'a self,
+            _messages: &'a [zeph_tools::PolicyMessage],
+        ) -> Pin<Box<dyn std::future::Future<Output = Result<String, String>> + Send + 'a>>
+        {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async { Ok("ALLOW".to_owned()) })
+        }
+    }
+
+    async fn decide_with_policy_file(
+        policy_file: Option<String>,
+        fail_open: bool,
+    ) -> (zeph_tools::AdversarialPolicyDecision, bool, usize) {
+        let mut config = zeph_core::config::Config::default();
+        config.tools.adversarial_policy.enabled = true;
+        config.tools.adversarial_policy.policy_file = policy_file;
+        config.tools.adversarial_policy.fail_open = fail_open;
+        let provider = AnyProvider::Mock(zeph_llm::mock::MockProvider::default());
+        let (validator, _, _) =
+            build_adversarial_gate_pieces(&config, &provider, &zeph_core::UsageQueue::default())
+                .await;
+        let validator = validator.expect("gate is enabled");
+        let llm = CountingPolicyLlm::default();
+        let decision = validator
+            .validate("shell", &serde_json::Map::new(), &llm)
+            .await;
+        (
+            decision,
+            validator.fail_open(),
+            llm.0.load(std::sync::atomic::Ordering::SeqCst),
+        )
+    }
+
+    #[tokio::test]
+    async fn missing_adversarial_policy_file_is_an_error_without_llm_call() {
+        for fail_open in [false, true] {
+            let (decision, resolved_fail_open, calls) =
+                decide_with_policy_file(Some("no-such-policy-file.txt".to_owned()), fail_open)
+                    .await;
+            assert_matches!(
+                decision,
+                zeph_tools::AdversarialPolicyDecision::Error { .. }
+            );
+            assert_eq!(resolved_fail_open, fail_open);
+            assert_eq!(calls, 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn adversarial_gate_without_policies_allows_without_llm_call() {
+        let file = tempfile::Builder::new()
+            .prefix(".adversarial-policy-")
+            .tempfile_in(".")
+            .unwrap();
+        std::fs::write(file.path(), "# only a comment\n\n").unwrap();
+        let comment_only = file.path().to_string_lossy().into_owned();
+
+        for policy_file in [Some(comment_only), None] {
+            let (decision, _, calls) = decide_with_policy_file(policy_file, false).await;
+            assert_matches!(decision, zeph_tools::AdversarialPolicyDecision::Allow);
+            assert_eq!(calls, 0);
+        }
     }
 
     #[tokio::test]
@@ -5038,7 +5226,7 @@ mod tests {
             is_active: false,
         });
         let trajectory_risk_slot: zeph_tools::TrajectoryRiskSlot =
-            Arc::new(parking_lot::RwLock::new(0u8));
+            Arc::new(parking_lot::RwLock::new(zeph_tools::RiskLevel::Calm));
         let trajectory_signal_queue: zeph_tools::RiskSignalQueue =
             Arc::new(parking_lot::Mutex::new(Vec::new()));
         let memory_consent_trust_slot: zeph_core::memory_tools::MemoryConsentTrustSlot =
@@ -5229,5 +5417,64 @@ mod tests {
         assert_eq!(supervisor.active_count(), 0);
         manager.publish_tools_for_testing(vec![mcp_tool("srv", "t")]);
         assert!(rx.has_changed().unwrap());
+    }
+
+    #[cfg(any(feature = "a2a", feature = "acp"))]
+    fn oauth_config() -> Config {
+        let mut config = Config::default();
+        config.mcp.servers = vec![
+            toml::from_str(
+                "id = \"remote\"\nurl = \"http://127.0.0.1:1/mcp\"\n\
+                 [oauth]\nenabled = true\ntoken_storage = \"memory\"",
+            )
+            .expect("OAuth server config"),
+        ];
+        config
+    }
+
+    /// Run `start_mcp_oauth_connect` once per role on its own supervisor and return how many of
+    /// them registered the OAuth task.
+    #[cfg(any(feature = "a2a", feature = "acp"))]
+    fn oauth_tasks(config: &Config, roles: &[OAuthStartup]) -> usize {
+        roles
+            .iter()
+            .map(|&role| {
+                let manager = Arc::new(crate::bootstrap::create_mcp_manager_with_vault(
+                    config, false, None,
+                ));
+                let supervisor =
+                    zeph_common::TaskSupervisor::new(tokio_util::sync::CancellationToken::new());
+                start_mcp_oauth_connect(&manager, &supervisor, config, role);
+                supervisor
+                    .snapshot()
+                    .iter()
+                    .filter(|t| &*t.name == MCP_OAUTH_TASK)
+                    .count()
+            })
+            .sum()
+    }
+
+    #[cfg(any(feature = "a2a", feature = "acp"))]
+    #[tokio::test]
+    async fn mcp_oauth_connect_is_registered_on_the_supervisor() {
+        assert_eq!(oauth_tasks(&oauth_config(), &[OAuthStartup::Connect]), 1);
+    }
+
+    #[cfg(any(feature = "a2a", feature = "acp"))]
+    #[tokio::test]
+    #[tracing_test::traced_test]
+    async fn mcp_oauth_connect_runs_once_for_two_transports_of_one_process() {
+        let roles = [OAuthStartup::Connect, OAuthStartup::LeaveToSibling];
+        assert_eq!(oauth_tasks(&oauth_config(), &roles), 1);
+        assert!(logs_contain("remote"), "the skipped server must be named");
+    }
+
+    #[cfg(any(feature = "a2a", feature = "acp"))]
+    #[tokio::test]
+    async fn mcp_oauth_connect_spawns_nothing_in_safe_mode_or_without_oauth_servers() {
+        let mut safe = oauth_config();
+        safe.cli.safe_mode = true;
+        assert_eq!(oauth_tasks(&safe, &[OAuthStartup::Connect]), 0);
+        assert_eq!(oauth_tasks(&Config::default(), &[OAuthStartup::Connect]), 0);
     }
 }

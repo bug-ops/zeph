@@ -266,7 +266,8 @@ pub(crate) struct IndexState {
 #[derive(Debug, Clone)]
 pub struct AdversarialPolicyInfo {
     pub provider: String,
-    pub policy_count: usize,
+    /// Number of loaded policies; `None` when the configured policy file failed to load.
+    pub policy_count: Option<usize>,
     pub fail_open: bool,
     /// Effective policy-LLM call timeout in milliseconds — either the explicitly
     /// configured `timeout_ms`, or the value auto-scaled for `provider`'s kind
@@ -480,11 +481,10 @@ pub(crate) struct SecurityState {
     ///
     /// Written by the agent loop after each turn's `sentinel.current_risk()` call.
     /// `PolicyGateExecutor::check_policy` reads it to downgrade `Allow` at `Critical`.
-    /// `u8` encoding: 0=Calm, 1=Elevated, 2=High, 3=Critical.
     pub(crate) trajectory_risk_slot: zeph_tools::TrajectoryRiskSlot,
     /// Pending risk signals from executor layers (spec 050 §2).
     ///
-    /// `PolicyGateExecutor` and `ScopedToolExecutor` push signal codes here.
+    /// `PolicyGateExecutor` and `ScopedToolExecutor` push signals here.
     /// `begin_turn()` drains this queue into `trajectory.record()`.
     pub(crate) trajectory_signal_queue: zeph_tools::RiskSignalQueue,
     /// Persistent safety stream + LLM pre-execution probe (spec 050 Phase 2).
@@ -503,7 +503,7 @@ pub(crate) struct SecurityState {
     /// Per-session in-memory accumulator that ingests sanitizer audit signals with exponential
     /// temporal decay and gates tool execution when cumulative risk exceeds `risk_threshold`.
     /// Initialized as noop when `memory.shadow_memory.enabled = false` (default).
-    /// `begin_turn()` calls `advance_turn()` then ingests pending signal codes.
+    /// `begin_turn()` calls `advance_turn()` then ingests pending signals.
     pub(crate) mage_accumulator: zeph_memory::shadow::TrajectoryRiskAccumulator,
     /// Per-session append-only shadow memory for cross-turn goal-drift detection (spec 010-7).
     ///

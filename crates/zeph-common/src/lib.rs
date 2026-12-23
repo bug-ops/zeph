@@ -40,6 +40,7 @@ pub mod patterns;
 pub mod pidfile;
 pub mod policy;
 pub mod quarantine;
+pub mod risk;
 pub mod sanitize;
 pub mod secret;
 pub mod secret_redact;
