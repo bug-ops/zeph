@@ -5423,7 +5423,7 @@ mod tests {
     }
 
     /// #7328: `[orchestration.adaptorch]` reaches the ACP and `serve-sessions` agents.
-    #[cfg(feature = "acp")]
+    #[cfg(all(feature = "acp-http", feature = "session"))]
     #[tokio::test]
     async fn build_combined_deps_carries_the_topology_advisor_when_enabled() {
         let dir = tempfile::tempdir().unwrap();
