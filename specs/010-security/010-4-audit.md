@@ -52,8 +52,8 @@ pub struct AuditEntry {
     pub command: String,             // Human-readable command or URL being invoked
     pub result: AuditResult,         // Outcome of the invocation (success/failure)
     pub duration_ms: u64,            // Wall-clock duration in milliseconds
-    pub error_category: Option<String>,  // Fine-grained error category label (if failed)
-    pub error_domain: Option<String>,    // High-level error domain for recovery
+    pub error_category: Option<AuditErrorCategory>,  // Fine-grained error category (if failed)
+    pub error_domain: Option<AuditErrorDomain>,      // High-level error domain for recovery
     pub error_phase: Option<String>,     // Invocation phase where error occurred
     pub claim_source: Option<ClaimSource>,  // Provenance of tool result
     pub mcp_server_id: Option<String>,  // MCP server ID (if routed through McpToolExecutor)
@@ -91,6 +91,14 @@ Authorization denials and shell execution details are captured within the unifie
 - **Shell execution**: `AuditEntry.command` is the sanitized shell command; `AuditEntry.exit_code` is the process exit code; `AuditEntry.duration_ms` is wall-clock execution time
 
 All command text is sanitized before logging: `sudo`, passwords, and secret env vars are redacted from the `command` field.
+
+### Typed Error Labels (#7349)
+
+- `AuditErrorCategory` is `Tool(ToolErrorCategory)`, `PreExecutionBlock`, `OutOfScope`, `TrajectoryCriticalDowngrade`, `TrajectoryAutoRecover`, `VigilBlocked`, `VigilSanitized` or `MediaRejected`; `AuditErrorDomain` is `Tool(ErrorDomain)` or `Security`
+- Both serialize through `label()`, never by derive, so the JSONL output is the same as with the former strings; labels are unique within each enum
+- The two fields are independent: a record may carry a domain without a category
+- `error_phase` stays a string
+- Entries are built with `AuditEntry::new(tool, result, attribution)` plus struct update syntax
 
 ## IPI Detection Audit
 

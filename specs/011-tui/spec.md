@@ -174,7 +174,7 @@ Where:
 - `you ▸` — prompt glyph; mode hint, `~N tokens` context estimate, and queue badges are the row's existing elements, unchanged
 - `▸▸▹` — animated breeze spinner (constant 3-cell width; rendered as a static `·` when motion is off)
 - `{verb}` — humanized present-continuous status (e.g., `searching · memory`), truncated before the hint under width pressure
-- `{interrupt-hint}` — interrupt instruction, `"  ctrl+c to interrupt"` (`INTERRUPT_HINT`, `widgets/input.rs`); `esc` was replaced by `ctrl+c` when #6646/#6653 landed unified Ctrl+C semantics (see "Ctrl+C Interrupt & Double-Press Quit Semantics" below)
+- `{interrupt-hint}` — interrupt instruction, `"  ctrl+c to interrupt"` (`INTERRUPT_HINT`, `widgets/input.rs`), shown with its reserved width only while `is_agent_busy()`; background work shows the spinner without it (#7330). `esc` was replaced by `ctrl+c` when #6646/#6653 landed unified Ctrl+C semantics (see "Ctrl+C Interrupt & Double-Press Quit Semantics" below)
 
 Examples of `{verb}`:
 - `Searching memory…`
@@ -225,6 +225,8 @@ All `/commands` are parsed from chat input:
 /sec               — show security panel
 /tasks             — toggle TaskRegistryWidget (supervised task list)
 ```
+
+The `compaction:status` palette entry and `TuiCommand::ServerCompactionStatus` are removed: no handler existed (#7372).
 
 ## TaskRegistryWidget
 
@@ -485,7 +487,10 @@ accepted tradeoff, consistent with all other TUI animation timing.
 
 - A startup error with `--tui` stops the early TUI and restores the terminal before the error is printed
 - A cancel during agent shutdown skips the remaining LLM work (trace extraction, session summary, digest); a stale cancel permit from before shutdown is consumed first
-- In CLI mode the second Ctrl+C requests shutdown and every later press cancels; the handler runs under its own `TaskSupervisor`, so session cancellation does not drop it
+- In CLI mode a Ctrl+C press cancels the current operation and a second press within 2 s requests shutdown; later presses cancel again. The handler runs under its own `TaskSupervisor`, so session cancellation does not drop it (#7342)
+- At the CLI chat prompt the raw-mode reader reports the key press to the same handler and keeps reading; each press prints "Press Ctrl+C again within 2 s to exit." (also when it cancels a turn, since the reader cannot tell idle from busy)
+- Inside `confirm`, `ask_user` and `elicit` a typed Ctrl+C only declines that prompt and the turn goes on. An external SIGINT does not dismiss an open `confirm` or `elicit` prompt
+- A shutdown signal ends a pending chat, confirmation or elicitation read, so the process exits without a key press (#7331)
 
 ### Key Invariants (Ctrl+C)
 

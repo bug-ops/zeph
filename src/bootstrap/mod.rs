@@ -149,6 +149,40 @@ pub struct AppBuilder {
     usage_queue: zeph_core::UsageQueue,
 }
 
+/// A provider built for a subsystem whose calls nothing bills yet.
+///
+/// The provider can only be taken out by naming who bills it, so a new `*_provider` option cannot
+/// produce unbilled calls by omission.
+#[derive(Debug)]
+#[must_use = "meter the provider or hand it to an agent that bills its calls"]
+pub struct UnmeteredProvider(AnyProvider);
+
+impl UnmeteredProvider {
+    /// Report every call of the provider into `queue` under `source`.
+    #[must_use]
+    pub fn metered(
+        self,
+        queue: &zeph_core::UsageQueue,
+        source: zeph_memory::UsageSource,
+    ) -> AnyProvider {
+        queue.meter(self.0, source)
+    }
+
+    /// Hand the provider to an agent setter; that agent bills the calls itself.
+    #[must_use]
+    pub fn billed_by_agent(self) -> AnyProvider {
+        self.0
+    }
+
+    /// Take the provider where neither an agent nor a budget exists to bill into.
+    ///
+    /// Only for standalone commands without an agent, whose calls go unrecorded (#7335).
+    #[must_use]
+    pub fn unbilled(self) -> AnyProvider {
+        self.0
+    }
+}
+
 /// CLI-level vault arguments parsed from flags and config before the vault provider is constructed.
 ///
 /// Collects the three knobs an operator can override: which backend to use, the path to the
@@ -820,6 +854,42 @@ impl AppBuilder {
             .meter(provider, zeph_memory::UsageSource::Background)
     }
 
+    /// Build the provider that the `[[llm.providers]]` reference held by `config_key` names.
+    ///
+    /// Returns `None` when `name` is empty, or, with a warning, when the entry is unknown or
+    /// cannot be built; the subsystem then applies its own fallback.
+    fn optional_provider(
+        &self,
+        config_key: &str,
+        name: impl AsRef<str>,
+    ) -> Option<UnmeteredProvider> {
+        let name = name.as_ref();
+        if name.is_empty() {
+            return None;
+        }
+        match create_named_provider(name, &self.config) {
+            Ok(provider) => {
+                tracing::info!(config_key, provider = %name, "subsystem provider configured");
+                Some(UnmeteredProvider(provider))
+            }
+            Err(e) => {
+                tracing::warn!(
+                    config_key,
+                    provider = %name,
+                    error = %format!("{e:#}"),
+                    "subsystem provider could not be built, its fallback applies"
+                );
+                None
+            }
+        }
+    }
+
+    /// [`Self::optional_provider`] for a subsystem that does not bill its own calls.
+    fn background_provider(&self, config_key: &str, name: impl AsRef<str>) -> Option<AnyProvider> {
+        self.optional_provider(config_key, name)
+            .map(|p| p.metered(&self.usage_queue, zeph_memory::UsageSource::Background))
+    }
+
     /// Build a minimal ephemeral memory for bare mode.
     ///
     /// Uses an in-process `SQLite` `:memory:` database with no Qdrant, no graph store,
@@ -927,54 +997,18 @@ impl AppBuilder {
             weights,
         )
         .with_embed_timeout(self.config.memory.semantic.embed_timeout_secs);
-        if !self.config.memory.admission.admission_provider.is_empty() {
-            match create_named_provider(
-                &self.config.memory.admission.admission_provider,
-                &self.config,
-            ) {
-                Ok(p) => {
-                    tracing::info!(
-                        provider = %p.name(),
-                        "A-MAC admission provider configured"
-                    );
-                    control = control.with_provider(self.background_metered(p));
-                }
-                Err(e) => {
-                    tracing::warn!(
-                        provider = %self.config.memory.admission.admission_provider,
-                        error = %e,
-                        "A-MAC admission provider resolution failed — embed provider will be used as fallback"
-                    );
-                    // intentionally no .with_provider() — evaluate() will use fallback embed provider
-                }
-            }
+        if let Some(p) = self.background_provider(
+            "memory.admission.admission_provider",
+            &self.config.memory.admission.admission_provider,
+        ) {
+            control = control.with_provider(p);
         }
 
         if self.config.memory.admission.goal_conditioned_write {
-            let goal_provider = if self
-                .config
-                .memory
-                .admission
-                .goal_utility_provider
-                .is_empty()
-            {
-                None
-            } else {
-                match create_named_provider(
-                    &self.config.memory.admission.goal_utility_provider,
-                    &self.config,
-                ) {
-                    Ok(p) => Some(self.background_metered(p)),
-                    Err(e) => {
-                        tracing::warn!(
-                            provider = %self.config.memory.admission.goal_utility_provider,
-                            error = %e,
-                            "goal_utility_provider not found, LLM refinement disabled"
-                        );
-                        None
-                    }
-                }
-            };
+            let goal_provider = self.background_provider(
+                "memory.admission.goal_utility_provider",
+                &self.config.memory.admission.goal_utility_provider,
+            );
             control = control.with_goal_gate(zeph_memory::GoalGateConfig {
                 threshold: self.config.memory.admission.goal_utility_threshold,
                 provider: goal_provider,
@@ -1028,22 +1062,11 @@ impl AppBuilder {
             gate = gate.with_graph_store(gs.clone());
         }
 
-        if !qg_cfg.quality_gate_provider.is_empty() {
-            match create_named_provider(qg_cfg.quality_gate_provider.as_str(), &self.config) {
-                Ok(p) => {
-                    gate = gate.with_llm_provider(self.background_metered(p));
-                    tracing::info!(
-                        provider = %qg_cfg.quality_gate_provider,
-                        "write quality gate: LLM scoring enabled"
-                    );
-                }
-                Err(e) => {
-                    tracing::warn!(
-                        provider = %qg_cfg.quality_gate_provider,
-                        "write quality gate: LLM provider resolution failed, rule-based only: {e:#}"
-                    );
-                }
-            }
+        if let Some(p) = self.background_provider(
+            "memory.quality_gate.quality_gate_provider",
+            qg_cfg.quality_gate_provider.as_str(),
+        ) {
+            gate = gate.with_llm_provider(p);
         }
         gate
     }
@@ -1570,25 +1593,16 @@ impl AppBuilder {
     /// Resolution order: `judge_provider` (named provider from `[[llm.providers]]`) →
     /// `judge_model` (named provider lookup, legacy field) → primary provider (fallback, returns `None`).
     /// Returns `None` when mode is `Regex` or both provider fields are empty.
-    pub fn build_judge_provider(&self) -> Option<AnyProvider> {
+    pub fn build_judge_provider(&self) -> Option<UnmeteredProvider> {
         use zeph_core::config::DetectorMode;
         let learning = &self.config.skills.learning;
         if learning.detector_mode != DetectorMode::Judge {
             return None;
         }
-        if !learning.judge_provider.is_empty() {
-            match create_named_provider(&learning.judge_provider, &self.config) {
-                Ok(jp) => {
-                    tracing::info!(provider = %learning.judge_provider, "judge provider configured");
-                    return Some(jp);
-                }
-                Err(e) => {
-                    tracing::warn!(
-                        provider = %learning.judge_provider,
-                        "failed to create judge provider: {e:#}, falling back to judge_model"
-                    );
-                }
-            }
+        if let Some(judge) =
+            self.optional_provider("skills.learning.judge_provider", &learning.judge_provider)
+        {
+            return Some(judge);
         }
         if learning.judge_model.is_empty() {
             tracing::warn!(
@@ -1596,16 +1610,7 @@ impl AppBuilder {
             );
             return None;
         }
-        match create_named_provider(&learning.judge_model, &self.config) {
-            Ok(jp) => {
-                tracing::info!(model = %learning.judge_model, "judge provider configured");
-                Some(jp)
-            }
-            Err(e) => {
-                tracing::warn!(model = %learning.judge_model, "failed to create judge provider: {e:#}, using primary");
-                None
-            }
-        }
+        self.optional_provider("skills.learning.judge_model", &learning.judge_model)
     }
 
     /// Build an `LlmClassifier` for `detector_mode = "model"` feedback detection.
@@ -1624,32 +1629,16 @@ impl AppBuilder {
         }
         let provider = if learning.feedback_provider.is_empty() {
             tracing::debug!("feedback_provider empty — using primary provider for LlmClassifier");
-            Some(primary.clone())
+            Some(self.background_metered(primary.clone()))
         } else {
-            match crate::bootstrap::provider::create_named_provider(
+            self.background_provider(
+                "skills.learning.feedback_provider",
                 &learning.feedback_provider,
-                &self.config,
-            ) {
-                Ok(p) => {
-                    tracing::info!(
-                        provider = %learning.feedback_provider,
-                        "LlmClassifier feedback provider configured"
-                    );
-                    Some(p)
-                }
-                Err(e) => {
-                    tracing::warn!(
-                        provider = %learning.feedback_provider,
-                        error = %e,
-                        "feedback_provider not found in registry, degrading to regex-only"
-                    );
-                    None
-                }
-            }
+            )
         };
         if let Some(p) = provider {
             Some(zeph_llm::classifier::llm::LlmClassifier::new(
-                std::sync::Arc::new(self.background_metered(p)),
+                std::sync::Arc::new(p),
             ))
         } else {
             tracing::warn!(
@@ -1663,7 +1652,7 @@ impl AppBuilder {
     ///
     /// Returns `None` when `probe_provider` is empty (falls back to summary provider at call site).
     /// Emits a `tracing::warn` on resolution failure (summary/primary provider used as fallback).
-    pub fn build_probe_provider(&self) -> Option<AnyProvider> {
+    pub fn build_probe_provider(&self) -> Option<UnmeteredProvider> {
         let name = self
             .config
             .memory
@@ -1672,45 +1661,18 @@ impl AppBuilder {
             .probe_provider
             .as_ref()
             .and_then(|n| n.as_non_empty())?;
-        match create_named_provider(name, &self.config) {
-            Ok(p) => {
-                tracing::info!(provider = %name, "compaction probe provider configured");
-                Some(p)
-            }
-            Err(e) => {
-                tracing::warn!(
-                    provider = %name,
-                    error = %e,
-                    "probe provider resolution failed — summary/primary provider will be used"
-                );
-                None
-            }
-        }
+        self.optional_provider("memory.compression.probe.probe_provider", name)
     }
 
     /// Build a dedicated provider for `compress_context` LLM calls (#2356).
     ///
     /// Returns `None` when `compress_provider` is empty (falls back to primary provider at call site).
     /// Emits a `tracing::warn` on resolution failure (primary provider used as fallback).
-    pub fn build_compress_provider(&self) -> Option<AnyProvider> {
-        let name = &self.config.memory.compression.compress_provider;
-        if name.is_empty() {
-            return None;
-        }
-        match create_named_provider(name, &self.config) {
-            Ok(p) => {
-                tracing::info!(provider = %name, "compress_context provider configured");
-                Some(p)
-            }
-            Err(e) => {
-                tracing::warn!(
-                    provider = %name,
-                    error = %e,
-                    "compress_context provider resolution failed — primary provider will be used"
-                );
-                None
-            }
-        }
+    pub fn build_compress_provider(&self) -> Option<UnmeteredProvider> {
+        self.optional_provider(
+            "memory.compression.compress_provider",
+            &self.config.memory.compression.compress_provider,
+        )
     }
 
     /// Build a dedicated provider for ACON compression guidelines LLM calls.
@@ -1728,20 +1690,7 @@ impl AppBuilder {
             .guidelines_provider
             .as_ref()
             .and_then(|n| n.as_non_empty())?;
-        match create_named_provider(name, &self.config) {
-            Ok(p) => {
-                tracing::info!(provider = %name, "compression guidelines provider configured");
-                Some(self.background_metered(p))
-            }
-            Err(e) => {
-                tracing::warn!(
-                    provider = %name,
-                    error = %e,
-                    "guidelines provider resolution failed — primary provider will be used"
-                );
-                None
-            }
-        }
+        self.background_provider("memory.compression_guidelines.guidelines_provider", name)
     }
 
     /// Build a dedicated provider for All-Mem consolidation LLM calls.
@@ -1749,24 +1698,10 @@ impl AppBuilder {
     /// Returns `None` when `consolidation_provider` is empty (falls back to primary provider at
     /// call site) or when provider resolution fails (logs a warning, fails open).
     pub fn build_consolidation_provider(&self) -> Option<AnyProvider> {
-        let name = &self.config.memory.consolidation.consolidation_provider;
-        if name.is_empty() {
-            return None;
-        }
-        match create_named_provider(name, &self.config) {
-            Ok(p) => {
-                tracing::info!(provider = %name, "consolidation provider configured");
-                Some(self.background_metered(p))
-            }
-            Err(e) => {
-                tracing::warn!(
-                    provider = %name,
-                    error = %e,
-                    "consolidation provider resolution failed — primary provider will be used"
-                );
-                None
-            }
-        }
+        self.background_provider(
+            "memory.consolidation.consolidation_provider",
+            &self.config.memory.consolidation.consolidation_provider,
+        )
     }
 
     /// Build a dedicated provider for Hebbian cluster distillation LLM calls (HL-F4, #3345).
@@ -1775,44 +1710,17 @@ impl AppBuilder {
     /// caller falls back to the primary provider.
     pub fn build_hebbian_consolidation_provider(&self) -> Option<AnyProvider> {
         let name = self.config.memory.hebbian.consolidate_provider.as_ref()?;
-        match create_named_provider(name.as_str(), &self.config) {
-            Ok(p) => {
-                tracing::info!(provider = %name, "Hebbian consolidation provider configured");
-                Some(self.background_metered(p))
-            }
-            Err(e) => {
-                tracing::warn!(
-                    provider = %name,
-                    error = %e,
-                    "Hebbian consolidation provider resolution failed — primary provider will be used"
-                );
-                None
-            }
-        }
+        self.background_provider("memory.hebbian.consolidate_provider", name.as_str())
     }
 
     /// Build a dedicated provider for `TiMem` tree consolidation LLM calls (#2262).
     ///
     /// Returns `None` when `consolidation_provider` is empty or resolution fails.
     pub fn build_tree_consolidation_provider(&self) -> Option<AnyProvider> {
-        let name = &self.config.memory.tree.consolidation_provider;
-        if name.is_empty() {
-            return None;
-        }
-        match create_named_provider(name, &self.config) {
-            Ok(p) => {
-                tracing::info!(provider = %name, "tree consolidation provider configured");
-                Some(self.background_metered(p))
-            }
-            Err(e) => {
-                tracing::warn!(
-                    provider = %name,
-                    error = %e,
-                    "tree consolidation provider resolution failed — primary provider will be used"
-                );
-                None
-            }
-        }
+        self.background_provider(
+            "memory.tree.consolidation_provider",
+            &self.config.memory.tree.consolidation_provider,
+        )
     }
 
     /// Build a dedicated provider for episodic-to-semantic consolidation LLM calls (#3799).
@@ -1820,28 +1728,14 @@ impl AppBuilder {
     /// Returns `None` when `consolidation_provider` is empty or resolution fails; the caller
     /// falls back to the primary provider.
     pub fn build_episodic_consolidation_provider(&self) -> Option<AnyProvider> {
-        let name = &self
-            .config
-            .memory
-            .episodic_consolidation
-            .consolidation_provider;
-        if name.is_empty() {
-            return None;
-        }
-        match create_named_provider(name, &self.config) {
-            Ok(p) => {
-                tracing::info!(provider = %name, "episodic consolidation provider configured");
-                Some(self.background_metered(p))
-            }
-            Err(e) => {
-                tracing::warn!(
-                    provider = %name,
-                    error = %e,
-                    "episodic consolidation provider resolution failed — primary provider will be used"
-                );
-                None
-            }
-        }
+        self.background_provider(
+            "memory.episodic_consolidation.consolidation_provider",
+            &self
+                .config
+                .memory
+                .episodic_consolidation
+                .consolidation_provider,
+        )
     }
 
     /// Build a dedicated provider for `ScrapMem` optical forgetting LLM calls (#3713).
@@ -1849,24 +1743,10 @@ impl AppBuilder {
     /// Returns `None` when `compress_provider` is empty (falls back to primary provider at call site)
     /// or when provider resolution fails (logs a warning, fails open).
     pub fn build_optical_forgetting_provider(&self) -> Option<AnyProvider> {
-        let name = &self.config.memory.optical_forgetting.compress_provider;
-        if name.is_empty() {
-            return None;
-        }
-        match create_named_provider(name, &self.config) {
-            Ok(p) => {
-                tracing::info!(provider = %name, "optical forgetting compress provider configured");
-                Some(self.background_metered(p))
-            }
-            Err(e) => {
-                tracing::warn!(
-                    provider = %name,
-                    error = %e,
-                    "optical forgetting compress provider resolution failed — primary provider will be used"
-                );
-                None
-            }
-        }
+        self.background_provider(
+            "memory.optical_forgetting.compress_provider",
+            &self.config.memory.optical_forgetting.compress_provider,
+        )
     }
 
     /// Build a dedicated provider for `MemFlow` tiered retrieval intent classification (#3712).
@@ -1874,24 +1754,10 @@ impl AppBuilder {
     /// Returns `None` when `classifier_provider` is empty (heuristic router is used) or when
     /// resolution fails (logs a warning, fails open).
     pub fn build_tiered_retrieval_classifier_provider(&self) -> Option<AnyProvider> {
-        let name = &self.config.memory.tiered_retrieval.classifier_provider;
-        if name.is_empty() {
-            return None;
-        }
-        match create_named_provider(name, &self.config) {
-            Ok(p) => {
-                tracing::info!(provider = %name, "tiered retrieval classifier provider configured");
-                Some(self.background_metered(p))
-            }
-            Err(e) => {
-                tracing::warn!(
-                    provider = %name,
-                    error = %e,
-                    "tiered retrieval classifier provider resolution failed — heuristic router will be used"
-                );
-                None
-            }
-        }
+        self.background_provider(
+            "memory.tiered_retrieval.classifier_provider",
+            &self.config.memory.tiered_retrieval.classifier_provider,
+        )
     }
 
     /// Build a dedicated provider for `MemFlow` tiered retrieval evidence validation (#3712).
@@ -1899,24 +1765,10 @@ impl AppBuilder {
     /// Returns `None` when `validator_provider` is empty or resolution fails. When `None`,
     /// no validation step is performed (evidence is accepted without escalation).
     pub fn build_tiered_retrieval_validator_provider(&self) -> Option<AnyProvider> {
-        let name = &self.config.memory.tiered_retrieval.validator_provider;
-        if name.is_empty() {
-            return None;
-        }
-        match create_named_provider(name, &self.config) {
-            Ok(p) => {
-                tracing::info!(provider = %name, "tiered retrieval validator provider configured");
-                Some(self.background_metered(p))
-            }
-            Err(e) => {
-                tracing::warn!(
-                    provider = %name,
-                    error = %e,
-                    "tiered retrieval validator provider resolution failed — validation step will be skipped"
-                );
-                None
-            }
-        }
+        self.background_provider(
+            "memory.tiered_retrieval.validator_provider",
+            &self.config.memory.tiered_retrieval.validator_provider,
+        )
     }
 
     /// Build a dedicated provider for orchestration planner LLM calls.
@@ -1926,25 +1778,11 @@ impl AppBuilder {
     /// # Errors (logged, not propagated)
     ///
     /// Emits a `tracing::warn` on resolution failure; primary provider is used as fallback.
-    pub fn build_planner_provider(&self) -> Option<AnyProvider> {
-        let name = &self.config.orchestration.planner_provider;
-        if name.is_empty() {
-            return None;
-        }
-        match create_named_provider(name, &self.config) {
-            Ok(p) => {
-                tracing::info!(provider = %name, "planner provider configured");
-                Some(p)
-            }
-            Err(e) => {
-                tracing::warn!(
-                    provider = %name,
-                    error = %e,
-                    "planner provider resolution failed — primary provider will be used"
-                );
-                None
-            }
-        }
+    pub fn build_planner_provider(&self) -> Option<UnmeteredProvider> {
+        self.optional_provider(
+            "orchestration.planner_provider",
+            &self.config.orchestration.planner_provider,
+        )
     }
 
     /// Build a `TopologyAdvisor` when `[orchestration.adaptorch]` is enabled.
@@ -1957,30 +1795,9 @@ impl AppBuilder {
         if !cfg.enabled {
             return None;
         }
-        let classify_provider = if cfg.topology_provider.is_empty() {
-            match create_named_provider(
-                self.config.llm.providers.first()?.effective_name(),
-                &self.config,
-            ) {
-                Ok(p) => p,
-                Err(e) => {
-                    tracing::warn!(error = %e, "adaptorch: cannot resolve classify provider");
-                    return None;
-                }
-            }
-        } else {
-            match create_named_provider(cfg.topology_provider.as_str(), &self.config) {
-                Ok(p) => p,
-                Err(e) => {
-                    tracing::warn!(
-                        provider = %cfg.topology_provider.as_str(),
-                        error = %e,
-                        "adaptorch: classify provider resolution failed"
-                    );
-                    return None;
-                }
-            }
-        };
+        let classify_provider = self
+            .topology_classify_provider()?
+            .metered(&self.usage_queue, zeph_memory::UsageSource::Orchestration);
         let state_path = if cfg.state_path.is_empty() {
             std::path::PathBuf::new()
         } else {
@@ -1988,13 +1805,9 @@ impl AppBuilder {
         };
         let timeout = std::time::Duration::from_secs(cfg.classify_timeout_secs);
         tracing::info!(
-            provider = %cfg.topology_provider.as_str(),
             timeout_secs = cfg.classify_timeout_secs,
             "adaptorch: topology advisor initialized"
         );
-        let classify_provider = self
-            .usage_queue
-            .meter(classify_provider, zeph_memory::UsageSource::Orchestration);
         Some(std::sync::Arc::new(
             zeph_orchestration::TopologyAdvisor::new(
                 std::sync::Arc::new(classify_provider),
@@ -2004,29 +1817,51 @@ impl AppBuilder {
         ))
     }
 
-    /// Build the `PlanVerifier` provider from `[orchestration] verify_provider`.
-    ///
-    /// Returns `None` when `verify_provider` is empty (falls back to the primary provider at
-    /// runtime) or when provider resolution fails (logs a warning, fails open).
-    pub fn build_verify_provider(&self) -> Option<AnyProvider> {
-        let name = &self.config.orchestration.verify_provider;
-        if name.is_empty() {
-            return None;
+    /// The provider that classifies plan topology: `[orchestration.adaptorch] topology_provider`,
+    /// or the primary provider when it is empty.
+    fn topology_classify_provider(&self) -> Option<UnmeteredProvider> {
+        let configured = self
+            .config
+            .orchestration
+            .adaptorch
+            .topology_provider
+            .as_str();
+        if !configured.is_empty() {
+            return self.optional_provider("orchestration.adaptorch.topology_provider", configured);
         }
-        match create_named_provider(name, &self.config) {
-            Ok(p) => {
-                tracing::info!(provider = %name, "verify provider configured");
-                Some(p)
+        let Some(entry) = self.config.llm.primary_provider() else {
+            tracing::warn!("adaptorch: no chat provider in [[llm.providers]] to classify with");
+            return None;
+        };
+        // Built from the entry, not by name: two entries may share an effective name.
+        match build_provider_from_entry(entry, &self.config, None) {
+            Ok(provider) => {
+                tracing::info!(
+                    provider = %entry.effective_name(),
+                    "adaptorch: classifying on the primary provider"
+                );
+                Some(UnmeteredProvider(provider))
             }
             Err(e) => {
                 tracing::warn!(
-                    provider = %name,
-                    error = %e,
-                    "verify provider resolution failed — primary provider will be used"
+                    provider = %entry.effective_name(),
+                    error = %format!("{e:#}"),
+                    "adaptorch: cannot build the primary provider"
                 );
                 None
             }
         }
+    }
+
+    /// Build the `PlanVerifier` provider from `[orchestration] verify_provider`.
+    ///
+    /// Returns `None` when `verify_provider` is empty (falls back to the primary provider at
+    /// runtime) or when provider resolution fails (logs a warning, fails open).
+    pub fn build_verify_provider(&self) -> Option<UnmeteredProvider> {
+        self.optional_provider(
+            "orchestration.verify_provider",
+            &self.config.orchestration.verify_provider,
+        )
     }
     /// Resolve `[orchestration.ensemble] members` into providers for ORCH-style deterministic
     /// verifier ensemble-merge (spec `073-orch-ensemble-merge`).
@@ -2085,71 +1920,32 @@ impl AppBuilder {
     ///
     /// Returns `None` when `predicate_provider` is empty (falls back to `orchestrator_provider`
     /// then `verify_provider` then primary at runtime) or when provider resolution fails.
-    pub fn build_predicate_provider(&self) -> Option<AnyProvider> {
-        let name = &self.config.orchestration.predicate_provider;
-        if name.is_empty() {
-            return None;
-        }
-        match create_named_provider(name, &self.config) {
-            Ok(p) => {
-                tracing::info!(provider = %name, "predicate provider configured");
-                Some(p)
-            }
-            Err(e) => {
-                tracing::warn!(
-                    provider = %name,
-                    error = %e,
-                    "predicate provider resolution failed — orchestrator/verify/primary fallback will be used"
-                );
-                None
-            }
-        }
+    pub fn build_predicate_provider(&self) -> Option<UnmeteredProvider> {
+        self.optional_provider(
+            "orchestration.predicate_provider",
+            &self.config.orchestration.predicate_provider,
+        )
     }
 
     /// Build the scheduling-tier fallback provider from `[orchestration] orchestrator_provider`.
     ///
     /// Returns `None` when `orchestrator_provider` is empty (falls back to primary at runtime)
     /// or when provider resolution fails (logs a warning, fails open).
-    pub fn build_orchestrator_provider(&self) -> Option<AnyProvider> {
-        let name = &self.config.orchestration.orchestrator_provider;
-        if name.is_empty() {
-            return None;
-        }
-        match create_named_provider(name, &self.config) {
-            Ok(p) => {
-                tracing::info!(provider = %name, "orchestrator provider configured");
-                Some(p)
-            }
-            Err(e) => {
-                tracing::warn!(
-                    provider = %name,
-                    error = %e,
-                    "orchestrator provider resolution failed — primary provider will be used"
-                );
-                None
-            }
-        }
+    pub fn build_orchestrator_provider(&self) -> Option<UnmeteredProvider> {
+        self.optional_provider(
+            "orchestration.orchestrator_provider",
+            &self.config.orchestration.orchestrator_provider,
+        )
     }
 
-    pub fn build_eval_provider(&self) -> Option<AnyProvider> {
-        let name = &self.config.experiments.eval_provider;
-        if name.is_empty() {
-            return None;
-        }
-        match create_named_provider(name, &self.config) {
-            Ok(p) => {
-                tracing::info!(eval_provider = %name, "experiment eval provider configured");
-                Some(p)
-            }
-            Err(e) => {
-                tracing::warn!(
-                    eval_provider = %name,
-                    error = %e,
-                    "failed to create eval provider — primary provider will be used as judge"
-                );
-                None
-            }
-        }
+    /// Build the judge provider of the experiment engine from `experiments.eval_provider`.
+    ///
+    /// Returns `None` when it is empty or cannot be built; the subject provider then judges.
+    pub fn build_eval_provider(&self) -> Option<UnmeteredProvider> {
+        self.optional_provider(
+            "experiments.eval_provider",
+            &self.config.experiments.eval_provider,
+        )
     }
 
     /// Build a dedicated provider for `MemScene` label/profile LLM generation.
@@ -2157,24 +1953,10 @@ impl AppBuilder {
     /// Returns `None` when `tiers.scene_provider` is empty (caller falls back to primary provider).
     /// Emits a `tracing::warn` on resolution failure; primary provider is used as fallback.
     pub fn build_scene_provider(&self) -> Option<AnyProvider> {
-        let name = &self.config.memory.tiers.scene_provider;
-        if name.is_empty() {
-            return None;
-        }
-        match create_named_provider(name, &self.config) {
-            Ok(p) => {
-                tracing::info!(provider = %name, "scene consolidation provider configured");
-                Some(self.background_metered(p))
-            }
-            Err(e) => {
-                tracing::warn!(
-                    provider = %name,
-                    error = %e,
-                    "scene provider resolution failed — primary provider will be used"
-                );
-                None
-            }
-        }
+        self.background_provider(
+            "memory.tiers.scene_provider",
+            &self.config.memory.tiers.scene_provider,
+        )
     }
 
     #[cfg(test)]

@@ -12,6 +12,7 @@ use zeph_memory::{UsageRecord, UsageSource};
 
 use super::{Agent, CODE_CONTEXT_PREFIX};
 use crate::channel::Channel;
+use crate::cost::BudgetExhausted;
 use crate::metrics::{MetricsSnapshot, SecurityEvent};
 use zeph_common::SecurityEventCategory;
 use zeph_tools::FilterStats;
@@ -477,6 +478,30 @@ impl<C: Channel> Agent<C> {
                 record.conversation_id = None;
                 self.write_usage_row(&record).await;
             }
+        }
+    }
+
+    /// Bill the queued calls, then report whether another billed call may start.
+    ///
+    /// Without cost tracking there is no limit. An exhausted limit is counted in the metrics.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BudgetExhausted`] once today's spend has reached `[cost] max_daily_cents`.
+    pub(crate) async fn enforce_daily_budget(&mut self) -> Result<(), BudgetExhausted> {
+        self.drain_call_usage().await;
+        let Some(ref tracker) = self.runtime.metrics.cost_tracker else {
+            return Ok(());
+        };
+        tracker
+            .check_budget()
+            .inspect_err(|_| self.update_metrics(|m| m.cost_budget_exhausted += 1))
+    }
+
+    /// Record the paid call of a reply that is never persisted: no message will claim its row.
+    pub(crate) async fn record_unpaired_usage(&mut self) {
+        if let Some(record) = self.runtime.metrics.pending_usage.take() {
+            self.write_usage_row(&record).await;
         }
     }
 

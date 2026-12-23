@@ -292,12 +292,26 @@ fn build_claude_provider(
         .clone()
         .unwrap_or_else(|| "claude-haiku-4-5-20251001".to_owned());
     let max_tokens = entry.max_tokens.unwrap_or(4096);
-    let provider = ClaudeProvider::new(api_key, model, max_tokens)
+    let mut provider = ClaudeProvider::new(api_key, model, max_tokens)
         .with_provider_name(entry.effective_name())
         .with_client(&llm_client(config.timeouts.llm_request_timeout_secs))
-        .with_extended_context(entry.enable_extended_context)
-        .with_thinking_opt(entry.thinking.clone())
-        .map_err(|e| BootstrapError::Provider(format!("invalid thinking config: {e}")))?
+        .with_extended_context(entry.enable_extended_context);
+    if let Some(thinking) = entry.thinking.clone() {
+        match provider.set_thinking(Some(thinking)) {
+            Ok(()) => {}
+            Err(e) if e.is_model_capability_mismatch() => tracing::warn!(
+                provider = %entry.effective_name(),
+                error = %e,
+                "thinking config ignored"
+            ),
+            Err(e) => {
+                return Err(BootstrapError::Provider(format!(
+                    "invalid thinking config: {e}"
+                )));
+            }
+        }
+    }
+    let provider = provider
         .with_server_compaction(entry.server_compaction)
         .with_server_compaction_trigger(entry.server_compaction_trigger_tokens)
         .with_prompt_cache_ttl(entry.prompt_cache_ttl)
@@ -1233,6 +1247,28 @@ mod tests {
         };
         let provider = build_provider_from_entry(&entry, &config, None).unwrap();
         assert_eq!(provider.name(), "claude");
+    }
+
+    /// #7363: a model without adaptive thinking is still built, without the thinking setting.
+    #[test]
+    fn claude_adaptive_thinking_is_dropped_for_an_unsupported_model() {
+        use zeph_common::secret::Secret;
+
+        let mut config = Config::default();
+        config.secrets.claude_api_key = Some(Secret::new("test-claude-key"));
+        let entry = |model: &str| ProviderEntry {
+            provider_type: ProviderKind::Claude,
+            model: Some(model.into()),
+            thinking: Some(zeph_config::ThinkingConfig::Adaptive { effort: None }),
+            ..ProviderEntry::default()
+        };
+
+        let haiku =
+            build_provider_from_entry(&entry("claude-haiku-4-5-20251001"), &config, None).unwrap();
+        assert_eq!(haiku.current_reasoning_effort(), None);
+
+        let sonnet = build_provider_from_entry(&entry("claude-sonnet-4-6"), &config, None).unwrap();
+        assert_eq!(sonnet.current_reasoning_effort().as_deref(), Some("medium"));
     }
 
     mod cocoon_tests {

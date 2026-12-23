@@ -17,6 +17,15 @@ const INSTRUCTIONS_RELOAD_TIMEOUT: Duration = Duration::from_secs(5);
 const PROVIDER_OVERRIDES_PREF_KEY: &str = "provider_overrides";
 const MAX_OVERRIDES_BLOB_BYTES: usize = 1024;
 
+/// Tells the user that a rebuilt provider dropped the runtime reasoning settings.
+pub(super) fn reasoning_reset_note(configured_name: &str) -> String {
+    format!(
+        " Note: thinking / reasoning-effort settings are per-provider and do not carry over. \
+         '{configured_name}' now uses its configured defaults — re-run /think-tokens or \
+         /reasoning-effort to set them for this provider."
+    )
+}
+
 impl<C: Channel> Agent<C> {
     /// Restore the last-used provider for the active channel from `SQLite` (#3308, #4654).
     ///
@@ -497,7 +506,18 @@ impl<C: Channel> Agent<C> {
         } else {
             self.runtime.config.active_provider_name.clone()
         };
-        if current_name.eq_ignore_ascii_case(name) {
+        // A model chosen with `/model` differs from the configured one, which this restores.
+        let configured_model = entry.effective_model();
+        let model_is_configured = match self.provider.model_identifier() {
+            "" => true,
+            // Candle and Gonka entries without `model` name none, so no difference can be told.
+            model => {
+                configured_model.is_empty()
+                    || self.provider_is_routed()
+                    || model == configured_model
+            }
+        };
+        if current_name.eq_ignore_ascii_case(name) && model_is_configured {
             return format!("Provider '{current_name}' is already active.");
         }
 
@@ -511,7 +531,6 @@ impl<C: Channel> Agent<C> {
             self.services.security.secret_registry.as_ref(),
         ) {
             Ok(new_provider) => {
-                let model_name = entry.effective_model();
                 let configured_name = entry.effective_name();
 
                 // S2: capture whether a runtime `/think-tokens` or `/reasoning-effort`
@@ -519,41 +538,64 @@ impl<C: Channel> Agent<C> {
                 // `self.provider` still references the old instance at this point. The new
                 // provider is built fresh from the static config pool and never carries the
                 // override forward, so the switch confirmation must say so.
-                let had_reasoning_override = self.provider.current_thinking_budget().is_some()
-                    || self.provider.current_reasoning_effort().is_some();
+                let had_reasoning_override = self.has_reasoning_override();
 
-                self.set_provider(new_provider);
-                self.runtime.config.model_name.clone_from(&model_name);
-                self.runtime
-                    .config
-                    .active_provider_name
-                    .clone_from(&configured_name);
-                self.runtime.providers.cached_prompt_tokens = 0;
-                self.runtime.providers.server_compaction_active = entry.server_compaction;
-                self.runtime.metrics.extended_context = entry.enable_extended_context;
+                self.apply_provider(&entry, new_provider).await;
 
                 tracing::info!(
                     provider = configured_name,
-                    model = model_name,
+                    model = entry.effective_model(),
                     "provider switched via /provider command"
                 );
 
-                if let Some(ref override_slot) = self.runtime.providers.provider_override {
-                    *override_slot.write() = None;
-                }
-
-                self.update_provider_instructions(&entry).await;
-                self.apply_provider_switch_metrics(&entry, &configured_name);
                 let overrides = zeph_config::ProviderOverrides {
                     reasoning_effort: entry.reasoning_effort.clone(),
                 };
                 self.persist_channel_provider(configured_name.clone(), overrides);
-                // Refresh the TUI context gauge with the new provider's window size.
-                self.publish_context_budget();
                 self.build_switch_message(&configured_name, had_reasoning_override)
             }
             Err(e) => format!("Failed to switch to '{name}': {e}"),
         }
+    }
+
+    /// Whether the active provider picks among several models, so no single one can be set.
+    pub(super) fn provider_is_routed(&self) -> bool {
+        self.provider.is_router()
+            || (self.provider.name() == "triage" && self.provider.model_identifier().is_empty())
+    }
+
+    /// Whether the active provider carries a runtime `/think-tokens` or `/reasoning-effort`.
+    pub(super) fn has_reasoning_override(&self) -> bool {
+        self.provider.current_thinking_budget().is_some()
+            || self.provider.current_reasoning_effort().is_some()
+    }
+
+    /// Make `provider`, built from `entry`, the active provider.
+    pub(super) async fn apply_provider(
+        &mut self,
+        entry: &zeph_config::ProviderEntry,
+        provider: zeph_llm::any::AnyProvider,
+    ) {
+        let configured_name = entry.effective_name();
+
+        self.set_provider(provider);
+        self.runtime.config.model_name = entry.effective_model();
+        self.runtime
+            .config
+            .active_provider_name
+            .clone_from(&configured_name);
+        self.runtime.providers.cached_prompt_tokens = 0;
+        self.runtime.providers.server_compaction_active = entry.server_compaction;
+        self.runtime.metrics.extended_context = entry.enable_extended_context;
+
+        if let Some(ref override_slot) = self.runtime.providers.provider_override {
+            *override_slot.write() = None;
+        }
+
+        self.update_provider_instructions(entry).await;
+        self.apply_provider_switch_metrics(entry, &configured_name);
+        // Refresh the TUI context gauge with the new provider's window size.
+        self.publish_context_budget();
     }
 
     /// Build the switch confirmation message, including embedding provider notice when relevant.
@@ -581,12 +623,7 @@ impl<C: Channel> Agent<C> {
             )
         };
         if had_reasoning_override {
-            let _ = write!(
-                msg,
-                " Note: thinking / reasoning-effort settings are per-provider and do not \
-                 carry over. '{configured_name}' now uses its configured defaults — re-run \
-                 /think-tokens or /reasoning-effort to set them for this provider."
-            );
+            msg.push_str(&reasoning_reset_note(configured_name));
         }
         msg
     }
@@ -707,6 +744,35 @@ mod tests {
 
         let out = agent.handle_provider_command_as_string("ollama").await;
         assert!(out.contains("already active"));
+    }
+
+    /// Candle and Gonka entries may name no `model`, so the running model cannot contradict it.
+    #[tokio::test]
+    async fn provider_switch_to_an_active_entry_without_a_model_does_not_rebuild() {
+        let snapshot = ollama_snapshot();
+        let running = crate::provider_factory::build_provider_for_switch(
+            &make_entry("local", ProviderKind::Ollama, Some("qwen3:8b")),
+            &snapshot,
+            None,
+        )
+        .unwrap();
+
+        let mut agent = Agent::new(
+            running,
+            MockChannel::new(vec![]),
+            create_test_registry(),
+            None,
+            5,
+            MockToolExecutor::no_tools(),
+        );
+        agent.runtime.providers.provider_pool =
+            vec![make_entry("local", ProviderKind::Candle, None)];
+        agent.runtime.providers.provider_config_snapshot = Some(snapshot);
+        agent.runtime.config.active_provider_name = "local".to_owned();
+
+        let out = agent.handle_provider_command_as_string("local").await;
+
+        assert!(out.contains("already active"), "got: {out}");
     }
 
     #[tokio::test]

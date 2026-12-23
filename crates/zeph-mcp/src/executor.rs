@@ -205,32 +205,14 @@ impl McpToolExecutor {
         };
         logger
             .log(&zeph_tools::AuditEntry {
-                source_kind: None,
-                trust_level: None,
-                timestamp: zeph_tools::chrono_now(),
-                tool: tool_name.to_owned().into(),
                 command: format!("mime={mime} bytes={bytes}"),
-                result: zeph_tools::AuditResult::Success,
-                duration_ms: 0,
-                error_category: None,
-                error_domain: None,
-                error_phase: None,
                 claim_source: Some(zeph_tools::ClaimSource::Mcp),
                 mcp_server_id: Some(server_id.clone()),
-                injection_flagged: false,
-                embedding_anomalous: false,
-                cross_boundary_mcp_to_acp: false,
-                adversarial_policy_decision: None,
-                exit_code: None,
-                truncated: false,
-                attribution: zeph_tools::CallAttribution::default(),
-                policy_match: None,
-                correlation_id: None,
-                vigil_risk: None,
-                execution_env: None,
-                resolved_cwd: None,
-                scope_at_definition: None,
-                scope_at_dispatch: None,
+                ..zeph_tools::AuditEntry::new(
+                    tool_name.to_owned().into(),
+                    zeph_tools::AuditResult::Success,
+                    zeph_tools::CallAttribution::default(),
+                )
             })
             .await;
     }
@@ -257,34 +239,18 @@ impl McpToolExecutor {
         };
         logger
             .log(&zeph_tools::AuditEntry {
-                source_kind: None,
-                trust_level: None,
-                timestamp: zeph_tools::chrono_now(),
-                tool: tool_name.to_owned().into(),
                 command: format!("mime={mime} bytes={bytes}"),
-                result: zeph_tools::AuditResult::Blocked {
-                    reason: reason.to_owned(),
-                },
-                duration_ms: 0,
-                error_category: Some("media_rejected".to_owned()),
-                error_domain: Some("security".to_owned()),
-                error_phase: None,
+                error_category: Some(zeph_tools::AuditErrorCategory::MediaRejected),
+                error_domain: Some(zeph_tools::AuditErrorDomain::Security),
                 claim_source: Some(zeph_tools::ClaimSource::Mcp),
                 mcp_server_id: Some(server_id.clone()),
-                injection_flagged: false,
-                embedding_anomalous: false,
-                cross_boundary_mcp_to_acp: false,
-                adversarial_policy_decision: None,
-                exit_code: None,
-                truncated: false,
-                attribution: zeph_tools::CallAttribution::default(),
-                policy_match: None,
-                correlation_id: None,
-                vigil_risk: None,
-                execution_env: None,
-                resolved_cwd: None,
-                scope_at_definition: None,
-                scope_at_dispatch: None,
+                ..zeph_tools::AuditEntry::new(
+                    tool_name.to_owned().into(),
+                    zeph_tools::AuditResult::Blocked {
+                        reason: reason.to_owned(),
+                    },
+                    zeph_tools::CallAttribution::default(),
+                )
             })
             .await;
     }

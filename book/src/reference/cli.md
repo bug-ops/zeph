@@ -561,6 +561,17 @@ zeph serve-sessions [--http-addr ADDR] [--max-sessions N]
 `--acp` is not supported here — it errors with guidance to run `zeph --acp` (or `--acp-http`) as
 a separate process instead of combining transports in one process.
 
+## Ctrl+C in Interactive Mode
+
+> [!WARNING]
+> Breaking change: Ctrl+C at the chat prompt no longer closes the input.
+
+| When | Ctrl+C |
+|---|---|
+| A turn or plan is running | Cancels it and prints a hint; a second press within 2 s exits |
+| Idle at the prompt | Prints a hint; a second press within 2 s exits |
+| Answering a confirmation or a question from the agent | Declines that prompt only; the turn goes on |
+
 ## Interactive Commands
 
 The following `/`-prefixed commands are available during an interactive session:

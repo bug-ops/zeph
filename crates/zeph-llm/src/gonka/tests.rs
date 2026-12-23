@@ -811,6 +811,29 @@ async fn gonka_null_content_reply_is_billed_and_is_an_empty_response() {
     assert_eq!(provider.last_response_usage().unwrap().input, 7);
 }
 
+/// #7332: a `refusal` is billed and reported as such on both non-tool paths.
+#[tokio::test]
+async fn gonka_refusal_reply_is_billed_and_is_refused() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            r#"{"choices":[{"message":{"content":null,"refusal":"no"}}],"usage":{"prompt_tokens":7,"completion_tokens":2}}"#,
+        ))
+        .mount(&server)
+        .await;
+    let provider = make_provider(&server.uri());
+
+    let chat = provider.chat(&user_message("hi")).await;
+    assert_matches!(chat, Err(crate::LlmError::Refused { .. }));
+    assert_eq!(provider.last_response_usage().unwrap().input, 7);
+
+    let typed = provider
+        .chat_typed::<serde_json::Value>(&user_message("hi"))
+        .await;
+    assert_matches!(typed, Err(crate::LlmError::Refused { .. }));
+}
+
 /// Every request path reports a `3xx` and sends nothing to the `Location` host.
 #[tokio::test]
 async fn gonka_provider_does_not_follow_a_redirect() {

@@ -1095,25 +1095,14 @@ impl<C: Channel> Agent<C> {
         {
             use crate::agent::trajectory::{RiskSignal, VigilRiskLevel};
             use zeph_memory::shadow::{AuditSignalType as MageSignal, Severity as MageSev};
-            let pending: Vec<u8> = {
-                let mut q = self.services.security.trajectory_signal_queue.lock();
-                std::mem::take(&mut *q)
-            };
+            let pending =
+                std::mem::take(&mut *self.services.security.trajectory_signal_queue.lock());
             self.services.security.mage_accumulator.advance_turn();
-            for code in pending {
-                let signal = RiskSignal::from_code(code);
+            for signal in pending {
                 self.services.security.trajectory.record(signal);
                 // Map RiskSignal to MAGE AuditSignalType + Severity (spec 004-19 FR-002, FR-007).
-                // Matching on the already-decoded `RiskSignal` (rather than the raw `code`)
-                // keeps this in sync with `RiskSignal::from_code`, the single source of truth
-                // for the code-to-meaning table. Only the four spec-004-19 signal classes have a
-                // MAGE equivalent; the remaining RiskSignal variants (OutOfScope, PiiRedaction,
-                // ToolFailure, HighCallRate, UnusualReadVolume, ToolPairTransition,
-                // ExfilReadThenSend, CredThenEgress, and VigilFlagged(Low)) are trajectory-only
-                // and intentionally not surfaced to MAGE (spec 004-19's four classes are a fixed
-                // set; widening MAGE's mapping is a separate, spec-governed change, not part of
-                // #6561/F2's scope, which only fixes these two signals' TrajectorySentinel
-                // weight).
+                // Only the four spec-004-19 signal classes have a MAGE equivalent; widening that
+                // set is a spec-governed change.
                 let mage_signal: Option<(MageSignal, MageSev)> = match signal {
                     RiskSignal::PolicyDeny => Some((MageSignal::PolicyViolation, MageSev::Medium)),
                     RiskSignal::ExfiltrationRedaction => {
@@ -1125,7 +1114,15 @@ impl<C: Channel> Agent<C> {
                     RiskSignal::VigilFlagged(VigilRiskLevel::High) => {
                         Some((MageSignal::PromptInjectionPattern, MageSev::High))
                     }
-                    _ => None,
+                    RiskSignal::VigilFlagged(VigilRiskLevel::Low)
+                    | RiskSignal::OutOfScope
+                    | RiskSignal::PiiRedaction
+                    | RiskSignal::ToolFailure
+                    | RiskSignal::HighCallRate
+                    | RiskSignal::UnusualReadVolume
+                    | RiskSignal::ToolPairTransition
+                    | RiskSignal::ExfilReadThenSend
+                    | RiskSignal::CredThenEgress => None,
                 };
                 if let Some((sig, sev)) = mage_signal {
                     self.services.security.mage_accumulator.ingest(sig, sev);
@@ -1138,32 +1135,13 @@ impl<C: Channel> Agent<C> {
             && let Some(logger) = self.tool_orchestrator.audit_logger.clone()
         {
             let entry = zeph_tools::AuditEntry {
-                source_kind: None,
-                trust_level: None,
-                timestamp: zeph_tools::chrono_now(),
-                tool: "<sentinel>".to_owned().into(),
-                command: String::new(),
-                result: zeph_tools::AuditResult::Success,
-                duration_ms: 0,
-                error_category: Some("trajectory_auto_recover".to_owned()),
-                error_domain: Some("security".to_owned()),
-                error_phase: None,
-                claim_source: None,
-                mcp_server_id: None,
-                injection_flagged: false,
-                embedding_anomalous: false,
-                cross_boundary_mcp_to_acp: false,
-                adversarial_policy_decision: None,
-                exit_code: None,
-                truncated: false,
-                attribution: zeph_tools::CallAttribution::default(),
-                policy_match: None,
-                correlation_id: None,
-                vigil_risk: None,
-                execution_env: None,
-                resolved_cwd: None,
-                scope_at_definition: None,
-                scope_at_dispatch: None,
+                error_category: Some(zeph_tools::AuditErrorCategory::TrajectoryAutoRecover),
+                error_domain: Some(zeph_tools::AuditErrorDomain::Security),
+                ..zeph_tools::AuditEntry::new(
+                    "<sentinel>".to_owned().into(),
+                    zeph_tools::AuditResult::Success,
+                    zeph_tools::CallAttribution::default(),
+                )
             };
             self.runtime.lifecycle.supervisor.spawn(
                 crate::agent::agent_supervisor::TaskClass::Telemetry,
@@ -1183,7 +1161,7 @@ impl<C: Channel> Agent<C> {
         }
         // Publish updated risk level to the shared slot so PolicyGateExecutor can read it.
         let risk_level = self.services.security.trajectory.current_risk();
-        *self.services.security.trajectory_risk_slot.write() = u8::from(risk_level);
+        *self.services.security.trajectory_risk_slot.write() = risk_level;
         self.notify_trajectory_alert();
 
         let context = turn::TurnContext::new(id, cancel_token, self.runtime.config.timeouts)

@@ -107,8 +107,8 @@ pub use adversarial_policy::{
 };
 pub use anomaly::{AnomalyDetector, AnomalySeverity, is_reasoning_model};
 pub use audit::{
-    AuditEntry, AuditLogger, AuditResult, EgressEvent, VigilRiskLevel, chrono_now,
-    log_tool_risk_summary,
+    AuditEntry, AuditErrorCategory, AuditErrorDomain, AuditLogger, AuditResult, EgressEvent,
+    VigilRiskLevel, chrono_now, log_tool_risk_summary,
 };
 pub use cache::{CacheKey, ToolResultCache, is_cacheable};
 pub use composite::{CompositeExecutor, OptionalExecutor};
@@ -147,7 +147,7 @@ pub use policy_gate::{PolicyGateExecutor, RiskSignalQueue, TrajectoryRiskSlot};
 pub use registry::{
     McpToolIds, McpToolIdsHandle, McpToolIdsWriter, ToolRegistry, sanitize_tool_id,
 };
-pub use risk_chain::{RiskChainAccumulator, RiskChainVerdict, RiskTag};
+pub use risk_chain::{ChainPattern, RiskChainAccumulator, RiskChainVerdict, RiskTag};
 #[cfg(target_os = "macos")]
 pub use sandbox::MacosSandbox;
 pub use sandbox::{
@@ -187,6 +187,7 @@ pub use verifier::{
     VerificationResult, VerifierWarning, evaluate_pre_dispatch, pre_execution_refusal,
 };
 pub use zeph_common::ToolName;
+pub use zeph_common::risk::{RiskLevel, RiskSignal};
 pub use zeph_config::tools::{
     AdversarialPolicyConfig, AnomalyConfig, AuditConfig, AuditDestination, AuthorizationConfig,
     DefaultEffect, DependencyConfig, EgressConfig, FileConfig, FilterConfig, OverflowConfig,

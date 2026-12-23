@@ -40,7 +40,10 @@ use zeph_common::http::EnvProxyOnly as _;
 use zeph_common::secret::Secret;
 use zeph_sanitizer::IpiFilter;
 
-use crate::audit::{AuditEntry, AuditLogger, AuditResult, EgressEvent, chrono_now};
+use crate::audit::{
+    AuditEntry, AuditErrorCategory, AuditErrorDomain, AuditLogger, AuditResult, EgressEvent,
+    chrono_now,
+};
 use crate::config::{EgressConfig, ScrapeConfig, SearchConfig};
 use crate::executor::{
     CallAttribution, ClaimSource, ToolCall, ToolError, ToolExecutor, ToolOutput, deserialize_params,
@@ -255,38 +258,20 @@ impl WebSearchExecutor {
                 error.map_or((None, None, None), |e| {
                     let cat = e.category();
                     (
-                        Some(cat.label().to_owned()),
-                        Some(cat.domain().label().to_owned()),
+                        Some(AuditErrorCategory::from(cat)),
+                        Some(AuditErrorDomain::from(cat.domain())),
                         Some(cat.phase().label().to_owned()),
                     )
                 });
             let entry = AuditEntry {
-                source_kind: None,
-                trust_level: None,
-                timestamp: chrono_now(),
-                tool: TOOL_ID.into(),
                 command: command.into(),
-                result,
                 duration_ms,
                 error_category,
                 error_domain,
                 error_phase,
                 claim_source: Some(ClaimSource::WebSearch),
-                mcp_server_id: None,
-                injection_flagged: false,
-                embedding_anomalous: false,
-                cross_boundary_mcp_to_acp: false,
-                adversarial_policy_decision: None,
-                exit_code: None,
-                truncated: false,
-                attribution: attribution.clone(),
-                policy_match: None,
                 correlation_id,
-                vigil_risk: None,
-                execution_env: None,
-                resolved_cwd: None,
-                scope_at_definition: None,
-                scope_at_dispatch: None,
+                ..AuditEntry::new(TOOL_ID.into(), result, attribution.clone())
             };
             logger.log(&entry).await;
         }

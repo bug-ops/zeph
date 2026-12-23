@@ -43,11 +43,12 @@ const INTERRUPT_HINT: &str = "  ctrl+c to interrupt";
 /// separator row.
 ///
 /// This is the canonical on-screen location for the busy spinner + activity verb (see
-/// spec 011-tui); the bottom status bar no longer duplicates it. The spinner and
-/// interrupt hint are mandatory (Spinner Rule, #6646) and their width is reserved by
-/// the caller before `verb_budget` is computed — see [`build_spinner_busy_sep`] — so
-/// only the verb is truncated (and, below [`VERB_MIN_WIDTH`], dropped) under pressure;
-/// the spinner and hint themselves always render in full.
+/// spec 011-tui); the bottom status bar no longer duplicates it. The spinner and, during
+/// an agent turn, the interrupt hint are mandatory (Spinner Rule, #6646) and their width
+/// is reserved by the caller before `verb_budget` is computed — see
+/// [`build_spinner_busy_sep`] — so only the verb is truncated (and, below
+/// [`VERB_MIN_WIDTH`], dropped) under pressure. Background-only activity shows no hint,
+/// because Ctrl+C cannot interrupt it.
 fn push_busy_tail<'a>(
     spans: &mut Vec<Span<'a>>,
     spinner_span: String,
@@ -71,7 +72,9 @@ fn push_busy_tail<'a>(
         }
     }
 
-    spans.push(Span::styled(INTERRUPT_HINT, theme.system_message));
+    if app.is_agent_busy() {
+        spans.push(Span::styled(INTERRUPT_HINT, theme.system_message));
+    }
 }
 
 /// Mode hint shown on the separator row, accurate to what the keys actually do.
@@ -112,7 +115,11 @@ fn build_spinner_busy_sep<'a>(
     };
     let spinner_span = format!("  {symbol}");
     let spinner_width = u16::try_from(spinner_span.width()).unwrap_or(u16::MAX);
-    let hint_width = u16::try_from(INTERRUPT_HINT.width()).unwrap_or(u16::MAX);
+    let hint_width = if app.is_agent_busy() {
+        u16::try_from(INTERRUPT_HINT.width()).unwrap_or(u16::MAX)
+    } else {
+        0
+    };
 
     let prompt_span = format!("{PROMPT_GLYPH} ");
     let prompt_width = u16::try_from(prompt_span.width()).unwrap_or(u16::MAX);
@@ -334,6 +341,16 @@ mod tests {
         App::new(user_tx, agent_rx)
     }
 
+    /// An app in an agent turn, the state in which the interrupt hint is offered.
+    fn make_busy_app() -> App {
+        let mut app = make_app();
+        app.sessions
+            .current_mut()
+            .status
+            .set(StatusLane::Turn, "thinking");
+        app
+    }
+
     fn render_input(
         app: &App,
         frame: &mut ratatui::Frame,
@@ -371,7 +388,7 @@ mod tests {
 
     #[test]
     fn input_busy_shows_spinner() {
-        let app = make_app();
+        let app = make_busy_app();
         let output = render_to_string(60, 5, |frame, area| {
             render_input(&app, frame, area, true, 0, zeph_config::Motion::Minimal);
         });
@@ -392,7 +409,7 @@ mod tests {
 
     #[test]
     fn input_busy_width_40() {
-        let app = make_app();
+        let app = make_busy_app();
         let output = render_to_string(40, 5, |frame, area| {
             render_input(&app, frame, area, true, 0, zeph_config::Motion::Minimal);
         });
@@ -418,7 +435,7 @@ mod tests {
         // of vanishing in a middle band (e.g. 51-58 cols) only to reappear once the
         // terminal is wide enough to admit the mode hint too. At width 45 the mode hint
         // ("esc for normal mode", 19 cols) does not fit, but the verb still must.
-        let app = make_app();
+        let app = make_busy_app();
         let output = render_to_string(45, 5, |frame, area| {
             render_input(&app, frame, area, true, 0, zeph_config::Motion::Minimal);
         });
@@ -434,7 +451,7 @@ mod tests {
 
     #[test]
     fn input_busy_width_80() {
-        let app = make_app();
+        let app = make_busy_app();
         let output = render_to_string(80, 5, |frame, area| {
             render_input(&app, frame, area, true, 0, zeph_config::Motion::Minimal);
         });
@@ -451,7 +468,7 @@ mod tests {
         // them out — the queue badge (or mode hint, or verb) is what gets dropped.
         use crate::widgets::spinner::BREEZE_FRAMES;
 
-        let mut app = make_app();
+        let mut app = make_busy_app();
         app.handle_event(crate::event::AppEvent::Agent(
             crate::event::AgentEvent::QueueCount(2),
         ));
@@ -533,7 +550,7 @@ mod tests {
     fn input_busy_full_shows_spinner() {
         // Motion::Full busy path — shows animated spinner same as Minimal.
         // The equalizer is rendered in the side panel, not in the input area.
-        let app = make_app();
+        let app = make_busy_app();
         let output = render_to_string(80, 5, |frame, area| {
             render_input(&app, frame, area, true, 0, zeph_config::Motion::Full);
         });
@@ -565,7 +582,7 @@ mod tests {
 
     #[test]
     fn input_busy_motion_off() {
-        let app = make_app();
+        let app = make_busy_app();
         let output = render_to_string(80, 5, |frame, area| {
             render_input(&app, frame, area, true, 0, zeph_config::Motion::Off);
         });

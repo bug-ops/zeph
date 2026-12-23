@@ -5,12 +5,10 @@
 //!
 //! This module provides reading functions that cover the CLI's stdin modes:
 //!
-//! * [`read_line`] — for interactive TTY sessions.  Uses crossterm raw mode to
-//!   implement cursor movement, history navigation, and `Ctrl-C`/`Ctrl-D`
-//!   handling without relying on any external readline library.
-//! * [`read_line_yieldable`] — same as `read_line`, but polls for events
-//!   instead of blocking, so it can voluntarily relinquish exclusive terminal
-//!   access to a concurrent elicitation/confirmation prompt (see
+//! * [`read_line_yieldable`] — for interactive TTY sessions.  Uses crossterm raw
+//!   mode to implement cursor movement, history navigation, and `Ctrl-C`/`Ctrl-D`
+//!   handling without relying on any external readline library. It polls for
+//!   events instead of blocking, so the caller can take the terminal back (see
 //!   [`ReadLineResult::Yielded`]).
 //! * [`read_line_piped`] — for non-TTY (piped) stdin.  Reads one line at a
 //!   time from a [`BufRead`] source with a 1 MiB safety limit.
@@ -22,7 +20,6 @@
 //! [`BufRead`]: std::io::BufRead
 
 use std::io::{self, BufRead, Read, Write, stdout};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use crossterm::{
@@ -33,7 +30,7 @@ use crossterm::{
 
 /// The outcome of a single readline call.
 ///
-/// Both [`read_line`] (TTY) and [`read_line_piped`] (non-TTY) return this type
+/// Both [`read_line_yieldable`] (TTY) and [`read_line_piped`] (non-TTY) return this type
 /// so the caller can handle all three cases uniformly.
 #[non_exhaustive]
 #[derive(Debug)]
@@ -44,8 +41,8 @@ pub enum ReadLineResult {
     Interrupted,
     /// End-of-file was reached (`Ctrl-D` on empty input, or the pipe closed).
     Eof,
-    /// The read was voluntarily abandoned because another caller (an active
-    /// elicitation/confirmation prompt) needs exclusive terminal access.
+    /// The read was abandoned on request: a prompt needs exclusive terminal access,
+    /// or nobody waits for the result any more.
     ///
     /// Only ever returned by [`read_line_yieldable`].
     Yielded,
@@ -93,7 +90,9 @@ pub fn read_line_piped<R: BufRead>(reader: &mut R) -> io::Result<ReadLineResult>
     Ok(ReadLineResult::Line(buf))
 }
 
-/// Read a single line from the terminal with readline-style editing.
+/// Read a single line from the terminal with readline-style editing, yielding
+/// back to the caller once `should_yield` returns `true` instead of blocking
+/// indefinitely inside `crossterm::event::read()`.
 ///
 /// Enables crossterm raw mode for the duration of the call (restored on return
 /// or panic via [`RawModeGuard`]).  Supports:
@@ -107,14 +106,42 @@ pub fn read_line_piped<R: BufRead>(reader: &mut R) -> io::Result<ReadLineResult>
 /// * `Ctrl-C` — return [`ReadLineResult::Interrupted`]
 /// * `Ctrl-D` on an empty line — return [`ReadLineResult::Eof`]
 ///
+/// `should_yield` is checked at the top of every loop iteration, and events are
+/// polled with a short timeout (50ms) instead of being waited for. Checking
+/// before `event::poll` (rather than only inside the poll-timeout branch) is
+/// required so a yield request preempts even under continuous sub-50ms-gap
+/// keystroke arrivals, where `poll` would otherwise always return `true` and
+/// the timeout branch would never run. The call then returns
+/// [`ReadLineResult::Yielded`], so another reader can take over the terminal,
+/// and the blocking thread ends when nobody waits for its result.
+///
+/// This closes the *starvation* window (an in-progress keystroke stream)
+/// completely. The remaining bounded ~50ms *acquisition* window between a
+/// concurrent prompt asking for the terminal and this loop's current
+/// `event::poll` call returning is closed one layer up: [`CliChannel`]'s
+/// `OwnedElicitGuard::acquire()` awaits a generation-tagged ack `Notify` that the
+/// chat reader fires (with a freshly bumped generation) once it observes a
+/// `Yielded` result (or is already parked), so the concurrent caller only
+/// proceeds once this loop has *genuinely and recently* stopped touching
+/// stdin — the generation tag is what lets `acquire()` tell a fresh park apart
+/// from a stale, already-superseded ack permit (#6404).
+///
+/// Any input typed so far is discarded when yielding.
+///
 /// This function is **blocking** and must be called from
 /// [`tokio::task::spawn_blocking`] when used inside an async context.
 ///
+/// [`CliChannel`]: crate::CliChannel
+///
 /// # Errors
 ///
-/// Returns `io::Error` if enabling raw mode, reading an event, or writing to
-/// stdout fails.
-pub fn read_line(prompt: &str, history: &[String]) -> io::Result<ReadLineResult> {
+/// Returns `io::Error` if enabling raw mode, polling/reading an event, or
+/// writing to stdout fails.
+pub fn read_line_yieldable(
+    prompt: &str,
+    history: &[String],
+    should_yield: impl Fn() -> bool,
+) -> io::Result<ReadLineResult> {
     let _guard = RawModeGuard::enter()?;
 
     let mut input = String::new();
@@ -125,6 +152,16 @@ pub fn read_line(prompt: &str, history: &[String]) -> io::Result<ReadLineResult>
     render(prompt, &input, cursor_pos)?;
 
     loop {
+        // Checked before polling (not just on timeout) so a continuous
+        // sub-50ms keystroke stream cannot starve this check indefinitely.
+        if should_yield() {
+            return Ok(ReadLineResult::Yielded);
+        }
+
+        if !event::poll(Duration::from_millis(50))? {
+            continue;
+        }
+
         let Event::Key(key) = event::read()? else {
             continue;
         };
@@ -148,91 +185,11 @@ pub fn read_line(prompt: &str, history: &[String]) -> io::Result<ReadLineResult>
     }
 }
 
-/// Read a single line from the terminal, yielding back to the caller when
-/// `yield_requested` becomes `true` instead of blocking indefinitely inside
-/// `crossterm::event::read()`.
-///
-/// Behaves exactly like [`read_line`] except that it checks `yield_requested`
-/// at the top of every loop iteration and polls for the next event with a
-/// short timeout (50ms) instead of blocking on it directly. Checking the flag
-/// before `event::poll` (rather than only inside the poll-timeout branch) is
-/// required so a set flag preempts even under continuous sub-50ms-gap
-/// keystroke arrivals, where `poll` would otherwise always return `true` and
-/// the timeout branch would never run. When the flag is set, the call returns
-/// [`ReadLineResult::Yielded`] instead of continuing to wait — this lets a
-/// concurrent caller (e.g. an active elicitation/confirmation prompt) take
-/// over exclusive terminal access without racing this reader for keystrokes.
-///
-/// This closes the *starvation* window (an in-progress keystroke stream)
-/// completely. The remaining bounded ~50ms *acquisition* window between the
-/// concurrent caller setting `yield_requested` and this loop's current
-/// `event::poll` call returning is closed one layer up: [`CliChannel`]'s
-/// `ElicitGuard::acquire()` awaits a generation-tagged ack `Notify` that the
-/// caller of this function fires (with a freshly bumped generation) once it
-/// observes a `Yielded` result (or is already parked), so the concurrent
-/// caller only proceeds once this loop has *genuinely and recently* stopped
-/// touching stdin — the generation tag is what lets `acquire()` tell a fresh
-/// park apart from a stale, already-superseded ack permit (#6404).
-///
-/// Any input typed so far is discarded when yielding.
-///
-/// # Errors
-///
-/// Returns `io::Error` if enabling raw mode, polling/reading an event, or
-/// writing to stdout fails.
-pub fn read_line_yieldable(
-    prompt: &str,
-    history: &[String],
-    yield_requested: &AtomicBool,
-) -> io::Result<ReadLineResult> {
-    let _guard = RawModeGuard::enter()?;
-
-    let mut input = String::new();
-    let mut cursor_pos: usize = 0;
-    let mut history_index: Option<usize> = None;
-    let mut draft = String::new();
-
-    render(prompt, &input, cursor_pos)?;
-
-    loop {
-        // Checked before polling (not just on timeout) so a continuous
-        // sub-50ms keystroke stream cannot starve this check indefinitely.
-        if yield_requested.load(Ordering::Acquire) {
-            return Ok(ReadLineResult::Yielded);
-        }
-
-        if !event::poll(Duration::from_millis(50))? {
-            continue;
-        }
-
-        let Event::Key(key) = event::read()? else {
-            continue;
-        };
-        if key.kind != event::KeyEventKind::Press {
-            continue;
-        }
-
-        if let Some(result) = handle_key_event(
-            key,
-            &mut input,
-            &mut cursor_pos,
-            history,
-            &mut history_index,
-            &mut draft,
-        )? {
-            return Ok(result);
-        }
-
-        render(prompt, &input, cursor_pos)?;
-    }
-}
-
 /// Apply a single key event to the in-progress input line.
 ///
 /// Returns `Ok(Some(result))` when the line is complete (Enter, `Ctrl-C`, or
 /// `Ctrl-D` on empty input) and the caller should stop reading; `Ok(None)` to
-/// keep looping. Shared between [`read_line`] and [`read_line_yieldable`] so
-/// the two entry points stay behaviorally identical.
+/// keep looping.
 fn handle_key_event(
     key: KeyEvent,
     input: &mut String,

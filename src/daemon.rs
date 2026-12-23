@@ -798,6 +798,12 @@ pub(crate) async fn run_daemon(
         Some(&task_supervisor),
         !config.cli.safe_mode,
     );
+    crate::agent_setup::start_mcp_oauth_connect(
+        &mcp_manager,
+        &task_supervisor,
+        config,
+        crate::agent_setup::OAuthStartup::Connect,
+    );
     // Retain a reference for explicit pre-shutdown so child processes are killed while the
     // tokio runtime is still live (fixes #2693: ChildWithCleanup::drop races with shutdown).
     let shutdown_mcp_manager = std::sync::Arc::clone(&mcp_manager);
@@ -926,7 +932,7 @@ pub(crate) async fn run_daemon(
     // The signal queue itself was created earlier (before `shell_executor`, for #6561) and is
     // reused here.
     let trajectory_risk_slot: zeph_tools::TrajectoryRiskSlot =
-        std::sync::Arc::new(parking_lot::RwLock::new(0u8));
+        std::sync::Arc::new(parking_lot::RwLock::new(zeph_tools::RiskLevel::Calm));
     // Wire the same PolicyGateExecutor / AdversarialPolicyGateExecutor stack the CLI
     // path (src/runner.rs) applies around its full tool composite, so declarative
     // (`[tools.policy]`/`[tools.authorization]`) and LLM-based (`[tools.adversarial_policy]`)
@@ -1224,19 +1230,25 @@ pub(crate) async fn run_daemon(
     } else {
         agent
     };
-    let probe_provider = app.build_probe_provider();
+    let probe_provider = app
+        .build_probe_provider()
+        .map(crate::bootstrap::UnmeteredProvider::billed_by_agent);
     let agent = if let Some(pp) = probe_provider {
         agent.with_probe_provider(pp)
     } else {
         agent
     };
-    let planner_provider = app.build_planner_provider();
+    let planner_provider = app
+        .build_planner_provider()
+        .map(crate::bootstrap::UnmeteredProvider::billed_by_agent);
     let agent = if let Some(pp) = planner_provider {
         agent.with_planner_provider(pp)
     } else {
         agent
     };
-    let verify_provider = app.build_verify_provider();
+    let verify_provider = app
+        .build_verify_provider()
+        .map(crate::bootstrap::UnmeteredProvider::billed_by_agent);
     let agent = if let Some(vp) = verify_provider {
         agent.with_verify_provider(vp)
     } else {
@@ -1244,13 +1256,17 @@ pub(crate) async fn run_daemon(
     };
     let ensemble_members = app.build_ensemble_members();
     let agent = agent.with_ensemble_members(ensemble_members);
-    let orchestrator_provider = app.build_orchestrator_provider();
+    let orchestrator_provider = app
+        .build_orchestrator_provider()
+        .map(crate::bootstrap::UnmeteredProvider::billed_by_agent);
     let agent = if let Some(op) = orchestrator_provider {
         agent.with_orchestrator_provider(op)
     } else {
         agent
     };
-    let predicate_provider = app.build_predicate_provider();
+    let predicate_provider = app
+        .build_predicate_provider()
+        .map(crate::bootstrap::UnmeteredProvider::billed_by_agent);
     let agent = if let Some(pp) = predicate_provider {
         agent.with_predicate_provider(pp)
     } else {
@@ -1279,7 +1295,9 @@ pub(crate) async fn run_daemon(
         app.secret_registry().as_ref(),
     );
 
-    let judge_provider = app.build_judge_provider();
+    let judge_provider = app
+        .build_judge_provider()
+        .map(crate::bootstrap::UnmeteredProvider::billed_by_agent);
     let agent = if let Some(jp) = judge_provider {
         agent.with_judge_provider(jp)
     } else {
@@ -1418,7 +1436,9 @@ pub(crate) async fn run_daemon(
     }
 
     // Explicitly shut down MCP connections before agent.shutdown() so that child processes
-    // are killed while the tokio runtime is still active (#2693).
+    // are killed while the tokio runtime is still active (#2693). The OAuth task goes first so
+    // that it does not race with the teardown.
+    task_supervisor.abort(crate::agent_setup::MCP_OAUTH_TASK);
     shutdown_mcp_manager.shutdown_all_shared().await;
     agent.shutdown().await;
 
@@ -2037,8 +2057,8 @@ mod tests {
         );
         assert_eq!(
             *trajectory_signal_queue.lock(),
-            vec![10u8],
-            "expected the exfil_read_then_send signal code (10) to be pushed into the shared \
+            vec![zeph_tools::RiskSignal::ExfilReadThenSend],
+            "expected the exfil_read_then_send signal to be pushed into the shared \
              trajectory signal queue (#6561) when both legs land in the same turn"
         );
     }
@@ -2107,8 +2127,8 @@ mod tests {
         );
         assert_eq!(
             *trajectory_signal_queue.lock(),
-            vec![10u8],
-            "expected the exfil_read_then_send signal code (10) to be pushed even for a chain \
+            vec![zeph_tools::RiskSignal::ExfilReadThenSend],
+            "expected the exfil_read_then_send signal to be pushed even for a chain \
              split across a real turn boundary"
         );
     }
@@ -2658,7 +2678,7 @@ mod tests {
         };
 
         let trajectory_risk_slot: zeph_tools::TrajectoryRiskSlot =
-            std::sync::Arc::new(parking_lot::RwLock::new(0u8));
+            std::sync::Arc::new(parking_lot::RwLock::new(zeph_tools::RiskLevel::Calm));
         let trajectory_signal_queue: zeph_tools::RiskSignalQueue =
             std::sync::Arc::new(parking_lot::Mutex::new(Vec::new()));
 
@@ -2680,8 +2700,8 @@ mod tests {
         );
         assert_eq!(
             *trajectory_signal_queue.lock(),
-            vec![1u8],
-            "expected the PolicyDeny signal code (1) to be pushed into the shared trajectory \
+            vec![zeph_tools::RiskSignal::PolicyDeny],
+            "expected the PolicyDeny signal to be pushed into the shared trajectory \
              signal queue after a denied tool call, proving apply_policy_gate_chain's daemon \
              call site actually wires PolicyGateExecutor::with_signal_queue instead of passing \
              None"
@@ -2695,7 +2715,7 @@ mod tests {
     /// were invisible to `TrajectorySentinel`'s risk escalation. Reconstructs the same scope
     /// wrap the sibling `capability_scopes_denies_tool_outside_scope_in_daemon_composite_chain`
     /// test uses, adding `.with_signal_queue(...)` exactly as `run_daemon` now does, and
-    /// asserts the queue receives the `OutOfScope` signal code (`3`).
+    /// asserts the queue receives the `OutOfScope` signal.
     #[tokio::test]
     async fn trajectory_signal_queue_receives_scope_denial_in_daemon_composite_chain() {
         use zeph_tools::executor::ToolExecutor;
@@ -2746,8 +2766,8 @@ mod tests {
         );
         assert_eq!(
             *trajectory_signal_queue.lock(),
-            vec![3u8],
-            "expected the OutOfScope signal code (3) to be pushed into the shared trajectory \
+            vec![zeph_tools::RiskSignal::OutOfScope],
+            "expected the OutOfScope signal to be pushed into the shared trajectory \
              signal queue after a scope-denied tool call, proving run_daemon's new \
              `.with_signal_queue(...)` call on the ScopedToolExecutor branch is reachable"
         );

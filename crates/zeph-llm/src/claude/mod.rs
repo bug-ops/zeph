@@ -148,6 +148,9 @@ impl From<ResponseUsage> for ResentAttempts {
     }
 }
 
+/// Serialized tool definitions of the last request, with the hash of the tool set.
+type ToolCache = Mutex<Option<(u64, Vec<serde_json::Value>)>>;
+
 /// [`LlmProvider`] backend for the Anthropic Claude API.
 ///
 /// Construct with [`ClaudeProvider::new`] and then chain optional builder methods:
@@ -180,7 +183,7 @@ pub struct ClaudeProvider {
     cache_user_messages: bool,
     usage: Arc<UsageTracker>,
     /// Cached pre-serialized tool definitions. Keyed by hash of names+schemas; invalidated when the set changes.
-    tool_cache: Mutex<Option<(u64, Vec<serde_json::Value>)>>,
+    tool_cache: Arc<ToolCache>,
     generation_overrides: Option<GenerationOverrides>,
     sampling_warned: Arc<std::sync::atomic::AtomicBool>,
     /// When `true`, append a compact JSON hint of the tool's output schema to its description.
@@ -213,7 +216,8 @@ pub struct ClaudeProvider {
     /// Wire-prefix fingerprints of the last successful tool-path request per conversation.
     /// Clones start empty, so a provider shared by several conversations keeps them apart by
     /// [`crate::provider::ConversationKey`] while a subagent clone never inherits the parent's.
-    prefix_guard: PrefixGuard,
+    /// [`ClaudeProvider::attempt_clone`] shares it, as it shares `tool_cache`.
+    prefix_guard: Arc<PrefixGuard>,
 }
 
 impl fmt::Debug for ClaudeProvider {
@@ -270,7 +274,7 @@ impl Clone for ClaudeProvider {
             status_tx: self.status_tx.clone(),
             cache_user_messages: self.cache_user_messages,
             usage: Arc::new(UsageTracker::default()),
-            tool_cache: Mutex::new(None),
+            tool_cache: Arc::default(),
             generation_overrides: self.generation_overrides.clone(),
             sampling_warned: Arc::clone(&self.sampling_warned),
             server_compaction: self.server_compaction,
@@ -285,7 +289,7 @@ impl Clone for ClaudeProvider {
             max_tool_description_bytes: self.max_tool_description_bytes,
             stream_limits: self.stream_limits.clone(),
             provider_name: self.provider_name.clone(),
-            prefix_guard: PrefixGuard::default(),
+            prefix_guard: Arc::default(),
         }
     }
 }
@@ -561,7 +565,7 @@ impl ClaudeProvider {
             status_tx: None,
             cache_user_messages: true,
             usage: Arc::new(UsageTracker::default()),
-            tool_cache: Mutex::new(None),
+            tool_cache: Arc::default(),
             generation_overrides: None,
             sampling_warned: Arc::default(),
             forward_output_schema: false,
@@ -576,7 +580,7 @@ impl ClaudeProvider {
             speed: ServiceSpeed::Standard,
             stream_limits: zeph_config::StreamLimits::default(),
             provider_name: "claude".to_owned(),
-            prefix_guard: PrefixGuard::default(),
+            prefix_guard: Arc::default(),
         }
     }
 
@@ -961,6 +965,9 @@ impl ClaudeProvider {
     /// Returns an error if `Some(ThinkingConfig::Extended { budget_tokens })` has
     /// `budget_tokens` outside the API-allowed range `[1024, 128_000]`, or
     /// `budget_tokens >= max_tokens` after the automatic 16 000-token floor is applied.
+    ///
+    /// Returns [`LlmError::ModelCapabilityMismatch`] for `Some(ThinkingConfig::Adaptive { .. })`
+    /// on a model without adaptive thinking. The provider is left unchanged on every error.
     pub fn set_thinking(&mut self, thinking: Option<ThinkingConfig>) -> Result<(), LlmError> {
         let Some(thinking) = thinking else {
             self.max_tokens =
@@ -968,6 +975,15 @@ impl ClaudeProvider {
             self.thinking = None;
             return Ok(());
         };
+
+        if matches!(thinking, ThinkingConfig::Adaptive { .. })
+            && !self.capabilities().adaptive_thinking
+        {
+            return Err(LlmError::ModelCapabilityMismatch {
+                provider: "claude".into(),
+                message: format!("model {} does not support adaptive thinking", self.model),
+            });
+        }
 
         if let ThinkingConfig::Extended { budget_tokens } = thinking {
             const MIN_BUDGET: u32 = 1_024;
@@ -1005,18 +1021,6 @@ impl ClaudeProvider {
     pub fn with_thinking(mut self, thinking: ThinkingConfig) -> Result<Self, LlmError> {
         self.set_thinking(Some(thinking))?;
         Ok(self)
-    }
-
-    /// Configure thinking mode, propagating any validation error.
-    ///
-    /// # Errors
-    ///
-    /// Forwards errors from [`Self::with_thinking`].
-    pub fn with_thinking_opt(self, thinking: Option<ThinkingConfig>) -> Result<Self, LlmError> {
-        match thinking {
-            Some(t) => self.with_thinking(t),
-            None => Ok(self),
-        }
     }
 
     /// Return the current Extended-thinking token budget, or `None` if thinking is disabled
@@ -2005,6 +2009,16 @@ impl ClaudeProvider {
         let mut clone = self.clone();
         clone.usage = Arc::clone(&self.usage);
         clone
+    }
+
+    /// The instance one router dispatch attempt calls: the tool cache and prefix guard stay
+    /// shared, the usage tracker is its own, so concurrent calls never read each other's usage.
+    pub(crate) fn attempt_clone(&self) -> Self {
+        Self {
+            tool_cache: Arc::clone(&self.tool_cache),
+            prefix_guard: Arc::clone(&self.prefix_guard),
+            ..self.clone()
+        }
     }
 
     pub(crate) fn take_superseded_usage(&self) -> Vec<crate::provider::ResponseUsage> {

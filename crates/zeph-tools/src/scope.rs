@@ -57,7 +57,7 @@ use globset::{Glob, GlobSet, GlobSetBuilder};
 use tracing::warn;
 use zeph_llm::status::StatusSender;
 
-use crate::audit::{AuditEntry, AuditLogger, AuditResult, chrono_now};
+use crate::audit::{AuditEntry, AuditErrorCategory, AuditErrorDomain, AuditLogger, AuditResult};
 use crate::executor::{ToolCall, ToolError, ToolExecutor, ToolOutput};
 use crate::registry::{ToolDef, sanitize_tool_id};
 use zeph_common::types::McpServerId;
@@ -123,10 +123,6 @@ pub enum ScopeError {
         "scope '{scope}': pattern '{pattern}' matches the entire registry; use default_scope=\"general\" to opt in"
     )]
     AccidentallyFull { scope: String, pattern: String },
-
-    /// An executor registered a tool id without a namespace prefix.
-    #[error("tool id '{id}' has no namespace prefix (expected '<namespace>:<id>')")]
-    UnqualifiedId { id: String },
 
     /// A glob pattern could not be compiled.
     #[error("scope '{scope}': invalid glob pattern '{pattern}': {source}")]
@@ -333,47 +329,10 @@ impl ToolScope {
         self.admitted.iter().map(String::as_str).collect()
     }
 
-    /// The raw glob patterns this scope was compiled from (for re-resolution).
+    /// The raw glob patterns this scope was compiled from.
     #[must_use]
     pub fn patterns(&self) -> &[String] {
         &self.patterns
-    }
-
-    /// Re-resolve the scope against a new registry, for a caller whose tool set changed.
-    ///
-    /// Returns a new `ToolScope` with the updated admit set; warnings are logged but not
-    /// returned (non-fatal for provisional namespaces).
-    #[must_use]
-    pub fn re_resolve<S: std::hash::BuildHasher>(&self, registry_ids: &HashSet<String, S>) -> Self {
-        let task_type_str = self
-            .task_type
-            .clone()
-            .unwrap_or_else(|| "<unknown>".to_owned());
-        let mut admitted = HashSet::new();
-        for pattern in &self.patterns {
-            let Ok(glob) = Glob::new(pattern) else {
-                warn!(scope = %task_type_str, pattern, "re-resolve: invalid glob, skipping");
-                continue;
-            };
-            let mut builder = GlobSetBuilder::new();
-            builder.add(glob);
-            let Ok(glob_set) = builder.build() else {
-                continue;
-            };
-            let matched: HashSet<String> = registry_ids
-                .iter()
-                .filter(|id| glob_set.is_match(id.as_str()))
-                .cloned()
-                .collect();
-            admitted.extend(matched);
-        }
-        Self {
-            task_type: self.task_type.clone(),
-            admitted,
-            is_full: false,
-            patterns: self.patterns.clone(),
-            matcher: self.matcher.clone(),
-        }
     }
 }
 
@@ -450,7 +409,7 @@ pub struct ScopedToolExecutor<E: ToolExecutor> {
     /// Late-registered tools already reported as widening the scope.
     announced: parking_lot::Mutex<HashSet<QualifiedToolId>>,
     status_tx: Option<StatusSender>,
-    /// Optional shared queue — `OutOfScope` signal codes pushed here; drained by `begin_turn()`.
+    /// Optional shared queue — `OutOfScope` signals pushed here; drained by `begin_turn()`.
     signal_queue: Option<crate::policy_gate::RiskSignalQueue>,
     /// Optional audit logger — `out_of_scope` entries emitted on every rejection.
     audit: Option<Arc<AuditLogger>>,
@@ -635,6 +594,44 @@ impl<E: ToolExecutor> ScopedToolExecutor<E> {
     pub fn active_scope_name(&self) -> Option<String> {
         self.scope.load().task_type.clone()
     }
+
+    /// Reject a call outside the active scope, signalling the sentinel and writing the audit record.
+    async fn check_scope(&self, call: &ToolCall) -> Result<(), ToolError> {
+        let scope = self.scope.load();
+        let tool_id = call.tool_id.as_str();
+        if scope.admits(self.qualify_call(tool_id).as_str()) {
+            return Ok(());
+        }
+        let scope_name = scope.task_type.clone();
+        tracing::debug!(
+            tool_id,
+            scope = ?scope_name,
+            "ScopedToolExecutor: out-of-scope rejection"
+        );
+        if let Some(ref q) = self.signal_queue {
+            q.lock().push(zeph_common::risk::RiskSignal::OutOfScope);
+        }
+        if let Some(ref audit) = self.audit {
+            let entry = AuditEntry {
+                error_category: Some(AuditErrorCategory::OutOfScope),
+                error_domain: Some(AuditErrorDomain::Security),
+                scope_at_definition: self.scope_at_definition.lock().clone(),
+                scope_at_dispatch: scope_name.clone(),
+                ..AuditEntry::new(
+                    call.tool_id.clone(),
+                    AuditResult::Blocked {
+                        reason: "out_of_scope".to_owned(),
+                    },
+                    call.attribution.clone(),
+                )
+            };
+            audit.log(&entry).await;
+        }
+        Err(ToolError::OutOfScope {
+            tool_id: tool_id.to_owned(),
+            task_type: scope_name,
+        })
+    }
 }
 
 impl<E: ToolExecutor> ToolExecutor for ScopedToolExecutor<E> {
@@ -670,62 +667,8 @@ impl<E: ToolExecutor> ToolExecutor for ScopedToolExecutor<E> {
     /// Execute a structured tool call, rejecting out-of-scope ids before any side-effect.
     ///
     /// Returns `ToolError::OutOfScope` when the tool id is not in the active scope.
-    /// The audit log entry at the call site must carry `error_category = "out_of_scope"`.
     async fn execute_tool_call(&self, call: &ToolCall) -> Result<Option<ToolOutput>, ToolError> {
-        let scope = self.scope.load();
-        let tool_id = call.tool_id.as_str();
-        if !scope.admits(self.qualify_call(tool_id).as_str()) {
-            let scope_name = scope.task_type.clone();
-            let scope_def = self.scope_at_definition.lock().clone();
-            tracing::debug!(
-                tool_id,
-                scope = ?scope_name,
-                "ScopedToolExecutor: out-of-scope rejection"
-            );
-            // Signal code 3 = OutOfScope (matches RiskSignal::OutOfScope in zeph-core).
-            if let Some(ref q) = self.signal_queue {
-                q.lock().push(3);
-            }
-            // F4: emit audit entry with error_category = "out_of_scope".
-            if let Some(ref audit) = self.audit {
-                let entry = AuditEntry {
-                    source_kind: None,
-                    trust_level: None,
-                    timestamp: chrono_now(),
-                    tool: call.tool_id.clone(),
-                    command: String::new(),
-                    result: AuditResult::Blocked {
-                        reason: "out_of_scope".to_owned(),
-                    },
-                    duration_ms: 0,
-                    error_category: Some("out_of_scope".to_owned()),
-                    error_domain: Some("security".to_owned()),
-                    error_phase: None,
-                    claim_source: None,
-                    mcp_server_id: None,
-                    injection_flagged: false,
-                    embedding_anomalous: false,
-                    cross_boundary_mcp_to_acp: false,
-                    adversarial_policy_decision: None,
-                    exit_code: None,
-                    truncated: false,
-                    attribution: call.attribution.clone(),
-                    policy_match: None,
-                    correlation_id: None,
-                    vigil_risk: None,
-                    execution_env: None,
-                    resolved_cwd: None,
-                    scope_at_definition: scope_def,
-                    scope_at_dispatch: scope_name,
-                };
-                audit.log(&entry).await;
-            }
-            return Err(ToolError::OutOfScope {
-                tool_id: tool_id.to_owned(),
-                task_type: scope.task_type.clone(),
-            });
-        }
-
+        self.check_scope(call).await?;
         self.inner.execute_tool_call(call).await
     }
 
@@ -733,52 +676,7 @@ impl<E: ToolExecutor> ToolExecutor for ScopedToolExecutor<E> {
         &self,
         call: &ToolCall,
     ) -> Result<Option<ToolOutput>, ToolError> {
-        let scope = self.scope.load();
-        let tool_id = call.tool_id.as_str();
-        if !scope.admits(self.qualify_call(tool_id).as_str()) {
-            let scope_name = scope.task_type.clone();
-            let scope_def = self.scope_at_definition.lock().clone();
-            if let Some(ref q) = self.signal_queue {
-                q.lock().push(3);
-            }
-            if let Some(ref audit) = self.audit {
-                let entry = AuditEntry {
-                    source_kind: None,
-                    trust_level: None,
-                    timestamp: chrono_now(),
-                    tool: call.tool_id.clone(),
-                    command: String::new(),
-                    result: AuditResult::Blocked {
-                        reason: "out_of_scope".to_owned(),
-                    },
-                    duration_ms: 0,
-                    error_category: Some("out_of_scope".to_owned()),
-                    error_domain: Some("security".to_owned()),
-                    error_phase: None,
-                    claim_source: None,
-                    mcp_server_id: None,
-                    injection_flagged: false,
-                    embedding_anomalous: false,
-                    cross_boundary_mcp_to_acp: false,
-                    adversarial_policy_decision: None,
-                    exit_code: None,
-                    truncated: false,
-                    attribution: call.attribution.clone(),
-                    policy_match: None,
-                    correlation_id: None,
-                    vigil_risk: None,
-                    execution_env: None,
-                    resolved_cwd: None,
-                    scope_at_definition: scope_def,
-                    scope_at_dispatch: scope_name,
-                };
-                audit.log(&entry).await;
-            }
-            return Err(ToolError::OutOfScope {
-                tool_id: tool_id.to_owned(),
-                task_type: scope.task_type.clone(),
-            });
-        }
+        self.check_scope(call).await?;
         self.inner.execute_tool_call_confirmed(call).await
     }
 
@@ -873,7 +771,7 @@ pub fn build_scoped_executor<E: ToolExecutor>(
             warn!(
                 scope = %w.scope,
                 pattern = %w.pattern,
-                "capability scope: provisional zero-match pattern (will re-resolve on dynamic registration)"
+                "capability scope: provisional zero-match pattern (only MCP tools registered later are matched, at listing and dispatch)"
             );
         }
         executor.register_scope(task_type.clone(), scope);
@@ -1550,31 +1448,6 @@ mod tests {
         let inner = NullExecutor { defs: vec![] };
         let executor = ScopedToolExecutor::new(inner, ToolScope::full());
         assert!(executor.scope_for_task("does_not_exist").is_none());
-    }
-
-    #[test]
-    fn re_resolve_updates_admitted_set() {
-        // Initial registry: two tools so builtin:* does not accidentally cover everything.
-        // Use a specific pattern to keep the test simple.
-        let registry = make_registry(&["builtin:read", "mcp:server/tool"]);
-        let (scope, _) = ToolScope::try_compile(
-            "narrow",
-            &["builtin:read".to_owned()],
-            &registry,
-            PatternStrictness::Strict,
-            false,
-        )
-        .unwrap();
-        assert!(scope.admits("builtin:read"));
-        assert!(!scope.admits("builtin:write"));
-
-        // After re-resolve with a new registry entry the pattern still only matches "builtin:read".
-        let mut new_registry = registry.clone();
-        new_registry.insert("builtin:write".to_owned());
-        let updated = scope.re_resolve(&new_registry);
-        assert!(updated.admits("builtin:read"));
-        // "builtin:write" is not in the original pattern, so it remains excluded.
-        assert!(!updated.admits("builtin:write"));
     }
 
     #[test]

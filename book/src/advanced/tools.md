@@ -477,28 +477,74 @@ Tool execution can be gated by external security or governance policies. Two mec
 
 ### TrajectorySentinel
 
-`TrajectorySentinel` observes the trajectory (sequence) of tool calls across a session and blocks calls that violate a learned policy. It learns patterns from:
+One tool call can look harmless while the sequence it belongs to does not. `TrajectorySentinel`
+keeps a risk score for the current agent that rises when security checks fire and fades when the
+following turns are clean. It is always on, and it is advisory until the score reaches `Critical`.
 
-- **Prior sessions** — tool sequences that caused errors, security violations, or policy breaches
-- **User feedback** — when the user marks a tool result as "unacceptable" or "revoke", that sequence is marked as off-limits
-- **Static allowlist** — tools listed in `[tools.governance]` are always available
+#### What raises the score
 
-Enable trajectory-based blocking:
+| Signal | Weight |
+|---|---|
+| Injection pattern in a tool output, high confidence (VIGIL) | 2.5 |
+| Sensitive file read followed by a network send | 2.5 |
+| Credential access followed by network egress | 2.0 |
+| Exfiltration guard redacted an outbound URL or image | 2.0 |
+| Policy rule denied a tool call | 1.5 |
+| Call outside the active capability scope | 1.5 |
+| Injection pattern in a tool output, medium confidence (VIGIL) | 1.0 |
+| PII filter redacted a tool output | 0.5 |
 
-```toml
-[tools.governance]
-trajectory_enabled = true
-block_risky_patterns = true    # Default: false (off unless explicitly enabled)
-blocked_sequences = [
-  ["bash", "rm", "-rf", "/"],  # Never allow a full filesystem delete
-  ["write", "config.toml", "password"],  # Never write credentials to config
-]
+The score is the sum of the weights in the last `window_turns` turns, each multiplied by
+`decay_per_turn` once per turn of age.
+
+#### Risk levels
+
+| Level | Score | Effect |
+|---|---|---|
+| `Calm` | below 2.0 | None |
+| `Elevated` | 2.0 and above | None |
+| `High` | 4.0 and above | A `[trajectory]` notice in the CLI and TUI |
+| `Critical` | 8.0 and above | A notice, and every tool call is denied if the policy enforcer is on |
+
+The denial at `Critical` is applied by the [policy enforcer](policy-enforcer.md), so it needs
+`[tools.policy] enabled = true` or `[tools.authorization]` rules. Without them the sentinel only
+reports. The model never sees the score or the level.
+
+After `auto_recover_after_turns` consecutive turns at `Critical`, the sentinel resets itself so
+that an unattended agent does not stay blocked.
+
+#### Inspect and reset
+
+```text
+> /trajectory
+Trajectory: level=Elevated, score=2.50, turn=4, signals_in_window=1
+
+> /trajectory reset
+Trajectory sentinel reset.
 ```
 
-The sentinel stores successful and failed sequences in SQLite and uses them to score subsequent invocations. A tool call can be blocked if:
+`/trajectory reset` is refused in ACP sessions.
 
-- Its sequence matches a `blocked_sequences` entry
-- Its sequence is semantically similar to a recent error sequence (via embedding similarity)
+#### Configuration
+
+These are the defaults that apply when a key is not set:
+
+```toml
+[security.trajectory]
+decay_per_turn = 0.85            # in (0.0, 1.0]
+window_turns = 8
+elevated_at = 2.0
+high_at = 4.0                    # must be above elevated_at
+critical_at = 8.0                # must be above high_at
+alert_threshold = 4.0            # score from which the notice is considered
+auto_recover_after_turns = 16    # minimum 4
+```
+
+#### Policy file failures
+
+The optional [adversarial policy agent](../concepts/tools.md#adversarial-policy-agent) is a
+separate check that asks a model about each tool call. If its configured `policy_file` cannot be
+loaded, every non-exempt call is denied unless `fail_open = true`.
 
 ### ScopedToolExecutor
 

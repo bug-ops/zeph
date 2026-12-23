@@ -16,32 +16,25 @@ use std::sync::Arc;
 
 use parking_lot::RwLock;
 use tracing::debug;
+use zeph_common::risk::{RiskLevel, RiskSignal};
 
-use crate::audit::{AuditEntry, AuditLogger, AuditResult, chrono_now};
+use crate::audit::{AuditEntry, AuditErrorCategory, AuditErrorDomain, AuditLogger, AuditResult};
+use crate::error_taxonomy::{ErrorDomain, ToolErrorCategory};
 use crate::executor::{ToolCall, ToolError, ToolExecutor, ToolOutput};
 use crate::policy::{PolicyContext, PolicyDecision, PolicyEnforcer};
 use crate::registry::{McpToolIdsHandle, ToolDef};
 
-/// Shared risk level from spec 050 `TrajectorySentinel`.
+/// Current trajectory risk level (spec 050), shared between the agent loop and the gate.
 ///
-/// Stored as `u8` to avoid a direct dep on `zeph-core`; mapping:
-/// `0` = Calm, `1` = Elevated, `2` = High, `3` = Critical.
-/// Written by the agent loop after each `sentinel.current_risk()` call.
-/// Read by `check_policy` — an `Allow` decision is downgraded to `Deny` at `3` (Critical).
-pub type TrajectoryRiskSlot = Arc<parking_lot::RwLock<u8>>;
+/// The agent loop writes it after each `sentinel.current_risk()` call; `check_policy` downgrades
+/// an `Allow` decision to `Deny` at [`RiskLevel::Critical`].
+pub type TrajectoryRiskSlot = Arc<parking_lot::RwLock<RiskLevel>>;
 
-/// Callback invoked by executors in `zeph-tools` to record a risk signal into the sentinel
-/// that lives in `zeph-core`, avoiding a reverse crate dependency.
+/// Pending signals shared between executor layers and the agent loop.
 ///
-/// The `u8` argument is a `RiskSignalCode` — see `crates/zeph-core/src/agent/trajectory.rs`.
-pub type RiskSignalSink = Arc<dyn Fn(u8) + Send + Sync>;
-
-/// Lock-free pending signal queue shared between executor layers and the agent loop.
-///
-/// Executors push `u8` signal codes; `begin_turn()` drains the queue and calls
-/// `TrajectorySentinel::record()` for each entry. This avoids a reverse crate dependency
-/// between `zeph-tools` and `zeph-core`.
-pub type RiskSignalQueue = Arc<parking_lot::Mutex<Vec<u8>>>;
+/// Executors push [`RiskSignal`] values; `begin_turn()` drains the queue and records each one in
+/// the trajectory sentinel.
+pub type RiskSignalQueue = Arc<parking_lot::Mutex<Vec<RiskSignal>>>;
 
 /// Wraps an inner `ToolExecutor`, evaluating `PolicyEnforcer` before delegating.
 ///
@@ -53,9 +46,9 @@ pub struct PolicyGateExecutor<T: ToolExecutor> {
     context: Arc<RwLock<PolicyContext>>,
     audit: Option<Arc<AuditLogger>>,
     /// Optional trajectory risk level slot injected by the agent loop (spec 050).
-    /// When `Some` and the value is `3` (Critical), all `Allow` decisions are downgraded.
+    /// When `Some` and the level is `Critical`, all `Allow` decisions are downgraded.
     trajectory_risk: Option<TrajectoryRiskSlot>,
-    /// Optional signal queue — `PolicyDeny` codes are pushed here; drained by `begin_turn()`.
+    /// Optional signal queue — `PolicyDeny` signals are pushed here; drained by `begin_turn()`.
     signal_queue: Option<RiskSignalQueue>,
     /// Live MCP tool-id registry used to label audit rows with the serving MCP server.
     mcp_tool_ids: Option<McpToolIdsHandle>,
@@ -104,7 +97,7 @@ impl<T: ToolExecutor> PolicyGateExecutor<T> {
 
     /// Attach a trajectory risk slot (spec 050).
     ///
-    /// When the slot value reaches `3` (Critical), any `Allow` decision from the policy
+    /// When the slot reads [`RiskLevel::Critical`], any `Allow` decision from the policy
     /// enforcer is downgraded to `Deny` with `error_category = "trajectory_critical_downgrade"`.
     #[must_use]
     pub fn with_trajectory_risk(mut self, slot: TrajectoryRiskSlot) -> Self {
@@ -121,9 +114,9 @@ impl<T: ToolExecutor> PolicyGateExecutor<T> {
         self
     }
 
-    fn push_signal(&self, code: u8) {
+    fn push_signal(&self, signal: RiskSignal) {
         if let Some(ref q) = self.signal_queue {
-            q.lock().push(code);
+            q.lock().push(signal);
         }
     }
 
@@ -155,38 +148,21 @@ impl<T: ToolExecutor> PolicyGateExecutor<T> {
     fn is_trajectory_critical(&self) -> bool {
         self.trajectory_risk
             .as_ref()
-            .is_some_and(|slot| *slot.read() >= 3)
+            .is_some_and(|slot| *slot.read() == RiskLevel::Critical)
     }
 
-    async fn log_audit(&self, call: &ToolCall, result: AuditResult, error_category: Option<&str>) {
+    async fn log_audit(
+        &self,
+        call: &ToolCall,
+        result: AuditResult,
+        error_category: Option<AuditErrorCategory>,
+    ) {
         let Some(audit) = &self.audit else { return };
         let entry = AuditEntry {
-            source_kind: None,
-            trust_level: None,
-            timestamp: chrono_now(),
-            tool: call.tool_id.clone(),
             command: truncate_params(&call.params),
-            result,
-            duration_ms: 0,
-            error_category: error_category.map(str::to_owned),
-            error_domain: error_category.map(|_| "security".to_owned()),
-            error_phase: None,
-            claim_source: None,
-            mcp_server_id: None,
-            injection_flagged: false,
-            embedding_anomalous: false,
-            cross_boundary_mcp_to_acp: false,
-            adversarial_policy_decision: None,
-            exit_code: None,
-            truncated: false,
-            attribution: call.attribution.clone(),
-            policy_match: None,
-            correlation_id: None,
-            vigil_risk: None,
-            execution_env: None,
-            resolved_cwd: None,
-            scope_at_definition: None,
-            scope_at_dispatch: None,
+            error_category,
+            error_domain: error_category.map(|_| AuditErrorDomain::Security),
+            ..AuditEntry::new(call.tool_id.clone(), result, call.attribution.clone())
         };
         audit.log(&entry).await;
     }
@@ -200,7 +176,7 @@ impl<T: ToolExecutor> PolicyGateExecutor<T> {
                 AuditResult::Blocked {
                     reason: "trajectory_critical_downgrade".to_owned(),
                 },
-                Some("trajectory_critical_downgrade"),
+                Some(AuditErrorCategory::TrajectoryCriticalDowngrade),
             )
             .await;
             return Err(ToolError::Blocked {
@@ -218,32 +194,13 @@ impl<T: ToolExecutor> PolicyGateExecutor<T> {
                 debug!(tool = %call.tool_id, trace = %trace, "policy: allow");
                 if let Some(audit) = &self.audit {
                     let entry = AuditEntry {
-                        source_kind: None,
-                        trust_level: None,
-                        timestamp: chrono_now(),
-                        tool: call.tool_id.clone(),
                         command: truncate_params(&call.params),
-                        result: AuditResult::Success,
-                        duration_ms: 0,
-                        error_category: None,
-                        error_domain: None,
-                        error_phase: None,
-                        claim_source: None,
-                        mcp_server_id: None,
-                        injection_flagged: false,
-                        embedding_anomalous: false,
-                        cross_boundary_mcp_to_acp: false,
-                        adversarial_policy_decision: None,
-                        exit_code: None,
-                        truncated: false,
-                        attribution: call.attribution.clone(),
                         policy_match: Some(trace.clone()),
-                        correlation_id: None,
-                        vigil_risk: None,
-                        execution_env: None,
-                        resolved_cwd: None,
-                        scope_at_definition: None,
-                        scope_at_dispatch: None,
+                        ..AuditEntry::new(
+                            call.tool_id.clone(),
+                            AuditResult::Success,
+                            call.attribution.clone(),
+                        )
                     };
                     audit.log(&entry).await;
                 }
@@ -251,38 +208,20 @@ impl<T: ToolExecutor> PolicyGateExecutor<T> {
             }
             PolicyDecision::Deny { trace } => {
                 debug!(tool = %call.tool_id, trace = %trace, "policy: deny");
-                // Signal code 1 = PolicyDeny (matches RiskSignal::PolicyDeny in zeph-core).
-                self.push_signal(1);
+                self.push_signal(RiskSignal::PolicyDeny);
                 if let Some(audit) = &self.audit {
                     let entry = AuditEntry {
-                        source_kind: None,
-                        trust_level: None,
-                        timestamp: chrono_now(),
-                        tool: call.tool_id.clone(),
                         command: truncate_params(&call.params),
-                        result: AuditResult::Blocked {
-                            reason: trace.clone(),
-                        },
-                        duration_ms: 0,
-                        error_category: Some("policy_blocked".to_owned()),
-                        error_domain: Some("action".to_owned()),
-                        error_phase: None,
-                        claim_source: None,
-                        mcp_server_id: None,
-                        injection_flagged: false,
-                        embedding_anomalous: false,
-                        cross_boundary_mcp_to_acp: false,
-                        adversarial_policy_decision: None,
-                        exit_code: None,
-                        truncated: false,
-                        attribution: call.attribution.clone(),
+                        error_category: Some(ToolErrorCategory::PolicyBlocked.into()),
+                        error_domain: Some(ErrorDomain::Action.into()),
                         policy_match: Some(trace.clone()),
-                        correlation_id: None,
-                        vigil_risk: None,
-                        execution_env: None,
-                        resolved_cwd: None,
-                        scope_at_definition: None,
-                        scope_at_dispatch: None,
+                        ..AuditEntry::new(
+                            call.tool_id.clone(),
+                            AuditResult::Blocked {
+                                reason: trace.clone(),
+                            },
+                            call.attribution.clone(),
+                        )
                     };
                     audit.log(&entry).await;
                 }
@@ -339,32 +278,13 @@ impl<T: ToolExecutor> ToolExecutor for PolicyGateExecutor<T> {
                 .and_then(|ids| ids.snapshot().server_id(call.tool_id.as_str()).cloned())
         {
             let entry = AuditEntry {
-                source_kind: None,
-                trust_level: None,
-                timestamp: chrono_now(),
-                tool: call.tool_id.clone(),
                 command: truncate_params(&call.params),
-                result: AuditResult::Success,
-                duration_ms: 0,
-                error_category: None,
-                error_domain: None,
-                error_phase: None,
-                claim_source: None,
                 mcp_server_id: Some(server_id),
-                injection_flagged: false,
-                embedding_anomalous: false,
-                cross_boundary_mcp_to_acp: false,
-                adversarial_policy_decision: None,
-                exit_code: None,
-                truncated: false,
-                attribution: call.attribution.clone(),
-                policy_match: None,
-                correlation_id: None,
-                vigil_risk: None,
-                execution_env: None,
-                resolved_cwd: None,
-                scope_at_definition: None,
-                scope_at_dispatch: None,
+                ..AuditEntry::new(
+                    call.tool_id.clone(),
+                    AuditResult::Success,
+                    call.attribution.clone(),
+                )
             };
             audit.log(&entry).await;
         }
@@ -875,7 +795,7 @@ mod tests {
         );
     }
 
-    // GAP-1: trajectory_risk_slot at Critical (3) must downgrade Allow to Deny.
+    // GAP-1: trajectory_risk_slot at Critical must downgrade Allow to Deny.
     #[tokio::test]
     async fn critical_trajectory_blocks_any_allow() {
         let config = PolicyConfig {
@@ -885,7 +805,7 @@ mod tests {
             policy_file: None,
             policy_provider: ProviderName::default(),
         };
-        let slot: TrajectoryRiskSlot = Arc::new(RwLock::new(3u8)); // Critical
+        let slot: TrajectoryRiskSlot = Arc::new(RwLock::new(RiskLevel::Critical));
         let gate = make_gate(&config).with_trajectory_risk(slot);
         let result = gate.execute_tool_call(&make_call("builtin:shell")).await;
         assert_matches!(
@@ -902,7 +822,7 @@ mod tests {
         }
     }
 
-    // Corollary: slot at High (2) must NOT downgrade (only Critical does).
+    // Corollary: slot at High must NOT downgrade (only Critical does).
     #[tokio::test]
     async fn high_trajectory_does_not_block_allowed_tool() {
         let config = PolicyConfig {
@@ -912,7 +832,7 @@ mod tests {
             policy_file: None,
             policy_provider: ProviderName::default(),
         };
-        let slot: TrajectoryRiskSlot = Arc::new(RwLock::new(2u8)); // High
+        let slot: TrajectoryRiskSlot = Arc::new(RwLock::new(RiskLevel::High));
         let gate = make_gate(&config).with_trajectory_risk(slot);
         let result = gate.execute_tool_call(&make_call("builtin:shell")).await;
         assert!(

@@ -24,6 +24,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- `orchestration`: Ctrl+C cancels a running `/plan confirm`, including verification, replan and the final summary. (#PR)
+- `orchestration`: completion events of parallel sub-agents no longer replace each other, which left a plan waiting until its timeout. (#PR)
+- `channels`: Telegram Guest Mode receives guest messages; the interactive CLI exits after a signal shutdown without a key press. (#7322, #7331) (#PR)
+- `tui`: an exactly typed slash command is no longer replaced by a fuzzy match, and the interrupt hint shows only when Ctrl+C interrupts. (#7371, #7330) (#PR)
+- `llm`: no adaptive thinking for Claude models that reject it; `cascade` no longer bills another call's usage; gonka and cocoon report refusals; the router falls back on a blank tool-path reply. (#7363, #7343, #7332, #7334) (#PR)
+- `cost`: `max_daily_cents` stops plan orchestration and leaves the plan paused for `/plan retry`; `/status` includes queued sub-agent and orchestration spend. (#7325, #7366) (#PR)
+- `agent`: `/model <id>` changes the model that serves requests, `/recap` no longer reads the session as an injection, an empty reply shows a notice, and trace and heuristic embeddings use the embedding provider. (#7326, #7324, #7334, #7364) (#PR)
+- `orchestration`, `mcp`: the adaptorch classifier uses the default provider; daemon and ACP modes connect OAuth MCP servers. (#7346, #7323) (#PR)
+- `ci`, `config`: the weekly Renovate run fits its schedule, the `jdx/mise` lookup no longer 404s, breaking 0.x bumps are not automerged, and `default.toml` lists `pattern_strictness` values that parse. (#7356, #7357, #7358, #7319) (#PR)
 - `tools`: capability scopes address MCP tools as `mcp:<server_id>/<tool>`; `builtin:` patterns, wildcards included, no longer cover them, and late tools that widen a scope are reported. **BREAKING:** rewrite `builtin:<server>_<tool>` patterns; `build_scoped_executor` no longer takes a tool id set. (#7321)
 - `agent`: MCP tool calls in the main tool loop count against `mcp_calls_per_minute`. (#7321)
 - `llm`, `gonka`: Cocoon, Gonka and `gonka doctor` requests no longer follow redirects. (#7321)
@@ -75,6 +84,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- `core`: **BREAKING:** `AdversarialPolicyInfo::policy_count` is `Option<usize>`; `/status` shows `policies=load failed` when the policy file does not load. (#PR)
+- `llm`: **BREAKING:** `ClaudeProvider::with_thinking_opt` is removed. (#PR)
+- `channels`: **BREAKING:** Ctrl+C in the interactive CLI cancels the turn instead of closing input; a second press within 2 s exits. (#7342) (#PR)
+- `tui`: **BREAKING:** the `compaction:status` palette entry and `TuiCommand::ServerCompactionStatus` are removed. (#7372) (#PR)
+- `llm`: Claude connection failures fail fast instead of being retried, as for other providers. (#7352) (#PR)
+- `tools`: **BREAKING:** typed `RiskSignal`/`RiskLevel` in `zeph-common` replace `u8` codes, `AuditEntry` error category and domain are enums, `ToolScope::re_resolve` and `ScopeError::UnqualifiedId` are removed; JSONL output is unchanged. (#7347, #7349, #7354) (#PR)
+- `tools`: `scrape` reports HTML nested deeper than 512 levels as an error; `scrape-core` updated to 0.3.0. (#7359) (#PR)
+- `mcp`: `rmcp` updated to 3.17.0. **BREAKING:** stored OAuth tokens that record no issuer are cleared, and a server on another origin than its issuer must send the callback `iss`. (#7360) (#PR)
+- `bootstrap`: optional providers are built through one helper that makes billing ownership explicit. (#7348) (#PR)
 - **BREAKING** `llm`: the hand-written Claude client is replaced by the official `anthropic` SDK with API version `2026-10-21`; `temperature`, `top_p` and `top_k` are ignored for Claude with a one-time warning. (#7277, #7034) (#7285)
 - **BREAKING** `llm`: `llm_client` returns `LlmHttp`, and `with_client` of the Claude, OpenAI and Gemini providers takes it. (#7275) (#7285)
 - **BREAKING** `http`: LLM providers and IP-pinned clients (scrape, search, MCP, OAuth, A2A, remote TUI, Whisper) no longer use OS proxy settings, only `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY`. (#7277) (#7285)
@@ -88,6 +106,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Security
 
+- `tools`: **BREAKING:** an adversarial policy file that fails to load denies tool calls unless `fail_open`; an empty policy list no longer calls the LLM. (#7365) (#PR)
 - `plugins`: the archive size cap also applies without `Content-Length`. (#7277) (#7285)
 - `llm`: the Claude SDK client follows no redirects, SDK request and response bodies are never logged, proxy credentials are redacted from debug output, and ACP `ResourceLink` fetches ignore proxies. (#7277) (#7285)
 

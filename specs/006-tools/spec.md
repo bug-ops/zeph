@@ -207,6 +207,19 @@ Every tool call is logged to `audit.jsonl`:
 - `truncated: bool` — set to `true` when `ShellOutputEnvelope.truncated` is true
 - `claim_source` from `AdversarialPolicyGateExecutor` is propagated into `AuditEntry` — identifies the content source of adversarially-evaluated calls
 
+## Adversarial Policy Load States (#7365)
+
+The policy validator holds either the loaded policy list or a "load failed" state. Exempt tools are allowed first in every state.
+
+| State | Decision for a non-exempt call | LLM call |
+|---|---|---|
+| Loaded, non-empty | by the validation model | yes |
+| Loaded, empty (no `policy_file`, or a comment-only file) | allow | no |
+| Load failed | `PolicyDecision::Error`; the gate applies `fail_open` | no |
+
+- NEVER treat a configured policy file that failed to load as an empty list
+- The load error log states whether calls are denied or allowed; the "gate is a no-op" warning is only for an empty list
+
 ## Output Filtering
 
 `FilterPipeline` — composable multi-stage filter applied to tool output before injecting into context:

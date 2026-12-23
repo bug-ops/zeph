@@ -98,18 +98,53 @@
       "automerge": true
     },
     {
-      "description": "OpenTelemetry — group, manual review (breaking bumps frequent)",
-      "matchManagers": ["cargo"],
-      "matchPackageNames": ["/^opentelemetry/"],
-      "groupName": "opentelemetry",
-      "automerge": false
-    },
-    {
       "description": "Axum + Tower HTTP stack",
       "matchManagers": ["cargo"],
       "matchPackageNames": ["axum", "/^axum-/", "tower", "/^tower-/"],
       "groupName": "axum-tower",
       "automerge": true
+    },
+    {
+      "description": "A 0.x minor is breaking: own PR, manual review (#7358). Keep after the automerge groups; coupled groups below override groupName.",
+      "matchManagers": ["cargo"],
+      "matchCurrentVersion": "/^0\\./",
+      "matchUpdateTypes": ["minor"],
+      "groupName": null,
+      "automerge": false
+    },
+    {
+      "description": "OpenTelemetry — group, manual review (breaking bumps frequent)",
+      "matchManagers": ["cargo"],
+      "matchPackageNames": ["/^opentelemetry/", "tracing-opentelemetry"],
+      "groupName": "opentelemetry",
+      "automerge": false
+    },
+    {
+      "description": "Coupled 0.x candle crates: a breaking minor moves them together.",
+      "matchManagers": ["cargo"],
+      "matchPackageNames": ["/^candle-/"],
+      "matchCurrentVersion": "/^0\\./",
+      "matchUpdateTypes": ["minor"],
+      "groupName": "candle",
+      "automerge": false
+    },
+    {
+      "description": "Coupled 0.x metrics crates: a breaking minor moves them together.",
+      "matchManagers": ["cargo"],
+      "matchPackageNames": ["metrics", "metrics-util"],
+      "matchCurrentVersion": "/^0\\./",
+      "matchUpdateTypes": ["minor"],
+      "groupName": "metrics",
+      "automerge": false
+    },
+    {
+      "description": "Coupled 0.x tree-sitter core and highlighter: a breaking minor moves them together.",
+      "matchManagers": ["cargo"],
+      "matchPackageNames": ["tree-sitter", "tree-sitter-highlight"],
+      "matchCurrentVersion": "/^0\\./",
+      "matchUpdateTypes": ["minor"],
+      "groupName": "tree-sitter",
+      "automerge": false
     },
     {
       "description": "Candle / HuggingFace ML stack — unstable, manual review for major",
@@ -153,10 +188,18 @@
       "automerge": false
     },
     {
-      "description": "testcontainers-modules 0.15 requires testcontainers ^0.27; remove once it supports 0.28.",
+      "description": "testcontainers-modules requires a specific testcontainers minor, so they move together.",
       "matchManagers": ["cargo"],
-      "matchPackageNames": ["testcontainers"],
-      "allowedVersions": "<0.28"
+      "matchPackageNames": ["testcontainers", "testcontainers-modules"],
+      "groupName": "testcontainers",
+      "automerge": false
+    },
+    {
+      "description": "Anthropic SDK is a public beta with breaking changes in minor releases - manual review.",
+      "matchManagers": ["cargo"],
+      "matchPackageNames": ["anthropic"],
+      "groupName": "anthropic",
+      "automerge": false
     },
     {
       "description": "notify and notify-debouncer-mini share notify's types and must move together.",

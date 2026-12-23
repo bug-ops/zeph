@@ -5152,13 +5152,21 @@ async fn usage_is_recorded_before_an_invalid_response_is_rejected() {
     assert_eq!((usage.input, usage.output), (3, 4));
 }
 
+/// Base URL of a server that accepts each connection and closes it without a reply.
+fn hanging_up_server() -> String {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || listener.incoming().for_each(drop));
+    url
+}
+
 #[tokio::test]
-async fn connection_failure_shows_a_retry_notice_through_the_middleware() {
+async fn lost_connection_shows_a_retry_notice_through_the_middleware() {
     use crate::status::{StatusSource, StatusUpdate, status_channel};
 
     let (tx, mut rx) = status_channel(StatusSource::Memory);
     let provider = ClaudeProvider::new("key".into(), TEST_CLAUDE_MODEL.into(), 256)
-        .with_base_url("http://127.0.0.1:1")
+        .with_base_url(hanging_up_server())
         .with_status_tx(tx);
     let messages = [Message::from_legacy(Role::User, "hi")];
     let (result, seen) = tokio::join!(provider.chat(&messages), async {

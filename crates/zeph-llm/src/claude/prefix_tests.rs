@@ -781,6 +781,17 @@ mod over_the_wire {
         assert_eq!(thinking_blocks(&bodies(&server).await[1]), 0);
     }
 
+    /// #7343: a router attempt keeps the guard and tool cache, never the usage tracker.
+    #[test]
+    fn attempt_clone_shares_the_guard_and_tool_cache_only() {
+        let p = ClaudeProvider::new("k".into(), "claude-sonnet-4-6".into(), 64);
+        let attempt = p.attempt_clone();
+        assert!(Arc::ptr_eq(&p.prefix_guard, &attempt.prefix_guard));
+        assert!(Arc::ptr_eq(&p.tool_cache, &attempt.tool_cache));
+        assert!(!Arc::ptr_eq(&p.usage, &attempt.usage));
+        assert!(!Arc::ptr_eq(&p.prefix_guard, &p.clone().prefix_guard));
+    }
+
     #[tokio::test]
     async fn no_policy_means_no_guard() {
         let server = server_ok().await;

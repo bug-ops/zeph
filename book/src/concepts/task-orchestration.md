@@ -462,7 +462,7 @@ The user then runs `/plan confirm` to start execution, or `/plan cancel` to disc
 
 ### Resume a Paused Graph
 
-A graph enters the `paused` state when a task fails and the effective failure strategy is `ask`. This gives the user a chance to decide how to proceed.
+A graph enters the `paused` state when a task fails and the effective failure strategy is `ask`, or when the daily cost limit stops the run. This gives the user a chance to decide how to proceed.
 
 Use `/plan resume` (or `/plan resume <id>` for a specific graph) to continue execution. The scheduler re-evaluates ready tasks from the current state — no previously completed task is re-run.
 
@@ -477,6 +477,9 @@ Use `/plan retry` (or `/plan retry <id>` for a specific graph) to re-attempt all
 - Tasks that already `Completed` are not re-run.
 
 This is equivalent to a targeted re-run of the failed subtree without discarding the entire plan.
+
+A plan paused by the [daily cost limit](../advanced/observability.md#plans-at-the-daily-limit) has no
+failed tasks: `/plan retry` followed by `/plan confirm` continues it where it stopped.
 
 ## Metrics
 

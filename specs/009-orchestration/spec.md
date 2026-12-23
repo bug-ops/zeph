@@ -96,6 +96,30 @@ Pending → Queued → Running → Completed
 | `/plan resume` | Resume paused plan |
 | `/plan retry <id>` | Retry failed task |
 
+## Daily Budget Gate and Interrupt (#7325)
+
+`max_daily_cents` applies to plan orchestration. Queued usage is drained and the budget checked before every step that calls an LLM.
+
+| Step | On an exhausted budget |
+|---|---|
+| Planning | refused with the budget message |
+| `Spawn`, `RunInline`, `Verify`, `VerifyPredicate` | checked after `tick()` while the graph is `Running`, never when the actions contain `Done`; the plan pauses. `Verify` and `VerifyPredicate` are also skipped once the graph is no longer `Running`, status unchanged |
+| Inline tool loop | checked before each iteration; a distinct outcome, not an error: no task event, so the failure strategy does not run |
+| Per-task and whole-plan replan | skipped; a skipped whole-plan replan does not use up the replan count, and the user is told the plan output may be incomplete |
+| Whole-plan verification | skipped |
+| Aggregation | skipped; the user gets the task results without a summary. This includes a limit crossed by the last task, which leaves the plan `Completed` |
+
+- A budget stop leaves the plan `Paused` with `finished_at` cleared, not `Failed` or `Canceled`. Queued completions are settled first (no action they dispatch runs), then `cancel_all()` runs. Tasks that were `Ready` or `Running` become `Ready`; other `Canceled` tasks become `Pending`
+- The plan stays pending: `/plan retry`, then `/plan confirm`, continues it without re-running finished tasks. The saved graph is resumable even when the terminal save fails
+- A graph that `tick()` already set to `Failed` stays `Failed`
+- A stopped plan records the advisor verdict only when it finishes
+- Accepted limits: a `Verify` action dropped by the stop is not sent again, so that task's output stays unverified; the single-provider `verify` fallback after a missed ensemble quorum is not gated (at most one extra call per step); a sub-agent completion still in flight at the stop can be lost and its task run again
+- Sub-agent loops have no budget check of their own
+
+**Ctrl+C during `/plan confirm`** cancels it: no new LLM-calling action starts, and an in-flight per-task or whole-plan verification, ensemble, replan or predicate call is dropped; a graph that already ended keeps its status. Cancelling during the summary shows "Summary canceled; the task results follow." and the concatenated results. The planner call of `/plan <goal>` does not observe Ctrl+C.
+
+**Task events**: each sub-agent completion is delivered by a supervised task with a unique name. NEVER share one `TaskSupervisor` name between concurrent event sends, since a same-named live task is aborted and the event is lost.
+
 ## TUI Integration
 
 - `PlanView` widget toggled with `p` key

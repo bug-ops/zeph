@@ -202,6 +202,12 @@ provider's configured `type`, not on whether its endpoint happens to be local â€
 the 3s cloud budget, so set `timeout_ms` explicitly in that setup. The resolved timeout and
 provider are shown by `/status`.
 
+> [!IMPORTANT]
+> If `policy_file` is set but cannot be loaded, for example because the path is mistyped, every
+> tool call outside `exempt_tools` is denied. With `fail_open = true` the calls are allowed
+> instead. Both cases are logged as an error at startup. A file with no policies, or no
+> `policy_file` at all, allows calls without asking the model.
+
 The adversarial policy agent is distinct from the permission system â€” permissions are pattern-based and static, while the policy agent uses LLM reasoning to evaluate context-dependent risk.
 
 ## File Read Sandbox

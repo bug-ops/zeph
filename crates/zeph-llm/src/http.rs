@@ -105,6 +105,18 @@ impl std::ops::Deref for LlmHttp {
     }
 }
 
+/// The client configuration both constructors share; they differ only in the redirect policy.
+fn build_client(request_timeout: Duration, redirect: reqwest::redirect::Policy) -> reqwest::Client {
+    reqwest::Client::builder()
+        .env_proxies_only()
+        .connect_timeout(Duration::from_secs(30))
+        .timeout(request_timeout)
+        .user_agent(concat!("zeph/", env!("CARGO_PKG_VERSION")))
+        .redirect(redirect)
+        .build()
+        .expect("LLM HTTP client construction must not fail")
+}
+
 /// Create an HTTP client for LLM inference providers.
 ///
 /// Connect timeout is fixed at 30s. `request_timeout_secs` is a hard backstop
@@ -119,14 +131,7 @@ impl std::ops::Deref for LlmHttp {
 #[must_use]
 pub fn llm_client(request_timeout_secs: u64) -> LlmHttp {
     let request_timeout = Duration::from_secs(request_timeout_secs);
-    let client = reqwest::Client::builder()
-        .env_proxies_only()
-        .connect_timeout(Duration::from_secs(30))
-        .timeout(request_timeout)
-        .user_agent(concat!("zeph/", env!("CARGO_PKG_VERSION")))
-        .redirect(reqwest::redirect::Policy::limited(10))
-        .build()
-        .expect("LLM HTTP client construction must not fail");
+    let client = build_client(request_timeout, reqwest::redirect::Policy::limited(10));
     LlmHttp::new(client, request_timeout)
 }
 
@@ -171,29 +176,12 @@ impl NoRedirectClient {
 #[must_use]
 pub fn no_redirect_llm_client(request_timeout_secs: u64) -> NoRedirectClient {
     let request_timeout = Duration::from_secs(request_timeout_secs);
-    let client = reqwest::Client::builder()
-        .env_proxies_only()
-        .connect_timeout(Duration::from_secs(30))
-        .timeout(request_timeout)
-        .user_agent(concat!("zeph/", env!("CARGO_PKG_VERSION")))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .expect("LLM HTTP client construction must not fail");
     NoRedirectClient {
-        client,
+        client: build_client(request_timeout, reqwest::redirect::Policy::none()),
         request_timeout,
     }
 }
 
-/// Maps a non-2xx HTTP status and response body to the appropriate [`LlmError`].
-///
-/// Returns [`LlmError::ContextLengthExceeded`] when `status` is `400 Bad Request`
-/// and `body` matches known context-length-exceeded error patterns.
-///
-/// Returns [`LlmError::ApiError`] for all other non-2xx responses. This covers
-/// authentication errors, server errors, and unexpected 4xx codes that are not
-/// context-length failures.
-///
 /// Read the response body text and check the HTTP status code in one step.
 ///
 /// Returns the body text on success. On non-2xx responses, logs the error at
@@ -276,6 +264,15 @@ pub(crate) fn map_bad_request(provider: &str, body: &str) -> LlmError {
     }
 }
 
+/// Maps a non-2xx HTTP status and response body to the appropriate [`LlmError`].
+///
+/// Returns [`LlmError::ContextLengthExceeded`] when `status` is `400 Bad Request`
+/// and `body` matches known context-length-exceeded error patterns.
+///
+/// Returns [`LlmError::ApiError`] for all other non-2xx responses. This covers
+/// authentication errors, server errors, and unexpected 4xx codes that are not
+/// context-length failures.
+///
 /// Only call this function after confirming the response is not a 2xx success.
 pub(crate) fn map_error_response(
     status: reqwest::StatusCode,

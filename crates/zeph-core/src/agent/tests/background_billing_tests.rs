@@ -160,6 +160,7 @@ async fn shared_queue_calls_are_billed_without_a_conversation() {
     );
 }
 
+#[cfg(feature = "scheduler")]
 #[tokio::test]
 async fn whole_plan_verify_call_is_billed() {
     let (mut agent, memory) = billed_agent(AnyProvider::Mock(priced_mock())).await;

@@ -3,6 +3,8 @@
 
 /// End-to-end tests for M30 resilient compaction: error detection → compact → retry → success.
 use crate::agent::agent_tests::*;
+#[cfg(feature = "scheduler")]
+use crate::agent::scheduler_loop::SchedulerLoopEnd;
 use zeph_llm::LlmError;
 use zeph_llm::any::AnyProvider;
 use zeph_llm::mock::MockProvider;
@@ -954,7 +956,7 @@ async fn plan_cancel_during_scheduler_loop_cancels_plan() {
 
     assert_eq!(
         status,
-        GraphStatus::Canceled,
+        SchedulerLoopEnd::Finished(GraphStatus::Canceled),
         "run_scheduler_loop must return Canceled when /plan cancel is received"
     );
     assert!(
@@ -1133,7 +1135,7 @@ async fn scheduler_loop_channel_close_supports_exit_returns_canceled() {
 
     assert_eq!(
         status,
-        GraphStatus::Canceled,
+        SchedulerLoopEnd::Finished(GraphStatus::Canceled),
         "channel close on exit-supporting channel (CLI/TUI) must return Canceled, not Failed"
     );
 }
@@ -1178,7 +1180,7 @@ async fn scheduler_loop_channel_close_no_exit_support_returns_failed() {
 
     assert_eq!(
         status,
-        GraphStatus::Failed,
+        SchedulerLoopEnd::Finished(GraphStatus::Failed),
         "channel close on server channel (no exit support) must return Failed so the plan can be retried"
     );
 }
@@ -1255,7 +1257,7 @@ async fn scheduler_loop_channel_close_drain_captures_completion() {
     // honor this natural Done rather than overriding it with Canceled/Failed.
     assert_eq!(
         status,
-        GraphStatus::Completed,
+        SchedulerLoopEnd::Finished(GraphStatus::Completed),
         "drain tick must capture the late completion and return Done(Completed); got {status:?}"
     );
     assert_eq!(
@@ -1329,7 +1331,7 @@ async fn stdin_closed_parks_when_tasks_running() {
 
     assert_eq!(
         status,
-        GraphStatus::Completed,
+        SchedulerLoopEnd::Finished(GraphStatus::Completed),
         "loop must wait for natural task completion after stdin EOF, not cancel immediately; got {status:?}"
     );
     assert_eq!(
@@ -1382,7 +1384,7 @@ async fn stdin_closed_exits_when_no_tasks() {
 
     assert_eq!(
         status,
-        GraphStatus::Canceled,
+        SchedulerLoopEnd::Finished(GraphStatus::Canceled),
         "channel close with no running tasks on exit-supporting channel must return Canceled; got {status:?}"
     );
 }

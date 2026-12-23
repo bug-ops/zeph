@@ -1155,9 +1155,6 @@ fn reduce_inner(app: &mut App, action: Action) -> Vec<Effect> {
                 TuiCommand::ExperimentBest => {
                     return vec![Effect::SendUserInput("/experiment best".to_owned())];
                 }
-                TuiCommand::ServerCompactionStatus => {
-                    return vec![Effect::SendUserInput("/server-compaction".to_owned())];
-                }
                 TuiCommand::ViewGuidelines => {
                     return vec![Effect::SendUserInput("/guidelines".to_owned())];
                 }
@@ -1934,19 +1931,6 @@ mod tests {
         assert_eq!(
             effects,
             vec![Effect::SendUserInput("/experiment best".to_owned())]
-        );
-    }
-
-    #[test]
-    fn dispatch_server_compaction_status_sends_slash_command() {
-        let (mut app, _rx) = make_app();
-        let effects = reduce(
-            &mut app,
-            Action::Dispatch(TuiCommand::ServerCompactionStatus),
-        );
-        assert_eq!(
-            effects,
-            vec![Effect::SendUserInput("/server-compaction".to_owned())]
         );
     }
 

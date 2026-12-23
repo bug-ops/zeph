@@ -17,7 +17,7 @@
 use std::sync::Arc;
 
 use crate::adversarial_policy::{PolicyDecision, PolicyLlmClient, PolicyValidator};
-use crate::audit::{AuditEntry, AuditLogger, AuditResult, chrono_now};
+use crate::audit::{AuditEntry, AuditLogger, AuditResult};
 use crate::executor::{ClaimSource, ToolCall, ToolError, ToolExecutor, ToolOutput};
 use crate::registry::ToolDef;
 
@@ -105,7 +105,7 @@ impl<T: ToolExecutor> AdversarialPolicyGateExecutor<T> {
                     error = %message,
                     timed_out,
                     fail_open = self.validator.fail_open(),
-                    "adversarial policy: LLM error"
+                    "adversarial policy: check failed"
                 );
                 if self.validator.fail_open() {
                     self.write_audit(
@@ -118,7 +118,7 @@ impl<T: ToolExecutor> AdversarialPolicyGateExecutor<T> {
                     Ok(())
                 } else {
                     // Operator-facing audit reason distinguishes a timeout (config/latency
-                    // problem, actionable) from a genuine LLM/network error — see #5870.
+                    // problem, actionable) from any other failure — see #5870.
                     // The main LLM never sees this: `ToolError::Blocked` below stays generic.
                     let reason = if timed_out {
                         format!(
@@ -127,7 +127,7 @@ impl<T: ToolExecutor> AdversarialPolicyGateExecutor<T> {
                              at a faster model"
                         )
                     } else {
-                        format!("adversarial policy LLM error (fail-closed): {message}")
+                        format!("adversarial policy check failed (fail-closed): {message}")
                     };
                     self.write_audit(
                         call,
@@ -153,32 +153,10 @@ impl<T: ToolExecutor> AdversarialPolicyGateExecutor<T> {
     ) {
         let Some(audit) = &self.audit else { return };
         let entry = AuditEntry {
-            source_kind: None,
-            trust_level: None,
-            timestamp: chrono_now(),
-            tool: call.tool_id.clone(),
             command: params_summary(&call.params),
-            result,
-            duration_ms: 0,
-            error_category: None,
-            error_domain: None,
-            error_phase: None,
             claim_source,
-            mcp_server_id: None,
-            injection_flagged: false,
-            embedding_anomalous: false,
-            cross_boundary_mcp_to_acp: false,
             adversarial_policy_decision: Some(decision.to_owned()),
-            exit_code: None,
-            truncated: false,
-            attribution: call.attribution.clone(),
-            policy_match: None,
-            correlation_id: None,
-            vigil_risk: None,
-            execution_env: None,
-            resolved_cwd: None,
-            scope_at_definition: None,
-            scope_at_dispatch: None,
+            ..AuditEntry::new(call.tool_id.clone(), result, call.attribution.clone())
         };
         audit.log(&entry).await;
     }

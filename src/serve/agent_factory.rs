@@ -155,12 +155,12 @@ pub(crate) async fn build_agent_factory(
     let rl_head = deps.rl_head.clone();
 
     // #5958: shared trajectory risk slot — written by begin_turn(), read by PolicyGateExecutor —
-    // and pending risk signal queue — executor layers push signal codes; begin_turn() drains.
+    // and pending risk signal queue — executor layers push signals; begin_turn() drains.
     // Built fresh per session (like the ShadowSentinel below), mirroring src/runner.rs/
     // src/acp.rs/src/daemon.rs; previously serve-sessions never created these, so
     // TrajectorySentinel was never wired into any `/sessions*` agent.
     let trajectory_risk_slot: zeph_tools::TrajectoryRiskSlot =
-        Arc::new(parking_lot::RwLock::new(0u8));
+        Arc::new(parking_lot::RwLock::new(zeph_tools::RiskLevel::Calm));
     let trajectory_signal_queue: zeph_tools::RiskSignalQueue =
         Arc::new(parking_lot::Mutex::new(Vec::new()));
 
@@ -2345,7 +2345,7 @@ mod tests {
         };
 
         let trajectory_risk_slot: zeph_tools::TrajectoryRiskSlot =
-            Arc::new(parking_lot::RwLock::new(0u8));
+            Arc::new(parking_lot::RwLock::new(zeph_tools::RiskLevel::Calm));
         let trajectory_signal_queue: zeph_tools::RiskSignalQueue =
             Arc::new(parking_lot::Mutex::new(Vec::new()));
 
@@ -2368,8 +2368,8 @@ mod tests {
         );
         assert_eq!(
             *trajectory_signal_queue.lock(),
-            vec![1u8],
-            "expected the PolicyDeny signal code (1) to be pushed into the shared trajectory \
+            vec![zeph_tools::RiskSignal::PolicyDeny],
+            "expected the PolicyDeny signal to be pushed into the shared trajectory \
              signal queue after a denied tool call, proving gate_serve_session_executor's \
              trajectory parameter is actually wired through to PolicyGateExecutor instead of \
              the old hardcoded None"
@@ -2483,8 +2483,8 @@ mod tests {
         );
         assert_eq!(
             *trajectory_signal_queue.lock(),
-            vec![10u8],
-            "expected the exfil_read_then_send signal code (10) in the session's signal queue \
+            vec![zeph_tools::RiskSignal::ExfilReadThenSend],
+            "expected the exfil_read_then_send signal in the session's signal queue \
              (#6561)"
         );
     }
@@ -2524,7 +2524,7 @@ mod tests {
     }
 
     /// #6045 regression: `wrap_capability_scope`'s `ScopedToolExecutor` wrap must actually push
-    /// the `OutOfScope` signal code (`3`) into the trajectory signal queue it's given — before
+    /// the `OutOfScope` signal into the trajectory signal queue it's given — before
     /// this PR, serve's `ScopedToolExecutor` was built once, eagerly, in
     /// `deps.rs::assemble_serve_deps`, shared across every `/sessions*` agent, before any
     /// per-session queue existed, so it never received `.with_signal_queue(...)` at all and
@@ -2567,8 +2567,8 @@ mod tests {
         );
         assert_eq!(
             *trajectory_signal_queue.lock(),
-            vec![3u8],
-            "expected the OutOfScope signal code (3) to be pushed into the shared trajectory \
+            vec![zeph_tools::RiskSignal::OutOfScope],
+            "expected the OutOfScope signal to be pushed into the shared trajectory \
              signal queue after a scope-denied tool call, proving wrap_capability_scope's \
              .with_signal_queue(...) call is actually reachable"
         );

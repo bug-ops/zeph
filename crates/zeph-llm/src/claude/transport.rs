@@ -6,6 +6,8 @@
 //! The SDK owns the wire protocol (pinned `anthropic-version`, redirects, response caps, retry
 //! sleeping). Zeph keeps the retry decision in [`RetryPolicy`] through a per-call middleware, so
 //! every provider backs off the same way, and it reports the first-byte time and a retry spinner.
+//! A connection that cannot be established is not retried, as on every other provider path.
+//! `list_models` carries no middleware and keeps the SDK's own retries.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -107,6 +109,18 @@ impl ClaudeTransport {
         }
     }
 
+    /// The retry and reporting middleware of one call.
+    fn middleware(&self, attempt: &Attempt<'_>, slot: &SpinnerSlot) -> AttemptMiddleware {
+        AttemptMiddleware {
+            usage: attempt.usage.cloned(),
+            status: attempt.status.cloned(),
+            slot: slot.clone(),
+            attempts: Arc::new(AtomicU32::new(0)),
+            max_retries: self.max_retries,
+            deadline: Instant::now() + self.budget,
+        }
+    }
+
     fn clients(&self) -> Result<&Clients, LlmError> {
         self.clients
             .as_ref()
@@ -134,14 +148,7 @@ impl ClaudeTransport {
             .messages()
             .create(params)
             .unvalidated()
-            .middleware(AttemptMiddleware {
-                usage: attempt.usage.cloned(),
-                status: attempt.status.cloned(),
-                slot: slot.clone(),
-                attempts: Arc::new(AtomicU32::new(0)),
-                max_retries: self.max_retries,
-                deadline: Instant::now() + self.budget,
-            });
+            .middleware(self.middleware(attempt, &slot));
         let result = call.await;
         slot.clear();
         into_reply(result)
@@ -214,14 +221,7 @@ impl ClaudeTransport {
             .beta()
             .messages()
             .create_stream(params)
-            .middleware(AttemptMiddleware {
-                usage: attempt.usage.cloned(),
-                status: attempt.status.cloned(),
-                slot: slot.clone(),
-                attempts: Arc::new(AtomicU32::new(0)),
-                max_retries: self.max_retries,
-                deadline: Instant::now() + self.budget,
-            });
+            .middleware(self.middleware(attempt, &slot));
         let result = call.await;
         slot.clear();
         match result {
@@ -263,7 +263,9 @@ fn api_failure(error: CallError) -> Result<(StatusCode, String), LlmError> {
             status => Ok((status, e.raw_body().to_owned())),
         },
         CallError::Timeout(_) => Err(LlmError::Timeout),
-        CallError::Connection(e) => {
+        e if matches!(e, CallError::Connection(_))
+            || e.downcast_ref::<ConnectFailed>().is_some() =>
+        {
             tracing::warn!(error = %e, "claude transport failure");
             Err(LlmError::Unavailable)
         }
@@ -292,6 +294,12 @@ impl SpinnerSlot {
         self.0.lock().take();
     }
 }
+
+/// A connect-phase failure, kept as text and without a `source`: the SDK would find the
+/// retryable connection error in the source chain and retry it again.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+struct ConnectFailed(String);
 
 /// Per-call middleware: first-byte time, the shared retry decision and the retry spinner.
 ///
@@ -333,14 +341,14 @@ impl AttemptMiddleware {
         if !self.has_room_for(delay) {
             return;
         }
+        let msg = format!(
+            "Claude request failed ({status}), retrying in {}s ({}/{})",
+            delay.as_secs(),
+            attempt + 1,
+            self.max_retries
+        );
+        tracing::warn!("{msg}");
         if let Some(tx) = &self.status {
-            let msg = format!(
-                "Claude request failed ({status}), retrying in {}s ({}/{})",
-                delay.as_secs(),
-                attempt + 1,
-                self.max_retries
-            );
-            tracing::warn!("{msg}");
             self.slot.set(tx.scope(msg));
         }
     }
@@ -373,6 +381,9 @@ impl Middleware for AttemptMiddleware {
             Ok(response) => response,
             Err(error) => {
                 match &error {
+                    CallError::Connection(e) if e.is_connect() => {
+                        return Err(CallError::other(ConnectFailed(e.to_string())));
+                    }
                     CallError::Connection(_) => {
                         self.on_transport_error("connection failed", attempt);
                     }

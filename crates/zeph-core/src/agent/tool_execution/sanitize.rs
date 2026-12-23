@@ -611,32 +611,15 @@ impl<C: Channel> Agent<C> {
         );
         if let Some(ref logger) = self.tool_orchestrator.audit_logger {
             let entry = zeph_tools::AuditEntry {
-                source_kind: None,
-                trust_level: None,
-                timestamp: zeph_tools::chrono_now(),
-                tool: tool_name.into(),
-                command: String::new(),
-                result: zeph_tools::AuditResult::Success,
-                duration_ms: 0,
-                error_category: None,
-                error_domain: Some("security".to_owned()),
-                error_phase: None,
-                claim_source: None,
+                error_domain: Some(zeph_tools::AuditErrorDomain::Security),
                 mcp_server_id,
                 injection_flagged: has_injection_flags,
-                embedding_anomalous: false,
                 cross_boundary_mcp_to_acp: true,
-                adversarial_policy_decision: None,
-                exit_code: None,
-                truncated: false,
-                attribution: zeph_tools::CallAttribution::default(),
-                policy_match: None,
-                correlation_id: None,
-                vigil_risk: None,
-                execution_env: None,
-                resolved_cwd: None,
-                scope_at_definition: None,
-                scope_at_dispatch: None,
+                ..zeph_tools::AuditEntry::new(
+                    tool_name.into(),
+                    zeph_tools::AuditResult::Success,
+                    zeph_tools::CallAttribution::default(),
+                )
             };
             let logger = std::sync::Arc::clone(logger);
             self.runtime.lifecycle.supervisor.spawn(

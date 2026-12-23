@@ -706,6 +706,7 @@ async fn build_acp_deps(
     app: &AppBuilder,
     prebuilt_core: Option<PrebuiltAcpCore>,
     prebuilt_mcp_manager: Option<std::sync::Arc<zeph_mcp::McpManager>>,
+    oauth_startup: crate::agent_setup::OAuthStartup,
 ) -> anyhow::Result<(SharedAgentDeps, Box<dyn std::any::Any>)> {
     log_acp_runtime_paths(app.config(), app.config_path());
     let embed_model = app.embedding_model();
@@ -912,6 +913,12 @@ async fn build_acp_deps(
         Some(&acp_mem_supervisor),
         !config.cli.safe_mode,
     ));
+    crate::agent_setup::start_mcp_oauth_connect(
+        &mcp_manager,
+        &acp_mem_supervisor,
+        config,
+        oauth_startup,
+    );
     let mcp_media = if config.cli.no_mcp_media {
         tracing::info!("--no-mcp-media: MCP image passthrough disabled for this session");
         None
@@ -1109,10 +1116,13 @@ async fn build_acp_deps(
                 let p = provider.clone();
                 // Resolve a dedicated eval (judge) provider so scheduled runs are not
                 // self-judged by the subject model — see #5947.
-                let eval_provider = app.build_eval_provider().unwrap_or_else(|| p.clone());
+                let eval_provider = app.build_eval_provider().map_or_else(
+                    || app.background_metered(p.clone()),
+                    |ep| ep.metered(&app.usage_queue(), zeph_memory::UsageSource::Background),
+                );
                 Some((
                     Arc::new(app.background_metered(p)),
-                    Arc::new(app.background_metered(eval_provider)),
+                    Arc::new(eval_provider),
                     Some(Arc::clone(&memory)),
                 ))
             } else {
@@ -1270,7 +1280,9 @@ async fn build_acp_deps(
         mcp_media,
         mcp_config: config.mcp.clone(),
         summary_provider,
-        judge_provider: app.build_judge_provider(),
+        judge_provider: app
+            .build_judge_provider()
+            .map(crate::bootstrap::UnmeteredProvider::billed_by_agent),
         feedback_classifier,
         #[cfg(feature = "classifiers")]
         classifiers_config: config.classifiers.clone(),
@@ -1283,12 +1295,22 @@ async fn build_acp_deps(
         secret_registry: app.secret_registry(),
         usage_queue: app.usage_queue(),
         vigil_config: config.security.vigil.clone(),
-        probe_provider: app.build_probe_provider(),
-        planner_provider: app.build_planner_provider(),
-        verify_provider: app.build_verify_provider(),
+        probe_provider: app
+            .build_probe_provider()
+            .map(crate::bootstrap::UnmeteredProvider::billed_by_agent),
+        planner_provider: app
+            .build_planner_provider()
+            .map(crate::bootstrap::UnmeteredProvider::billed_by_agent),
+        verify_provider: app
+            .build_verify_provider()
+            .map(crate::bootstrap::UnmeteredProvider::billed_by_agent),
         ensemble_members: app.build_ensemble_members(),
-        orchestrator_provider: app.build_orchestrator_provider(),
-        predicate_provider: app.build_predicate_provider(),
+        orchestrator_provider: app
+            .build_orchestrator_provider()
+            .map(crate::bootstrap::UnmeteredProvider::billed_by_agent),
+        predicate_provider: app
+            .build_predicate_provider()
+            .map(crate::bootstrap::UnmeteredProvider::billed_by_agent),
         quarantine_provider: app.build_quarantine_provider()?,
         guardrail_provider: app.build_guardrail_provider()?,
         audit_logger: acp_audit_logger,
@@ -1870,7 +1892,7 @@ async fn spawn_acp_agent(
     // `RiskChainAccumulator` (#6588) before the tool executor chain is composed. Written by
     // begin_turn(), read by PolicyGateExecutor; drained by begin_turn() too.
     let trajectory_risk_slot: zeph_tools::TrajectoryRiskSlot =
-        Arc::new(parking_lot::RwLock::new(0u8));
+        Arc::new(parking_lot::RwLock::new(zeph_tools::RiskLevel::Calm));
     let trajectory_signal_queue: zeph_tools::RiskSignalQueue =
         Arc::new(parking_lot::Mutex::new(Vec::new()));
 
@@ -2663,7 +2685,13 @@ pub(crate) async fn run_acp_server(
         no_mcp_media,
     )
     .await?;
-    let (mut deps, _keepalive) = Box::pin(build_acp_deps(&app, None, None)).await?;
+    let (mut deps, _keepalive) = Box::pin(build_acp_deps(
+        &app,
+        None,
+        None,
+        crate::agent_setup::OAuthStartup::Connect,
+    ))
+    .await?;
     let available_models = std::sync::Arc::clone(&deps.acp_available_models);
     let provider = deps.provider.clone();
     zeph_acp::warm_model_caches(provider, available_models).await;
@@ -2773,6 +2801,7 @@ pub(crate) async fn run_acp_http_server(
     auth_token_override: Option<String>,
     safe_mode: bool,
     no_mcp_media: bool,
+    oauth_startup: crate::agent_setup::OAuthStartup,
 ) -> anyhow::Result<()> {
     use std::sync::Arc;
     use tokio::sync::RwLock;
@@ -2877,14 +2906,20 @@ pub(crate) async fn run_acp_http_server(
     tracing::info!("ACP HTTP server listening on {bind_addr}");
     let server_task = tokio::spawn(async move { ::axum::serve(listener, router).await }); // EXEMPT(#5144): awaited at end of fn; joinable lifecycle needed
 
-    let (deps, _keepalive) =
-        match Box::pin(build_acp_deps(&app, None, Some(mcp_manager_for_acp))).await {
-            Ok(result) => result,
-            Err(err) => {
-                server_task.abort();
-                return Err(err);
-            }
-        };
+    let (deps, _keepalive) = match Box::pin(build_acp_deps(
+        &app,
+        None,
+        Some(mcp_manager_for_acp),
+        oauth_startup,
+    ))
+    .await
+    {
+        Ok(result) => result,
+        Err(err) => {
+            server_task.abort();
+            return Err(err);
+        }
+    };
 
     let available_models = std::sync::Arc::clone(&deps.acp_available_models);
     let provider = deps.provider.clone();
@@ -2927,7 +2962,13 @@ pub(crate) async fn build_combined_deps(
         core,
         supervisor: std::sync::Arc::clone(supervisor),
     };
-    let (acp_deps, keepalive) = Box::pin(build_acp_deps(app, Some(prebuilt_core), None)).await?;
+    let (acp_deps, keepalive) = Box::pin(build_acp_deps(
+        app,
+        Some(prebuilt_core),
+        None,
+        crate::agent_setup::OAuthStartup::Connect,
+    ))
+    .await?;
     Ok((serve_deps, acp_deps, keepalive))
 }
 
@@ -4115,7 +4156,7 @@ mod tests {
         };
 
         let trajectory_risk_slot: zeph_tools::TrajectoryRiskSlot =
-            Arc::new(parking_lot::RwLock::new(0u8));
+            Arc::new(parking_lot::RwLock::new(zeph_tools::RiskLevel::Calm));
         let trajectory_signal_queue: zeph_tools::RiskSignalQueue =
             Arc::new(parking_lot::Mutex::new(Vec::new()));
 
@@ -4137,8 +4178,8 @@ mod tests {
         );
         assert_eq!(
             *trajectory_signal_queue.lock(),
-            vec![1u8],
-            "expected the PolicyDeny signal code (1) to be pushed into the shared trajectory \
+            vec![zeph_tools::RiskSignal::PolicyDeny],
+            "expected the PolicyDeny signal to be pushed into the shared trajectory \
              signal queue after a denied tool call, proving apply_policy_gate_chain's ACP call \
              site actually wires PolicyGateExecutor::with_signal_queue instead of passing None"
         );
@@ -4151,7 +4192,7 @@ mod tests {
     /// violations were invisible to `TrajectorySentinel`'s risk escalation. Reconstructs the
     /// same scope wrap the sibling `capability_scopes_denies_tool_outside_scope_in_acp_composite_chain`
     /// test uses, adding `.with_signal_queue(...)` exactly as `spawn_acp_agent` now does, and
-    /// asserts the queue receives the `OutOfScope` signal code (`3`).
+    /// asserts the queue receives the `OutOfScope` signal.
     #[tokio::test]
     async fn trajectory_signal_queue_receives_scope_denial_in_acp_composite_chain() {
         use zeph_tools::scope::build_scoped_executor;
@@ -4201,8 +4242,8 @@ mod tests {
         );
         assert_eq!(
             *trajectory_signal_queue.lock(),
-            vec![3u8],
-            "expected the OutOfScope signal code (3) to be pushed into the shared trajectory \
+            vec![zeph_tools::RiskSignal::OutOfScope],
+            "expected the OutOfScope signal to be pushed into the shared trajectory \
              signal queue after a scope-denied tool call, proving spawn_acp_agent's new \
              `.with_signal_queue(...)` call on the ScopedToolExecutor branch is reachable"
         );
@@ -4328,8 +4369,8 @@ mod tests {
         );
         assert_eq!(
             *trajectory_signal_queue.lock(),
-            vec![10u8],
-            "expected the exfil_read_then_send signal code (10) in the session's signal queue \
+            vec![zeph_tools::RiskSignal::ExfilReadThenSend],
+            "expected the exfil_read_then_send signal in the session's signal queue \
              (#6561)"
         );
     }
@@ -5338,6 +5379,51 @@ mod tests {
         }
     }
 
+    /// #7323: the ACP transports must start the OAuth MCP connection that `connect_all` skips,
+    /// both when they build their own core (stdio, HTTP) and next to `serve-sessions`.
+    #[cfg(feature = "acp")]
+    #[tokio::test]
+    async fn build_acp_deps_starts_the_deferred_oauth_connection() {
+        let mut config =
+            zeph_core::config::Config::load(std::path::Path::new("/nonexistent")).unwrap();
+        config.llm.providers = vec![zeph_core::config::ProviderEntry {
+            provider_type: zeph_core::config::ProviderKind::Ollama,
+            base_url: Some("http://127.0.0.1:1".to_owned()),
+            model: Some("test-model".to_owned()),
+            ..Default::default()
+        }];
+        config.memory.sqlite_path = ":memory:".to_owned();
+        config.mcp.servers = vec![
+            toml::from_str(
+                "id = \"remote\"\nurl = \"http://127.0.0.1:1/mcp\"\n\
+                 [oauth]\nenabled = true\ntoken_storage = \"memory\"",
+            )
+            .expect("OAuth server config"),
+        ];
+        let app = crate::bootstrap::AppBuilder::for_test(config);
+
+        let (deps, _keepalive) = Box::pin(build_acp_deps(
+            &app,
+            None,
+            None,
+            crate::agent_setup::OAuthStartup::Connect,
+        ))
+        .await
+        .expect("build_acp_deps must succeed against a mock-provider AppBuilder");
+
+        // The attempt fails against the closed port; its outcome shows that the task ran.
+        let mut outcomes = deps.mcp_manager.subscribe_deferred_outcomes();
+        let outcomes = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            outcomes.wait_for(|o| !o.is_empty()),
+        )
+        .await
+        .expect("the deferred OAuth connection must report within the timeout")
+        .expect("the manager is alive");
+        assert_eq!(outcomes[0].id.to_string(), "remote");
+        assert!(!outcomes[0].connected);
+    }
+
     /// #5959/#6022 regression: before this PR, `SharedAgentDeps` had no
     /// `shutdown_summary*`/`channel_provider_persistence`/`channel_persist_provider_overrides`/
     /// `index_config` fields at all, so `spawn_acp_agent` had no way to call
@@ -5378,9 +5464,14 @@ mod tests {
         let expected_interaction = zeph_core::InteractionConfig::from_config(&config);
 
         let app = crate::bootstrap::AppBuilder::for_test(config);
-        let (deps, _keepalive) = Box::pin(build_acp_deps(&app, None, None))
-            .await
-            .expect("build_acp_deps must succeed against a mock-provider AppBuilder");
+        let (deps, _keepalive) = Box::pin(build_acp_deps(
+            &app,
+            None,
+            None,
+            crate::agent_setup::OAuthStartup::Connect,
+        ))
+        .await
+        .expect("build_acp_deps must succeed against a mock-provider AppBuilder");
 
         assert_eq!(
             deps.interaction, expected_interaction,

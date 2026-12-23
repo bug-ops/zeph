@@ -3202,3 +3202,42 @@ async fn metered_router_reports_discarded_and_served_calls_once() {
     crate::report_call_usage(Some(&sink), &provider, std::time::Instant::now());
     assert_eq!(calls.lock().len(), 2);
 }
+
+/// #7334: `start_focus` appends a `System` checkpoint after the tool results, and a silent end of
+/// that turn must still not count as a failed reply.
+#[tokio::test]
+async fn blank_reply_after_tool_result_and_checkpoint_is_not_a_fallback() {
+    use crate::mock::MockProvider;
+    use crate::provider::{ChatResponse, MessagePart, ToolDefinition};
+
+    let (first, _) = MockProvider::default()
+        .with_name("first")
+        .with_tool_use(vec![ChatResponse::text("")]);
+    let (second, second_calls) = MockProvider::default()
+        .with_name("second")
+        .with_tool_use(vec![ChatResponse::text("from second")]);
+    let router = RouterProvider::new(vec![AnyProvider::Mock(first), AnyProvider::Mock(second)]);
+    let messages = [
+        Message::from_legacy(Role::User, "focus on it"),
+        Message::from_parts(
+            Role::User,
+            vec![MessagePart::ToolResult {
+                tool_use_id: "call_1".into(),
+                content: "Focus session started".into(),
+                is_error: false,
+            }],
+        ),
+        Message::from_legacy(Role::System, "[focus checkpoint: it]"),
+    ];
+    let tools = [ToolDefinition {
+        name: "start_focus".into(),
+        description: "focus".into(),
+        parameters: serde_json::json!({"type": "object"}),
+        output_schema: None,
+    }];
+
+    let reply = router.chat_with_tools(&messages, &tools).await.unwrap();
+
+    assert_matches!(&reply, ChatResponse::Text { text, .. } if text.is_empty());
+    assert_eq!(*second_calls.lock().unwrap(), 0);
+}

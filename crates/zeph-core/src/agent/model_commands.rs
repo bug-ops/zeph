@@ -9,15 +9,21 @@ use zeph_commands::ModelAccess;
 use zeph_llm::provider::LlmProvider;
 
 use super::Agent;
+use super::provider_cmd::reasoning_reset_note;
 use crate::channel::Channel;
 
+const ROUTED_PROVIDER: &str = "the active provider routes between several models; \
+                               use `/provider <name>` to switch";
+
 impl<C: crate::channel::Channel> Agent<C> {
-    /// Switch the active provider to one serving `model_id`.
+    /// Rebuild the active provider with `model_id`. The choice is not persisted.
     ///
     /// # Errors
     ///
-    /// Returns `Err` if the model is not found.
-    pub(crate) fn set_model(&mut self, model_id: &str) -> Result<(), String> {
+    /// Returns `Err`, leaving the provider as it was, if `model_id` is malformed, the active
+    /// provider routes between models, it has no configuration entry or snapshot, or the new
+    /// provider cannot be built.
+    pub(crate) async fn set_model(&mut self, model_id: &str) -> Result<(), String> {
         if model_id.is_empty() {
             return Err("model id must not be empty".to_string());
         }
@@ -30,8 +36,34 @@ impl<C: crate::channel::Channel> Agent<C> {
         {
             return Err("model id must contain only printable ASCII characters".to_string());
         }
-        self.runtime.config.model_name = model_id.to_string();
-        tracing::info!(model = model_id, "set_model called");
+        if self.provider_is_routed() {
+            return Err(ROUTED_PROVIDER.to_owned());
+        }
+        let current_name = if self.runtime.config.active_provider_name.is_empty() {
+            self.provider.name().to_owned()
+        } else {
+            self.runtime.config.active_provider_name.clone()
+        };
+        let providers = &self.runtime.providers;
+        let (Some(entry), Some(snapshot)) = (
+            zeph_config::find_provider(&providers.provider_pool, &current_name),
+            providers.provider_config_snapshot.as_ref(),
+        ) else {
+            return Err(format!(
+                "no configuration for the active provider '{current_name}'; \
+                 use `/provider <name>` to switch"
+            ));
+        };
+        let mut entry = entry.clone();
+        entry.model = Some(model_id.to_owned());
+        let provider = crate::provider_factory::build_provider_for_switch(
+            &entry,
+            snapshot,
+            self.services.security.secret_registry.as_ref(),
+        )
+        .map_err(|e| format!("failed to build a provider for '{model_id}': {e}"))?;
+        self.apply_provider(&entry, provider).await;
+        tracing::info!(model = model_id, "model switched");
         Ok(())
     }
 
@@ -85,6 +117,9 @@ impl<C: crate::channel::Channel> Agent<C> {
 
     /// Switch to a different model, returning a result message.
     pub(crate) async fn model_switch_as_string(&mut self, model_id: &str) -> String {
+        if self.provider_is_routed() {
+            return format!("Error: {ROUTED_PROVIDER}");
+        }
         let cache = zeph_llm::model_cache::ModelCache::for_slug(self.provider.name());
         let known_models: Option<Vec<zeph_llm::model_cache::RemoteModelInfo>> =
             if cache.is_stale_async().await {
@@ -108,9 +143,15 @@ impl<C: crate::channel::Channel> Agent<C> {
             // Model list unavailable — proceed with a warning.
             tracing::warn!("model list unavailable, switching to '{model_id}' without validation");
         }
-        match self.set_model(model_id) {
+        let had_reasoning_override = self.has_reasoning_override();
+        match self.set_model(model_id).await {
             Ok(()) => {
-                let switch_msg = format!("Switched to model: {model_id}");
+                let mut switch_msg = format!("Switched to model: {model_id}");
+                if had_reasoning_override {
+                    switch_msg.push_str(&reasoning_reset_note(
+                        &self.runtime.config.active_provider_name,
+                    ));
+                }
                 if list_unavailable {
                     format!(
                         "Model list unavailable, switching anyway — verify your model name is correct.\n{switch_msg}"

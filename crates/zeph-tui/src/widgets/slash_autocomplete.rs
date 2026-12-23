@@ -86,28 +86,24 @@ impl SlashAutocompleteState {
 
     /// Whether Enter should submit the typed text verbatim instead of accepting the selection.
     ///
-    /// True when the query has arguments (contains whitespace), the user has not moved the
-    /// selection, and the query does not merely prefix the selected entry's id.
+    /// Always false once the user has moved the selection. Otherwise true when the query names a
+    /// command that has no entry of its own, or when it has arguments (contains whitespace) and
+    /// does not merely prefix the selected entry's id.
     #[must_use]
     pub fn should_submit_raw(&self) -> bool {
         !self.moved
-            && self.query.contains(char::is_whitespace)
-            && self
-                .selected_entry()
-                .is_some_and(|e| !crate::command::query_prefixes_id(&self.query, e.id))
+            && (crate::command::is_bare_command_without_entry(&self.query)
+                || (self.query.contains(char::is_whitespace)
+                    && self
+                        .selected_entry()
+                        .is_some_and(|e| !crate::command::query_prefixes_id(&self.query, e.id))))
     }
 
+    /// Recomputes the list for a changed query, so the selection returns to the best match.
     fn refilter(&mut self) {
         self.filtered = filter_commands(&self.query);
-        if self.filtered.is_empty() {
-            self.selected = 0;
-        } else {
-            self.selected = self.selected.min(self.filtered.len() - 1);
-        }
-        self.scroll_offset = self
-            .scroll_offset
-            .min(self.filtered.len().saturating_sub(MAX_VISIBLE));
-        self.adjust_scroll();
+        self.selected = 0;
+        self.scroll_offset = 0;
     }
 
     fn adjust_scroll(&mut self) {
@@ -213,6 +209,16 @@ mod tests {
         }
         assert!(state.selected_entry().is_none());
         assert!(!state.should_submit_raw());
+    }
+
+    #[test]
+    fn query_change_returns_selection_to_top() {
+        let mut state = SlashAutocompleteState::new();
+        for _ in 0..=MAX_VISIBLE {
+            state.move_down();
+        }
+        state.push_char('s');
+        assert_eq!((state.selected, state.scroll_offset), (0, 0));
     }
 
     #[test]

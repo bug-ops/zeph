@@ -1080,7 +1080,11 @@ async fn proxy_handler(State(state): State<GuestProxyState>, req: Request<Body>)
             )
         }
     };
-    let is_get_updates = route == UpstreamRoute::Method("getUpdates");
+    // Bot API method names are case-insensitive; teloxide sends `GetUpdates`.
+    let is_get_updates = matches!(
+        route,
+        UpstreamRoute::Method(m) if m.eq_ignore_ascii_case("getUpdates")
+    );
 
     let method = req.method().clone();
     let headers = req.headers().clone();
@@ -1988,6 +1992,8 @@ fn coerce_telegram_field(text: &str, kind: &ElicitationFieldType) -> Option<serd
     }
 }
 
+#[cfg(test)]
+mod guest_proxy_casing_tests;
 #[cfg(test)]
 mod guest_proxy_route_tests;
 

@@ -387,16 +387,20 @@ impl AnyProvider {
 
     /// The instance one router dispatch attempt calls.
     ///
-    /// The `OpenAI`, compatible, Ollama and Gemini backends keep the usage of their last
-    /// response until the next one arrives, so a failed call would leave the previous usage to
-    /// be billed again. They are cloned, which starts an empty usage slot. The other backends
-    /// clear their usage when a request opens and are used as they are.
+    /// The HTTP backends keep the usage of their last response on the instance, so a failed or
+    /// concurrent call would read usage that belongs to another request. Each gets an instance
+    /// with an empty usage slot; Claude keeps sharing its tool cache and prefix guard. The other
+    /// backends are used as they are.
     pub(crate) fn attempt_instance(&self) -> std::borrow::Cow<'_, Self> {
         use std::borrow::Cow;
         match self {
             Self::OpenAi(_) | Self::Compatible(_) | Self::Ollama(_) | Self::Gemini(_) => {
                 Cow::Owned(self.clone())
             }
+            #[cfg(feature = "gonka")]
+            Self::Gonka(_) => Cow::Owned(self.clone()),
+            Self::Cocoon(_) => Cow::Owned(self.clone()),
+            Self::Claude(p) => Cow::Owned(Self::Claude(p.attempt_clone())),
             Self::Masked(p) => match p.inner().attempt_instance() {
                 Cow::Owned(inner) => {
                     let mut masked = p.clone();
@@ -904,7 +908,8 @@ impl AnyProvider {
     ///
     /// # Errors
     ///
-    /// Returns an error when the active provider does not support a reasoning-effort level.
+    /// Returns an error when the active provider, or the active Claude model (no adaptive
+    /// thinking), does not support a reasoning-effort level.
     pub fn apply_reasoning_effort(
         &mut self,
         effort: ReasoningEffort,
@@ -1634,6 +1639,27 @@ mod tests {
             embedding_model: None,
             timeout: std::time::Duration::from_secs(30),
         })))
+    }
+
+    /// #7343: an attempt gets an instance of its own, so it reads only its own usage.
+    #[test]
+    fn attempt_instance_of_an_http_backend_is_owned() {
+        let claude = AnyProvider::Claude(ClaudeProvider::new("k".into(), "m".into(), 64));
+        let cocoon = AnyProvider::Cocoon(Box::new(crate::cocoon::CocoonProvider::new(
+            "m",
+            64,
+            None,
+            std::sync::Arc::new(crate::cocoon::CocoonClient::new(
+                "http://localhost:1",
+                None,
+                std::time::Duration::from_secs(1),
+            )),
+        )));
+        for provider in [&claude, &cocoon] {
+            assert_matches!(provider.attempt_instance(), std::borrow::Cow::Owned(_));
+        }
+        #[cfg(feature = "gonka")]
+        assert_matches!(make_gonka().attempt_instance(), std::borrow::Cow::Owned(_));
     }
 
     #[cfg(feature = "gonka")]

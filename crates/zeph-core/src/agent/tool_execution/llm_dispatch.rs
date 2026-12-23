@@ -86,10 +86,7 @@ impl<C: Channel> Agent<C> {
         &mut self,
         tool_defs: &[ToolDefinition],
     ) -> Result<Option<ChatResponse>, crate::agent::error::AgentError> {
-        if let Some(ref tracker) = self.runtime.metrics.cost_tracker
-            && let Err(e) = tracker.check_budget()
-        {
-            self.update_metrics(|m| m.cost_budget_exhausted += 1);
+        if let Err(e) = self.enforce_daily_budget().await {
             self.channel
                 .send(&format!("Budget limit reached: {e}"))
                 .await?;

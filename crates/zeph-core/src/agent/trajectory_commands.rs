@@ -26,7 +26,7 @@ impl<C: Channel> Agent<C> {
                 return "Permission denied: /trajectory reset is operator-only.".to_owned();
             }
             self.services.security.trajectory.reset();
-            *self.services.security.trajectory_risk_slot.write() = 0;
+            *self.services.security.trajectory_risk_slot.write() = zeph_tools::RiskLevel::Calm;
             "Trajectory sentinel reset.".to_owned()
         } else {
             let level = self.services.security.trajectory.current_risk();

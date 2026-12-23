@@ -3,40 +3,90 @@
 // Integration tests await full agent sessions; future size reflects real agent state.
 
 use super::*;
+use crate::agent::state::ProviderConfigSnapshot;
+use zeph_llm::any::AnyProvider;
+use zeph_llm::provider::LlmProvider as _;
 
-#[test]
-fn set_model_updates_model_name() {
-    let provider = mock_provider(vec![]);
-    let channel = MockChannel::new(vec![]);
-    let registry = create_test_registry();
-    let executor = MockToolExecutor::no_tools();
-
-    let mut agent = Agent::new(provider, channel, registry, None, 5, executor);
-    assert!(agent.set_model("claude-opus-4-8").is_ok());
-    assert_eq!(agent.runtime.config.model_name, "claude-opus-4-8");
+/// An agent whose active provider, `provider`, has a pool entry it can be rebuilt from.
+fn agent_with_model_pool(provider: AnyProvider) -> Agent<MockChannel> {
+    let entry = zeph_config::ProviderEntry {
+        provider_type: zeph_config::ProviderKind::Ollama,
+        name: Some("mock".to_owned()),
+        model: Some("configured-model".to_owned()),
+        ..zeph_config::ProviderEntry::default()
+    };
+    Agent::new(
+        provider,
+        MockChannel::new(vec![]),
+        create_test_registry(),
+        None,
+        5,
+        MockToolExecutor::no_tools(),
+    )
+    .with_provider_pool(vec![entry], ProviderConfigSnapshot::default())
 }
 
-#[test]
-fn set_model_overwrites_previous_value() {
+#[tokio::test]
+async fn set_model_rebuilds_the_provider() {
+    let mut agent = agent_with_model_pool(mock_provider(vec![]));
+
+    agent.set_model("model-a").await.unwrap();
+    agent.set_model("model-b").await.unwrap();
+
+    assert_eq!(agent.provider.model_identifier(), "model-b");
+    assert_eq!(agent.runtime.config.model_name, "model-b");
+    assert_eq!(
+        agent.runtime.providers.provider_pool[0].model.as_deref(),
+        Some("configured-model"),
+        "the chosen model must not be persisted"
+    );
+}
+
+#[tokio::test]
+async fn set_model_without_pool_entry_changes_nothing() {
     let provider = mock_provider(vec![]);
     let channel = MockChannel::new(vec![]);
     let registry = create_test_registry();
     let executor = MockToolExecutor::no_tools();
-
     let mut agent = Agent::new(provider, channel, registry, None, 5, executor);
-    agent.set_model("model-a").unwrap();
-    agent.set_model("model-b").unwrap();
-    assert_eq!(agent.runtime.config.model_name, "model-b");
+    let model_before = agent.runtime.config.model_name.clone();
+
+    let error = agent.set_model("model-a").await.unwrap_err();
+
+    assert!(error.contains("/provider"), "got: {error}");
+    assert_eq!(agent.provider.name(), "mock");
+    assert_eq!(agent.runtime.config.model_name, model_before);
+}
+
+#[tokio::test]
+async fn model_command_on_a_router_points_to_provider_command() {
+    let router = zeph_llm::router::RouterProvider::new(vec![mock_provider(vec![])]);
+    let mut agent = agent_with_model_pool(AnyProvider::Router(Box::new(router)));
+
+    let out = agent
+        .handle_model_command_as_string("/model my-new-model")
+        .await;
+
+    assert!(out.contains("/provider"), "got: {out}");
+    assert!(agent.provider.is_router(), "the router must stay active");
+}
+
+#[tokio::test]
+async fn provider_command_restores_the_configured_model() {
+    let mut agent = agent_with_model_pool(mock_provider(vec![]));
+    agent.set_model("other-model").await.unwrap();
+    agent.runtime.config.active_provider_name = "mock".to_owned();
+
+    let out = agent.handle_provider_command_as_string("mock").await;
+
+    assert!(!out.contains("already active"), "got: {out}");
+    assert_eq!(agent.provider.model_identifier(), "configured-model");
 }
 
 #[tokio::test]
 async fn model_command_switch_sends_confirmation() {
     let provider = mock_provider(vec![]);
-    let channel = MockChannel::new(vec![]);
-    let registry = create_test_registry();
-    let executor = MockToolExecutor::no_tools();
-
-    let mut agent = Agent::new(provider, channel, registry, None, 5, executor);
+    let mut agent = agent_with_model_pool(provider);
     let out = agent
         .handle_model_command_as_string("/model my-new-model")
         .await;
@@ -100,11 +150,7 @@ async fn model_command_valid_model_accepted() {
         },
     ];
     let provider = mock_provider_with_models(vec![], models);
-    let channel = MockChannel::new(vec![]);
-    let registry = create_test_registry();
-    let executor = MockToolExecutor::no_tools();
-
-    let mut agent = Agent::new(provider, channel, registry, None, 5, executor);
+    let mut agent = agent_with_model_pool(provider);
     let out = agent
         .handle_model_command_as_string("/model llama3:8b")
         .await;
@@ -161,11 +207,7 @@ async fn model_command_empty_model_list_warns_and_proceeds() {
     zeph_llm::model_cache::ModelCache::for_slug("mock").invalidate();
 
     let provider = mock_provider(vec![]);
-    let channel = MockChannel::new(vec![]);
-    let registry = create_test_registry();
-    let executor = MockToolExecutor::no_tools();
-
-    let mut agent = Agent::new(provider, channel, registry, None, 5, executor);
+    let mut agent = agent_with_model_pool(provider);
     let out = agent
         .handle_model_command_as_string("/model unknown-model")
         .await;
@@ -277,6 +319,33 @@ async fn status_command_shows_metrics_in_cli_mode() {
         output.contains("100 prompt / 50 completion"),
         "expected non-zero tokens in /status output; got: {output}"
     );
+}
+
+#[tokio::test]
+async fn status_command_reports_a_failed_adversarial_policy_load() {
+    for (policy_count, expected) in [(None, "policies=load failed"), (Some(2), "policies=2,")] {
+        let channel = MockChannel::new(vec!["/status".to_string()]);
+        let sent = channel.sent.clone();
+        let mut agent = Agent::new(
+            mock_provider(vec![]),
+            channel,
+            create_test_registry(),
+            None,
+            5,
+            MockToolExecutor::no_tools(),
+        )
+        .with_adversarial_policy_info(crate::AdversarialPolicyInfo {
+            provider: String::new(),
+            policy_count,
+            fail_open: false,
+            timeout_ms: 1000,
+        });
+
+        agent.run().await.unwrap();
+
+        let output = sent.lock().unwrap().join("\n");
+        assert!(output.contains(expected), "got: {output}");
+    }
 }
 
 #[tokio::test]
@@ -644,4 +713,26 @@ async fn handled_slash_command_reports_authoritative_queue_count() {
     let _ = tokio::time::timeout(std::time::Duration::from_millis(500), agent.run()).await;
 
     assert_eq!(*counts.lock().unwrap(), vec![0]);
+}
+
+#[tokio::test]
+async fn model_command_reports_a_dropped_reasoning_override() {
+    let claude =
+        zeph_llm::claude::ClaudeProvider::new("key".into(), "claude-sonnet-5".into(), 4096);
+    let mut provider = AnyProvider::Claude(claude);
+    provider.set_thinking_budget(Some(8000)).unwrap();
+    let mut agent = agent_with_model_pool(provider);
+    agent.runtime.config.active_provider_name = "mock".to_owned();
+
+    let with_override = agent.model_switch_as_string("model-a").await;
+    let without_override = agent.model_switch_as_string("model-b").await;
+
+    assert!(
+        with_override.contains("thinking / reasoning-effort settings"),
+        "got: {with_override}"
+    );
+    assert!(
+        !without_override.contains("thinking / reasoning-effort settings"),
+        "got: {without_override}"
+    );
 }
