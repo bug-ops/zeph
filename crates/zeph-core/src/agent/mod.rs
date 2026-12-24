@@ -519,7 +519,7 @@ impl<C: Channel> Agent<C> {
             self.services.session.is_guest_context = false;
             state::persistence::DEFAULT_OWNER_KEY.clone_into(&mut self.services.session.owner_key);
 
-            self.apply_provider_override();
+            self.apply_provider_override().await;
             self.check_tool_refresh().await;
             self.process_pending_elicitations().await;
             self.refresh_subagent_metrics();
@@ -862,17 +862,41 @@ impl<C: Channel> Agent<C> {
         flow
     }
 
-    /// Apply any pending LLM provider override from ACP `set_session_config_option`.
-    fn apply_provider_override(&mut self) {
+    /// Apply any pending model switch from ACP `set_session_config_option`.
+    async fn apply_provider_override(&mut self) {
         let taken = self
             .runtime
             .providers
             .provider_override
             .as_ref()
             .and_then(|slot| slot.write().take());
-        if let Some(new_provider) = taken {
-            tracing::debug!(provider = new_provider.name(), "ACP model override applied");
-            self.install_provider(new_provider);
+        let Some(state::PendingModelSwitch {
+            provider,
+            provider_name,
+            model,
+        }) = taken
+        else {
+            return;
+        };
+        tracing::debug!(provider = %provider_name, %model, "ACP model override applied");
+        let entry =
+            zeph_config::find_provider(&self.runtime.providers.provider_pool, &provider_name)
+                .cloned();
+        if let Some(mut entry) = entry {
+            entry.model = Some(model);
+            self.adopt_provider(&entry, provider).await;
+        } else {
+            // No entry to take settings from: the provider and its names still move together.
+            self.install_provider(provider);
+            self.runtime.config.model_name.clone_from(&model);
+            self.runtime
+                .config
+                .active_provider_name
+                .clone_from(&provider_name);
+            self.update_metrics(|m| {
+                m.provider_name = provider_name;
+                m.model_name = model;
+            });
         }
     }
 
@@ -1303,7 +1327,7 @@ impl<C: Channel> Agent<C> {
         // happens before the potentially long block on `next_event()`, so an ACP
         // `session/set_config_option` model switch written while this iteration was
         // parked would otherwise miss this turn and only apply on the next one.
-        self.apply_provider_override();
+        self.apply_provider_override().await;
 
         let mut t = self.begin_turn(input);
         self.services.goal_auto_check.begin_turn();

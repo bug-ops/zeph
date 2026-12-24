@@ -830,7 +830,7 @@ These methods are useful for building custom IDE integrations or debugging sessi
 
 When running in HTTP mode (`--acp-http`), Zeph exposes a WebSocket endpoint at `/acp/ws` alongside the SSE endpoint at `/acp`. The server enforces the following constraints:
 
-**Session concurrency** — slot reservation is atomic (compare-and-swap on an `AtomicUsize` counter), so `max_sessions` is a hard cap regardless of how many connections race to upgrade simultaneously. No TOCTOU window exists between the check and the increment.
+**Session concurrency** — slot reservation is atomic (compare-and-swap on an `AtomicUsize` counter), so `max_sessions` is a hard cap regardless of how many connections race to upgrade simultaneously. No TOCTOU window exists between the check and the increment. HTTP and WebSocket connections share the cap, and a disconnected connection keeps its slot until its agent has finished saving its sessions.
 
 **Keepalive** — the server sends a WebSocket ping every 30 seconds. If a pong is not received within 90 seconds of the ping, the connection is closed.
 
@@ -1460,7 +1460,9 @@ Idle reaping and eviction at `max_sessions` persist a session the same way, in t
 
 `session/delete` and the deprecated `_session/delete` stop the session's agent, then remove the persisted session. No summary or digest of the deleted conversation is made.
 
-`session/cancel` sent while a prompt is still fetching resource links does not reach that prompt; `$/cancel_request` does.
+When the connection ends, the open sessions are saved the same way: saving gets at most 20 seconds, and releasing the IDE MCP servers, which starts at once, at most 10 more. A client that reconnects and opens a session that is still being saved waits for it (at most 20 seconds).
+
+`session/cancel` also ends a prompt that is still fetching resource links.
 
 ## Capability Advertisement
 

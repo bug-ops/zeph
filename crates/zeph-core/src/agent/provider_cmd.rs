@@ -582,8 +582,21 @@ impl<C: Channel> Agent<C> {
         self.runtime.providers.runtime_overrides.reasoning
     }
 
-    /// Make `provider`, built from `entry`, the active provider.
+    /// Make `provider`, built from `entry`, the active provider, dropping a pending ACP model
+    /// switch that it supersedes.
     pub(super) async fn apply_provider(
+        &mut self,
+        entry: &zeph_config::ProviderEntry,
+        provider: zeph_llm::any::AnyProvider,
+    ) {
+        if let Some(ref override_slot) = self.runtime.providers.provider_override {
+            *override_slot.write() = None;
+        }
+        self.adopt_provider(entry, provider).await;
+    }
+
+    /// Install `provider` and move every name, metric and setting derived from `entry` with it.
+    pub(super) async fn adopt_provider(
         &mut self,
         entry: &zeph_config::ProviderEntry,
         provider: zeph_llm::any::AnyProvider,
@@ -598,10 +611,6 @@ impl<C: Channel> Agent<C> {
             .clone_from(&configured_name);
         self.runtime.providers.server_compaction_active = entry.server_compaction;
         self.runtime.metrics.extended_context = entry.enable_extended_context;
-
-        if let Some(ref override_slot) = self.runtime.providers.provider_override {
-            *override_slot.write() = None;
-        }
 
         self.update_provider_instructions(entry).await;
         self.apply_provider_switch_metrics(entry, &configured_name);
@@ -648,6 +657,7 @@ mod tests {
     use crate::agent::state::ProviderConfigSnapshot;
     use crate::agent::tests::agent_tests::{
         MockChannel, MockToolExecutor, QuickTestAgent, create_test_registry, mock_provider,
+        pending_switch,
     };
     use zeph_commands::ModelAccess as _;
     use zeph_config::{ProviderEntry, ProviderKind};
@@ -1220,7 +1230,7 @@ mod tests {
         let provider =
             crate::provider_factory::build_provider_for_switch(&entry, &ollama_snapshot(), None)
                 .unwrap();
-        let slot = std::sync::Arc::new(parking_lot::RwLock::new(Some(provider)));
+        let slot = std::sync::Arc::new(parking_lot::RwLock::new(Some(pending_switch(provider))));
         let mut agent = Agent::new(
             mock_provider(vec![]),
             MockChannel::new(vec![]),
@@ -1233,7 +1243,7 @@ mod tests {
         agent.runtime.providers.runtime_overrides.reasoning = true;
         agent.runtime.providers.cached_prompt_tokens = 9;
 
-        agent.apply_provider_override();
+        agent.apply_provider_override().await;
         agent.provider.embed("hello").await.unwrap();
 
         let queued = agent.runtime.metrics.usage_queue.take();
@@ -1377,7 +1387,9 @@ mod tests {
         qa.agent.runtime.config.provider_persistence_enabled = true;
 
         let primed_provider = mock_provider(vec!["primed".to_owned()]);
-        let override_slot = std::sync::Arc::new(parking_lot::RwLock::new(Some(primed_provider)));
+        let override_slot = std::sync::Arc::new(parking_lot::RwLock::new(Some(pending_switch(
+            primed_provider,
+        ))));
         qa.agent.runtime.providers.provider_override = Some(std::sync::Arc::clone(&override_slot));
 
         qa.agent.restore_channel_provider().await;

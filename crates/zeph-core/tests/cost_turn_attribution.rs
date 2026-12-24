@@ -16,7 +16,7 @@ use serde_json::json;
 use zeph_common::money::CentsPer1k;
 use zeph_core::config::{Config, ProviderEntry, ProviderKind};
 use zeph_core::cost::{DailyLedger, ModelPricing};
-use zeph_core::{Agent, AgentSessionConfig};
+use zeph_core::{Agent, AgentSessionConfig, PendingModelSwitch};
 use zeph_llm::any::AnyProvider;
 use zeph_llm::claude::ClaudeProvider;
 use zeph_llm::router::RouterProvider;
@@ -108,7 +108,11 @@ async fn acp_model_switch_turn_is_priced_under_the_serving_model() {
         &json!([{"type":"text","text":"hi"}]),
         "end_turn",
     )]);
-    let slot = Arc::new(parking_lot::RwLock::new(Some(server.provider())));
+    let slot = Arc::new(parking_lot::RwLock::new(Some(PendingModelSwitch {
+        provider: server.provider(),
+        provider_name: "claude".to_owned(),
+        model: MODEL.to_owned(),
+    })));
     let ledger = DailyLedger::new();
     let mut agent = Agent::new(
         server.provider(),

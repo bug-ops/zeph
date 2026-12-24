@@ -2356,3 +2356,67 @@ async fn embed_without_usage_metadata_reports_nothing() {
 
     assert_eq!(calls, []);
 }
+
+const THINKING_REPLY: &str = r#"{"candidates":[{"content":{"role":"model","parts":[{"text":"hi"}]}}],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":5,"thoughtsTokenCount":20}}"#;
+
+/// #7437: thinking tokens are billed at the output rate.
+#[tokio::test]
+async fn chat_counts_thinking_tokens_as_output() {
+    let server = serve_json("application/json", THINKING_REPLY.to_owned()).await;
+    let p = GeminiProvider::new("key".into(), "gemini-2.5-flash".into(), 1024)
+        .with_base_url(server.uri());
+
+    p.chat(&[msg(Role::User, "hi")]).await.unwrap();
+
+    let usage = p.last_response_usage().expect("usage recorded");
+    assert_eq!((usage.input, usage.output), (10, 25));
+    assert_eq!(usage.reasoning, Some(20));
+}
+
+/// #7437: the streamed `usageMetadata` counts thinking tokens too.
+#[tokio::test]
+async fn chat_stream_counts_thinking_tokens_as_output() {
+    let usage = streamed_usage(&[THINKING_REPLY])
+        .await
+        .expect("usage recorded");
+
+    assert_eq!((usage.input, usage.output), (10, 25));
+    assert_eq!(usage.reasoning, Some(20));
+}
+
+/// #7439: embedding and model listing are not chat calls and keep the chat usage.
+#[tokio::test]
+async fn non_chat_requests_keep_chat_usage() {
+    use wiremock::matchers::{method, path_regex};
+    use wiremock::{Mock, ResponseTemplate};
+
+    let server = wiremock::MockServer::start().await;
+    for (route, body) in [
+        (":generateContent$", THINKING_REPLY),
+        (":embedContent$", r#"{"embedding":{"values":[0.5]}}"#),
+    ] {
+        Mock::given(method("POST"))
+            .and(path_regex(route))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(body, "application/json"))
+            .mount(&server)
+            .await;
+    }
+    // A failing listing keeps the test away from the on-disk model cache.
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(403))
+        .mount(&server)
+        .await;
+    let p = GeminiProvider::new("key".into(), "gemini-2.5-flash".into(), 1024)
+        .with_base_url(server.uri())
+        .with_embedding_model("gemini-embedding-001");
+
+    p.chat(&[msg(Role::User, "hi")]).await.unwrap();
+    let before = p.last_response_usage();
+    assert!(before.is_some());
+
+    p.embed("text").await.unwrap();
+    assert_eq!(p.last_response_usage(), before, "embed");
+
+    assert!(p.list_models_remote().await.is_err());
+    assert_eq!(p.last_response_usage(), before, "list_models_remote");
+}

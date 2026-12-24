@@ -196,7 +196,7 @@ pub async fn serve_stdio(
                     acp::ByteStreams::new(stdout, tokio::io::stdin().compat()),
                 )))
                 .map_err(|e| AcpError::Transport(e.to_string()));
-            rt.block_on(local.run_until(teardown_state.release_ide_mcp_on_close()));
+            rt.block_on(local.run_until(teardown_state.close_connection()));
             let _ = tx.send(result);
         })
         .map_err(|e| AcpError::Transport(format!("failed to spawn stdio agent thread: {e}")))?;
@@ -241,7 +241,7 @@ where
         ))
         .await
         .map_err(|e| AcpError::Transport(e.to_string()));
-    // The per-connection runtime drops after this returns, so queued releases would never run.
-    local.run_until(state.release_ide_mcp_on_close()).await;
+    // The per-connection runtime drops after this returns, so the sessions are drained first.
+    local.run_until(state.close_connection()).await;
     result
 }

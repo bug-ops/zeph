@@ -4553,3 +4553,128 @@ async fn abandoned_run_is_rolled_back_and_audited_as_cancelled_once() {
         }
     }
 }
+
+/// Regression for #7440: a timeout ends with exit code 1, below the default rollback threshold.
+#[cfg(unix)]
+#[tokio::test]
+async fn timed_out_run_is_rolled_back_whatever_the_exit_codes() {
+    for exit_codes in [Vec::new(), vec![2]] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let file = root.join("target.txt");
+        std::fs::write(&file, b"original").unwrap();
+        let config = ShellConfig {
+            timeout: 1,
+            transactional: true,
+            auto_rollback: true,
+            auto_rollback_exit_codes: exit_codes.clone(),
+            allowed_paths: vec![root.to_str().unwrap().to_owned()],
+            ..default_config()
+        };
+        let executor = ShellExecutor::new(&config);
+        let call = run_call(
+            &format!("echo modified > {}; sleep 5", file.display()),
+            false,
+            None,
+        );
+
+        let result = executor.execute_tool_call(&call).await;
+
+        assert_matches!(result, Err(ToolError::Timeout { timeout_secs: 1 }));
+        let content = std::fs::read_to_string(&file).unwrap();
+        assert_eq!(content, "original", "exit codes {exit_codes:?}");
+    }
+}
+
+/// Closes both output streams and then keeps running, with a grandchild that leaves `marker`.
+#[cfg(unix)]
+fn closes_output_and_keeps_running(marker: &std::path::Path) -> String {
+    format!(
+        "exec >/dev/null 2>&1; sh -c 'sleep 3; touch {}' & sleep 6",
+        marker.display()
+    )
+}
+
+/// Regression for #7441.
+#[cfg(unix)]
+#[tokio::test]
+async fn timeout_bounds_a_command_that_closed_its_output() {
+    let dir = tempfile::tempdir().unwrap();
+    let marker = dir.path().join("survived");
+    let config = ShellConfig {
+        timeout: 1,
+        ..default_config()
+    };
+    let executor = ShellExecutor::new(&config);
+    let call = run_call(&closes_output_and_keeps_running(&marker), false, None);
+    let started = Instant::now();
+
+    let result = executor.execute_tool_call(&call).await;
+
+    assert_matches!(result, Err(ToolError::Timeout { timeout_secs: 1 }));
+    assert!(started.elapsed() < Duration::from_secs(3));
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    assert!(!marker.exists(), "the grandchild outlived the timeout");
+}
+
+/// Regression for #7441.
+#[cfg(unix)]
+#[tokio::test]
+async fn cancel_reaches_a_command_that_closed_its_output() {
+    let dir = tempfile::tempdir().unwrap();
+    let token = CancellationToken::new();
+    let executor = ShellExecutor::new(&default_config()).with_cancel_token(token.clone());
+    let call = run_call(
+        &closes_output_and_keeps_running(&dir.path().join("survived")),
+        false,
+        None,
+    );
+    let started = Instant::now();
+    let cancel = async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        token.cancel();
+    };
+
+    let (result, ()) = tokio::join!(executor.execute_tool_call(&call), cancel);
+
+    assert_matches!(result, Err(ToolError::Cancelled));
+    assert!(started.elapsed() < Duration::from_secs(3));
+}
+
+/// Regression for #7441.
+#[cfg(unix)]
+#[tokio::test]
+async fn background_timeout_bounds_a_command_that_closed_its_output() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = ShellConfig {
+        background_timeout_secs: 1,
+        ..default_config()
+    };
+    let (tx, mut completions) = tokio::sync::mpsc::channel(1);
+    let executor = ShellExecutor::new(&config).with_background_completion_tx(tx);
+    let call = run_call(
+        &closes_output_and_keeps_running(&dir.path().join("survived")),
+        true,
+        None,
+    );
+
+    executor.execute_tool_call(&call).await.unwrap();
+    let done = tokio::time::timeout(Duration::from_secs(4), completions.recv())
+        .await
+        .expect("the background timeout must end the run")
+        .unwrap();
+
+    assert!(!done.success);
+    assert!(done.output.contains("timed out"), "{}", done.output);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn exit_code_is_kept_after_the_output_closed() {
+    let executor = ShellExecutor::new(&default_config());
+    let call = run_call("exec >/dev/null 2>&1; sleep 0.2; exit 3", false, None);
+
+    let output = executor.execute_tool_call(&call).await.unwrap().unwrap();
+
+    assert_eq!(output.status, ToolStatus::from_exit_code(3));
+}

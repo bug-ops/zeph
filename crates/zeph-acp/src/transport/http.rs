@@ -161,6 +161,18 @@ pub struct HealthStatus {
     pub uptime_secs: u64,
 }
 
+/// One of the `max_sessions` agent connections, freed on drop. A spawned agent thread holds it
+/// until it ends, because after a disconnect the agent is still saving its sessions.
+#[cfg(feature = "acp-http")]
+pub(crate) struct AgentSlot(Arc<AtomicUsize>);
+
+#[cfg(feature = "acp-http")]
+impl Drop for AgentSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 /// Shared axum `State` for the HTTP+SSE and WebSocket transport.
 ///
 /// Holds all mutable server state behind `Arc` so it can be cheaply cloned
@@ -192,11 +204,8 @@ pub struct AcpHttpState {
     pub spawner: SendAgentSpawner,
     /// Server configuration shared across all connections.
     pub server_config: Arc<AcpServerConfig>,
-    /// Atomic counter for active WebSocket sessions.
-    ///
-    /// Used to atomically reserve a slot before the upgrade handshake, eliminating TOCTOU
-    /// between the capacity check and the actual `DashMap` insertion.
-    pub(crate) active_ws: Arc<AtomicUsize>,
+    /// Number of agent connections whose thread has not ended, bounded by `max_sessions`.
+    pub(crate) agents: Arc<AtomicUsize>,
     /// Optional `SQLite` store for the session history REST endpoints.
     pub store: Option<Arc<SqliteStore>>,
     pub(crate) started_at: Instant,
@@ -223,7 +232,7 @@ impl AcpHttpState {
             connections: Arc::new(DashMap::new()),
             spawner,
             server_config: Arc::new(server_config),
-            active_ws: Arc::new(AtomicUsize::new(0)),
+            agents: Arc::new(AtomicUsize::new(0)),
             store: None,
             started_at: Instant::now(),
             ready: Arc::new(AtomicBool::new(false)),
@@ -277,33 +286,16 @@ impl AcpHttpState {
         self.ready.store(true, Ordering::Release);
     }
 
-    /// Try to atomically reserve a WebSocket session slot.
-    ///
-    /// Returns `true` and increments the counter if a slot is available.
-    /// Returns `false` if `max_sessions` is already reached, without modifying the counter.
-    pub(crate) fn try_reserve_ws_slot(&self) -> bool {
+    /// Atomically reserve one of the `max_sessions` agent connections, shared by the HTTP and
+    /// WebSocket transports. `None` when all of them are taken.
+    pub(crate) fn try_reserve_agent_slot(&self) -> Option<AgentSlot> {
         let max = self.server_config.max_sessions;
-        // Saturating loop: attempt CAS until either we claim a slot or find it full.
-        let mut current = self.active_ws.load(Ordering::Relaxed);
-        loop {
-            if current >= max {
-                return false;
-            }
-            match self.active_ws.compare_exchange_weak(
-                current,
-                current + 1,
-                Ordering::AcqRel,
-                Ordering::Relaxed,
-            ) {
-                Ok(_) => return true,
-                Err(actual) => current = actual,
-            }
-        }
-    }
-
-    /// Release a previously reserved WebSocket session slot.
-    pub(crate) fn release_ws_slot(&self) {
-        self.active_ws.fetch_sub(1, Ordering::AcqRel);
+        self.agents
+            .try_update(Ordering::AcqRel, Ordering::Relaxed, |taken| {
+                (taken < max).then_some(taken + 1)
+            })
+            .ok()
+            .map(|_| AgentSlot(Arc::clone(&self.agents)))
     }
 
     /// Remove a connection from the session map immediately (e.g. on WebSocket disconnect).
@@ -382,12 +374,15 @@ pub(crate) fn spawn_agent_connection(
     spawner: crate::agent::SendAgentSpawner,
     server_config: AcpServerConfig,
     owner_key: String,
+    slot: AgentSlot,
 ) -> std::io::Result<(DuplexStream, DuplexStream)> {
     let (client_w, agent_r) = tokio::io::duplex(BRIDGE_BUFFER_SIZE);
     let (agent_w, client_r) = tokio::io::duplex(BRIDGE_BUFFER_SIZE);
     std::thread::Builder::new()
         .stack_size(ACP_AGENT_STACK_SIZE)
         .spawn(move || {
+            // Declared first, so dropped last: after the runtime and everything on it.
+            let _slot = slot;
             let rt = match tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
@@ -430,14 +425,15 @@ pub(crate) fn create_connection(
     state: &AcpHttpState,
     owner_key: &str,
 ) -> Result<(String, Arc<ConnectionHandle>), StatusCode> {
-    if state.connections.len() >= state.server_config.max_sessions {
-        return Err(StatusCode::SERVICE_UNAVAILABLE);
-    }
+    let slot = state
+        .try_reserve_agent_slot()
+        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
 
     let (reader, writer) = spawn_agent_connection(
         state.spawner.clone(),
         (*state.server_config).clone(),
         owner_key.to_owned(),
+        slot,
     )
     .map_err(|e| {
         tracing::error!("failed to spawn ACP agent thread: {e}");

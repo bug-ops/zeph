@@ -381,9 +381,9 @@ max_dynamic_servers = 10
 
 [cost]
 # Track LLM API costs and enforce daily budget
-enabled = false
-# Maximum daily spend in cents (0 = unlimited)
-max_daily_cents = 500
+enabled = true
+# Maximum daily spend in cents (0 = unlimited). Default: 2500 ($25.00/day).
+max_daily_cents = 2500
 
 
 [vault]

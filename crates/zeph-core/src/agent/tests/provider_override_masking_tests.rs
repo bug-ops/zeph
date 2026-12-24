@@ -12,10 +12,12 @@ use std::assert_matches;
 use std::sync::Arc;
 
 use zeph_llm::any::AnyProvider;
+
+use crate::PendingModelSwitch;
 use zeph_sanitizer::secret_mask::SecretMaskRegistry;
 
 use crate::agent::agent_tests::{
-    MockChannel, MockToolExecutor, create_test_registry, mock_provider,
+    MockChannel, MockToolExecutor, create_test_registry, mock_provider, pending_switch,
 };
 
 fn base_agent() -> crate::agent::Agent<MockChannel> {
@@ -79,9 +81,9 @@ fn set_provider_leaves_provider_unwrapped_when_masking_disabled() {
     );
 }
 
-#[test]
-fn apply_provider_override_masks_new_provider() {
-    let slot: Arc<parking_lot::RwLock<Option<AnyProvider>>> =
+#[tokio::test]
+async fn apply_provider_override_masks_new_provider() {
+    let slot: Arc<parking_lot::RwLock<Option<PendingModelSwitch>>> =
         Arc::new(parking_lot::RwLock::new(None));
     let mut agent = base_agent()
         .with_provider_override(Arc::clone(&slot))
@@ -90,9 +92,11 @@ fn apply_provider_override_masks_new_provider() {
     // Simulate ACP's `set_session_config_option` populating the override slot with a freshly
     // built, unwrapped provider (mirrors `zeph-acp`'s own construction path, which has no
     // access to the agent's secret registry).
-    *slot.write() = Some(mock_provider(vec!["override response".into()]));
+    *slot.write() = Some(pending_switch(mock_provider(vec![
+        "override response".into(),
+    ])));
 
-    agent.apply_provider_override();
+    agent.apply_provider_override().await;
 
     assert_matches!(
         agent.provider,
@@ -101,16 +105,16 @@ fn apply_provider_override_masks_new_provider() {
     );
 }
 
-#[test]
-fn apply_provider_override_noop_when_slot_empty() {
-    let slot: Arc<parking_lot::RwLock<Option<AnyProvider>>> =
+#[tokio::test]
+async fn apply_provider_override_noop_when_slot_empty() {
+    let slot: Arc<parking_lot::RwLock<Option<PendingModelSwitch>>> =
         Arc::new(parking_lot::RwLock::new(None));
     let mut agent = base_agent()
         .with_provider_override(Arc::clone(&slot))
         .with_secret_registry(Arc::new(SecretMaskRegistry::new()));
     let before = format!("{:?}", agent.provider);
 
-    agent.apply_provider_override();
+    agent.apply_provider_override().await;
 
     assert_eq!(format!("{:?}", agent.provider), before);
 }

@@ -17,8 +17,10 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use agent_client_protocol as acp;
-use futures::FutureExt as _;
-use tokio::sync::{Mutex, mpsc};
+use futures::stream::FuturesUnordered;
+use futures::{FutureExt as _, StreamExt as _};
+use parking_lot::Mutex as SyncMutex;
+use tokio::sync::{Mutex, RwLock, mpsc, oneshot};
 use tracing::Instrument as _;
 use zeph_common::task_supervisor::{RestartPolicy, TaskDescriptor};
 use zeph_common::types::McpServerId;
@@ -54,6 +56,9 @@ impl IdeMcpHost for McpManager {
     }
 }
 
+/// Longest a closing connection waits for the releases still queued.
+const RELEASE_FLUSH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// Number of leading session-id characters that scope an IDE server id.
 const SESSION_SUFFIX_CHARS: usize = 8;
 
@@ -68,6 +73,14 @@ struct ReleaseRequest {
     servers: Vec<McpServerId>,
 }
 
+/// Work item of the release task.
+#[derive(Debug)]
+enum ReleaseCommand {
+    Release(ReleaseRequest),
+    /// Answered once every release queued before it has run.
+    Flush(oneshot::Sender<()>),
+}
+
 /// Drop guard that releases the IDE servers a session attached.
 ///
 /// Held by the session entry; dropping it queues a release that the supervised
@@ -76,7 +89,7 @@ struct ReleaseRequest {
 pub(crate) struct IdeMcpLease {
     id: LeaseId,
     servers: Vec<McpServerId>,
-    release_tx: mpsc::UnboundedSender<ReleaseRequest>,
+    release_tx: mpsc::UnboundedSender<ReleaseCommand>,
 }
 
 impl Drop for IdeMcpLease {
@@ -88,7 +101,11 @@ impl Drop for IdeMcpLease {
             lease: self.id,
             servers: std::mem::take(&mut self.servers),
         };
-        if self.release_tx.send(request).is_err() {
+        if self
+            .release_tx
+            .send(ReleaseCommand::Release(request))
+            .is_err()
+        {
             tracing::debug!("IDE MCP release dropped: release task is gone");
         }
     }
@@ -121,12 +138,14 @@ impl IdeMcpAttachment {
 
 /// Ownership map and release queue for IDE servers on one ACP connection.
 pub(crate) struct IdeMcpRegistry {
-    // Held across `add_server`/`remove_server` on purpose: both are rare control-plane calls with
-    // the manager's own timeouts, and the lock is what serializes attach against release.
-    owners: Mutex<HashMap<McpServerId, LeaseId>>,
+    // Attach holds it exclusively across `add_server`, every removal shared across
+    // `remove_server`, so none overlaps an attach. Removals run concurrently, but the lock is
+    // fair: a queued attach holds later removals behind a slow shutdown already in flight.
+    attach_gate: RwLock<()>,
+    owners: SyncMutex<HashMap<McpServerId, LeaseId>>,
     next_lease: AtomicU64,
-    release_tx: mpsc::UnboundedSender<ReleaseRequest>,
-    release_rx: Mutex<mpsc::UnboundedReceiver<ReleaseRequest>>,
+    release_tx: mpsc::UnboundedSender<ReleaseCommand>,
+    release_rx: Mutex<mpsc::UnboundedReceiver<ReleaseCommand>>,
     release_task_started: AtomicBool,
     /// Operator grants and cap (`[acp.ide_mcp]`). Held here, behind the registry's `Arc`, so the
     /// agent state and the connection futures built around it stay small.
@@ -142,7 +161,8 @@ impl IdeMcpRegistry {
         let (release_tx, release_rx) = mpsc::unbounded_channel();
         Self {
             config,
-            owners: Mutex::new(HashMap::new()),
+            attach_gate: RwLock::new(()),
+            owners: SyncMutex::new(HashMap::new()),
             next_lease: AtomicU64::new(0),
             release_tx,
             release_rx: Mutex::new(release_rx),
@@ -162,11 +182,15 @@ impl IdeMcpRegistry {
         entries: Vec<ServerEntry>,
     ) -> IdeMcpAttachment {
         let lease = LeaseId(self.next_lease.fetch_add(1, Ordering::Relaxed));
-        let mut owners = self.owners.lock().await;
+        let gate = self.attach_gate.write().await;
         let mut attached = Vec::new();
         for entry in entries {
             let server_id = entry.id.clone();
-            let may_recover = owners.insert(server_id.clone(), lease).is_some();
+            let may_recover = self
+                .owners
+                .lock()
+                .insert(server_id.clone(), lease)
+                .is_some();
             match add_with_recovery(manager, &entry, may_recover).await {
                 Ok(server_tools) => {
                     tracing::debug!(
@@ -178,11 +202,11 @@ impl IdeMcpRegistry {
                 }
                 Err(e) => {
                     tracing::warn!(server_id = %server_id, error = %e, "failed to register IDE MCP server");
-                    owners.remove(&server_id);
+                    self.owners.lock().remove(&server_id);
                 }
             }
         }
-        drop(owners);
+        drop(gate);
         let servers = attached.clone();
         let lease = (!attached.is_empty()).then(|| IdeMcpLease {
             id: lease,
@@ -192,59 +216,95 @@ impl IdeMcpRegistry {
         IdeMcpAttachment { lease, servers }
     }
 
-    /// Release `leases` now instead of through the drain queue, used when the connection closes.
-    async fn release_leases(&self, manager: &impl IdeMcpHost, leases: Vec<IdeMcpLease>) {
-        for mut lease in leases {
-            let request = ReleaseRequest {
-                lease: lease.id,
-                servers: std::mem::take(&mut lease.servers),
-            };
-            self.release(manager, request).await;
-        }
+    /// Execute a queued release, removing its servers concurrently.
+    async fn release(&self, manager: &impl IdeMcpHost, request: ReleaseRequest) {
+        let lease = request.lease;
+        futures::future::join_all(request.servers.into_iter().map(|server_id| async move {
+            // A panic in one removal must not lose the others or end the release task.
+            let outcome =
+                std::panic::AssertUnwindSafe(self.release_server(manager, lease, server_id))
+                    .catch_unwind()
+                    .await;
+            if outcome.is_err() {
+                tracing::error!("IDE MCP release panicked; continuing with the others");
+            }
+        }))
+        .await;
     }
 
-    /// Execute a queued release, removing only the servers `request.lease` still owns.
-    async fn release(&self, manager: &impl IdeMcpHost, request: ReleaseRequest) {
-        let mut owners = self.owners.lock().await;
-        for server_id in request.servers {
-            if owners.get(&server_id) != Some(&request.lease) {
+    /// Remove `server_id`, unless a lease newer than `lease` has taken it over.
+    async fn release_server(
+        &self,
+        manager: &impl IdeMcpHost,
+        lease: LeaseId,
+        server_id: McpServerId,
+    ) {
+        let _gate = self.attach_gate.read().await;
+        {
+            let mut owners = self.owners.lock();
+            if owners.get(&server_id) != Some(&lease) {
                 tracing::debug!(server_id = %server_id, "skipping stale IDE MCP release");
-                continue;
+                return;
             }
             owners.remove(&server_id);
-            match manager.remove_server(server_id.as_str()).await {
-                Ok(()) | Err(McpError::ServerNotFound { .. }) => {}
-                Err(e) => {
-                    tracing::warn!(server_id = %server_id, error = %e, "failed to release IDE MCP server");
-                }
+        }
+        match manager.remove_server(server_id.as_str()).await {
+            Ok(()) | Err(McpError::ServerNotFound { .. }) => {}
+            Err(e) => {
+                tracing::warn!(server_id = %server_id, error = %e, "failed to release IDE MCP server");
             }
         }
     }
 
-    /// Drain queued releases until `cancel` fires.
+    /// Wait until the releases queued so far have run. A no-op before the release task starts,
+    /// because nothing can have been queued.
+    pub(super) async fn flush_releases(&self) {
+        if !self.release_task_started.load(Ordering::Acquire) {
+            return;
+        }
+        let (done_tx, done_rx) = oneshot::channel();
+        if self
+            .release_tx
+            .send(ReleaseCommand::Flush(done_tx))
+            .is_err()
+        {
+            return;
+        }
+        if tokio::time::timeout(RELEASE_FLUSH_TIMEOUT, done_rx)
+            .await
+            .is_err()
+        {
+            tracing::warn!("queued IDE MCP releases did not finish on connection close");
+        }
+    }
+
+    /// Run queued releases concurrently until `cancel` fires.
     async fn run_release_loop(
         &self,
         manager: &impl IdeMcpHost,
         cancel: tokio_util::sync::CancellationToken,
     ) {
         let mut rx = self.release_rx.lock().await;
+        let mut releases = FuturesUnordered::new();
+        let mut flushes: Vec<oneshot::Sender<()>> = Vec::new();
         loop {
+            if releases.is_empty() {
+                for done in flushes.drain(..) {
+                    let _ = done.send(());
+                }
+            }
             tokio::select! {
                 biased;
                 () = cancel.cancelled() => break,
-                request = rx.recv() => {
-                    let Some(request) = request else { break };
-                    // A panic in one release must not end the loop and lose later releases.
-                    let outcome = std::panic::AssertUnwindSafe(
+                command = rx.recv() => match command {
+                    Some(ReleaseCommand::Release(request)) => releases.push(
                         self.release(manager, request)
                             .instrument(tracing::info_span!("acp.session.ide_mcp_release")),
-                    )
-                    .catch_unwind()
-                    .await;
-                    if outcome.is_err() {
-                        tracing::error!("IDE MCP release panicked; continuing with the next one");
-                    }
-                }
+                    ),
+                    Some(ReleaseCommand::Flush(done)) => flushes.push(done),
+                    None => break,
+                },
+                Some(()) = releases.next() => {}
             }
         }
     }
@@ -393,22 +453,6 @@ impl ZephAcpAgentState {
         self.ide_mcp.attach(&**manager, entries).await
     }
 
-    /// Release every session's IDE servers and stop this connection's background tasks.
-    ///
-    /// Called when the connection closes: the per-connection runtime drops right after, so the
-    /// queued drain would never run. Releases are executed here, before the tasks are cancelled.
-    pub async fn release_ide_mcp_on_close(&self) {
-        let entries: Vec<_> = self.sessions.lock().drain().map(|(_, e)| e).collect();
-        let leases: Vec<IdeMcpLease> = entries
-            .into_iter()
-            .filter_map(|mut e| e.ide_mcp_lease.take())
-            .collect();
-        if let Some(ref manager) = self.mcp_manager {
-            self.ide_mcp.release_leases(&**manager, leases).await;
-        }
-        self.shutdown();
-    }
-
     /// Start the supervised release drain on first use.
     fn ensure_ide_mcp_release_task(&self, manager: &std::sync::Arc<McpManager>) {
         if self
@@ -445,8 +489,6 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
-    use parking_lot::Mutex as SyncMutex;
-
     use super::*;
 
     /// In-memory host: `connected` mirrors the manager's client map.
@@ -456,6 +498,10 @@ mod tests {
         failing: SyncMutex<HashSet<String>>,
         removed: SyncMutex<Vec<String>>,
         panic_on_remove: SyncMutex<HashSet<String>>,
+        /// Passes before the id is freed.
+        remove_delay: Duration,
+        /// Passes after the id is freed, as the server process shuts down.
+        shutdown_delay: Duration,
     }
 
     impl FakeHost {
@@ -509,12 +555,144 @@ mod tests {
             std::future::ready(self.add(entry))
         }
 
-        fn remove_server(
-            &self,
-            server_id: &str,
-        ) -> impl Future<Output = Result<(), McpError>> + Send {
-            std::future::ready(self.remove(server_id))
+        async fn remove_server(&self, server_id: &str) -> Result<(), McpError> {
+            tokio::time::sleep(self.remove_delay).await;
+            let result = self.remove(server_id);
+            tokio::time::sleep(self.shutdown_delay).await;
+            result
         }
+    }
+
+    /// Close a connection with one session per entry of `sessions`, holding those IDE servers,
+    /// whose agents need `shutdown` to stop, while the release task runs against `host`. Calls
+    /// `check` after `check_after`.
+    async fn close_connection_with_leases(
+        host: &FakeHost,
+        sessions: &[&[&str]],
+        shutdown: Duration,
+        check_after: Duration,
+        check: impl FnOnce(&FakeHost),
+    ) {
+        let spawner: crate::AgentSpawner = Arc::new(|_ch, _ctx, _session| Box::pin(async {}));
+        let state = ZephAcpAgentState::new(spawner, 4, 1800, None);
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async {
+                for (index, ids) in sessions.iter().enumerate() {
+                    let (mut channel, io) = crate::agent::session::session_channel(4);
+                    let (notify_tx, notify_rx) = tokio::sync::mpsc::channel(4);
+                    let mut session = ZephAcpAgentState::make_session_entry(
+                        io,
+                        "claude:opus".to_owned(),
+                        std::path::PathBuf::from("."),
+                        None,
+                        Arc::default(),
+                        crate::agent::SessionConfigSeed {
+                            thinking_enabled: false,
+                            auto_approve_level: "manual".to_owned(),
+                            temperature_preset: zeph_config::AcpTemperaturePreset::Balanced,
+                        },
+                        notify_tx,
+                        notify_rx,
+                    );
+                    let agent_loop = tokio::task::spawn_local(async move {
+                        use zeph_core::channel::Channel as _;
+                        while matches!(channel.recv().await, Ok(Some(_))) {}
+                        tokio::time::sleep(shutdown).await;
+                    });
+                    *session.agent_loop_handle.get_mut() = Some(agent_loop);
+                    let entries = ids.iter().map(|id| entry(id)).collect();
+                    session.ide_mcp_lease = state.ide_mcp.attach(host, entries).await.lease;
+                    state.sessions.lock().insert(
+                        acp::v1::schema::SessionId::new(format!("closing-{index}")),
+                        session,
+                    );
+                }
+                state
+                    .ide_mcp
+                    .release_task_started
+                    .store(true, Ordering::Release);
+
+                let close = async {
+                    tokio::join!(state.close_connection(), async {
+                        tokio::time::sleep(check_after).await;
+                        check(host);
+                    });
+                };
+                let cancel = tokio_util::sync::CancellationToken::new();
+                tokio::select! {
+                    () = state.ide_mcp.run_release_loop(host, cancel) => unreachable!(),
+                    () = close => {}
+                }
+            })
+            .await;
+    }
+
+    /// #7450: a reconnecting client attaches the same ids, so a closing connection releases them
+    /// before its session drains end.
+    #[tokio::test]
+    async fn closing_connection_releases_ide_servers_before_the_drains_end() {
+        let host = FakeHost::default();
+        close_connection_with_leases(
+            &host,
+            &[&["a-1"]],
+            Duration::from_secs(1),
+            Duration::from_millis(300),
+            |host| assert!(!host.is_connected("a-1"), "released while the agent drains"),
+        )
+        .await;
+    }
+
+    /// The per-connection runtime drops after `close_connection`, so it waits for the releases.
+    #[tokio::test]
+    async fn closing_connection_waits_for_a_slow_release() {
+        let host = FakeHost {
+            remove_delay: Duration::from_millis(300),
+            ..FakeHost::default()
+        };
+        close_connection_with_leases(&host, &[&["a-1"]], Duration::ZERO, Duration::ZERO, |_| {})
+            .await;
+        assert!(!host.is_connected("a-1"));
+    }
+
+    /// #7450: ids are freed before the server shutdowns, so none stays attached when the
+    /// shutdowns outlast the flush bound.
+    #[tokio::test(start_paused = true)]
+    async fn closing_connection_frees_every_id_despite_slow_shutdowns() {
+        let host = FakeHost {
+            shutdown_delay: RELEASE_FLUSH_TIMEOUT * 6,
+            ..FakeHost::default()
+        };
+        close_connection_with_leases(
+            &host,
+            &[&["a-1", "a-2", "a-3"], &["b-1", "b-2"]],
+            Duration::ZERO,
+            Duration::ZERO,
+            |_| {},
+        )
+        .await;
+        assert!(host.connected.lock().is_empty());
+    }
+
+    /// An attach of an id whose removal is in flight waits for it instead of losing the server.
+    #[tokio::test(start_paused = true)]
+    async fn attach_waits_for_a_removal_in_flight() {
+        let registry = IdeMcpRegistry::new();
+        let host = FakeHost {
+            remove_delay: Duration::from_secs(1),
+            ..FakeHost::default()
+        };
+        let first = registry.attach(&host, vec![entry("a-1")]).await;
+        drop(first.lease);
+        let request = next_release(&registry).await;
+
+        let ((), second) = tokio::join!(
+            registry.release(&host, request),
+            registry.attach(&host, vec![entry("a-1")])
+        );
+
+        assert!(second.lease.is_some());
+        assert!(host.is_connected("a-1"));
     }
 
     fn tool(server: &str) -> McpTool {
@@ -550,23 +728,15 @@ mod tests {
         }
     }
 
-    async fn owner_of(registry: &IdeMcpRegistry, id: &str) -> Option<LeaseId> {
-        registry
-            .owners
-            .lock()
-            .await
-            .get(&McpServerId::from(id))
-            .copied()
+    fn owner_of(registry: &IdeMcpRegistry, id: &str) -> Option<LeaseId> {
+        registry.owners.lock().get(&McpServerId::from(id)).copied()
     }
 
     async fn next_release(registry: &IdeMcpRegistry) -> ReleaseRequest {
-        registry
-            .release_rx
-            .lock()
-            .await
-            .recv()
-            .await
-            .expect("a release must be queued")
+        match registry.release_rx.lock().await.recv().await {
+            Some(ReleaseCommand::Release(request)) => request,
+            other => panic!("a release must be queued, got {other:?}"),
+        }
     }
 
     #[test]
@@ -603,8 +773,8 @@ mod tests {
             .await;
         assert_eq!(attachment.servers.len(), 2);
         let lease = attachment.lease.expect("servers were attached");
-        assert_eq!(owner_of(&registry, "a-1").await, Some(lease.id));
-        assert_eq!(owner_of(&registry, "b-1").await, Some(lease.id));
+        assert_eq!(owner_of(&registry, "a-1"), Some(lease.id));
+        assert_eq!(owner_of(&registry, "b-1"), Some(lease.id));
     }
 
     #[tokio::test]
@@ -619,7 +789,7 @@ mod tests {
         registry.release(&host, request).await;
 
         assert!(!host.is_connected("a-1"));
-        assert_eq!(owner_of(&registry, "a-1").await, None);
+        assert_eq!(owner_of(&registry, "a-1"), None);
     }
 
     #[tokio::test]
@@ -630,7 +800,7 @@ mod tests {
         let attachment = registry.attach(&host, vec![entry("bad-1")]).await;
         assert_eq!(attachment.servers, Vec::<McpServerId>::new());
         assert!(attachment.lease.is_none());
-        assert_eq!(owner_of(&registry, "bad-1").await, None);
+        assert_eq!(owner_of(&registry, "bad-1"), None);
     }
 
     #[tokio::test]
@@ -647,7 +817,7 @@ mod tests {
         assert_eq!(*host.removed.lock(), ["ide-1"]);
         assert!(host.is_connected("ide-1"));
         let lease = attachment.lease.expect("the new lease owns the id");
-        assert_eq!(owner_of(&registry, "ide-1").await, Some(lease.id));
+        assert_eq!(owner_of(&registry, "ide-1"), Some(lease.id));
     }
 
     #[tokio::test]
@@ -664,26 +834,7 @@ mod tests {
             "foreign server must not be removed"
         );
         assert!(host.is_connected("ide-1"));
-        assert_eq!(owner_of(&registry, "ide-1").await, None);
-    }
-
-    #[tokio::test]
-    async fn release_leases_removes_servers_without_queueing() {
-        let registry = IdeMcpRegistry::new();
-        let host = FakeHost::default();
-        let attachment = registry
-            .attach(&host, vec![entry("a-1"), entry("b-1")])
-            .await;
-        let leases = attachment.lease.into_iter().collect();
-
-        registry.release_leases(&host, leases).await;
-
-        assert!(!host.is_connected("a-1") && !host.is_connected("b-1"));
-        assert!(registry.owners.lock().await.is_empty());
-        assert!(
-            registry.release_rx.lock().await.try_recv().is_err(),
-            "closing must not leave a queued release behind"
-        );
+        assert_eq!(owner_of(&registry, "ide-1"), None);
     }
 
     #[tokio::test]
@@ -722,7 +873,6 @@ mod tests {
         registry
             .owners
             .lock()
-            .await
             .insert(McpServerId::from("srv-1"), LeaseId(2));
 
         registry
@@ -735,7 +885,7 @@ mod tests {
             )
             .await;
 
-        assert_eq!(owner_of(&registry, "srv-1").await, Some(LeaseId(2)));
+        assert_eq!(owner_of(&registry, "srv-1"), Some(LeaseId(2)));
         assert!(host.is_connected("srv-1"));
         assert!(host.removed.lock().is_empty());
     }
@@ -761,7 +911,7 @@ mod tests {
             host.is_connected("ide-1"),
             "the drained stale release must not remove the reloaded session's server"
         );
-        assert_eq!(owner_of(&registry, "ide-1").await, Some(second_lease.id));
+        assert_eq!(owner_of(&registry, "ide-1"), Some(second_lease.id));
     }
 
     #[tokio::test]

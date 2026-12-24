@@ -1050,7 +1050,8 @@ pub struct ShellConfig {
     /// Glob patterns for paths eligible for snapshotting.
     #[serde(default)]
     pub transaction_scope: Vec<String>,
-    /// Automatically rollback when exit code >= 2. Default: `false`.
+    /// Automatically rollback on a timeout or when the exit code is >= 2 (or listed in
+    /// `auto_rollback_exit_codes`, when set). Default: `false`.
     #[serde(default)]
     pub auto_rollback: bool,
     /// Exit codes that trigger auto-rollback.

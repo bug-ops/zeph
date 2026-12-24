@@ -958,9 +958,13 @@ impl<C: Channel> Agent<C> {
     }
 
     /// Inject a shared provider override slot for runtime model switching (e.g. via ACP
-    /// `set_session_config_option`). The agent checks and swaps the provider before each turn.
+    /// `set_session_config_option`). The agent checks and applies the pending switch before each
+    /// turn.
     #[must_use]
-    pub fn with_provider_override(mut self, slot: Arc<RwLock<Option<AnyProvider>>>) -> Self {
+    pub fn with_provider_override(
+        mut self,
+        slot: Arc<RwLock<Option<crate::PendingModelSwitch>>>,
+    ) -> Self {
         self.runtime.providers.provider_override = Some(slot);
         self
     }

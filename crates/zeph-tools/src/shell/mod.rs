@@ -18,7 +18,8 @@
 //! - **Environment blocklist** — variables in `env_blocklist` are stripped from the
 //!   subprocess environment before launch.
 //! - **Transactional rollback** — when enabled, file snapshots are taken before execution
-//!   and restored on failure or on non-zero exit codes in `auto_rollback_exit_codes`.
+//!   and, with `auto_rollback`, restored when the command times out or exits with a rollback
+//!   code (2 and above, or the codes in `auto_rollback_exit_codes`).
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -1063,7 +1064,7 @@ impl ShellExecutor {
 
         if let Some(snap) = abandoned.snapshot.take()
             && let Some(surviving) = self
-                .maybe_rollback(snap, command, exit_code, duration_ms)
+                .maybe_rollback(snap, command, exit_code, termination, duration_ms)
                 .await
             && self.checkpoints_enabled
             && !cancelled
@@ -1213,9 +1214,10 @@ impl ShellExecutor {
         snap: TransactionSnapshot,
         block: &str,
         exit_code: i32,
+        termination: BashTermination,
         duration_ms: u64,
     ) -> Option<TransactionSnapshot> {
-        match self.rollback_and_record(snap, block, exit_code, duration_ms) {
+        match self.rollback_and_record(snap, block, exit_code, termination, duration_ms) {
             RollbackStep::Kept(snap) => Some(snap),
             RollbackStep::RolledBack(event) => {
                 self.flush_audit().await;
@@ -1236,14 +1238,17 @@ impl ShellExecutor {
         snap: TransactionSnapshot,
         block: &str,
         exit_code: i32,
+        termination: BashTermination,
         duration_ms: u64,
     ) -> RollbackStep {
+        // A timeout ends with exit code 1, which the exit-code rules alone would miss (#7440).
         let should_rollback = self.auto_rollback
-            && if self.auto_rollback_exit_codes.is_empty() {
-                exit_code >= 2
-            } else {
-                self.auto_rollback_exit_codes.contains(&exit_code)
-            };
+            && (termination == BashTermination::TimedOut
+                || if self.auto_rollback_exit_codes.is_empty() {
+                    exit_code >= 2
+                } else {
+                    self.auto_rollback_exit_codes.contains(&exit_code)
+                });
         if !should_rollback {
             return RollbackStep::Kept(snap);
         }
@@ -2318,15 +2323,7 @@ async fn run_background_task_with_env(
         envelope,
         out,
         termination,
-    } = finish_bash_run(
-        outcome,
-        timeout_secs,
-        child,
-        combined,
-        stdout_buf,
-        stderr_buf,
-    )
-    .await;
+    } = finish_bash_run(outcome, timeout_secs, combined, stdout_buf, &stderr_buf);
 
     let elapsed_ms = u64::try_from(started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
     let exit_code = envelope.exit_code;
@@ -3016,12 +3013,10 @@ async fn run_bash_command(
     finish_bash_run(
         outcome,
         timeout.as_secs(),
-        child,
         combined,
         stdout_buf,
-        stderr_buf,
+        &stderr_buf,
     )
-    .await
 }
 
 /// Audit result for a completed (not timed-out, not launch-failed) shell run.
@@ -3096,6 +3091,7 @@ impl Drop for AbandonedRun<'_> {
                 snap,
                 self.command,
                 CANCELLED_EXIT_CODE,
+                BashTermination::Cancelled,
                 duration_ms,
             )
             && let Some(ref tx) = self.executor.tool_event_tx
@@ -3221,12 +3217,13 @@ async fn forward_lines(
     }
 }
 
-/// Terminal condition of the streaming select loop.
+/// How a streamed run ended.
 ///
-/// `kill_process_tree` is called inside this function before returning `TimedOut`
-/// or `Cancelled`, so the caller's envelope helpers can stay side-effect-free.
+/// `run_bash_stream` kills the process group before it returns `TimedOut` or `Cancelled`, so
+/// the caller's envelope helpers can stay side-effect-free.
+#[derive(Clone, Copy)]
 enum BashLoopOutcome {
-    StreamClosed,
+    Exited { exit_code: i32 },
     TimedOut,
     Cancelled,
 }
@@ -3247,60 +3244,58 @@ async fn run_bash_stream(
     stderr_buf: &mut String,
     child: &mut tokio::process::Child,
 ) -> BashLoopOutcome {
-    loop {
-        tokio::select! {
-            line = line_rx.recv() => {
-                match line {
-                    Some((is_stderr, chunk)) => {
-                        let interleaved = if is_stderr {
-                            format!("[stderr] {chunk}")
-                        } else {
-                            chunk.clone()
-                        };
-                        if let Some(tx) = event_tx {
-                            // Non-terminal streaming event: use try_send (drop on full).
-                            let _ = tx.try_send(ToolEvent::OutputChunk {
-                                tool_name: ToolName::new("bash"),
-                                command: code.to_owned(),
-                                chunk: interleaved.clone(),
-                                tool_call_id: tool_call_id.cloned(),
-                                attribution: crate::CallAttribution::default(),
-                            });
-                        }
-                        combined.push_str(&interleaved);
-                        if is_stderr {
-                            stderr_buf.push_str(&chunk);
-                        } else {
-                            stdout_buf.push_str(&chunk);
-                        }
-                    }
-                    None => return BashLoopOutcome::StreamClosed,
-                }
+    let run_to_exit = async {
+        while let Some((is_stderr, chunk)) = line_rx.recv().await {
+            let interleaved = if is_stderr {
+                format!("[stderr] {chunk}")
+            } else {
+                chunk.clone()
+            };
+            if let Some(tx) = event_tx {
+                // Non-terminal streaming event: use try_send (drop on full).
+                let _ = tx.try_send(ToolEvent::OutputChunk {
+                    tool_name: ToolName::new("bash"),
+                    command: code.to_owned(),
+                    chunk: interleaved.clone(),
+                    tool_call_id: tool_call_id.cloned(),
+                    attribution: crate::CallAttribution::default(),
+                });
             }
-            () = tokio::time::sleep_until(deadline) => {
-                kill_process_tree(child).await;
-                return BashLoopOutcome::TimedOut;
-            }
-            () = async {
-                match cancel_token {
-                    Some(t) => t.cancelled().await,
-                    None => std::future::pending().await,
-                }
-            } => {
-                kill_process_tree(child).await;
-                return BashLoopOutcome::Cancelled;
+            combined.push_str(&interleaved);
+            if is_stderr {
+                stderr_buf.push_str(&chunk);
+            } else {
+                stdout_buf.push_str(&chunk);
             }
         }
-    }
+        // A command can close its output and keep running, so the wait has the same bounds.
+        child.wait().await
+    };
+    let interrupted = tokio::select! {
+        // Cancel and deadline first, so an endless output stream cannot postpone them.
+        biased;
+        () = async {
+            match cancel_token {
+                Some(t) => t.cancelled().await,
+                None => std::future::pending().await,
+            }
+        } => BashLoopOutcome::Cancelled,
+        () = tokio::time::sleep_until(deadline) => BashLoopOutcome::TimedOut,
+        status = run_to_exit => {
+            let exit_code = status.ok().and_then(|s| s.code()).unwrap_or(1);
+            return BashLoopOutcome::Exited { exit_code };
+        }
+    };
+    kill_process_tree(child).await;
+    interrupted
 }
 
-async fn finish_bash_run(
+fn finish_bash_run(
     outcome: BashLoopOutcome,
     timeout_secs: u64,
-    child: &mut tokio::process::Child,
     combined: String,
     stdout_buf: String,
-    stderr_buf: String,
+    stderr_buf: &str,
 ) -> BashRun {
     match outcome {
         BashLoopOutcome::TimedOut => BashRun {
@@ -3323,21 +3318,18 @@ async fn finish_bash_run(
             out: "[cancelled] operation aborted".to_string(),
             termination: BashTermination::Cancelled,
         },
-        BashLoopOutcome::StreamClosed => {
-            finalize_envelope(child, combined, stdout_buf, stderr_buf).await
+        BashLoopOutcome::Exited { exit_code } => {
+            finalize_envelope(exit_code, combined, &stdout_buf, stderr_buf)
         }
     }
 }
 
-async fn finalize_envelope(
-    child: &mut tokio::process::Child,
+fn finalize_envelope(
+    exit_code: i32,
     combined: String,
-    stdout_buf: String,
-    stderr_buf: String,
+    stdout_buf: &str,
+    stderr_buf: &str,
 ) -> BashRun {
-    let status = child.wait().await;
-    let exit_code = status.ok().and_then(|s| s.code()).unwrap_or(1);
-
     let (envelope, out) = if combined.is_empty() {
         (
             ShellOutputEnvelope {

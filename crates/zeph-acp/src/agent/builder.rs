@@ -12,6 +12,7 @@ use std::sync::Arc;
 
 use parking_lot::{Mutex, RwLock};
 use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
 
 use agent_client_protocol as acp;
 use zeph_common::task_supervisor::TaskSupervisor;
@@ -39,6 +40,8 @@ impl ZephAcpAgentState {
             spawner,
             sessions: Arc::new(Mutex::new(std::collections::HashMap::new())),
             closing: Arc::new(Mutex::new(std::collections::HashSet::new())),
+            drains: TaskTracker::new(),
+            connection_closed: CancellationToken::new(),
             agent_name: "zeph".to_owned(),
             agent_version: env!("CARGO_PKG_VERSION").to_owned(),
             max_sessions,

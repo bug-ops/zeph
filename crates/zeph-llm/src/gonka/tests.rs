@@ -887,3 +887,29 @@ async fn chat_stream_records_the_usage_chunk() {
     let usage = provider.last_response_usage().expect("usage recorded");
     assert_eq!((usage.input, usage.output), (4, 2));
 }
+
+/// #7436: a stream reports usage only when the request asks for it.
+#[tokio::test]
+async fn only_streamed_requests_ask_for_usage() {
+    let server = MockServer::start().await;
+    mount_json(&server, "/chat/completions", CHAT_RESPONSE, false).await;
+    let provider = make_provider(&server.uri());
+
+    provider.chat(&user_message("one")).await.unwrap();
+    let _stream = provider.chat_stream(&user_message("two")).await.unwrap();
+
+    let options: Vec<serde_json::Value> = server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| r.body_json::<serde_json::Value>().unwrap()["stream_options"].clone())
+        .collect();
+    assert_eq!(
+        options,
+        [
+            serde_json::Value::Null,
+            serde_json::json!({ "include_usage": true })
+        ]
+    );
+}
