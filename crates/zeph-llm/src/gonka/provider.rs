@@ -209,7 +209,8 @@ impl GonkaProvider {
             reasoning_effort: None,
             context_window: None,
             completion_tokens_param: None,
-            vision: None,
+            // It builds this provider's request bodies, so it must agree with `supports_vision`.
+            vision: Some(false),
         });
         // HTTP client timeout is generous to avoid double-timeout with tokio::time::timeout.
         let client = crate::http::no_redirect_llm_client(cfg.timeout.as_secs().saturating_add(30));
@@ -272,6 +273,8 @@ impl GonkaProvider {
         &self,
         path: &str,
         body_bytes: &[u8],
+        // `None` for embeddings, which must not overwrite the chat time-to-first-token.
+        chat_usage: Option<&UsageTracker>,
     ) -> Result<reqwest::Response, LlmError> {
         let max_retries = self.pool.len().min(3);
         let mut last_err = None;
@@ -305,7 +308,9 @@ impl GonkaProvider {
                         "gonka response received"
                     );
                     let ms = u64::try_from(attempt_start.elapsed().as_millis()).unwrap_or(u64::MAX);
-                    self.usage.record_ttft(ms);
+                    if let Some(usage) = chat_usage {
+                        usage.record_ttft(ms);
+                    }
                     return Ok(resp);
                 }
                 Ok(Ok(resp)) => {
@@ -436,7 +441,7 @@ impl LlmProvider for GonkaProvider {
             .map_err(|e| LlmError::Other(format!("body serialization: {e}")))?;
 
         let response = self
-            .signed_request("/chat/completions", &body_bytes)
+            .signed_request("/chat/completions", &body_bytes, Some(&self.usage))
             .await?;
 
         let status = response.status();
@@ -461,7 +466,7 @@ impl LlmProvider for GonkaProvider {
             .map_err(|e| LlmError::Other(format!("body serialization: {e}")))?;
 
         let response = self
-            .signed_request("/chat/completions", &body_bytes)
+            .signed_request("/chat/completions", &body_bytes, Some(&self.usage))
             .await?;
 
         let status = response.status();
@@ -496,7 +501,9 @@ impl LlmProvider for GonkaProvider {
             .map_err(|e| LlmError::Other(format!("embed body serialization: {e}")))?;
 
         let started = Instant::now();
-        let response = self.signed_request("/embeddings", &body_bytes).await?;
+        let response = self
+            .signed_request("/embeddings", &body_bytes, None)
+            .await?;
 
         let status = response.status();
         let body_text = crate::http::read_body(response).await?;
@@ -539,7 +546,9 @@ impl LlmProvider for GonkaProvider {
             .map_err(|e| LlmError::Other(format!("embed_batch body serialization: {e}")))?;
 
         let started = Instant::now();
-        let response = self.signed_request("/embeddings", &body_bytes).await?;
+        let response = self
+            .signed_request("/embeddings", &body_bytes, None)
+            .await?;
 
         let status = response.status();
         let body_text = crate::http::read_body(response).await?;
@@ -581,7 +590,9 @@ impl LlmProvider for GonkaProvider {
         let body = serde_json::to_vec(&self.inner.debug_request_json(messages, tools, false))
             .map_err(|e| LlmError::Other(format!("body serialization: {e}")))?;
 
-        let response = self.signed_request("/chat/completions", &body).await?;
+        let response = self
+            .signed_request("/chat/completions", &body, Some(&self.usage))
+            .await?;
 
         let status = response.status();
         let text = crate::http::read_body(response).await?;
@@ -616,7 +627,7 @@ impl LlmProvider for GonkaProvider {
         let body_bytes = self.inner.build_typed_chat_body::<T>(messages)?;
 
         let response = self
-            .signed_request("/chat/completions", &body_bytes)
+            .signed_request("/chat/completions", &body_bytes, Some(&self.usage))
             .await?;
 
         let status = response.status();

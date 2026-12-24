@@ -393,9 +393,15 @@ impl GeminiProvider {
 
         resp.candidates
             .first()
-            .and_then(|c| c.content.parts.first())
-            .and_then(|p| p.text.as_deref())
-            .map(str::to_owned)
+            .and_then(|c| {
+                let mut texts = c
+                    .content
+                    .parts
+                    .iter()
+                    .filter_map(GeminiPart::answer_text)
+                    .peekable();
+                texts.peek().is_some().then(|| texts.collect::<String>())
+            })
             .ok_or_else(|| LlmError::EmptyResponse {
                 provider: "gemini".into(),
             })
@@ -616,6 +622,9 @@ fn parse_tool_response(resp: GenerateContentResponse) -> Result<ChatResponse, Ll
     let mut text_parts: Vec<String> = Vec::new();
 
     for part in candidate.content.parts {
+        if let Some(text) = part.answer_text().filter(|t| !t.is_empty()) {
+            text_parts.push(text.to_owned());
+        }
         if let Some(fc) = part.function_call {
             tool_calls.push(ToolUseRequest {
                 id: uuid::Uuid::new_v4().to_string().into(),
@@ -624,10 +633,6 @@ fn parse_tool_response(resp: GenerateContentResponse) -> Result<ChatResponse, Ll
                     .args
                     .unwrap_or_else(|| serde_json::Value::Object(serde_json::Map::default())),
             });
-        } else if let Some(text) = part.text
-            && !text.is_empty()
-        {
-            text_parts.push(text);
         }
     }
 
@@ -960,9 +965,7 @@ fn convert_messages<'a>(
                 role: Some("user".to_owned()),
                 parts: vec![GeminiPart {
                     text: Some(String::new()),
-                    inline_data: None,
-                    function_call: None,
-                    function_response: None,
+                    ..GeminiPart::default()
                 }],
             },
         );
@@ -976,9 +979,7 @@ fn convert_messages<'a>(
             role: None,
             parts: vec![GeminiPart {
                 text: Some(combined),
-                inline_data: None,
-                function_call: None,
-                function_response: None,
+                ..GeminiPart::default()
             }],
         })
     };
@@ -1006,9 +1007,7 @@ impl OrphanedIds<'_> {
 fn text_part(text: String) -> GeminiPart {
     GeminiPart {
         text: Some(text),
-        inline_data: None,
-        function_call: None,
-        function_response: None,
+        ..GeminiPart::default()
     }
 }
 
@@ -1062,13 +1061,11 @@ fn convert_message_parts(
             }
             MessagePart::ToolUse { name, input, .. } => {
                 result.push(GeminiPart {
-                    text: None,
-                    inline_data: None,
                     function_call: Some(GeminiFunctionCall {
                         name: name.clone(),
                         args: Some(input.clone()),
                     }),
-                    function_response: None,
+                    ..GeminiPart::default()
                 });
             }
             MessagePart::ToolResult {
@@ -1086,23 +1083,19 @@ fn convert_message_parts(
                 let key = if *is_error { "error" } else { "result" };
                 let response = serde_json::json!({ key: content });
                 result.push(GeminiPart {
-                    text: None,
-                    inline_data: None,
-                    function_call: None,
                     function_response: Some(GeminiFunctionResponse { name, response }),
+                    ..GeminiPart::default()
                 });
             }
             // The note joins the same merged `user` content as the `functionResponse` parts.
             MessagePart::RuntimeNote { text } => result.push(text_part(text.clone())),
             MessagePart::Image(img) => {
                 result.push(GeminiPart {
-                    text: None,
                     inline_data: Some(GeminiInlineData {
                         mime_type: img.mime_type.clone(),
                         data: STANDARD.encode(&img.data),
                     }),
-                    function_call: None,
-                    function_response: None,
+                    ..GeminiPart::default()
                 });
             }
             // Other parts (ToolOutput, Recall, etc.) fall through to text extraction.
@@ -1185,17 +1178,27 @@ struct GeminiContent {
     parts: Vec<GeminiPart>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct GeminiPart {
     #[serde(skip_serializing_if = "Option::is_none")]
     text: Option<String>,
+    /// Marks `text` as a thought summary, which is not part of the answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    thought: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     inline_data: Option<GeminiInlineData>,
     #[serde(skip_serializing_if = "Option::is_none")]
     function_call: Option<GeminiFunctionCall>,
     #[serde(skip_serializing_if = "Option::is_none")]
     function_response: Option<GeminiFunctionResponse>,
+}
+
+impl GeminiPart {
+    /// The text this part contributes to the answer; `None` for a thought summary.
+    fn answer_text(&self) -> Option<&str> {
+        self.text.as_deref().filter(|_| self.thought != Some(true))
+    }
 }
 
 #[derive(Serialize, Deserialize)]

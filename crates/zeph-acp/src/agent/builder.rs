@@ -42,6 +42,7 @@ impl ZephAcpAgentState {
             closing: Arc::new(Mutex::new(std::collections::HashSet::new())),
             drains: TaskTracker::new(),
             connection_closed: CancellationToken::new(),
+            terminal_handlers: TaskTracker::new(),
             agent_name: "zeph".to_owned(),
             agent_version: env!("CARGO_PKG_VERSION").to_owned(),
             max_sessions,

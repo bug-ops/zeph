@@ -2073,29 +2073,6 @@ impl Message {
         })
     }
 
-    /// Text for builders that render plain text parts themselves (for example next to images):
-    /// the [`TurnContextKind::Retrieved`] texts, the plain text parts joined without a
-    /// separator, then the [`TurnContextKind::Directives`] texts, joined by newlines.
-    pub(crate) fn plain_text_with_turn_context(&self) -> String {
-        let plain: String = self
-            .parts
-            .iter()
-            .filter_map(MessagePart::as_plain_text)
-            .collect();
-        let mut out = String::new();
-        let pieces = self
-            .turn_context_texts(TurnContextKind::Retrieved)
-            .chain(std::iter::once(plain.as_str()))
-            .chain(self.turn_context_texts(TurnContextKind::Directives));
-        for piece in pieces.filter(|p| !p.is_empty()) {
-            if !out.is_empty() {
-                out.push('\n');
-            }
-            out.push_str(piece);
-        }
-        out
-    }
-
     /// Text a content-based request builder sends for this message: the text of every
     /// [`TurnContextKind::Retrieved`] block, then `content`, then every
     /// [`TurnContextKind::Directives`] block, then every [`MessagePart::RuntimeNote`], joined by

@@ -29,12 +29,9 @@ use zeph_core::text::truncate_to_chars;
 use zeph_llm::provider::LlmProvider as _;
 use zeph_memory::ConversationId;
 
-use crate::terminal::AcpShellExecutor;
-
-#[cfg(feature = "unstable-session-usage")]
-use super::SessionUsageAccumulator;
 #[cfg(feature = "unstable-elicitation")]
 use super::elicitation;
+use super::output::{SessionForwarder, SessionOutput};
 
 /// A live session keeps the system prompt it was created with; the protocol requires an error
 /// when a client supplies another one the agent cannot apply.
@@ -334,7 +331,7 @@ async fn stop_agent_loop(entry: &mut SessionEntry) {
     entry.cancel_prompts();
     cancel_turn(&entry.cancel_signal);
     // Nobody reads the output any more: a full channel must not stall the turn or the shutdown.
-    drop(entry.output_rx.lock().take());
+    entry.output.stop();
 
     // Joined while the input is open, so that the final usage drain includes the title call.
     let title_task = entry.title_task.lock().take();
@@ -378,6 +375,65 @@ async fn stop_agent_loop(entry: &mut SessionEntry) {
 }
 
 impl ZephAcpAgentState {
+    /// What turns the output of `entry` into notifications and usage records.
+    pub(crate) fn forwarder(
+        &self,
+        session_id: &acp::v1::schema::SessionId,
+        entry: &SessionEntry,
+    ) -> SessionForwarder {
+        SessionForwarder {
+            session_id: session_id.clone(),
+            notify_tx: entry.notify_tx.clone(),
+            ack_timeout: self.notify_ack_timeout(),
+            #[cfg(feature = "unstable-session-usage")]
+            usage: Arc::clone(&entry.usage_accumulator),
+        }
+    }
+
+    /// Refuse new work once [`Self::close_connection`] has begun.
+    fn ensure_open(&self) -> acp::Result<()> {
+        if self.connection_closed.is_cancelled() {
+            return Err(acp::Error::internal_error().data("the connection is closing"));
+        }
+        Ok(())
+    }
+
+    /// Make `entry` a live session, unless the connection is closing.
+    fn insert_session(
+        &self,
+        session_id: acp::v1::schema::SessionId,
+        entry: SessionEntry,
+    ) -> acp::Result<()> {
+        let mut sessions = self.sessions.lock();
+        // Checked under the lock `close_connection` drains under: a session that was still being
+        // built when the close began is refused rather than left undrained.
+        self.ensure_open()?;
+        sessions.insert(session_id, entry);
+        Ok(())
+    }
+
+    /// Spawn the tasks that carry `entry`'s output to the client over `cx`: the notification
+    /// drainer and the router of the agent's output (#7452).
+    fn spawn_session_tasks(
+        &self,
+        session_id: &acp::v1::schema::SessionId,
+        entry: &SessionEntry,
+        cx: &acp::v1::ConnectionTo<acp::Client>,
+    ) -> acp::Result<()> {
+        Self::spawn_notify_drainer(entry, cx)?;
+        let router = entry
+            .output
+            .router(self.forwarder(session_id, entry))
+            .ok_or_else(|| {
+                acp::Error::internal_error().data("session output router already started")
+            })?;
+        let span = tracing::info_span!("acp.session.output", session_id = %session_id);
+        cx.spawn(async move {
+            router.instrument(span).await;
+            Ok(())
+        })
+    }
+
     /// Spawn the per-session notification drainer bound to `cx`.
     ///
     /// # Invariant
@@ -425,7 +481,7 @@ impl ZephAcpAgentState {
     /// `handle` must be aborted directly rather than silently dropped — `JoinHandle::drop` does
     /// not abort the task on its own, and without this the loop this call was meant to track
     /// would run untracked and unabortable under a `SessionId` that is now free to be reloaded.
-    fn set_agent_loop_handle(
+    pub(super) fn set_agent_loop_handle(
         &self,
         session_id: &acp::v1::schema::SessionId,
         handle: tokio::task::JoinHandle<()>,
@@ -526,6 +582,7 @@ impl ZephAcpAgentState {
         args: acp::v1::schema::NewSessionRequest,
         cx: &acp::v1::ConnectionTo<acp::Client>,
     ) -> acp::Result<acp::v1::schema::NewSessionResponse> {
+        self.ensure_open()?;
         let client_system_prompt =
             crate::client_prompt::ClientSystemPrompt::from_request(args.system_prompt.as_ref())?;
         self.validate_additional_directories(&args.additional_directories)
@@ -564,7 +621,6 @@ impl ZephAcpAgentState {
             )
             .await;
         acp_ctx.client_system_prompt = client_system_prompt;
-        let shell_executor = acp_ctx.shell_executor.clone();
         let initial_model = self.initial_model();
         self.prime_provider_override(
             &provider_override,
@@ -575,7 +631,6 @@ impl ZephAcpAgentState {
             io,
             initial_model.clone(),
             session_cwd.clone(),
-            shell_executor,
             provider_override,
             SessionConfigSeed {
                 thinking_enabled: false,
@@ -590,14 +645,14 @@ impl ZephAcpAgentState {
             entry.elicitation_bridge_handle = elicitation_bridge_handle;
         }
 
-        Self::spawn_notify_drainer(&entry, cx)?;
+        self.spawn_session_tasks(&session_id, &entry, cx)?;
         let attachment = self
             .attach_ide_mcp_servers(&session_id, &args.mcp_servers)
             .await;
         entry.ide_mcp_lease = attachment.install(&mut acp_ctx);
         let usage_queue = entry.usage_queue.clone();
         let discarded = entry.discarded.clone();
-        self.sessions.lock().insert(session_id.clone(), entry);
+        self.insert_session(session_id.clone(), entry)?;
 
         let conversation_id = self.create_session_conversation(&session_id).await;
         let session_ctx = SessionContext {
@@ -735,6 +790,7 @@ impl ZephAcpAgentState {
         args: acp::v1::schema::LoadSessionRequest,
         cx: &acp::v1::ConnectionTo<acp::Client>,
     ) -> acp::Result<acp::v1::schema::LoadSessionResponse> {
+        self.ensure_open()?;
         let client_system_prompt =
             crate::client_prompt::ClientSystemPrompt::from_request(args.system_prompt.as_ref())?;
         self.validate_additional_directories(&args.additional_directories)
@@ -795,7 +851,6 @@ impl ZephAcpAgentState {
             )
             .await;
         acp_ctx.client_system_prompt = client_system_prompt;
-        let shell_executor = acp_ctx.shell_executor.clone();
         let initial_model = self.initial_model();
         self.prime_provider_override(
             &provider_override,
@@ -806,7 +861,6 @@ impl ZephAcpAgentState {
             io,
             initial_model,
             session_cwd.clone(),
-            shell_executor,
             provider_override,
             SessionConfigSeed {
                 thinking_enabled: false,
@@ -822,7 +876,7 @@ impl ZephAcpAgentState {
             entry.elicitation_bridge_handle = elicitation_bridge_handle;
         }
 
-        Self::spawn_notify_drainer(&entry, cx)?;
+        self.spawn_session_tasks(&args.session_id, &entry, cx)?;
         let attachment = self
             .attach_ide_mcp_servers(&args.session_id, &args.mcp_servers)
             .await;
@@ -830,7 +884,7 @@ impl ZephAcpAgentState {
 
         let usage_queue = entry.usage_queue.clone();
         let discarded = entry.discarded.clone();
-        self.sessions.lock().insert(args.session_id.clone(), entry);
+        self.insert_session(args.session_id.clone(), entry)?;
 
         let session_ctx = SessionContext {
             session_id: args.session_id.clone(),
@@ -1001,6 +1055,7 @@ impl ZephAcpAgentState {
         args: acp::v1::schema::ForkSessionRequest,
         cx: &acp::v1::ConnectionTo<acp::Client>,
     ) -> acp::Result<acp::v1::schema::ForkSessionResponse> {
+        self.ensure_open()?;
         let client_system_prompt =
             crate::client_prompt::ClientSystemPrompt::from_request(args.system_prompt.as_ref())?;
         self.validate_additional_directories(&args.additional_directories)
@@ -1059,14 +1114,12 @@ impl ZephAcpAgentState {
             )
             .await;
         acp_ctx.client_system_prompt = client_system_prompt;
-        let shell_executor = acp_ctx.shell_executor.clone();
         let initial_model = inherited_model;
         self.prime_provider_override(&provider_override, &initial_model, inherited_preset);
         let mut entry = Self::make_session_entry(
             io,
             initial_model.clone(),
             args.cwd.clone(),
-            shell_executor,
             provider_override,
             SessionConfigSeed {
                 thinking_enabled: inherited_thinking,
@@ -1082,7 +1135,7 @@ impl ZephAcpAgentState {
             entry.elicitation_bridge_handle = elicitation_bridge_handle;
         }
 
-        Self::spawn_notify_drainer(&entry, cx)?;
+        self.spawn_session_tasks(&new_id, &entry, cx)?;
         let attachment = self
             .attach_ide_mcp_servers(&new_id, &args.mcp_servers)
             .await;
@@ -1090,7 +1143,7 @@ impl ZephAcpAgentState {
 
         let usage_queue = entry.usage_queue.clone();
         let discarded = entry.discarded.clone();
-        self.sessions.lock().insert(new_id.clone(), entry);
+        self.insert_session(new_id.clone(), entry)?;
 
         let session_ctx = SessionContext {
             session_id: new_id.clone(),
@@ -1133,6 +1186,7 @@ impl ZephAcpAgentState {
         args: acp::v1::schema::ResumeSessionRequest,
         cx: &acp::v1::ConnectionTo<acp::Client>,
     ) -> acp::Result<acp::v1::schema::ResumeSessionResponse> {
+        self.ensure_open()?;
         let client_system_prompt =
             crate::client_prompt::ClientSystemPrompt::from_request(args.system_prompt.as_ref())?;
         self.validate_additional_directories(&args.additional_directories)
@@ -1191,14 +1245,12 @@ impl ZephAcpAgentState {
             )
             .await;
         acp_ctx.client_system_prompt = client_system_prompt;
-        let shell_executor = acp_ctx.shell_executor.clone();
         let initial_model = inherited_model;
         self.prime_provider_override(&provider_override, &initial_model, inherited_preset);
         let mut entry = Self::make_session_entry(
             io,
             initial_model,
             args.cwd.clone(),
-            shell_executor,
             provider_override,
             SessionConfigSeed {
                 thinking_enabled: inherited_thinking,
@@ -1214,7 +1266,7 @@ impl ZephAcpAgentState {
             entry.elicitation_bridge_handle = elicitation_bridge_handle;
         }
 
-        Self::spawn_notify_drainer(&entry, cx)?;
+        self.spawn_session_tasks(&args.session_id, &entry, cx)?;
         let attachment = self
             .attach_ide_mcp_servers(&args.session_id, &args.mcp_servers)
             .await;
@@ -1222,7 +1274,7 @@ impl ZephAcpAgentState {
 
         let usage_queue = entry.usage_queue.clone();
         let discarded = entry.discarded.clone();
-        self.sessions.lock().insert(args.session_id.clone(), entry);
+        self.insert_session(args.session_id.clone(), entry)?;
 
         let session_ctx = SessionContext {
             session_id: args.session_id.clone(),
@@ -1398,10 +1450,7 @@ impl ZephAcpAgentState {
                 if !available_models.iter().any(|m| m == value) {
                     return Err(acp::Error::invalid_request().data("model not in allowed list"));
                 }
-                let temperature_preset = *entry.temperature_preset.lock();
-                let switch = self.model_switch(value, temperature_preset)?;
-                *entry.provider_override.write() = Some(switch);
-                value.clone_into(&mut *entry.current_model.lock());
+                self.switch_session_model(entry, value)?;
                 tracing::debug!(session_id = %session_id, model = %value, "ACP model switched");
             }
             "temperature" => {
@@ -1640,15 +1689,10 @@ impl ZephAcpAgentState {
     /// `notify_tx`/`notify_rx` are created by the caller (not internally) so `notify_tx` can
     /// also be handed to `build_acp_context` for [`SessionStatusNotifier`] before the entry
     /// exists — both must share the same channel.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "function with many required inputs; a *Params struct would be more verbose without simplifying the call site"
-    )]
     pub(crate) fn make_session_entry(
         io: SessionIo,
         initial_model: String,
         cwd: PathBuf,
-        shell_executor: Option<AcpShellExecutor>,
         provider_override: Arc<RwLock<Option<PendingModelSwitch>>>,
         config: SessionConfigSeed,
         notify_tx: NotifySender,
@@ -1665,7 +1709,7 @@ impl ZephAcpAgentState {
             input_tx: io.input_tx,
             current_prompt: Mutex::new(None),
             open_prompts: OpenPrompts::default(),
-            output_rx: Mutex::new(Some(io.output_rx)),
+            output: SessionOutput::new(io.output_rx),
             generation: SESSION_ENTRY_GENERATION.fetch_add(1, Ordering::Relaxed),
             cancel_signal: io.cancel_signal,
             last_active_ms: AtomicU64::new(now_ms),
@@ -1683,14 +1727,13 @@ impl ZephAcpAgentState {
             thinking_enabled: AtomicBool::new(config.thinking_enabled),
             auto_approve_level: Mutex::new(config.auto_approve_level),
             temperature_preset: Mutex::new(config.temperature_preset),
-            shell_executor,
             agent_loop_handle: Mutex::new(None),
             title_task: Mutex::new(None),
             ide_mcp_lease: None,
             #[cfg(feature = "unstable-elicitation")]
             elicitation_bridge_handle: None,
             #[cfg(feature = "unstable-session-usage")]
-            usage_accumulator: Mutex::new(SessionUsageAccumulator::default()),
+            usage_accumulator: Arc::default(),
         }
     }
 
@@ -1806,7 +1849,6 @@ mod inherited_session_config_tests {
             io,
             "claude:opus".to_owned(),
             std::path::PathBuf::from("."),
-            None,
             provider_override,
             SessionConfigSeed {
                 thinking_enabled: true,
@@ -1850,7 +1892,6 @@ mod inherited_session_config_tests {
             io,
             "claude:opus".to_owned(),
             std::path::PathBuf::from("."),
-            None,
             Arc::new(RwLock::new(None::<PendingModelSwitch>)),
             SessionConfigSeed {
                 thinking_enabled: false,
@@ -1917,7 +1958,6 @@ mod close_teardown_tests {
             io,
             "mock:model".to_owned(),
             PathBuf::from("."),
-            None,
             Arc::new(parking_lot::RwLock::new(None)),
             SessionConfigSeed {
                 thinking_enabled: false,

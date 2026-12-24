@@ -161,6 +161,11 @@ pub struct AcpServerConfig {
     /// `do_fork_session`. `None` (the default when `[session] enabled = false`) falls back to the
     /// pre-#5343 `SQLite`-only fork path (`messages`/`conversations` copy, no JSONL log).
     pub session_data_dir: Option<std::path::PathBuf>,
+    /// Cancel to stop serving: [`serve_stdio`] and [`serve_connection`] close their connection
+    /// and shut its sessions down, as when the client disconnects.
+    ///
+    /// Clones of the config share the token, so it reaches every HTTP and WebSocket connection.
+    pub shutdown: tokio_util::sync::CancellationToken,
     /// Optional startup notification emitted as the first stdio JSON-RPC frame.
     pub ready_notification: Option<ReadyNotification>,
     /// Canonicalized allowlist of directories ACP clients may reference in session requests.
@@ -202,6 +207,7 @@ impl Clone for AcpServerConfig {
             max_history: self.max_history,
             sqlite_path: self.sqlite_path.clone(),
             session_data_dir: self.session_data_dir.clone(),
+            shutdown: self.shutdown.clone(),
             ready_notification: self.ready_notification.clone(),
             additional_directories: self.additional_directories.clone(),
             auth_methods: self.auth_methods.clone(),
@@ -234,6 +240,7 @@ impl Default for AcpServerConfig {
             max_history: 100,
             sqlite_path: None,
             session_data_dir: None,
+            shutdown: tokio_util::sync::CancellationToken::new(),
             ready_notification: None,
             additional_directories: Vec::new(),
             auth_methods: vec![zeph_core::config::AcpAuthMethod::Agent],

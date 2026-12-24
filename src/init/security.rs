@@ -511,9 +511,7 @@ pub(super) fn step_trajectory(state: &mut WizardState) -> anyhow::Result<()> {
 
 pub(super) fn step_policy(state: &mut WizardState) -> anyhow::Result<()> {
     println!("== Policy Enforcer ==\n");
-    println!(
-        "Declarative tool call authorization via TOML rules (requires policy-enforcer feature).\n"
-    );
+    println!("Declarative tool call authorization via TOML rules.\n");
 
     state.policy_enforcer_enabled = Confirm::new()
         .with_prompt("Enable policy enforcer?")

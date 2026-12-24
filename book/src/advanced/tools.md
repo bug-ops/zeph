@@ -149,13 +149,15 @@ max_background_runs = 8           # maximum concurrent background tasks (default
 background_timeout_secs = 1800    # timeout for background commands in seconds (default: 1800 = 30 minutes)
 ```
 
-When a background task exceeds `background_timeout_secs`, it is killed and a completion stub with `exit_code=124` is sent on the next turn.
+When a background task exceeds `background_timeout_secs`, it is killed and a completion stub with `exit_code=1` and a `command timed out` error is sent on the next turn.
 
 Background commands run under the same sandbox, environment filtering and confirmation rules as foreground ones.
 
+Background runs are audited but not transactional. With `[tools.audit]` enabled, each run leaves an `allowed` entry when it starts and one final entry when it ends: `success`, `error`, `timeout` or `cancelled`. A spawn refused because of `max_background_runs` or a shutdown is recorded as `blocked`. A run stopped because Zeph is exiting may miss its `cancelled` entry. No snapshot is taken: `transactional`, `auto_rollback` and checkpoints apply to foreground commands only, so a failed background run keeps its file changes.
+
 ## ShellExecutor — Process Groups
 
-On Unix every command runs in its own process group. A timeout, a cancelled turn or a stopping Zeph ends the whole group, including processes the command started, so background commands do not outlive Zeph. Outside the Linux sandbox the group first gets `SIGTERM` and 250 ms to clean up. A cancelled command is recorded as `cancelled` in the audit log and, with auto-rollback enabled, its file changes are rolled back.
+On Unix every command runs in its own process group. A timeout, a cancelled turn or a stopping Zeph ends the whole group, including processes the command started, so background commands do not outlive Zeph. Outside the Linux sandbox the group first gets `SIGTERM` and 250 ms to clean up. A cancelled command is recorded as `cancelled` in the audit log. With auto-rollback enabled, the file changes of a cancelled foreground command are rolled back.
 
 This has three consequences:
 
@@ -1188,7 +1190,7 @@ paths  = ["/home/*"]
 `PolicyRuleConfig` accepts the same fields as `[[tools.policy.rules]]` (see [Policy Enforcer](policy-enforcer.md)). A `capabilities` field is reserved for future use when tools expose capability metadata.
 
 > [!NOTE]
-> `[tools.authorization]` requires the `policy-enforcer` feature. It is disabled by default even when the feature is compiled in.
+> `[tools.authorization]` needs no Cargo feature and is disabled by default. With `enabled = true` and at least one rule it turns on the [policy enforcer](policy-enforcer.md), even if `[tools.policy] enabled` is `false`.
 
 ## Anomaly detection
 

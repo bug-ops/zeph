@@ -979,3 +979,31 @@ async fn only_streamed_requests_ask_for_usage() {
     let asked = serde_json::json!({ "include_usage": true });
     assert_eq!(options, [serde_json::Value::Null, asked.clone(), asked]);
 }
+
+/// #7465/#7467: the wrapped `OpenAI` body builder sends no image to a gateway without vision.
+#[tokio::test]
+async fn requests_carry_no_image_parts() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(CHAT_RESPONSE, "application/json"))
+        .mount(&server)
+        .await;
+    // A model name the OpenAI vision table would accept, so only the wrapper's setting counts.
+    let provider = CocoonProvider::new("gpt-4o", 4096, None, make_client(&server.uri(), None));
+    let messages = [crate::testing::image_message()];
+
+    provider.chat(&messages).await.unwrap();
+    provider
+        .chat_with_tools(&messages, &[crate::testing::noop_tool()])
+        .await
+        .unwrap();
+
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 2);
+    for request in requests {
+        let body = String::from_utf8(request.body).unwrap();
+        assert!(!body.contains("image_url"), "{body}");
+        assert!(body.contains("[image: image/png"), "{body}");
+    }
+}

@@ -31,10 +31,6 @@ impl CommandHandler<CommandContext<'_>> for PolicyCommand {
         SlashCategory::Advanced
     }
 
-    fn feature_gate(&self) -> Option<&'static str> {
-        Some("policy-enforcer")
-    }
-
     fn requires_auth(&self) -> bool {
         true
     }
@@ -67,6 +63,16 @@ mod tests {
     fn policy_name_and_description() {
         assert_eq!(PolicyCommand.name(), "/policy");
         assert_ne!(PolicyCommand.description(), "");
+    }
+
+    #[test]
+    fn policy_help_names_no_feature_gate() {
+        assert_eq!(PolicyCommand.feature_gate(), None);
+        let listed = crate::commands::COMMANDS
+            .iter()
+            .find(|command| command.name == "/policy")
+            .and_then(|command| command.feature_gate);
+        assert_eq!(listed, None);
     }
 
     #[tokio::test]

@@ -251,18 +251,19 @@ fn openai_pricing(prompt: f64, completion: f64) -> ModelPricing {
 
 fn default_pricing() -> HashMap<String, ModelPricing> {
     let mut m = HashMap::new();
-    // Claude 4 (sonnet-4 / opus-4 base releases)
-    m.insert("claude-sonnet-4-20250514".into(), claude_pricing(0.3, 1.5));
-    m.insert("claude-opus-4-20250514".into(), claude_pricing(1.5, 7.5));
-    // Claude 4.1 Opus ($15/$75 per 1M tokens)
-    m.insert("claude-opus-4-1-20250805".into(), claude_pricing(1.5, 7.5));
-    // Claude 4.5 family
-    m.insert("claude-haiku-4-5-20251001".into(), claude_pricing(0.1, 0.5));
-    m.insert(
-        "claude-sonnet-4-5-20250929".into(),
-        claude_pricing(0.3, 1.5),
-    );
-    m.insert("claude-opus-4-5-20251101".into(), claude_pricing(0.5, 2.5));
+    // Claude 4 to 4.5: each dated snapshot shares its price with the Anthropic alias.
+    for (snapshot, alias, prompt, completion) in [
+        ("claude-sonnet-4-20250514", "claude-sonnet-4-0", 0.3, 1.5),
+        ("claude-opus-4-20250514", "claude-opus-4-0", 1.5, 7.5),
+        ("claude-opus-4-1-20250805", "claude-opus-4-1", 1.5, 7.5),
+        ("claude-haiku-4-5-20251001", "claude-haiku-4-5", 0.1, 0.5),
+        ("claude-sonnet-4-5-20250929", "claude-sonnet-4-5", 0.3, 1.5),
+        ("claude-opus-4-5-20251101", "claude-opus-4-5", 0.5, 2.5),
+    ] {
+        let pricing = claude_pricing(prompt, completion);
+        m.insert(snapshot.into(), pricing.clone());
+        m.insert(alias.into(), pricing);
+    }
     // Claude 4.6 family
     m.insert("claude-sonnet-4-6".into(), claude_pricing(0.3, 1.5));
     m.insert("claude-opus-4-6".into(), claude_pricing(0.5, 2.5));
@@ -1031,6 +1032,36 @@ mod tests {
         };
         assert!((price("claude-opus-4-8") - price("claude-opus-4-6")).abs() < f64::EPSILON);
         assert!(price("claude-opus-4-8") > 0.0);
+    }
+
+    #[test]
+    fn model_aliases_price_like_their_dated_snapshots() {
+        let tracker = CostTracker::new(DailyBudget::Limited(Cents::new(1000.0)));
+        let usage = TokenUsage {
+            input: 1000,
+            cache_read: 1000,
+            cache_write: 1000,
+            output: 1000,
+        };
+        let price = |model: &str| {
+            tracker
+                .price_of(model, usage, ServiceSpeed::Standard)
+                .as_f64()
+        };
+        for (alias, snapshot) in [
+            ("claude-sonnet-4-0", "claude-sonnet-4-20250514"),
+            ("claude-opus-4-0", "claude-opus-4-20250514"),
+            ("claude-opus-4-1", "claude-opus-4-1-20250805"),
+            ("claude-haiku-4-5", "claude-haiku-4-5-20251001"),
+            ("claude-sonnet-4-5", "claude-sonnet-4-5-20250929"),
+            ("claude-opus-4-5", "claude-opus-4-5-20251101"),
+        ] {
+            assert!(price(snapshot) > 0.0, "{snapshot} is unpriced");
+            assert!(
+                (price(alias) - price(snapshot)).abs() < f64::EPSILON,
+                "{alias} is not priced like {snapshot}"
+            );
+        }
     }
 
     #[test]

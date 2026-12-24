@@ -395,7 +395,7 @@ pub const COMMANDS: &[CommandInfo] = &[
         args: "[status|check <tool> [args_json]]",
         description: "Inspect policy status or dry-run evaluation",
         category: SlashCategory::Advanced,
-        feature_gate: Some("policy-enforcer"),
+        feature_gate: None,
     },
     CommandInfo {
         name: "/focus",

@@ -87,6 +87,44 @@ static CREDIT_CARD_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\b(?:\d{4}[-\s]?){3}\d{4}\b").expect("valid CREDIT_CARD_RE"));
 
 // ---------------------------------------------------------------------------
+// UUID exemption (#7462)
+// ---------------------------------------------------------------------------
+
+/// Canonical RFC 9562 UUID (version 1-8, variant `10xx`).
+///
+/// Deliberately narrower than any 8-4-4-4-12 hex run, so that the exemption from the numeric
+/// detectors stays as small as possible.
+static UUID_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}",
+    )
+    .expect("valid UUID_RE")
+});
+
+/// Overwrite every delimited UUID with the same number of `x` bytes.
+///
+/// Byte offsets and word boundaries at the UUID edges are unchanged, so spans found in the
+/// result apply to `text`. Searching a masked copy, rather than discarding matches that overlap
+/// a UUID, also keeps a match that starts in UUID digits from consuming the head of the real
+/// number that follows.
+fn mask_uuids(text: &str) -> Cow<'_, str> {
+    let bytes = text.as_bytes();
+    let mut masked: Option<String> = None;
+    for m in UUID_RE.find_iter(text) {
+        let glued = [m.start().checked_sub(1), Some(m.end())]
+            .into_iter()
+            .flatten()
+            .any(|i| bytes.get(i).is_some_and(u8::is_ascii_alphanumeric));
+        if !glued {
+            masked
+                .get_or_insert_with(|| text.to_owned())
+                .replace_range(m.range(), &"x".repeat(m.len()));
+        }
+    }
+    masked.map_or(Cow::Borrowed(text), Cow::Owned)
+}
+
+// ---------------------------------------------------------------------------
 // Name heuristic (#5530): compensating control for weak NER-model recall on
 // free-text personal names.
 // ---------------------------------------------------------------------------
@@ -233,10 +271,36 @@ fn detect_name_spans(text: &str) -> Vec<PiiSpan> {
 // Internal pattern record
 // ---------------------------------------------------------------------------
 
+/// Which view of the text a built-in detector searches.
+#[derive(Clone, Copy)]
+enum SearchScope {
+    WholeText,
+    /// Digit-run detectors: a UUID group is never a phone, SSN or card number.
+    OutsideUuids,
+}
+
 #[derive(Clone)]
 struct PiiPattern {
     regex: Regex,
-    replacement: &'static str,
+    label: &'static str,
+    scope: SearchScope,
+}
+
+impl PiiPattern {
+    fn find_spans(&self, text: &str) -> Vec<PiiSpan> {
+        let haystack = match self.scope {
+            SearchScope::WholeText => Cow::Borrowed(text),
+            SearchScope::OutsideUuids => mask_uuids(text),
+        };
+        self.regex
+            .find_iter(&haystack)
+            .map(|m| PiiSpan {
+                label: self.label.to_owned(),
+                start: m.start(),
+                end: m.end(),
+            })
+            .collect()
+    }
 }
 
 #[derive(Clone)]
@@ -396,25 +460,29 @@ impl PiiFilter {
         if config.filter_email {
             builtin.push(PiiPattern {
                 regex: EMAIL_RE.clone(),
-                replacement: "[PII:email]",
+                label: "email",
+                scope: SearchScope::WholeText,
             });
         }
         if config.filter_phone {
             builtin.push(PiiPattern {
                 regex: PHONE_RE.clone(),
-                replacement: "[PII:phone]",
+                label: "phone",
+                scope: SearchScope::OutsideUuids,
             });
         }
         if config.filter_ssn {
             builtin.push(PiiPattern {
                 regex: SSN_RE.clone(),
-                replacement: "[PII:ssn]",
+                label: "ssn",
+                scope: SearchScope::OutsideUuids,
             });
         }
         if config.filter_credit_card {
             builtin.push(PiiPattern {
                 regex: CREDIT_CARD_RE.clone(),
-                replacement: "[PII:credit_card]",
+                label: "credit_card",
+                scope: SearchScope::OutsideUuids,
             });
         }
 
@@ -463,19 +531,7 @@ impl PiiFilter {
             spans.extend(detect_name_spans(text));
         }
         for p in &self.builtin {
-            let label = p
-                .replacement
-                .trim_matches(|c| c == '[' || c == ']')
-                .strip_prefix("PII:")
-                .unwrap_or("pii")
-                .to_owned();
-            for m in p.regex.find_iter(text) {
-                spans.push(PiiSpan {
-                    label: label.clone(),
-                    start: m.start(),
-                    end: m.end(),
-                });
-            }
+            spans.extend(p.find_spans(text));
         }
         for p in &self.custom {
             let label = p
@@ -500,6 +556,24 @@ impl PiiFilter {
     /// Returns `Cow::Borrowed` when no PII is found (zero-alloc fast path).
     /// Each match is replaced with a category label such as `[PII:email]`.
     ///
+    /// The phone, SSN and credit card detectors ignore RFC 9562 UUIDs, whose all-digit groups
+    /// would otherwise be redacted and leave identifiers unusable. Email, name and custom
+    /// patterns search the whole text.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use zeph_sanitizer::pii::PiiFilter;
+    /// use zeph_config::PiiFilterConfig;
+    ///
+    /// let filter = PiiFilter::new(PiiFilterConfig { enabled: true, ..Default::default() });
+    /// let text = "ID: 89929753-1063-4147-8d73-c2744befb664 card 4111-1111-1111-1111";
+    /// assert_eq!(
+    ///     filter.scrub(text),
+    ///     "ID: 89929753-1063-4147-8d73-c2744befb664 card [PII:credit_card]"
+    /// );
+    /// ```
+    ///
     /// When the filter is disabled, always returns `Cow::Borrowed(text)`.
     #[must_use]
     pub fn scrub<'a>(&self, text: &'a str) -> Cow<'a, str> {
@@ -518,9 +592,9 @@ impl PiiFilter {
 
         for p in &self.builtin {
             let current: &str = result.as_deref().unwrap_or(text);
-            let replaced = p.regex.replace_all(current, p.replacement);
-            if let Cow::Owned(s) = replaced {
-                result = Some(s);
+            let spans = p.find_spans(current);
+            if !spans.is_empty() {
+                result = Some(redact_spans(current, &spans));
             }
         }
 
@@ -546,7 +620,7 @@ impl PiiFilter {
         if !self.enabled {
             return false;
         }
-        self.builtin.iter().any(|p| p.regex.is_match(text))
+        self.builtin.iter().any(|p| !p.find_spans(text).is_empty())
             || self.custom.iter().any(|p| p.regex.is_match(text))
             || (self.filter_names && !detect_name_spans(text).is_empty())
     }
@@ -933,6 +1007,97 @@ mod tests {
         assert!(
             result.contains("[PII:credit_card]"),
             "bare 16-digit CC must be scrubbed: {result}"
+        );
+    }
+
+    // --- UUID exemption (#7462) ---
+
+    const DIGIT_HEAVY_UUID: &str = "89929753-1063-4147-8d73-c2744befb664";
+    const DIGIT_TAIL_UUID: &str = "c2744bef-aaaa-4bbb-8ccc-123456789012";
+
+    #[test]
+    fn uuid_with_digit_groups_is_not_redacted() {
+        let f = filter_all();
+        for uuid in [
+            DIGIT_HEAVY_UUID,
+            DIGIT_TAIL_UUID,
+            "12345678-1234-4123-8123-123456789012",
+        ] {
+            for text in [
+                format!("ID: {uuid} saved"),
+                uuid.to_owned(),
+                format!("overflow_{uuid}.txt"),
+            ] {
+                assert_matches!(f.scrub(&text), Cow::Borrowed(_), "{text}");
+                assert_eq!(f.detect_spans(&text), vec![], "{text}");
+                assert!(!f.has_pii(&text), "{text}");
+            }
+        }
+    }
+
+    #[test]
+    fn pii_next_to_uuid_is_still_redacted() {
+        let f = filter_all();
+        let secrets = [
+            ("4111-1111-1111-1111", "credit_card"),
+            ("4111 1111 1111 1111", "credit_card"),
+            ("4111111111111111", "credit_card"),
+            ("555-867-5309", "phone"),
+            ("123-45-6789", "ssn"),
+        ];
+        for uuid in [DIGIT_HEAVY_UUID, DIGIT_TAIL_UUID] {
+            for (secret, label) in secrets {
+                for separator in [" ", "-", ", ", ":", "\n"] {
+                    let marker = format!("[PII:{label}]");
+                    for (text, expected) in [
+                        (
+                            format!("{uuid}{separator}{secret}"),
+                            format!("{uuid}{separator}{marker}"),
+                        ),
+                        (
+                            format!("{secret}{separator}{uuid}"),
+                            format!("{marker}{separator}{uuid}"),
+                        ),
+                    ] {
+                        assert_eq!(f.scrub(&text), expected, "{text}");
+                        let spans = merge_spans(f.detect_spans(&text));
+                        assert_eq!(redact_spans(&text, &spans), expected, "{text}");
+                        assert!(f.has_pii(&text), "{text}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn uuid_look_alikes_get_no_exemption() {
+        let f = filter_all();
+        for text in [
+            // version and variant digits are not those of RFC 9562
+            "41111111-1111-1111-1111-111111111111",
+            // glued to further alphanumerics
+            "a12345678-1234-4123-8123-123456789012",
+            "12345678-1234-4123-8123-123456789012a",
+        ] {
+            assert!(f.has_pii(text), "{text}");
+            assert!(f.scrub(text).contains("[PII:credit_card]"), "{text}");
+        }
+    }
+
+    #[test]
+    fn custom_pattern_still_matches_inside_uuid() {
+        let f = PiiFilter::new(PiiFilterConfig {
+            enabled: true,
+            custom_patterns: vec![CustomPiiPattern {
+                name: "tenant".to_owned(),
+                pattern: "c2744befb664".to_owned(),
+                replacement: "[PII:tenant]".to_owned(),
+            }],
+            ..PiiFilterConfig::default()
+        });
+        assert_eq!(
+            f.scrub(DIGIT_HEAVY_UUID),
+            "89929753-1063-4147-8d73-[PII:tenant]"
         );
     }
 

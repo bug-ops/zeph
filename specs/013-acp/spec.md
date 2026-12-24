@@ -46,6 +46,7 @@ related:
 | 1.17 | 2026-12-23 | sdd | `session/close` drains off the dispatch loop with the id reserved; cancel and close reach the running turn (#7336). |
 | 1.18 | 2026-12-23 | developer | Idle reaping and LRU eviction drain like `session/close`; `session/delete` drains with `SessionContext::discarded` set (#7415), also for `_session/delete`; one cancel token per prompt (#7433); `/clear` refused over ACP (#7426). |
 | 1.19 | 2026-12-24 | developer | Connection close drains open sessions (#7450); a prompt ends only on its own turn's flush (#7444); cancel covers prompts still being prepared (#7448); model switches carry provider and model names (#7443); `max_turn_requests` only on an exhausted tool loop (#7442). |
+| 1.20 | 2026-12-24 | developer | Cancelled terminal commands are killed and run concurrently (#7458); the agent output is read for the whole session life (#7452); server modes drain on SIGTERM and Ctrl-C through `AcpServerConfig::shutdown` (#7453); `/model` keeps the temperature preset (#7464); finished terminals are released (#7469); a closing connection takes no new session; every `bash_stdin` grant is bound to its data. |
 
 > [!note] 2026-07 stale-body audit — resolved in v1.10
 > A 2026-07 audit found the top summary (line 22) and changelog table were updated for the 1.8
@@ -190,6 +191,8 @@ interpreter names.
 The cache key for shell interpreters now embeds a BLAKE3 digest of the effective
 payload — the full command line, or (for the args-form) `command` joined with `args` via
 a `\u{1}` separator (`effective_bash_payload`), or the stdin bytes for `bash_stdin` writes.
+Every `bash_stdin` write is treated this way, because a terminal id is opaque and says nothing
+about what reads its input; the prompt's `raw_input` carries the data itself.
 "Allow always" is therefore scoped to the exact command/payload: repeating the identical
 command still short-circuits the prompt, but any different command triggers a fresh IDE
 prompt.
@@ -308,17 +311,31 @@ string for diagnostics (e.g., `"user_initiated"`, `"timeout"`, `"error"`).
 
 #### Connection close (#7450)
 
-- When a connection ends (stdio EOF, transport error, HTTP or WebSocket disconnect), `close_connection` drains every live session and waits for those drains and the ones already running (close, delete, eviction, reaper), at most 20 s; queued IDE MCP releases then get at most 10 s
+- When a connection ends (stdio EOF, transport error, HTTP or WebSocket disconnect, or `AcpServerConfig::shutdown` cancelled), `close_connection` drains every live session and waits for those drains and the ones already running (close, delete, eviction, reaper), at most 20 s; the terminal handlers then get at most 15 s to kill and release what the drains cancelled, and queued IDE MCP releases at most 10 s
 - The IDE MCP servers of draining sessions are released as soon as the connection closes, not when the drain ends. Removals run concurrently and free every id before the server process shuts down, so a client that reconnects can attach the same server ids however slow the shutdowns are. An attach never overlaps a removal; a shutdown still running after the 10 s bound is dropped
 - A draining agent still holds its session log lock. A session opened meanwhile, by another connection or a new process, is told so and waits for the lock at most 20 s. If it is still held, the session runs without persistence and the client is notified
 - An HTTP or WebSocket connection keeps its `max_sessions` slot until its agent thread ends; both transports share the limit
 - Close and delete drains are supervised tasks created before the request's task, so dropping that task with the connection does not drop the drain
-- Limits: a drain that outlives the 20 s bound is logged and aborted, so its usage is lost; a process stopped by a signal does not run this path
+- Limits: a drain that outlives the 20 s bound is logged and aborted, so its usage is lost; a process killed by `SIGKILL` does not run this path
+
+#### Server stop on a signal (#7453)
+
+- `--acp`, `--acp-http`, ACP autostart and `serve-sessions --acp` cancel the shutdown token on `SIGTERM` and `Ctrl-C`; the process exits after the connections have drained their sessions
+- `serve_stdio` and `serve_connection` end their connection when `AcpServerConfig::shutdown` is cancelled; clones of the config share the token. The connection is served until the sessions have drained, so a running terminal command is killed and released first. The HTTP server stops accepting requests, ends its event streams and then waits for every agent connection (`AcpHttpState::shutdown_connections`), also when it stopped because of a server error. Over HTTP the event streams end with the stop, so terminal requests of the drain do not reach the client
+- Once a connection is closing, `session/new`, `load`, `fork` and `resume` are refused, also a request that was still being served when the close began, and a `session/prompt` finds no session
+- A stopped HTTP server gives its open requests 5 s, then closes anyway: a request that never completes cannot keep the process alive. This covers the ACP and `serve-sessions` listeners
+- A second `SIGTERM` or `Ctrl-C` exits at once with status 1, after flushing the log and trace writers, without waiting for the sessions
+- Autostart with `transport = "both"`: either server ending stops the other, and both drain
+- A signal that arrives before the dependencies are built stops the server at once: no session exists yet
+- The tracing `SIGTERM` flush task (#6683, #6693) is not installed in any ACP server mode; the log and trace writers are flushed by the normal return from `main`
 
 #### One cancel token per prompt (#7433)
 
 - Every `session/prompt` carries its own token to the agent's input channel. `session/cancel` cancels the tokens of the session's unanswered prompts, `$/cancel_request` only the token of its own request
 - A cancelled prompt that the agent has not taken yet never runs
+- A cancelled `bash` call running in an IDE terminal is killed (#7458). A queued one that is cancelled creates no terminal. Commands run concurrently, so one never waits for another; kill and release requests are bounded to 5 s
+- Every terminal is released exactly once, by the terminal handler, as soon as it has the output or the command is abandoned (#7469). Release never depends on the result reaching the client, so results dropped by a cancelled batch, a sub-agent or a plan task keep no terminal
+- No notification embeds the client's terminal id. The final `tool_call_update` of a `bash` call carries the output as text and reports no exit code of its own
 - A prompt is registered on the dispatch loop when its request is received (#7448). `session/cancel` cancels every unanswered prompt of the session, including one still fetching its resource links, which then ends with `cancelled` without waiting for the fetch. A prompt abandoned with its request is cancelled too
 - `/clear` is not available over ACP (#7426): the reply says to start a new session, and no history is deleted
 
@@ -327,6 +344,18 @@ string for diagnostics (e.g., `"user_initiated"`, `"timeout"`, `"error"`).
 - The agent sends `LoopbackEvent::PromptStarted(id)` when it takes the prompt from the input channel
 - Before that event, a `Flush` or `Stop` belongs to a turn the agent started itself (scheduled task, completed background work) and neither ends nor labels the prompt. Output of such a turn is still forwarded and its usage recorded for the session, but not counted as the prompt's usage
 - `max_turn_requests` is reported only when the tool loop used all its iterations, not on cancel, shutdown or a doom loop (#7442)
+
+#### Output is read for the whole session (#7452)
+
+- One router task per session (`agent/output.rs`) owns the agent's output channel from `session/new`, `load`, `fork` or `resume` until the session is removed, so the agent never blocks on a full channel between prompts
+- The router sends every event to the client and records its usage. A prompt never holds output: it subscribes before it is queued and is told only its turn's stop reason and usage, and when the whole turn has been sent. A prompt that gives up therefore takes nothing with it
+- When a prompt is cancelled or abandoned after the agent took it, the rest of its turn up to its `Flush` is not sent to the client; its usage is still recorded. This also holds when the agent's `PromptStarted` is read after the next prompt has subscribed, because any other prompt's id marks the turn of a prompt that is gone
+- A session is busy (idle reaper, LRU eviction, `session/cancel`, session status) while a prompt is in flight, not while the agent runs a turn of its own
+
+#### Key Invariants
+
+- NEVER read a session's `LoopbackEvent` receiver from a task that lives only as long as a prompt
+- NEVER hand a prompt an event that only it could deliver or account for
 
 ### session/resume
 
@@ -560,8 +589,8 @@ Model switching is FULLY preserved via two stable paths:
    `provider_override`, and emits `SessionInfoUpdate` with `model_meta`. The override is a
    `PendingModelSwitch` (provider, `[[llm.providers]]` name, model), so the agent's reported names,
    metrics and entry settings follow the switch as they do for `/provider` (#7443).
-2. **`$/model` slash command** — IDE/CLI convenience; internally dispatches to the same
-   `apply_session_config` path.
+2. **`/model` slash command** — IDE/CLI convenience; switches through the same
+   `switch_session_model` step, so the session's temperature preset is kept (#7464).
 
 ### Model Keys and Default Provider (#7308, #7309)
 

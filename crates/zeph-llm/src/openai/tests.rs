@@ -23,6 +23,28 @@ fn completion_tokens_details_reasoning_tokens_deserialized() {
     assert_eq!(details.reasoning_tokens, 5);
 }
 
+fn text_content(text: &'static str) -> ApiContent<'static> {
+    ApiContent::Text(text.into())
+}
+
+fn as_text<'a>(content: &'a ApiContent<'_>) -> &'a str {
+    match content {
+        ApiContent::Text(text) => text,
+        ApiContent::Parts(parts) => panic!("expected string content, got {parts:?}"),
+    }
+}
+
+fn parts<'a>(content: &'a ApiContent<'_>) -> &'a [OpenAiContentPart] {
+    match content {
+        ApiContent::Parts(parts) => parts,
+        ApiContent::Text(text) => panic!("expected content parts, got {text:?}"),
+    }
+}
+
+fn structured_text(message: &StructuredApiMessage) -> Option<&str> {
+    message.content.as_ref().map(as_text)
+}
+
 fn test_provider() -> OpenAiProvider {
     OpenAiProvider::new(OpenAiConfig {
         api_key: "sk-test-key".into(),
@@ -400,7 +422,7 @@ fn with_provider_name_overrides_name() {
 fn chat_request_serialization() {
     let msgs = [ApiMessage {
         role: "user",
-        content: "hello".into(),
+        content: text_content("hello"),
     }];
     let body = ChatRequest {
         model: "gpt-5.2",
@@ -428,7 +450,7 @@ fn chat_request_serialization() {
 fn chat_request_serialization_non_gpt5_uses_max_tokens() {
     let msgs = [ApiMessage {
         role: "user",
-        content: "hello".into(),
+        content: text_content("hello"),
     }];
     let body = ChatRequest {
         model: "gpt-4o",
@@ -569,21 +591,22 @@ fn debug_request_json_vision_includes_flat_reasoning_effort() {
 
 #[test]
 fn vision_chat_request_serialization_uses_gpt5_completion_tokens() {
-    let body = VisionChatRequest {
+    let messages = [ApiMessage {
+        role: "user",
+        content: ApiContent::Parts(vec![
+            OpenAiContentPart::Text {
+                text: "describe".to_owned(),
+            },
+            OpenAiContentPart::ImageUrl {
+                image_url: ImageUrlDetail {
+                    url: "data:image/png;base64,abc".to_owned(),
+                },
+            },
+        ]),
+    }];
+    let body = ChatRequest {
         model: "gpt-5-mini",
-        messages: vec![VisionApiMessage {
-            role: "user".to_owned(),
-            content: vec![
-                OpenAiContentPart::Text {
-                    text: "describe".to_owned(),
-                },
-                OpenAiContentPart::ImageUrl {
-                    image_url: ImageUrlDetail {
-                        url: "data:image/png;base64,abc".to_owned(),
-                    },
-                },
-            ],
-        }],
+        messages: &messages,
         completion_tokens: CompletionTokens::for_model("gpt-5-mini", 55),
         stream: false,
         reasoning_effort: None,
@@ -603,7 +626,7 @@ fn vision_chat_request_serialization_uses_gpt5_completion_tokens() {
 fn typed_chat_request_serialization_uses_gpt5_completion_tokens() {
     let msgs = [ApiMessage {
         role: "user",
-        content: "hello".into(),
+        content: text_content("hello"),
     }];
     let body = TypedChatRequest {
         model: "gpt-5-mini",
@@ -630,7 +653,7 @@ fn typed_chat_request_serialization_uses_gpt5_completion_tokens() {
 fn tool_chat_request_serialization_uses_gpt5_completion_tokens() {
     let msgs = [StructuredApiMessage {
         role: "user".to_owned(),
-        content: Some("hello".to_owned()),
+        content: Some(text_content("hello")),
         tool_calls: None,
         tool_call_id: None,
     }];
@@ -711,10 +734,10 @@ fn convert_messages_maps_roles() {
             metadata: MessageMetadata::default(),
         },
     ];
-    let api_msgs = convert_messages(&messages);
+    let api_msgs = convert_messages(&messages, ImageInput::Send);
     assert_eq!(api_msgs.len(), 3);
     assert_eq!(api_msgs[0].role, "system");
-    assert_eq!(api_msgs[0].content, "system prompt");
+    assert_eq!(as_text(&api_msgs[0].content), "system prompt");
     assert_eq!(api_msgs[1].role, "user");
     assert_eq!(api_msgs[2].role, "assistant");
 }
@@ -810,7 +833,7 @@ fn base_url_strips_trailing_slash() {
 
 #[test]
 fn convert_messages_empty() {
-    let msgs = convert_messages(&[]);
+    let msgs = convert_messages(&[], ImageInput::Send);
     assert!(msgs.is_empty());
 }
 
@@ -818,7 +841,7 @@ fn convert_messages_empty() {
 fn api_message_serializes() {
     let msg = ApiMessage {
         role: "user",
-        content: "hello".into(),
+        content: text_content("hello"),
     };
     let json = serde_json::to_string(&msg).unwrap();
     assert!(json.contains("\"role\":\"user\""));
@@ -1177,7 +1200,7 @@ fn convert_messages_structured_with_tool_parts() {
             }],
         ),
     ];
-    let result = convert_messages_structured(&messages);
+    let result = convert_messages_structured(&messages, ImageInput::Send);
     assert_eq!(result.len(), 2);
     assert_eq!(result[0].role, "assistant");
     assert!(result[0].tool_calls.is_some());
@@ -1197,11 +1220,11 @@ fn turn_context_reaches_every_openai_conversion() {
 
     let messages = vec![turn_context_message()];
     assert_eq!(
-        convert_messages(&messages)[0].content,
+        as_text(&convert_messages(&messages, ImageInput::Send)[0].content),
         TURN_CONTEXT_REQUEST_TEXT
     );
     assert_eq!(
-        convert_messages_structured(&messages)[0].content.as_deref(),
+        structured_text(&convert_messages_structured(&messages, ImageInput::Send)[0]),
         Some(TURN_CONTEXT_REQUEST_TEXT)
     );
     let with_image = {
@@ -1212,9 +1235,10 @@ fn turn_context_reaches_every_openai_conversion() {
         })));
         msg
     };
-    let vision = convert_messages_vision(&[with_image]);
+    let with_image = [with_image];
+    let vision = convert_messages(&with_image, ImageInput::Send);
     assert_matches!(
-        vision[0].content.as_slice(),
+        parts(&vision[0].content),
         [OpenAiContentPart::Text { text }, OpenAiContentPart::ImageUrl { .. }]
             if text == TURN_CONTEXT_REQUEST_TEXT
     );
@@ -1223,10 +1247,10 @@ fn turn_context_reaches_every_openai_conversion() {
 #[test]
 fn convert_messages_structured_plain_messages() {
     let messages = vec![Message::from_legacy(Role::User, "hello")];
-    let result = convert_messages_structured(&messages);
+    let result = convert_messages_structured(&messages, ImageInput::Send);
     assert_eq!(result.len(), 1);
     assert_eq!(result[0].role, "user");
-    assert_eq!(result[0].content.as_deref(), Some("hello"));
+    assert_eq!(structured_text(&result[0]), Some("hello"));
     assert!(result[0].tool_calls.is_none());
 }
 
@@ -1255,7 +1279,7 @@ fn convert_messages_structured_assistant_tool_only_content_is_none() {
             }],
         ),
     ];
-    let result = convert_messages_structured(&messages);
+    let result = convert_messages_structured(&messages, ImageInput::Send);
     assert_eq!(result.len(), 2);
     assert_eq!(result[0].role, "assistant");
     assert!(
@@ -1278,17 +1302,14 @@ fn convert_messages_structured_trailing_unanswered_tool_use_is_downgraded_to_tex
             input: serde_json::json!({"command": "ls"}),
         }],
     )];
-    let result = convert_messages_structured(&messages);
+    let result = convert_messages_structured(&messages, ImageInput::Send);
     assert_eq!(result.len(), 1);
     assert_eq!(result[0].role, "assistant");
     assert!(
         result[0].tool_calls.is_none(),
         "the orphaned call must not survive as tool_calls"
     );
-    let content = result[0]
-        .content
-        .as_deref()
-        .expect("downgraded marker must survive as text");
+    let content = structured_text(&result[0]).expect("downgraded marker must survive as text");
     assert!(
         content.contains("bash"),
         "downgrade marker must name the tool"
@@ -1308,17 +1329,14 @@ fn convert_messages_structured_leading_unmatched_tool_result_is_downgraded_to_te
             is_error: false,
         }],
     )];
-    let result = convert_messages_structured(&messages);
+    let result = convert_messages_structured(&messages, ImageInput::Send);
     assert_eq!(result.len(), 1);
     assert_eq!(result[0].role, "user");
     assert!(
         result[0].tool_call_id.is_none(),
         "the orphaned result must not survive as a tool-role message"
     );
-    let content = result[0]
-        .content
-        .as_deref()
-        .expect("downgraded marker must survive as text");
+    let content = structured_text(&result[0]).expect("downgraded marker must survive as text");
     assert!(content.contains("leftover output"));
 }
 
@@ -1348,16 +1366,14 @@ fn convert_messages_structured_multiple_orphaned_tool_use_ids_in_one_message_are
             },
         ],
     )];
-    let result = convert_messages_structured(&messages);
+    let result = convert_messages_structured(&messages, ImageInput::Send);
     assert_eq!(result.len(), 1);
     assert!(
         result[0].tool_calls.is_none(),
         "none of the three orphaned calls may survive as tool_calls"
     );
-    let content = result[0]
-        .content
-        .as_deref()
-        .expect("all three downgraded markers must survive as text");
+    let content =
+        structured_text(&result[0]).expect("all three downgraded markers must survive as text");
     assert!(content.contains("bash"));
     assert!(content.contains("read_file"));
     assert!(content.contains("grep"));
@@ -1406,7 +1422,7 @@ fn convert_messages_structured_dedupes_colliding_tool_call_ids() {
         ),
     ];
 
-    let result = convert_messages_structured(&messages);
+    let result = convert_messages_structured(&messages, ImageInput::Send);
     assert_eq!(result.len(), 6);
 
     // First round trip keeps its original id.
@@ -1476,7 +1492,7 @@ fn convert_messages_structured_preserves_unique_tool_call_ids() {
         ),
     ];
 
-    let result = convert_messages_structured(&messages);
+    let result = convert_messages_structured(&messages, ImageInput::Send);
     assert_eq!(result[0].tool_calls.as_ref().unwrap()[0].id, "call_1");
     assert_eq!(
         result[1]
@@ -1526,7 +1542,7 @@ fn convert_messages_structured_dedupes_triple_collision_fifo() {
     messages.extend(round_trip("pwd", "/tmp"));
     messages.extend(round_trip("whoami", "root"));
 
-    let result = convert_messages_structured(&messages);
+    let result = convert_messages_structured(&messages, ImageInput::Send);
     assert_eq!(result.len(), 6);
 
     let call_ids: Vec<zeph_common::ToolCallId> = (0..3)
@@ -1624,7 +1640,7 @@ fn convert_messages_structured_dedupes_multiple_colliding_calls_in_one_message()
         ),
     ];
 
-    let result = convert_messages_structured(&messages);
+    let result = convert_messages_structured(&messages, ImageInput::Send);
     // Messages 4 and 5 are the second-round assistant turn (2 tool_calls) and the two
     // resulting tool-role response messages (7 total structured messages).
     assert_eq!(result.len(), 7);
@@ -1708,7 +1724,7 @@ fn dedupe_tool_call_ids_tool_message_without_pending_entry_is_unchanged() {
     // must pass through unmodified rather than panicking on a missing map lookup.
     let mut messages = vec![StructuredApiMessage {
         role: "tool".to_owned(),
-        content: Some("output".to_owned()),
+        content: Some(text_content("output")),
         tool_calls: None,
         tool_call_id: Some("never_collided".to_owned().into()),
     }];
@@ -1729,7 +1745,7 @@ fn dedupe_tool_call_ids_tool_message_without_pending_entry_is_unchanged() {
 fn dedupe_tool_call_ids_empty_tool_calls_array_does_not_panic() {
     let mut messages = vec![StructuredApiMessage {
         role: "assistant".to_owned(),
-        content: Some("no calls here".to_owned()),
+        content: Some(text_content("no calls here")),
         tool_calls: Some(vec![]),
         tool_call_id: None,
     }];
@@ -1911,26 +1927,6 @@ fn clone_resets_last_cache() {
 }
 
 #[test]
-fn has_image_parts_detects_image() {
-    let msg_with_image = Message::from_parts(
-        Role::User,
-        vec![
-            MessagePart::Text {
-                text: "look".into(),
-            },
-            MessagePart::Image(Box::new(ImageData {
-                data: vec![1, 2, 3],
-                mime_type: "image/png".into(),
-            })),
-        ],
-    );
-    let msg_text_only = Message::from_legacy(Role::User, "plain");
-    assert!(has_image_parts(&[msg_with_image]));
-    assert!(!has_image_parts(&[msg_text_only]));
-    assert!(!has_image_parts(&[]));
-}
-
-#[test]
 fn convert_messages_vision_produces_data_uri() {
     let data = vec![0xFFu8, 0xD8, 0xFF]; // JPEG magic bytes
     let msg = Message::from_parts(
@@ -1945,16 +1941,18 @@ fn convert_messages_vision_produces_data_uri() {
             })),
         ],
     );
-    let converted = convert_messages_vision(&[msg]);
+    let messages = [msg];
+    let converted = convert_messages(&messages, ImageInput::Send);
     assert_eq!(converted.len(), 1);
     assert_eq!(converted[0].role, "user");
     // Should have text part + image_url part
-    assert_eq!(converted[0].content.len(), 2);
-    match &converted[0].content[0] {
+    let content = parts(&converted[0].content);
+    assert_eq!(content.len(), 2);
+    match &content[0] {
         OpenAiContentPart::Text { text } => assert_eq!(text, "describe this"),
         OpenAiContentPart::ImageUrl { .. } => panic!("expected Text part first"),
     }
-    match &converted[0].content[1] {
+    match &content[1] {
         OpenAiContentPart::ImageUrl { image_url } => {
             use base64::{Engine, engine::general_purpose::STANDARD};
             let expected = format!("data:image/jpeg;base64,{}", STANDARD.encode(&data));
@@ -1967,14 +1965,11 @@ fn convert_messages_vision_produces_data_uri() {
 #[test]
 fn convert_messages_vision_text_only_message() {
     let msg = Message::from_legacy(Role::System, "system prompt");
-    let converted = convert_messages_vision(&[msg]);
+    let messages = [msg];
+    let converted = convert_messages(&messages, ImageInput::Send);
     assert_eq!(converted.len(), 1);
     assert_eq!(converted[0].role, "system");
-    assert_eq!(converted[0].content.len(), 1);
-    match &converted[0].content[0] {
-        OpenAiContentPart::Text { text } => assert_eq!(text, "system prompt"),
-        OpenAiContentPart::ImageUrl { .. } => panic!("expected Text part"),
-    }
+    assert_eq!(as_text(&converted[0].content), "system prompt");
 }
 
 #[test]
@@ -1986,10 +1981,13 @@ fn convert_messages_vision_image_only_no_text_part() {
             mime_type: "image/png".into(),
         }))],
     );
-    let converted = convert_messages_vision(&[msg]);
+    let messages = [msg];
+    let converted = convert_messages(&messages, ImageInput::Send);
     // No text parts collected → only image_url
-    assert_eq!(converted[0].content.len(), 1);
-    assert_matches!(&converted[0].content[0], OpenAiContentPart::ImageUrl { .. });
+    assert_matches!(
+        parts(&converted[0].content),
+        [OpenAiContentPart::ImageUrl { .. }]
+    );
 }
 
 #[test]
@@ -2742,22 +2740,22 @@ fn convert_messages_structured_preserves_internal_variants() {
             ],
         ),
     ];
-    let result = convert_messages_structured(&messages);
+    let result = convert_messages_structured(&messages, ImageInput::Send);
     // Assistant message: content must include the Recall text
     assert_eq!(result[0].role, "assistant");
-    assert_eq!(result[0].content.as_deref(), Some("past context"));
+    assert_eq!(structured_text(&result[0]), Some("past context"));
     assert!(result[0].tool_calls.is_some());
     // User messages: ToolResult becomes role "tool", CodeContext becomes role "user"
     let tool_msg = result
         .iter()
         .find(|m| m.role == "tool")
         .expect("tool message");
-    assert_eq!(tool_msg.content.as_deref(), Some("result"));
+    assert_eq!(structured_text(tool_msg), Some("result"));
     let user_msg = result
         .iter()
         .find(|m| m.role == "user")
         .expect("user message");
-    assert_eq!(user_msg.content.as_deref(), Some("fn main() {}"));
+    assert_eq!(structured_text(user_msg), Some("fn main() {}"));
 }
 
 #[tokio::test]
@@ -3240,7 +3238,7 @@ fn debug_request_json_vision_omits_user_only_messages() {
 }
 
 #[test]
-fn hidden_image_does_not_trigger_vision_path() {
+fn hidden_image_is_not_sent() {
     let mut img = Message::from_parts(
         Role::User,
         vec![MessagePart::Image(Box::new(ImageData {
@@ -3249,7 +3247,7 @@ fn hidden_image_does_not_trigger_vision_path() {
         }))],
     );
     img.metadata = MessageMetadata::user_only();
-    assert!(!has_image_parts(&[img]));
+    assert!(convert_messages(&[img], ImageInput::Send).is_empty());
 }
 
 #[test]
@@ -3267,8 +3265,10 @@ fn hidden_pair_with_visible_summary_is_not_misclassified_as_orphans() {
             }],
         )
     };
-    let result =
-        convert_messages_structured(&[Message::from_legacy(Role::User, "go"), req, resp, summary]);
+    let result = convert_messages_structured(
+        &[Message::from_legacy(Role::User, "go"), req, resp, summary],
+        ImageInput::Send,
+    );
     let json = serde_json::to_string(&result).unwrap();
     assert!(!json.contains("tool_use"), "{json}");
     assert!(!json.contains("\"tool\""), "{json}");
@@ -3277,12 +3277,15 @@ fn hidden_pair_with_visible_summary_is_not_misclassified_as_orphans() {
 
 #[test]
 fn visible_pair_straddling_a_hidden_message_stays_intact() {
-    let result = convert_messages_structured(&[
-        Message::from_legacy(Role::User, "go"),
-        tool_use_msg("t1"),
-        hidden(Role::User, "hidden in between"),
-        tool_result_msg("t1"),
-    ]);
+    let result = convert_messages_structured(
+        &[
+            Message::from_legacy(Role::User, "go"),
+            tool_use_msg("t1"),
+            hidden(Role::User, "hidden in between"),
+            tool_result_msg("t1"),
+        ],
+        ImageInput::Send,
+    );
     let json = serde_json::to_string(&result).unwrap();
     assert!(json.contains("\"tool_call_id\":\"t1\""), "{json}");
     assert!(!json.contains("[tool result"), "{json}");
@@ -3303,11 +3306,11 @@ fn tail_with_note() -> Vec<Message> {
 
 #[test]
 fn runtime_note_is_a_user_message_after_the_tool_messages() {
-    let result = convert_messages_structured(&tail_with_note());
+    let result = convert_messages_structured(&tail_with_note(), ImageInput::Send);
     let roles: Vec<&str> = result.iter().map(|m| m.role.as_str()).collect();
     assert_eq!(roles, vec!["user", "assistant", "tool", "user"]);
     assert_eq!(
-        result[3].content.as_deref(),
+        structured_text(&result[3]),
         Some("<runtime-note>NOTE</runtime-note>")
     );
 }
@@ -3315,8 +3318,8 @@ fn runtime_note_is_a_user_message_after_the_tool_messages() {
 #[test]
 fn plain_openai_path_includes_the_runtime_note_text() {
     let messages = tail_with_note();
-    let converted = convert_messages(&messages);
-    assert!(converted[2].content.contains("NOTE"));
+    let converted = convert_messages(&messages, ImageInput::Send);
+    assert!(as_text(&converted[2].content).contains("NOTE"));
     let json = test_provider()
         .debug_request_json(&messages, &[], false)
         .to_string();
@@ -3872,4 +3875,185 @@ fn cache_slug_of_a_path_url_is_shared_by_reader_and_writer() {
         "{slug}"
     );
     assert!(!slug.contains("secret"), "{slug}");
+}
+
+// --- #7465 / #7467: every request path sends the image parts ---
+
+const IMAGE_DATA_URI: &str = "data:image/png;base64,AQID";
+
+fn vision_provider(base_url: String, vision: bool) -> OpenAiProvider {
+    OpenAiProvider::new(OpenAiConfig {
+        api_key: "test-key".into(),
+        base_url,
+        model: "gpt-4o".into(),
+        max_tokens: 64,
+        embedding_model: None,
+        reasoning_effort: None,
+        context_window: None,
+        completion_tokens_param: None,
+        vision: Some(vision),
+    })
+}
+
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+struct Answer {
+    #[expect(dead_code, reason = "only deserialization of the reply matters")]
+    ok: bool,
+}
+
+/// Run every chat entry point once and return the `messages` array each one sent.
+async fn sent_messages(vision: bool, messages: &[Message]) -> Vec<serde_json::Value> {
+    use tokio_stream::StreamExt as _;
+    use wiremock::{Mock, MockServer};
+
+    let server = MockServer::start().await;
+    Mock::given(wiremock::matchers::method("POST"))
+        .respond_with(crate::testing::openai_chat_response("{\"ok\":true}"))
+        .mount(&server)
+        .await;
+    let p = vision_provider(server.uri(), vision);
+
+    p.chat(messages).await.unwrap();
+    let _: Vec<_> = p.chat_stream(messages).await.unwrap().collect().await;
+    p.chat_with_tools(messages, &[crate::testing::noop_tool()])
+        .await
+        .unwrap();
+    p.chat_typed::<Answer>(messages).await.unwrap();
+
+    let mut sent: Vec<serde_json::Value> = server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| r.body_json::<serde_json::Value>().unwrap()["messages"].take())
+        .collect();
+    sent.push(
+        serde_json::from_slice::<serde_json::Value>(
+            &p.build_typed_chat_body::<Answer>(messages).unwrap(),
+        )
+        .unwrap()["messages"]
+            .take(),
+    );
+    sent
+}
+
+#[tokio::test]
+async fn every_request_path_sends_image_parts() {
+    let expected = serde_json::json!([{
+        "role": "user",
+        "content": [
+            {"type": "text", "text": "look"},
+            {"type": "image_url", "image_url": {"url": IMAGE_DATA_URI}},
+        ],
+    }]);
+
+    let sent = sent_messages(true, &[crate::testing::image_message()]).await;
+
+    assert_eq!(sent.len(), 5);
+    for messages in sent {
+        assert_eq!(messages, expected);
+    }
+}
+
+#[tokio::test]
+async fn provider_without_vision_sends_the_text_placeholder() {
+    let expected = serde_json::json!([
+        {"role": "user", "content": "look[image: image/png, 3 bytes]"}
+    ]);
+
+    let sent = sent_messages(false, &[crate::testing::image_message()]).await;
+
+    assert_eq!(sent.len(), 5);
+    for messages in sent {
+        assert_eq!(messages, expected);
+    }
+}
+
+fn noop_use(id: &str) -> MessagePart {
+    MessagePart::ToolUse {
+        id: id.into(),
+        name: "noop".into(),
+        input: serde_json::json!({}),
+    }
+}
+
+fn noop_result(id: &str) -> MessagePart {
+    MessagePart::ToolResult {
+        tool_use_id: id.into(),
+        content: format!("out {id}"),
+        is_error: false,
+    }
+}
+
+fn png_part() -> MessagePart {
+    MessagePart::Image(Box::new(ImageData {
+        data: vec![1, 2, 3],
+        mime_type: "image/png".into(),
+    }))
+}
+
+/// MCP images are siblings of their `tool_result`; `tool` messages must stay adjacent to the
+/// assistant call, so the images follow them in one `user` message.
+#[tokio::test]
+async fn tool_result_images_follow_all_tool_messages() {
+    let mut results = Message::from_parts(
+        Role::User,
+        vec![noop_result("a"), png_part(), noop_result("b"), png_part()],
+    );
+    results.append_runtime_note("note".into());
+    let messages = [
+        Message::from_legacy(Role::User, "go"),
+        Message::from_parts(Role::Assistant, vec![noop_use("a"), noop_use("b")]),
+        results,
+    ];
+    let image_url = serde_json::json!({"type": "image_url", "image_url": {"url": IMAGE_DATA_URI}});
+
+    let sent =
+        serde_json::to_value(convert_messages_structured(&messages, ImageInput::Send)).unwrap();
+
+    let tail = &sent.as_array().unwrap()[2..];
+    assert_eq!(
+        serde_json::Value::from(tail.to_vec()),
+        serde_json::json!([
+            {"role": "tool", "content": "out a", "tool_call_id": "a"},
+            {"role": "tool", "content": "out b", "tool_call_id": "b"},
+            {"role": "user", "content": [image_url, image_url]},
+            {"role": "user", "content": "note"},
+        ])
+    );
+
+    // The request without tools keeps the tool output next to the images.
+    let plain = serde_json::to_value(convert_messages(&messages, ImageInput::Send)).unwrap();
+    let text = plain[2]["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("out a") && text.contains("out b") && text.ends_with("note"));
+    assert!(!text.contains("[image:"));
+}
+
+/// #7492: an image next to a `tool_result` leaves its placeholder when it is not sent.
+#[tokio::test]
+async fn provider_without_vision_keeps_the_placeholder_next_to_a_tool_result() {
+    const PLACEHOLDER: &str = "[image: image/png, 3 bytes]";
+    let messages = [
+        Message::from_legacy(Role::User, "go"),
+        Message::from_parts(Role::Assistant, vec![noop_use("a")]),
+        Message::from_parts(Role::User, vec![noop_result("a"), png_part()]),
+    ];
+
+    let sent = sent_messages(false, &messages).await;
+
+    assert_eq!(sent.len(), 5);
+    for request in &sent {
+        let json = request.to_string();
+        assert!(json.contains(PLACEHOLDER), "{json}");
+        assert!(!json.contains("image_url"), "{json}");
+    }
+    let structured =
+        serde_json::to_value(convert_messages_structured(&messages, ImageInput::Omit)).unwrap();
+    assert_eq!(
+        serde_json::Value::from(structured.as_array().unwrap()[2..].to_vec()),
+        serde_json::json!([
+            {"role": "tool", "content": "out a", "tool_call_id": "a"},
+            {"role": "user", "content": PLACEHOLDER},
+        ])
+    );
 }

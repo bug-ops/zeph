@@ -1238,14 +1238,15 @@ where
     session_id
 }
 
-/// Run `serve_connection` against a client that opens one session, then does `then` and hangs
-/// up. Returns whether the agent loop ran its code after the input ended.
-async fn serve_one_session_then_hang_up(close_before_hang_up: bool) -> bool {
-    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
-    use tokio_util::compat::{TokioAsyncReadCompatExt as _, TokioAsyncWriteCompatExt as _};
-
+/// A spawner whose first agent loop reports the end of its input, then takes a while to drain.
+/// The second receiver is filled once the loop ran to its end.
+fn draining_spawner() -> (
+    SendAgentSpawner,
+    tokio::sync::oneshot::Receiver<()>,
+    tokio::sync::oneshot::Receiver<()>,
+) {
     let (ended_tx, ended_rx) = tokio::sync::oneshot::channel::<()>();
-    let (drained_tx, mut drained_rx) = tokio::sync::oneshot::channel::<()>();
+    let (drained_tx, drained_rx) = tokio::sync::oneshot::channel::<()>();
     let signals = Arc::new(parking_lot::Mutex::new(Some((ended_tx, drained_tx))));
     let spawner: SendAgentSpawner = Arc::new(move |mut channel: LoopbackChannel, _, _| {
         let signals = signals.lock().take();
@@ -1260,6 +1261,16 @@ async fn serve_one_session_then_hang_up(close_before_hang_up: bool) -> bool {
             }
         }) as Pin<Box<dyn std::future::Future<Output = ()> + 'static>>
     });
+    (spawner, ended_rx, drained_rx)
+}
+
+/// Run `serve_connection` against a client that opens one session, then does `then` and hangs
+/// up. Returns whether the agent loop ran its code after the input ended.
+async fn serve_one_session_then_hang_up(close_before_hang_up: bool) -> bool {
+    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+    use tokio_util::compat::{TokioAsyncReadCompatExt as _, TokioAsyncWriteCompatExt as _};
+
+    let (spawner, ended_rx, mut drained_rx) = draining_spawner();
     let config = AcpServerConfig {
         max_sessions: 4,
         session_idle_timeout_secs: 1800,
@@ -1312,6 +1323,199 @@ async fn connection_close_drains_the_open_sessions() {
 #[tokio::test]
 async fn connection_close_waits_for_a_session_close_in_flight() {
     assert!(serve_one_session_then_hang_up(true).await);
+}
+
+/// #7453: cancelling the shutdown token ends the connection of a client that stays attached,
+/// after its sessions were drained.
+#[tokio::test]
+async fn shutdown_token_closes_the_connection_after_draining_it() {
+    use tokio::io::{AsyncBufReadExt as _, BufReader};
+    use tokio_util::compat::{TokioAsyncReadCompatExt as _, TokioAsyncWriteCompatExt as _};
+
+    let (spawner, _ended_rx, mut drained_rx) = draining_spawner();
+    let config = AcpServerConfig::default();
+    let shutdown = config.shutdown.clone();
+    let (client, server) = tokio::io::duplex(64 * 1024);
+    let (server_read, server_write) = tokio::io::split(server);
+    let serve = crate::transport::stdio::serve_connection(
+        spawner,
+        config,
+        server_write.compat_write(),
+        server_read.compat(),
+        crate::transport::OWNER_KEY_LOCAL.to_owned(),
+    );
+    let (read, mut write) = tokio::io::split(client);
+    let mut lines = BufReader::new(read).lines();
+    let client = async {
+        open_one_session(&mut lines, &mut write).await;
+        shutdown.cancel();
+    };
+
+    let (outcome, ()) = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        tokio::join!(serve, client)
+    })
+    .await
+    .expect("the connection must end without a hang-up");
+
+    outcome.unwrap();
+    assert_eq!(drained_rx.try_recv(), Ok(()), "the session was not drained");
+}
+
+/// A client with terminals whose command outlives it until the server is stopped. During the
+/// stop it asks for a session and a turn, and answers the kill only once both are refused.
+///
+/// Returns the requests that ended the command, and how many of the two were refused.
+async fn stop_during_a_terminal_command<R, W>(
+    lines: &mut tokio::io::Lines<R>,
+    write: &mut W,
+    shutdown: &tokio_util::sync::CancellationToken,
+) -> (Vec<String>, usize)
+where
+    R: tokio::io::AsyncBufRead + Unpin,
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    use tokio::io::AsyncWriteExt as _;
+
+    let initialize = serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+        "params": {"protocolVersion": 1, "clientCapabilities": {"terminal": true}}});
+    write
+        .write_all(format!("{initialize}\n").as_bytes())
+        .await
+        .unwrap();
+    let mut ended = Vec::new();
+    let mut session_id = serde_json::Value::Null;
+    // The kill stays unanswered, so that the stop is under way while the two requests sent
+    // during it are answered.
+    let mut kill_id = None;
+    let mut refused = 0;
+    while let Ok(Some(line)) = lines.next_line().await {
+        let message: serde_json::Value = serde_json::from_str(&line).unwrap();
+        if message["method"].is_null() {
+            match message["id"].as_u64() {
+                Some(2) => session_id = message["result"]["sessionId"].clone(),
+                Some(id @ (3 | 4)) => {
+                    assert!(message["error"].is_object(), "request {id}: {message}");
+                    refused += 1;
+                    if refused == 2 {
+                        let response = serde_json::json!({"jsonrpc": "2.0",
+                            "id": kill_id.take(), "result": {}});
+                        write
+                            .write_all(format!("{response}\n").as_bytes())
+                            .await
+                            .unwrap();
+                    }
+                }
+                _ => {}
+            }
+        }
+        let reply = match message["method"].as_str() {
+            Some("session/request_permission") => {
+                serde_json::json!({"outcome": {"outcome": "selected",
+                    "optionId": "allow_once"}})
+            }
+            Some("terminal/create") => serde_json::json!({"terminalId": "term-1"}),
+            // The command never exits by itself.
+            Some("terminal/wait_for_exit") if ended.is_empty() => {
+                shutdown.cancel();
+                continue;
+            }
+            Some("terminal/wait_for_exit") => serde_json::json!({}),
+            Some("terminal/kill") => {
+                ended.push("terminal/kill".to_owned());
+                kill_id = Some(message["id"].clone());
+                let session = serde_json::json!({"jsonrpc": "2.0", "id": 3,
+                    "method": "session/new",
+                    "params": {"cwd": std::env::temp_dir(), "mcpServers": []}});
+                let prompt = serde_json::json!({"jsonrpc": "2.0", "id": 4,
+                    "method": "session/prompt",
+                    "params": {"sessionId": session_id,
+                        "prompt": [{"type": "text", "text": "hi"}]}});
+                write
+                    .write_all(format!("{session}\n{prompt}\n").as_bytes())
+                    .await
+                    .unwrap();
+                continue;
+            }
+            Some("terminal/release") => {
+                ended.push("terminal/release".to_owned());
+                serde_json::json!({})
+            }
+            // Refused before the initialization has completed.
+            None if message["id"] == 1 => {
+                let session = serde_json::json!({"jsonrpc": "2.0", "id": 2,
+                    "method": "session/new",
+                    "params": {"cwd": std::env::temp_dir(), "mcpServers": []}});
+                write
+                    .write_all(format!("{session}\n").as_bytes())
+                    .await
+                    .unwrap();
+                continue;
+            }
+            _ => continue,
+        };
+        let response = serde_json::json!({"jsonrpc": "2.0", "id": message["id"], "result": reply});
+        write
+            .write_all(format!("{response}\n").as_bytes())
+            .await
+            .unwrap();
+    }
+    (ended, refused)
+}
+
+/// #7453: a terminal command still running when the server is stopped is killed and released
+/// while the connection can still carry the requests, and no new work is taken by then.
+#[tokio::test]
+async fn shutdown_kills_the_running_terminal_command_before_the_connection_closes() {
+    use tokio::io::{AsyncBufReadExt as _, BufReader};
+    use tokio_util::compat::{TokioAsyncReadCompatExt as _, TokioAsyncWriteCompatExt as _};
+    use zeph_tools::ToolExecutor as _;
+
+    // An agent in the middle of a `bash` call when its input ends.
+    let spawner: SendAgentSpawner =
+        Arc::new(|mut channel: LoopbackChannel, ctx: Option<AcpContext>, _| {
+            Box::pin(async move {
+                use zeph_core::channel::Channel as _;
+                let executor = ctx
+                    .and_then(|ctx| ctx.shell_executor)
+                    .expect("the client has terminals");
+                let call = zeph_tools::ToolCall {
+                    tool_id: zeph_tools::ToolName::new("bash"),
+                    params: serde_json::Map::from_iter([("command".to_owned(), "sleep 44".into())]),
+                    attribution: zeph_tools::CallAttribution::default(),
+                    context: None,
+                    tool_call_id: None,
+                };
+                tokio::select! {
+                    _ = executor.execute_tool_call(&call) => {}
+                    () = async { while matches!(channel.recv().await, Ok(Some(_))) {} } => {}
+                }
+            }) as Pin<Box<dyn std::future::Future<Output = ()> + 'static>>
+        });
+    let config = AcpServerConfig::default();
+    let shutdown = config.shutdown.clone();
+    let (client, server) = tokio::io::duplex(64 * 1024);
+    let (server_read, server_write) = tokio::io::split(server);
+    let serve = crate::transport::stdio::serve_connection(
+        spawner,
+        config,
+        server_write.compat_write(),
+        server_read.compat(),
+        crate::transport::OWNER_KEY_LOCAL.to_owned(),
+    );
+    let (read, mut write) = tokio::io::split(client);
+    let mut lines = BufReader::new(read).lines();
+    let client = stop_during_a_terminal_command(&mut lines, &mut write, &shutdown);
+
+    let (outcome, (ended, refused)) =
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            tokio::join!(serve, client)
+        })
+        .await
+        .expect("the connection must end");
+
+    outcome.unwrap();
+    assert_eq!(ended, ["terminal/kill", "terminal/release"]);
+    assert_eq!(refused, 2, "session/new and session/prompt during the stop");
 }
 
 /// #7448: a `session/cancel` that arrives in the same write as its prompt ends it, so the prompt
@@ -1371,35 +1575,10 @@ async fn cancel_sent_right_after_a_prompt_ends_it() {
     assert_eq!(stop_reason, "cancelled");
 }
 
-/// A disconnected connection keeps its `max_sessions` slot until its agent thread ends, so
-/// reconnecting cannot pile up agents that are still saving.
-#[tokio::test]
-async fn a_disconnected_agent_keeps_its_slot_until_it_ends() {
+/// Initialize the HTTP connection of `handle` and open one session on it.
+async fn open_session_over(handle: &ConnectionHandle) {
     use tokio::io::AsyncWriteExt as _;
 
-    let ended = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let spawner: SendAgentSpawner = {
-        let ended = Arc::clone(&ended);
-        Arc::new(move |mut channel: LoopbackChannel, _, _| {
-            let ended = Arc::clone(&ended);
-            Box::pin(async move {
-                use zeph_core::channel::Channel as _;
-                while matches!(channel.recv().await, Ok(Some(_))) {}
-                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-                ended.store(true, std::sync::atomic::Ordering::Release);
-            }) as Pin<Box<dyn std::future::Future<Output = ()> + 'static>>
-        })
-    };
-    let state = AcpHttpState::new(
-        spawner,
-        AcpServerConfig {
-            max_sessions: 1,
-            session_idle_timeout_secs: 1800,
-            ..Default::default()
-        },
-    );
-
-    let (id, handle) = crate::transport::http::create_connection(&state, "owner").unwrap();
     let mut output = handle.output_tx.subscribe();
     for (request_id, request) in [
         serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "initialize",
@@ -1425,6 +1604,54 @@ async fn a_disconnected_agent_keeps_its_slot_until_it_ends() {
             }
         }
     }
+}
+
+/// #7453: the HTTP server's stop waits until the agents of its connections have saved.
+#[tokio::test]
+async fn shutdown_connections_waits_for_the_agents_to_end() {
+    let (spawner, _ended_rx, mut drained_rx) = draining_spawner();
+    let state = AcpHttpState::new(spawner, AcpServerConfig::default());
+    let (_id, handle) = crate::transport::http::create_connection(&state, "owner").unwrap();
+    open_session_over(&handle).await;
+
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        state.shutdown_connections(),
+    )
+    .await
+    .expect("the attached client must not block the stop");
+
+    assert_eq!(drained_rx.try_recv(), Ok(()), "the session was not drained");
+}
+
+/// A disconnected connection keeps its `max_sessions` slot until its agent thread ends, so
+/// reconnecting cannot pile up agents that are still saving.
+#[tokio::test]
+async fn a_disconnected_agent_keeps_its_slot_until_it_ends() {
+    let ended = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let spawner: SendAgentSpawner = {
+        let ended = Arc::clone(&ended);
+        Arc::new(move |mut channel: LoopbackChannel, _, _| {
+            let ended = Arc::clone(&ended);
+            Box::pin(async move {
+                use zeph_core::channel::Channel as _;
+                while matches!(channel.recv().await, Ok(Some(_))) {}
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                ended.store(true, std::sync::atomic::Ordering::Release);
+            }) as Pin<Box<dyn std::future::Future<Output = ()> + 'static>>
+        })
+    };
+    let state = AcpHttpState::new(
+        spawner,
+        AcpServerConfig {
+            max_sessions: 1,
+            session_idle_timeout_secs: 1800,
+            ..Default::default()
+        },
+    );
+
+    let (id, handle) = crate::transport::http::create_connection(&state, "owner").unwrap();
+    open_session_over(&handle).await;
 
     state.remove_connection(&id);
     drop(handle);

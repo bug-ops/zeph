@@ -74,6 +74,10 @@ tracing-subscriber = { workspace = true, features = ["fmt"] }
 wiremock.workspace = true
 
 [[test]]
+name = "acceptance_batch_claude"
+required-features = ["testing"]
+
+[[test]]
 name = "keepalive_ping"
 required-features = ["testing"]
 

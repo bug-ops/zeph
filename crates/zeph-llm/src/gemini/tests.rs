@@ -919,6 +919,7 @@ fn test_parse_single_function_call() {
             content: GeminiContent {
                 role: Some("model".to_owned()),
                 parts: vec![GeminiPart {
+                    thought: None,
                     text: None,
                     inline_data: None,
                     function_call: Some(GeminiFunctionCall {
@@ -952,6 +953,7 @@ fn test_parse_multiple_function_calls() {
                 role: Some("model".to_owned()),
                 parts: vec![
                     GeminiPart {
+                        thought: None,
                         text: None,
                         inline_data: None,
                         function_call: Some(GeminiFunctionCall {
@@ -961,6 +963,7 @@ fn test_parse_multiple_function_calls() {
                         function_response: None,
                     },
                     GeminiPart {
+                        thought: None,
                         text: None,
                         inline_data: None,
                         function_call: Some(GeminiFunctionCall {
@@ -994,12 +997,14 @@ fn test_parse_mixed_text_and_function_call() {
                 role: Some("model".to_owned()),
                 parts: vec![
                     GeminiPart {
+                        thought: None,
                         text: Some("I'll look that up.".to_owned()),
                         inline_data: None,
                         function_call: None,
                         function_response: None,
                     },
                     GeminiPart {
+                        thought: None,
                         text: None,
                         inline_data: None,
                         function_call: Some(GeminiFunctionCall {
@@ -1032,6 +1037,7 @@ fn test_parse_text_only_response() {
             content: GeminiContent {
                 role: Some("model".to_owned()),
                 parts: vec![GeminiPart {
+                    thought: None,
                     text: Some("Hello, world!".to_owned()),
                     inline_data: None,
                     function_call: None,
@@ -1053,6 +1059,7 @@ fn test_parse_null_args_uses_empty_object() {
             content: GeminiContent {
                 role: Some("model".to_owned()),
                 parts: vec![GeminiPart {
+                    thought: None,
                     text: None,
                     inline_data: None,
                     function_call: Some(GeminiFunctionCall {
@@ -1364,6 +1371,7 @@ fn test_mixed_text_and_image_parts() {
 #[test]
 fn test_inline_data_serializes_to_camel_case() {
     let part = GeminiPart {
+        thought: None,
         text: None,
         inline_data: Some(GeminiInlineData {
             mime_type: "image/jpeg".to_owned(),
@@ -2419,4 +2427,33 @@ async fn non_chat_requests_keep_chat_usage() {
 
     assert!(p.list_models_remote().await.is_err());
     assert_eq!(p.last_response_usage(), before, "list_models_remote");
+}
+
+/// #7454: thought summaries are not part of a non-streamed answer.
+#[tokio::test]
+async fn non_streamed_replies_exclude_thought_parts() {
+    let body = r#"{"candidates":[{"content":{"parts":[{"text":"pondering","thought":true},{"text":"ans"},{"text":"wer","thought":false}]}}]}"#;
+    let server = serve_json("application/json", body.to_owned()).await;
+    let p = GeminiProvider::new("key".into(), "gemini-2.5-flash".into(), 1024)
+        .with_base_url(server.uri())
+        .with_include_thoughts(true);
+    let messages = [msg(Role::User, "hi")];
+
+    assert_eq!(p.chat(&messages).await.unwrap(), "answer");
+    let reply = p
+        .chat_with_tools(&messages, &[crate::testing::noop_tool()])
+        .await
+        .unwrap();
+    assert_matches!(reply, ChatResponse::Text { text, .. } if text == "answer");
+}
+
+#[tokio::test]
+async fn reply_with_only_thought_parts_is_empty() {
+    let body = r#"{"candidates":[{"content":{"parts":[{"text":"pondering","thought":true}]}}]}"#;
+    let server = serve_json("application/json", body.to_owned()).await;
+    let p = GeminiProvider::new("key".into(), "gemini-2.5-flash".into(), 1024)
+        .with_base_url(server.uri());
+
+    let err = p.chat(&[msg(Role::User, "hi")]).await.unwrap_err();
+    assert_matches!(err, LlmError::EmptyResponse { .. });
 }

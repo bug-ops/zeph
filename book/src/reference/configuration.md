@@ -613,8 +613,8 @@ enabled = true              # Enable smart output filtering for tool results
 #   { pattern = "*", action = "ask" },
 # ]
 
-# Declarative policy compiler for tool call authorization (requires policy-enforcer feature).
-# See docs/src/advanced/policy-enforcer.md for the full guide.
+# Declarative policy compiler for tool call authorization (off by default).
+# See book/src/advanced/policy-enforcer.md for the full guide.
 # [tools.policy]
 # enabled = false           # Enable policy enforcement (default: false)
 # default_effect = "deny"   # Fallback when no rule matches: "allow" or "deny" (default: "deny")
@@ -633,7 +633,7 @@ enabled = true              # Enable smart output filtering for tool results
 # tool = "shell"
 # paths = ["/tmp/*"]
 
-# Supplementary OAP authorization layer (requires policy-enforcer feature).
+# Supplementary OAP authorization layer. Enabled with at least one rule, it turns the enforcer on.
 # Rules are merged into PolicyEnforcer after [tools.policy.rules] (policy takes precedence).
 # [tools.authorization]
 # enabled = false            # Enable OAP authorization (default: false)

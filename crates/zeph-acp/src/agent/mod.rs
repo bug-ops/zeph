@@ -27,7 +27,7 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 use zeph_common::task_supervisor::TaskSupervisor;
 use zeph_core::channel::{LoopbackChannel, RevocableMessage};
-use zeph_core::{ContentSanitizer, LoopbackEvent, PendingModelSwitch, StopHint};
+use zeph_core::{ContentSanitizer, PendingModelSwitch, StopHint};
 use zeph_llm::any::AnyProvider;
 use zeph_llm::provider::LlmProvider as _;
 use zeph_mcp::McpManager;
@@ -224,7 +224,7 @@ pub(crate) type NotifyReceiver =
 ///
 /// Most agent output reaches the client through [`LoopbackChannel`] and is only flushed to
 /// the IDE as part of a `session/prompt` response (see `helpers::loopback_event_to_updates`
-/// and `drain_agent_events`). Some failures are discovered before any prompt is ever sent —
+/// and `output`). Some failures are discovered before any prompt is ever sent —
 /// e.g. session hydration in `spawn_acp_agent` (`zeph` binary crate) hitting
 /// `SessionError::AlreadyLocked` — so a client that never prompts, or whose first prompt is
 /// cancelled before the drain, would otherwise never learn persistence degraded (#5519).
@@ -305,16 +305,12 @@ pub(crate) struct SessionConfigSeed {
 
 /// Monotonic counter assigned to every `SessionEntry` at construction (`make_session_entry`).
 ///
-/// Lets `turn::PromptChannelGuard`, captured at the start of a turn, detect at restore time
-/// whether the session map still holds the *same* entry it started with. `do_load_session` /
-/// `do_resume_session` both early-return without inserting anything if the `SessionId` is
-/// already present in the map — so a fresh `SessionEntry` only ever lands under an id that a
-/// prior `do_close_session`/`do_delete_session` has already `remove()`-d. Neither of those
-/// removals waits for or aborts any turn still in flight on that session, so a
-/// `PromptChannelGuard` acquired before the close can outlive it and still be holding the
-/// (now orphaned) receiver when the id is reloaded/resumed (#6666). The fresh entry gets a new
-/// generation, so the stale guard's later `Drop` can tell its receiver is no longer the live
-/// one and skip clobbering the reloaded session's `output_rx`.
+/// Lets the claim of a prompt on its session detect, when it is released, whether the session
+/// map still holds the *same* entry it was made on. `do_load_session` / `do_resume_session` both
+/// early-return without inserting anything if the `SessionId` is already present in the map — so
+/// a fresh `SessionEntry` only ever lands under an id that a prior close or delete has already
+/// removed. Neither removal waits for a turn still in flight, so a claim made before the close
+/// can outlive it, and must then not free the reloaded session (#6666).
 static SESSION_ENTRY_GENERATION: AtomicU64 = AtomicU64::new(0);
 
 /// Tokens of the prompts of a session whose requests are not answered yet.
@@ -327,9 +323,8 @@ pub(crate) struct SessionEntry {
     /// Every unanswered prompt, the one in flight included; `session/cancel` and the end of the
     /// session cancel them all (#7448).
     pub(crate) open_prompts: OpenPrompts,
-    /// Receiver is owned solely by the `prompt()` handler.
-    /// `Mutex` instead of `RefCell` so `SessionEntry` is `Send`.
-    pub(crate) output_rx: Mutex<Option<mpsc::Receiver<LoopbackEvent>>>,
+    /// The agent's output, read by the session's router task.
+    pub(crate) output: output::SessionOutput,
     /// Identity stamp from [`SESSION_ENTRY_GENERATION`], assigned once at construction.
     /// See that constant's doc for why this exists.
     pub(crate) generation: u64,
@@ -364,10 +359,6 @@ pub(crate) struct SessionEntry {
     /// Sampling-temperature preset for this session, advertised under the `model_config`
     /// `session/set_config_option` category (`config_id = "temperature"`).
     temperature_preset: Mutex<zeph_config::AcpTemperaturePreset>,
-    /// Shell executor for this session, retained so the event loop can release terminals
-    /// after `tool_call_update` notifications are sent (ACP requires the terminal to
-    /// remain alive until after the notification that embeds it).
-    pub(crate) shell_executor: Option<AcpShellExecutor>,
     /// Join handle for this session's agent-loop task (`spawn_local`, spawned in
     /// `do_new_session`/`do_load_session`/`do_fork_session`/`do_resume_session`).
     ///
@@ -395,7 +386,7 @@ pub(crate) struct SessionEntry {
     pub(crate) elicitation_bridge_handle: Option<JoinHandle<()>>,
     /// Lifetime token and cost totals for the session-close usage summary.
     #[cfg(feature = "unstable-session-usage")]
-    pub(crate) usage_accumulator: Mutex<SessionUsageAccumulator>,
+    pub(crate) usage_accumulator: Arc<Mutex<SessionUsageAccumulator>>,
 }
 
 /// Cancel the turn of a session on its shared `cancel_signal`.
@@ -410,6 +401,7 @@ pub(crate) fn cancel_turn(cancel_signal: &tokio::sync::Notify) {
 
 impl Drop for SessionEntry {
     fn drop(&mut self) {
+        self.output.stop();
         if let Some(handle) = self.agent_loop_handle.lock().take() {
             handle.abort();
         }
@@ -475,6 +467,9 @@ pub struct ZephAcpAgentState {
     drains: TaskTracker,
     /// Cancelled when the connection ends; drains then give their IDE MCP servers up at once.
     connection_closed: CancellationToken,
+    /// The sessions' terminal handlers, so that a closing connection can wait until they have
+    /// killed and released what the drains cancelled.
+    terminal_handlers: TaskTracker,
     pub(crate) agent_name: String,
     agent_version: String,
     max_sessions: usize,
@@ -622,7 +617,7 @@ impl ZephAcpAgentState {
                 self.timeouts.terminal_secs,
             );
             // EXEMPT(#5144): per-session handler, same reasoning as perm_handler above.
-            tokio::spawn(shell_handler);
+            tokio::spawn(self.terminal_handlers.track_future(shell_handler));
             Some(shell_exec)
         } else {
             None
@@ -673,21 +668,11 @@ impl ZephAcpAgentState {
         let Some(tx) = tx else {
             return Err(acp::Error::internal_error().data("session not found"));
         };
-        let (ack_tx, ack_rx) = oneshot::channel();
-        tx.send((notification, ack_tx))
-            .await
-            .map_err(|_| acp::Error::internal_error().data("notification channel closed"))?;
-        let timeout = std::time::Duration::from_millis(self.timeouts.notify_ack_timeout_ms);
-        tokio::time::timeout(timeout, ack_rx)
-            .await
-            .map_err(|_| {
-                tracing::warn!(
-                    timeout_ms = self.timeouts.notify_ack_timeout_ms,
-                    "notification ack timed out — IDE client may be hung"
-                );
-                acp::Error::internal_error().data("notification ack timed out")
-            })?
-            .map_err(|_| acp::Error::internal_error().data("notification ack lost"))
+        output::deliver_notification(&tx, notification, self.notify_ack_timeout()).await
+    }
+
+    fn notify_ack_timeout(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(self.timeouts.notify_ack_timeout_ms)
     }
 
     /// Fire-and-forget notification via the session's notify channel (no ack).
@@ -880,8 +865,7 @@ impl ZephAcpAgentState {
             // Before the interrupt, so that a prompt queued behind the running turn never starts
             // and one still fetching its content is never queued.
             entry.cancel_prompts();
-            // A prompt in flight holds the output receiver.
-            if entry.output_rx.lock().is_none() {
+            if entry.current_prompt.lock().is_some() {
                 cancel_turn(&entry.cancel_signal);
             } else {
                 entry.cancel_signal.notify_waiters();
@@ -1099,6 +1083,7 @@ mod lsp_events;
 pub(crate) use lsp_events::decode_notification;
 mod mcp_ext;
 mod model;
+mod output;
 mod reaper;
 mod session;
 mod slash;
@@ -1408,7 +1393,6 @@ mod notify_timeout_tests {
             io,
             "test-model".to_owned(),
             std::path::PathBuf::from("."),
-            None,
             provider_override,
             SessionConfigSeed {
                 thinking_enabled: false,

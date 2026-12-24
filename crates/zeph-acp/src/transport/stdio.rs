@@ -17,11 +17,13 @@
 //! to the pipe can inject messages. For multi-tenant scenarios, use the HTTP/WS
 //! transport which provides bearer-token session binding.
 
+use std::pin::Pin;
 use std::sync::Arc;
 
 use agent_client_protocol as acp;
 use futures::{AsyncWrite, AsyncWriteExt as _};
 use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
+use tokio_util::sync::CancellationToken;
 use zeph_memory::store::SqliteStore;
 
 use crate::agent::{AgentSpawner, ZephAcpAgentState, run_agent};
@@ -133,7 +135,8 @@ pub(crate) async fn build_agent_state(
 /// insufficient for complex sessions. 8 MiB provides comfortable headroom.
 const ACP_AGENT_STACK_SIZE: usize = 8 * 1024 * 1024;
 
-/// Run the ACP server over stdin/stdout until the connection closes.
+/// Run the ACP server over stdin/stdout until the connection closes or
+/// [`AcpServerConfig::shutdown`] is cancelled. The sessions are shut down before it returns.
 ///
 /// Agent futures are `!Send` and deeply nested, so the dispatcher runs on a
 /// dedicated OS thread with an 8 MiB stack and a `current_thread` Tokio runtime
@@ -161,6 +164,7 @@ pub async fn serve_stdio(
         );
     }
 
+    let shutdown = server_config.shutdown.clone();
     let state = build_agent_state(
         spawner,
         server_config,
@@ -190,13 +194,13 @@ pub async fn serve_stdio(
                 }
             };
             let local = tokio::task::LocalSet::new();
+            let connection = Box::pin(run_agent(
+                state,
+                acp::ByteStreams::new(stdout, tokio::io::stdin().compat()),
+            ));
             let result = rt
-                .block_on(local.run_until(run_agent(
-                    state,
-                    acp::ByteStreams::new(stdout, tokio::io::stdin().compat()),
-                )))
+                .block_on(local.run_until(serve_and_close(&teardown_state, connection, &shutdown)))
                 .map_err(|e| AcpError::Transport(e.to_string()));
-            rt.block_on(local.run_until(teardown_state.close_connection()));
             let _ = tx.send(result);
         })
         .map_err(|e| AcpError::Transport(format!("failed to spawn stdio agent thread: {e}")))?;
@@ -232,16 +236,40 @@ where
     W: futures::AsyncWrite + Unpin + Send + 'static,
     R: futures::AsyncRead + Unpin + Send + 'static,
 {
+    let shutdown = server_config.shutdown.clone();
     let state = build_agent_state(spawner, server_config, owner_key).await;
     let local = tokio::task::LocalSet::new();
-    let result = local
-        .run_until(run_agent(
-            Arc::clone(&state),
-            acp::ByteStreams::new(writer, reader),
-        ))
+    let transport = acp::ByteStreams::new(writer, reader);
+    let connection = Box::pin(run_agent(Arc::clone(&state), transport));
+    local
+        .run_until(serve_and_close(&state, connection, &shutdown))
         .await
-        .map_err(|e| AcpError::Transport(e.to_string()));
-    // The per-connection runtime drops after this returns, so the sessions are drained first.
-    local.run_until(state.close_connection()).await;
+        .map_err(|e| AcpError::Transport(e.to_string()))
+}
+
+/// Serve `connection` until it ends or `shutdown` is cancelled, then drain the sessions, which
+/// the per-connection runtime would otherwise drop.
+///
+/// On shutdown the connection is served during the drain, so that it still carries what the
+/// drain asks of the client, such as killing a running terminal command (#7453).
+async fn serve_and_close(
+    state: &ZephAcpAgentState,
+    mut connection: Pin<Box<impl Future<Output = acp::Result<()>>>>,
+    shutdown: &CancellationToken,
+) -> acp::Result<()> {
+    let ended = tokio::select! {
+        result = &mut connection => Some(result),
+        () = shutdown.cancelled() => None,
+    };
+    let mut close = std::pin::pin!(state.close_connection());
+    let result = if let Some(result) = ended {
+        result
+    } else {
+        tokio::select! {
+            () = &mut close => return Ok(()),
+            result = &mut connection => result,
+        }
+    };
+    close.await;
     result
 }

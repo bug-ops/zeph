@@ -585,7 +585,6 @@ mod tests {
                         io,
                         "claude:opus".to_owned(),
                         std::path::PathBuf::from("."),
-                        None,
                         Arc::default(),
                         crate::agent::SessionConfigSeed {
                             thinking_enabled: false,

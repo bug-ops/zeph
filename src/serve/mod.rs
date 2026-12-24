@@ -52,6 +52,7 @@ use zeph_common::task_supervisor::{RestartPolicy, TaskDescriptor, TaskSupervisor
 use zeph_core::serve::{CloseMode, LiveSessionRegistry};
 
 use self::deps::ServeAgentDeps;
+use crate::shutdown_signal::{drain_deadline, wait_for_shutdown_signal};
 
 /// How often `serve.evict` scans [`LiveSessionRegistry::idle_candidates`].
 const EVICT_SCAN_INTERVAL: Duration = Duration::from_mins(1);
@@ -105,6 +106,8 @@ pub(crate) struct AppState {
 
 /// Run `zeph serve-sessions` until a shutdown signal (SIGTERM/Ctrl-C) is received.
 ///
+/// `cancel` is cancelled when the server starts to stop.
+///
 /// Dispatches to [`run_serve_with_acp`] when `args.acp` is set and the `acp-http` feature is
 /// compiled in; otherwise serves the plain `/sessions*` HTTP/SSE API alone.
 ///
@@ -116,6 +119,7 @@ pub(crate) struct AppState {
 pub(crate) async fn handle_serve_sessions_command(
     args: ServeSessionsArgs,
     config_path: Option<&std::path::Path>,
+    cancel: CancellationToken,
 ) -> anyhow::Result<()> {
     use crate::bootstrap::{load_config_or_default, resolve_config_path};
 
@@ -139,6 +143,7 @@ pub(crate) async fn handle_serve_sessions_command(
                 config_path,
                 http_addr,
                 max_sessions,
+                cancel,
             ))
             .await;
         }
@@ -171,7 +176,6 @@ pub(crate) async fn handle_serve_sessions_command(
     let has_auth_token = auth_token.as_deref().is_some_and(|t| !t.trim().is_empty());
     check_require_auth_guard(serve_config, http_addr, has_auth_token)?;
 
-    let cancel = tokio_util::sync::CancellationToken::new();
     let supervisor = TaskSupervisor::new(cancel.clone());
     let registry = Arc::new(LiveSessionRegistry::new());
     let state = AppState {
@@ -216,12 +220,15 @@ async fn serve_listener(
     router: axum::Router,
     cancel: CancellationToken,
 ) -> std::io::Result<()> {
-    let result = axum::serve(
+    let server = axum::serve(
         listener,
         router.into_make_service_with_connect_info::<SocketAddr>(),
     )
-    .with_graceful_shutdown(cancel.clone().cancelled_owned())
-    .await;
+    .with_graceful_shutdown(cancel.clone().cancelled_owned());
+    let result = tokio::select! {
+        result = server => result,
+        () = drain_deadline(&cancel) => Ok(()),
+    };
     cancel.cancel();
     result
 }
@@ -262,6 +269,7 @@ async fn run_serve_with_acp(
     config_path: Option<&std::path::Path>,
     http_addr: SocketAddr,
     max_sessions: usize,
+    cancel: CancellationToken,
 ) -> anyhow::Result<()> {
     // Serve wires no hooks or MCP tools today (see `ServeSessionsArgs::safe_mode` doc), so
     // there is no media-passthrough surface to gate here — pass `false` unconditionally.
@@ -294,7 +302,6 @@ async fn run_serve_with_acp(
     // reachable non-loopback with no token at all.
     check_acp_auth_guard(&acp_bind_addr, acp_has_auth_configured)?;
 
-    let cancel = tokio_util::sync::CancellationToken::new();
     let supervisor = Arc::new(TaskSupervisor::new(cancel.clone()));
     let (serve_deps, acp_deps, _acp_keepalive) =
         Box::pin(crate::acp::build_combined_deps(&app, &supervisor)).await?;
@@ -315,7 +322,8 @@ async fn run_serve_with_acp(
     spawn_evict_task(&supervisor, &registry, serve_config.session_idle_ttl_secs);
 
     let mut acp_deps = acp_deps;
-    let acp_server_config = crate::acp::acp_http_server_config(&mut acp_deps);
+    let mut acp_server_config = crate::acp::acp_http_server_config(&mut acp_deps);
+    acp_server_config.shutdown = cancel.clone();
     let spawner = crate::acp::acp_http_ready_spawner(Arc::new(acp_deps)).await;
     let acp_http_state =
         zeph_acp::AcpHttpState::new(spawner, acp_server_config).with_store(memory_sqlite);
@@ -327,7 +335,7 @@ async fn run_serve_with_acp(
     // process exit; routing it through the shared `supervisor` would need an `AcpHttpState` API
     // change and is deliberately deferred as follow-up scope, not part of #5420.
     acp_http_state.start_reaper();
-    let acp_router = acp_listener_router(acp_http_state, &cancel);
+    let acp_router = acp_listener_router(acp_http_state.clone(), &cancel);
 
     let http_listener = tokio::net::TcpListener::bind(http_addr)
         .await
@@ -348,6 +356,8 @@ async fn run_serve_with_acp(
         serve_listener(http_listener, http_router, cancel.clone()),
         serve_listener(acp_listener, acp_router, cancel.clone()),
     );
+    // The ACP sessions use the supervisor's services while they shut down.
+    acp_http_state.shutdown_connections().await;
     finish_serve(&registry, &supervisor).await;
     http_result.map_err(|e| anyhow::anyhow!("http server error: {e}"))?;
     acp_result.map_err(|e| anyhow::anyhow!("ACP http server error: {e}"))?;
@@ -581,28 +591,6 @@ async fn evict_loop(
     }
 }
 
-/// Waits for SIGTERM (Unix) or Ctrl-C, whichever arrives first.
-async fn wait_for_shutdown_signal() {
-    #[cfg(unix)]
-    {
-        let Ok(mut term) =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-        else {
-            tracing::warn!("failed to install SIGTERM handler; only Ctrl-C will trigger shutdown");
-            let _ = tokio::signal::ctrl_c().await;
-            return;
-        };
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => {}
-            _ = term.recv() => {}
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = tokio::signal::ctrl_c().await;
-    }
-}
-
 #[cfg(test)]
 mod server_stop_tests {
     use std::time::Duration;
@@ -657,6 +645,34 @@ mod server_stop_tests {
         })
         .await
         .expect("the server must stop with a stream attached");
+        served.unwrap();
+    }
+
+    /// #7453: a request that never completes must not keep the stopped server running.
+    #[tokio::test]
+    async fn a_request_that_never_completes_does_not_block_the_server_stop() {
+        let router = axum::Router::new().route("/", axum::routing::post(|_body: String| async {}));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let cancel = CancellationToken::new();
+
+        let client = async {
+            let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+            stream
+                .write_all(b"POST / HTTP/1.1\r\nhost: localhost\r\ncontent-length: 8\r\n\r\nab")
+                .await
+                .unwrap();
+            // Lets the server read the request head before it is told to stop.
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            cancel.cancel();
+            stream
+        };
+
+        let (served, _open) = tokio::time::timeout(Duration::from_secs(15), async {
+            tokio::join!(serve_listener(listener, router, cancel.clone()), client)
+        })
+        .await
+        .expect("the server must stop with a request unfinished");
         served.unwrap();
     }
 

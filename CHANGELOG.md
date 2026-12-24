@@ -24,6 +24,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- `acp`: cancel and server stop kill IDE terminal commands, finished terminals are released, and self-started turn output is delivered between prompts. (#7458, #7452, #7469) (#7493)
+- `acp`: `SIGTERM`/`Ctrl-C` drain sessions with a bounded wait; `/model` keeps the temperature preset; every `bash_stdin` payload is shown and granted. **BREAKING:** new `AcpServerConfig::shutdown`; `AcpShellExecutor::release_terminal` removed. (#7453, #7464) (#7493)
+- `tools`: rollback snapshots cover the execution directory and redirection targets next to operators or quotes; restore replaces files atomically; background shell runs are audited but not rolled back. (#7461, #7468, #7459) (#7493)
+- `llm`: OpenAI and compatible providers send images in streamed, tool and typed chat; models without vision get a text placeholder. Gemini replies no longer include thought summaries, Gonka embeddings keep the chat time-to-first-token. (#7465, #7467, #7492, #7454, #7456, #7457) (#7493)
+- `cost`: Claude model aliases are priced like their dated ids; docs no longer name a `policy-enforcer` feature. (#7460, #7394) (#7493)
+- `sanitizer`: digit groups of UUIDs are no longer redacted as card numbers. (#7462) (#7493)
+- `testing`: removed or stabilized load-sensitive tests. (#7463, #7447) (#7493)
 - `acp`: connection close saves open sessions; fixes early prompt end, cancel during link fetch and model names after a switch. HTTP and WebSocket share one `max_sessions` limit, a slot held until its agent ends; opening a session still being saved waits up to 20 s. **BREAKING:** `ZephAcpAgentState::close_connection` replaces `release_ide_mcp_on_close`; new `RevocableMessage::id` and `LoopbackEvent::PromptStarted`; override slots hold `PendingModelSwitch`. (#7450, #7444, #7448, #7443) (#7466)
 - `agent`: `max_turn_requests` is reported only when the tool iteration limit is exhausted. (#7442) (#7466)
 - `tools`: a timed-out shell command is rolled back by `auto_rollback`, and timeout and cancel also end a command that closed its output. (#7440, #7441) (#7466)

@@ -20,6 +20,9 @@
 //! - **Transactional rollback** — when enabled, file snapshots are taken before execution
 //!   and, with `auto_rollback`, restored when the command times out or exits with a rollback
 //!   code (2 and above, or the codes in `auto_rollback_exit_codes`).
+//!
+//! Background runs (`background: true`) are audited only: no snapshot, rollback or checkpoint
+//! covers them, whatever the transaction and checkpoint settings say.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -571,7 +574,7 @@ impl<T> std::ops::Deref for DebugIgnored<T> {
 /// Produced by [`ShellExecutor::resolve_context`] and passed to the inner execute
 /// functions. The canonical `cwd` is what `cmd.current_dir` receives — identical to
 /// the path that was validated against `allowed_paths`.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct ResolvedContext {
     /// Canonical absolute working directory (follows all symlinks).
     pub(crate) cwd: PathBuf,
@@ -1012,7 +1015,8 @@ impl ShellExecutor {
         self.check_permissions(command, skip_confirm).await?;
         self.validate_sandbox_with_cwd(command, &resolved.cwd)?;
 
-        let (snapshot, snapshot_warning, snap_paths) = self.capture_snapshot_for(command)?;
+        let (snapshot, snapshot_warning, snap_paths) =
+            self.capture_snapshot_for(command, &resolved.cwd)?;
 
         if let Some(ref tx) = self.tool_event_tx {
             let sandbox_profile = self
@@ -1130,6 +1134,7 @@ impl ShellExecutor {
     fn capture_snapshot_for(
         &self,
         block: &str,
+        cwd: &std::path::Path,
     ) -> Result<
         (
             Option<TransactionSnapshot>,
@@ -1141,7 +1146,7 @@ impl ShellExecutor {
         if !(self.transactional || self.checkpoints_enabled) || !is_write_command(block) {
             return Ok((None, None, Vec::new()));
         }
-        let raw_paths = affected_paths(block, &self.transaction_scope_matchers);
+        let raw_paths = affected_paths(block, cwd, &self.transaction_scope_matchers);
         if raw_paths.is_empty() {
             return Ok((None, None, Vec::new()));
         }
@@ -1152,30 +1157,31 @@ impl ShellExecutor {
         // sequences or that falls outside `allowed_paths_canonical`.
         let paths: Vec<std::path::PathBuf> = raw_paths
             .into_iter()
-            .filter(|p| {
-                let s = p.to_string_lossy();
-                if has_traversal(&s) {
+            .filter_map(|written| {
+                if has_traversal(&written.to_string_lossy()) {
                     tracing::warn!(
-                        path = %p.display(),
+                        path = %written.display(),
                         "checkpoint: skipping path with traversal sequence"
                     );
-                    return false;
+                    return None;
                 }
+                // The command resolves relative paths against its own cwd, not that of Zeph.
+                let path = cwd.join(written);
                 if !self.allowed_paths_canonical.is_empty() {
-                    let canonical = canonicalize_or_nearest_ancestor(p);
+                    let canonical = canonicalize_or_nearest_ancestor(&path);
                     if !self
                         .allowed_paths_canonical
                         .iter()
                         .any(|a| canonical.starts_with(a))
                     {
                         tracing::warn!(
-                            path = %p.display(),
+                            path = %path.display(),
                             "checkpoint: skipping out-of-sandbox path"
                         );
-                        return false;
+                        return None;
                     }
                 }
-                true
+                Some(path)
             })
             .collect();
         if paths.is_empty() {
@@ -2115,6 +2121,12 @@ impl ShellExecutor {
         use std::sync::atomic::Ordering;
 
         if self.shutting_down.load(Ordering::Acquire) {
+            self.audit_refused_spawn(
+                command,
+                "background run refused: the executor is shutting down".to_owned(),
+                resolved,
+            )
+            .await;
             return Err(ToolError::Blocked {
                 command: command.to_owned(),
             });
@@ -2124,68 +2136,99 @@ impl ShellExecutor {
         self.validate_sandbox_with_cwd(command, &resolved.cwd)?;
 
         let run_id = RunId::new();
-        let mut runs = self.background_runs.lock();
-        if runs.len() >= self.max_background_runs {
-            return Err(ToolError::Blocked {
-                command: format!(
-                    "background run cap reached (max_background_runs={})",
-                    self.max_background_runs
-                ),
-            });
-        }
         let abort = CancellationToken::new();
-        runs.insert(
-            run_id,
-            BackgroundHandle {
-                command: command.to_owned(),
-                started_at: std::time::Instant::now(),
-                abort: abort.clone(),
-                child_pid: None,
-            },
-        );
-        drop(runs);
+        let admitted = {
+            let mut runs = self.background_runs.lock();
+            let admitted = runs.len() < self.max_background_runs;
+            if admitted {
+                runs.insert(
+                    run_id,
+                    BackgroundHandle {
+                        command: command.to_owned(),
+                        started_at: std::time::Instant::now(),
+                        abort: abort.clone(),
+                        child_pid: None,
+                    },
+                );
+            }
+            admitted
+        };
+        if !admitted {
+            let reason = format!(
+                "background run cap reached (max_background_runs={})",
+                self.max_background_runs
+            );
+            self.audit_refused_spawn(command, reason.clone(), resolved)
+                .await;
+            return Err(ToolError::Blocked { command: reason });
+        }
 
         let tool_event_tx = self.tool_event_tx.clone();
         let background_completion_tx = self.background_completion_tx.clone();
         let background_runs = Arc::clone(&self.background_runs);
         let timeout = self.background_timeout;
-        let env = resolved.env.clone();
-        let cwd = resolved.cwd.clone();
         let sandbox = self.sandbox.clone().zip(self.sandbox_policy.clone());
-        let command_owned = command.to_owned();
+        self.record_audit(
+            command,
+            AuditResult::Allowed,
+            0,
+            None,
+            None,
+            false,
+            Some(resolved),
+        );
+        // Created here so a task dropped before its first poll still leaves an entry.
+        let audit = BackgroundAudit {
+            logger: self.audit_logger.clone(),
+            command: command.to_owned(),
+            resolved: resolved.clone(),
+            started: Instant::now(),
+            recorded: false,
+        };
 
         if let Some(ref sup) = self.task_supervisor {
             let task_name: Arc<str> = Arc::from(format!("shell_bg_{run_id}").as_str());
             drop(sup.spawn_oneshot(task_name, move || {
                 run_background_task_with_env(
                     run_id,
-                    command_owned,
                     timeout,
                     abort,
                     background_runs,
                     tool_event_tx,
                     background_completion_tx,
-                    env,
-                    cwd,
                     sandbox,
+                    audit,
                 )
             }));
         } else {
             tokio::spawn(run_background_task_with_env(
                 run_id,
-                command_owned,
                 timeout,
                 abort,
                 background_runs,
                 tool_event_tx,
                 background_completion_tx,
-                env,
-                cwd,
                 sandbox,
+                audit,
             ));
         }
+        self.flush_audit().await;
 
         Ok(run_id)
+    }
+
+    /// Audit a background spawn that was turned down.
+    async fn audit_refused_spawn(&self, command: &str, reason: String, resolved: &ResolvedContext) {
+        self.log_audit_with_context(
+            command,
+            AuditResult::Blocked { reason },
+            0,
+            None,
+            None,
+            false,
+            resolved,
+        )
+        .await;
     }
 
     /// Cancel all in-flight background runs.
@@ -2243,35 +2286,101 @@ impl ShellExecutor {
     }
 }
 
-/// Drive a background shell run from spawn to completion, using a pre-resolved `env`
-/// and `cwd` from `resolve_context` instead of reading `skill_env`/process-env at spawn time.
+/// Bytes of output a background completion keeps.
+const BACKGROUND_OUTPUT_LIMIT: usize = 4096;
+
+/// The single final audit entry of a background run.
+///
+/// Dropping it unrecorded records the run as cancelled, so a task stopped from outside leaves
+/// an entry too.
+struct BackgroundAudit {
+    logger: Option<Arc<AuditLogger>>,
+    command: String,
+    resolved: ResolvedContext,
+    started: Instant,
+    recorded: bool,
+}
+
+impl BackgroundAudit {
+    fn record(&mut self, result: AuditResult, exit_code: Option<i32>, truncated: bool) {
+        self.recorded = true;
+        let duration_ms = u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        if let Some(ref logger) = self.logger {
+            logger.record(&ShellExecutor::build_audit_entry(
+                &self.command,
+                result,
+                duration_ms,
+                None,
+                exit_code,
+                truncated,
+                Some(&self.resolved),
+            ));
+        }
+    }
+
+    async fn finish(&mut self, result: AuditResult, exit_code: i32, truncated: bool) {
+        self.record(result, Some(exit_code), truncated);
+        if let Some(ref logger) = self.logger {
+            logger.flush().await;
+        }
+    }
+}
+
+impl Drop for BackgroundAudit {
+    fn drop(&mut self) {
+        if !self.recorded {
+            self.record(AuditResult::Cancelled, None, false);
+        }
+    }
+}
+
+fn background_audit_result(termination: BashTermination, exit_code: i32, out: &str) -> AuditResult {
+    match termination {
+        BashTermination::TimedOut => AuditResult::Timeout,
+        BashTermination::Cancelled => AuditResult::Cancelled,
+        BashTermination::LaunchFailed => AuditResult::Error {
+            message: out.to_owned(),
+        },
+        BashTermination::Exited => audit_result_for(ToolStatus::from_exit_code(exit_code), out),
+    }
+}
+
+/// Drive a background shell run from spawn to completion, using the context that
+/// `resolve_context` produced instead of reading `skill_env`/process-env at spawn time.
 #[expect(
     clippy::too_many_arguments,
     reason = "These independent inputs are required together at this boundary; a parameter struct would only relocate them."
 )]
 async fn run_background_task_with_env(
     run_id: RunId,
-    command: String,
     timeout: Duration,
     abort: CancellationToken,
     background_runs: Arc<Mutex<HashMap<RunId, BackgroundHandle>>>,
     tool_event_tx: Option<ToolEventTx>,
     background_completion_tx: Option<tokio::sync::mpsc::Sender<BackgroundCompletion>>,
-    env: HashMap<String, String>,
-    cwd: PathBuf,
     sandbox: Option<(Arc<dyn Sandbox>, SandboxPolicy)>,
+    // A parameter outlives the locals, so the child is killed before this records.
+    mut audit: BackgroundAudit,
 ) {
+    let command = audit.command.clone();
     let started_at = std::time::Instant::now();
 
     let sandbox_pair = sandbox
         .as_ref()
         .map(|(sandbox, policy)| (sandbox.as_ref(), policy));
-    let spawned =
-        build_shell_command(&command, &env, &cwd, sandbox_pair).and_then(SandboxedCommand::spawn);
+    let spawned = build_shell_command(
+        &command,
+        &audit.resolved.env,
+        &audit.resolved.cwd,
+        sandbox_pair,
+    )
+    .and_then(SandboxedCommand::spawn);
     let mut running = match spawned {
         Ok(running) => running,
         Err(run) => {
             background_runs.lock().remove(&run_id);
+            let result = background_audit_result(run.termination, run.envelope.exit_code, &run.out);
+            audit.finish(result, run.envelope.exit_code, false).await;
             let completion = BackgroundCompletion {
                 run_id,
                 exit_code: run.envelope.exit_code,
@@ -2328,13 +2437,17 @@ async fn run_background_task_with_env(
     let elapsed_ms = u64::try_from(started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
     let exit_code = envelope.exit_code;
     let success = termination == BashTermination::Exited && exit_code == 0;
-    let truncated = crate::executor::truncate_tool_output_at(&out, 4096);
+    let output = crate::executor::truncate_tool_output_at(&out, BACKGROUND_OUTPUT_LIMIT);
 
     background_runs.lock().remove(&run_id);
+    let result = background_audit_result(termination, exit_code, &out);
+    audit
+        .finish(result, exit_code, out.len() > BACKGROUND_OUTPUT_LIMIT)
+        .await;
     let completion = BackgroundCompletion {
         run_id,
         exit_code,
-        output: truncated,
+        output,
         success,
         elapsed_ms,
         command,
