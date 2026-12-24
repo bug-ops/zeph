@@ -8,19 +8,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
-- `vault`: new vaults use the post-quantum ML-KEM-768 + X25519 recipient; `zeph vault migrate-pq` and a `vault.key_wrap` doctor check for existing ones. **BREAKING:** older releases cannot read them, and every non-comment key file line must be an age identity. (#7266) (#7317) (#7493)
-- `sub-agents`: `effort` in definitions and `/agent spawn|bg --model/--effort` overrides. **BREAKING:** new fields on `SubAgentDef`, `TranscriptMeta` and `AgentCommand::{Spawn,Background}`; `def_name_for_resume` became `resume_target`. (#6917) (#7317) (#7493)
-- `mcp`: OAuth with a pre-registered client or a client ID metadata document (`[mcp.servers.oauth.client]`); a client secret requires `issuer`. **BREAKING:** new config and transport fields and `McpError` variants. (#6914) (#7317) (#7493)
-- `tui`, `acp`, `--json`: Claude thinking summaries are shown (`thinking_chunk` event). **BREAKING:** `ChatResponse::Text` gained `thinking`. (#7287) (#7317) (#7493)
-- `ci`: weekly check for Claude model ids missing from the model or price table. (#7278) (#7317) (#7493)
-- `security`: `unwrap_used`/`expect_used` gates on request-path crates and fuzz targets for network decoders. (#7037) (#7317) (#7493)
-- `llm`: Claude Opus 5.6 and Sonnet 5.6 models with pricing; `claude-sonnet-5-6` is the default and the retired-model replacement, requests send `thinking.display = "summarized"` and resend once on `schema_enforcement_failed`. (#7276) (#7285) (#7493)
-- `llm`: `LlmError::InvalidResponse` for a reply whose tool call cannot be decoded. (#7277) (#7285) (#7493)
-- `acp`: accept client system prompts in append mode (text blocks, up to 16 KiB) and advertise the `systemPrompt` session capability. (#7251) (#7493)
-- `a2a`: the server serves its agent card at `/.well-known/agent-card.json`; `agent.json` remains as an alias. (#7251) (#7493)
-- `ci`: PR change tiering (`ci_impact.py`), `ci:full` and `automerge` labels, sccache backend setup, repository hygiene and ast-grep invariant gates, `mise.toml` tool pins and tasks, opt-in AI spec review and issue dedup workflows. (#7251) (#7493)
-- `ci`: `automerge` label syncs the branch and enables squash auto-merge (needs the `AUTOMERGE_TOKEN` secret), `automerge-sync` refreshes labelled PRs after each push to main, PR unit-test shards run only impacted crates, three ast-grep rules replace the integrity-audit script. (#7262) (#7493)
-- `scripts`: `fit_feedback_calibration.py` fits a monotone calibration curve for `correction_confidence_calibration` from labelled `core.feedback.classify` events. (#7262) (#7493)
+- `vault`: new vaults use the post-quantum ML-KEM-768 + X25519 recipient; `zeph vault migrate-pq` and a `vault.key_wrap` doctor check for existing ones. **BREAKING:** older releases cannot read them, and every non-comment key file line must be an age identity. (#7266) (#7317)
+- `sub-agents`: `effort` in definitions and `/agent spawn|bg --model/--effort` overrides. **BREAKING:** new fields on `SubAgentDef`, `TranscriptMeta` and `AgentCommand::{Spawn,Background}`; `def_name_for_resume` became `resume_target`. (#6917) (#7317)
+- `mcp`: OAuth with a pre-registered client or a client ID metadata document (`[mcp.servers.oauth.client]`); a client secret requires `issuer`. **BREAKING:** new config and transport fields and `McpError` variants. (#6914) (#7317)
+- `tui`, `acp`, `--json`: Claude thinking summaries are shown (`thinking_chunk` event). **BREAKING:** `ChatResponse::Text` gained `thinking`. (#7287) (#7317)
+- `ci`: weekly check for Claude model ids missing from the model or price table. (#7278) (#7317)
+- `security`: `unwrap_used`/`expect_used` gates on request-path crates and fuzz targets for network decoders. (#7037) (#7317)
+- `llm`: Claude Opus 5.6 and Sonnet 5.6 models with pricing; `claude-sonnet-5-6` is the default and the retired-model replacement, requests send `thinking.display = "summarized"` and resend once on `schema_enforcement_failed`. (#7276) (#7285)
+- `llm`: `LlmError::InvalidResponse` for a reply whose tool call cannot be decoded. (#7277) (#7285)
+- `acp`: accept client system prompts in append mode (text blocks, up to 16 KiB) and advertise the `systemPrompt` session capability. (#7251)
+- `a2a`: the server serves its agent card at `/.well-known/agent-card.json`; `agent.json` remains as an alias. (#7251)
+- `ci`: PR change tiering (`ci_impact.py`), `ci:full` and `automerge` labels, sccache backend setup, repository hygiene and ast-grep invariant gates, `mise.toml` tool pins and tasks, opt-in AI spec review and issue dedup workflows. (#7251)
+- `ci`: `automerge` label syncs the branch and enables squash auto-merge (needs the `AUTOMERGE_TOKEN` secret), `automerge-sync` refreshes labelled PRs after each push to main, PR unit-test shards run only impacted crates, three ast-grep rules replace the integrity-audit script. (#7262)
+- `scripts`: `fit_feedback_calibration.py` fits a monotone calibration curve for `correction_confidence_calibration` from labelled `core.feedback.classify` events. (#7262)
 
 ### Fixed
 
