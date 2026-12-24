@@ -24,11 +24,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
-- `acp`: connection close saves open sessions; fixes early prompt end, cancel during link fetch and model names after a switch. HTTP and WebSocket share one `max_sessions` limit, a slot held until its agent ends; opening a session still being saved waits up to 20 s. **BREAKING:** `ZephAcpAgentState::close_connection` replaces `release_ide_mcp_on_close`; new `RevocableMessage::id` and `LoopbackEvent::PromptStarted`; override slots hold `PendingModelSwitch`. (#7450, #7444, #7448, #7443)
-- `agent`: `max_turn_requests` is reported only when the tool iteration limit is exhausted. (#7442)
-- `tools`: a timed-out shell command is rolled back by `auto_rollback`, and timeout and cancel also end a command that closed its output. (#7440, #7441)
-- `llm`: Gemini output usage includes thinking tokens, Gonka and Cocoon streams request usage (not verified against a live backend), and embedding and model-list requests keep the last chat usage. (#7437, #7436, #7439)
-- `config`: the `zeph-core` copy of `default.toml` has the current `[cost]` defaults. (#7449)
+- `acp`: connection close saves open sessions; fixes early prompt end, cancel during link fetch and model names after a switch. HTTP and WebSocket share one `max_sessions` limit, a slot held until its agent ends; opening a session still being saved waits up to 20 s. **BREAKING:** `ZephAcpAgentState::close_connection` replaces `release_ide_mcp_on_close`; new `RevocableMessage::id` and `LoopbackEvent::PromptStarted`; override slots hold `PendingModelSwitch`. (#7450, #7444, #7448, #7443) (#7466)
+- `agent`: `max_turn_requests` is reported only when the tool iteration limit is exhausted. (#7442) (#7466)
+- `tools`: a timed-out shell command is rolled back by `auto_rollback`, and timeout and cancel also end a command that closed its output. (#7440, #7441) (#7466)
+- `llm`: Gemini output usage includes thinking tokens, Gonka and Cocoon streams request usage (not verified against a live backend), and embedding and model-list requests keep the last chat usage. (#7437, #7436, #7439) (#7466)
+- `config`: the `zeph-core` copy of `default.toml` has the current `[cost]` defaults. (#7449) (#7466)
 - `agent`, `acp`: speculative stream draining and ACP sessions carry the state needed by the fixes below. **BREAKING:** `SpeculativeStreamDrainer::new` also takes `started: Instant`; `zeph_acp::SessionContext` gains `discarded`. (#7421) (#7451)
 - `tools`: permission rules match the real input of each tool, in ACP sessions relative to the session directory, and prompts name the tool. **BREAKING:** existing path rules for file tools, `deny` included, now take effect; ACP `bash` rules also see `args`. (#7421) (#7451)
 - `channels`: Telegram, Discord and Slack show confirmation prompts as literal text, and Telegram guest contexts decline at once. **BREAKING:** `ConfirmLoop` requires `confirm_send_literal`. (#7421) (#7451)
