@@ -24,7 +24,8 @@ use zeph_common::SkillTrustLevel;
 #[serde(rename_all = "lowercase")]
 #[non_exhaustive]
 pub enum AutonomyLevel {
-    /// Read-only tools: `read`, `find_path`, `grep`, `list_directory`, `web_scrape`, `fetch`
+    /// Read-only tools: `read`, `find_path`, `grep`, `list_directory`, `web_scrape`, `fetch`,
+    /// `load_skill`, `invoke_skill`, `read_overflow`
     ReadOnly,
     /// Default: rule-based permissions with confirmations.
     #[default]

@@ -17,6 +17,10 @@ use crate::agent::ZephAcpAgent;
 const MAX_IMPORT_EVENTS: usize = 10_000;
 const MAX_SESSION_ID_LEN: usize = 128;
 
+/// Handled by `handlers/delete_session.rs`, not by [`dispatch`]: it answers from a connection
+/// task, after the session has drained.
+pub(crate) const SESSION_DELETE_METHOD: &str = "_session/delete";
+
 // ── Types ─────────────────────────────────────────────────────────────────────
 
 #[derive(Deserialize)]
@@ -116,6 +120,20 @@ pub(crate) struct WorkingDirUpdateResponse {
     pub updated: bool,
 }
 
+/// The session a `_session/delete` request names.
+///
+/// # Errors
+///
+/// Returns `invalid_request` when the params do not decode or the id is malformed.
+pub(crate) fn parse_session_delete(
+    params: serde_json::Value,
+) -> acp::Result<acp::v1::schema::SessionId> {
+    let params: SessionDeleteParams = serde_json::from_value(params)
+        .map_err(|e| acp::Error::invalid_request().data(e.to_string()))?;
+    validate_session_id(&params.session_id)?;
+    Ok(acp::v1::schema::SessionId::new(params.session_id.as_str()))
+}
+
 // ── Dispatch ──────────────────────────────────────────────────────────────────
 
 /// Dispatch an `ExtRequest` to the appropriate custom method handler.
@@ -133,7 +151,6 @@ pub(crate) fn dispatch<'a>(
     match req.method.as_ref() {
         "_session/list" => Some(Box::pin(handle_session_list(agent, &req.params))),
         "_session/get" => Some(Box::pin(handle_session_get(agent, &req.params))),
-        "_session/delete" => Some(Box::pin(handle_session_delete(agent, &req.params))),
         "_session/export" => Some(Box::pin(handle_session_export(agent, &req.params))),
         "_session/import" => Some(Box::pin(handle_session_import(agent, &req.params))),
         "_agent/tools" => Some(Box::pin(handle_agent_tools(agent, &req.params))),
@@ -154,7 +171,7 @@ pub(crate) fn decode_params(method: &str, params: &str) {
         "_session/get" => {
             let _ = serde_json::from_str::<SessionGetParams>(params);
         }
-        "_session/delete" => {
+        SESSION_DELETE_METHOD => {
             let _ = serde_json::from_str::<SessionDeleteParams>(params);
         }
         "_session/export" => {
@@ -343,41 +360,6 @@ async fn handle_session_get(
         events,
     };
     to_ext_response(&resp)
-}
-
-async fn handle_session_delete(
-    agent: &ZephAcpAgent,
-    raw: &Arc<RawValue>,
-) -> acp::Result<acp::v1::schema::ExtResponse> {
-    tracing::warn!("_session/delete is deprecated, use session/delete instead");
-    let params: SessionDeleteParams = parse_params(raw)?;
-    validate_session_id(&params.session_id)?;
-
-    let acp_id = acp::v1::schema::SessionId::new(params.session_id.as_str());
-    let removed_memory = agent.sessions.lock().remove(&acp_id).is_some();
-    if removed_memory {
-        // cancel_signal already dropped with the entry; nothing extra needed.
-        tracing::debug!(session_id = %params.session_id, "removed in-memory ACP session");
-    }
-
-    let removed_store = if let Some(ref store) = agent.store {
-        match store
-            .delete_acp_session_for_owner(&params.session_id, &agent.owner_key)
-            .await
-        {
-            Ok(existed) => existed,
-            Err(e) => {
-                tracing::warn!(error = %e, session_id = %params.session_id, "failed to delete ACP session from store");
-                false
-            }
-        }
-    } else {
-        false
-    };
-
-    to_ext_response(&SessionDeleteResponse {
-        deleted: removed_memory || removed_store,
-    })
 }
 
 async fn handle_session_export(

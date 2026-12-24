@@ -84,22 +84,10 @@ impl<C: crate::channel::Channel> Agent<C> {
         zeph_llm::model_cache::ModelCache::for_slug(&slug)
     }
 
-    /// Refresh the remote model cache, then return a result message.
+    /// Refresh the active provider's remote model cache, then return a result message.
+    ///
+    /// The fetch replaces only that provider's list; a failed one leaves the old list in place.
     pub(crate) async fn model_refresh_as_string(&mut self) -> String {
-        if let Some(cache_dir) = dirs::cache_dir() {
-            let models_dir = cache_dir.join("zeph").join("models");
-            let _ = tokio::task::spawn_blocking(move || {
-                if let Ok(entries) = std::fs::read_dir(&models_dir) {
-                    for entry in entries.flatten() {
-                        let path = entry.path();
-                        if path.extension().and_then(|e| e.to_str()) == Some("json") {
-                            let _ = std::fs::remove_file(&path);
-                        }
-                    }
-                }
-            })
-            .await;
-        }
         match self.provider.list_models_remote().await {
             Ok(models) => format!("Fetched {} models.", models.len()),
             Err(e) => format!("Error fetching models: {e}"),
@@ -368,6 +356,34 @@ mod tests {
         MockChannel, MockToolExecutor, create_test_registry, mock_provider,
     };
     use super::*;
+
+    /// #7425: a refresh replaces the active provider's model list only.
+    #[tokio::test]
+    async fn model_refresh_keeps_other_providers_cache() {
+        let cache = std::mem::DropGuard::new(
+            zeph_llm::model_cache::ModelCache::for_slug("test_7425_other_provider"),
+            |cache| cache.invalidate(),
+        );
+        let model = zeph_llm::model_cache::RemoteModelInfo {
+            id: "m".into(),
+            display_name: "m".into(),
+            context_window: None,
+            created_at: None,
+        };
+        cache.save(&[model]).await.unwrap();
+        let mut agent = Agent::new(
+            mock_provider(vec![]),
+            MockChannel::new(vec![]),
+            create_test_registry(),
+            None,
+            5,
+            MockToolExecutor::no_tools(),
+        );
+
+        agent.model_refresh_as_string().await;
+
+        assert!(cache.load().unwrap().is_some());
+    }
 
     // ── /think-tokens, /reasoning-effort (#3098) ─────────────────────────
 

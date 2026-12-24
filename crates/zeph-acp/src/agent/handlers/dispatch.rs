@@ -7,7 +7,9 @@ use std::sync::Arc;
 
 use agent_client_protocol as acp;
 
+use super::delete_session::handle_ext_session_delete;
 use crate::agent::ZephAcpAgentState;
+use crate::custom::SESSION_DELETE_METHOD;
 
 /// Handle an unrecognised ACP dispatch message.
 pub(crate) async fn handle_dispatch(
@@ -16,6 +18,10 @@ pub(crate) async fn handle_dispatch(
     state: Arc<ZephAcpAgentState>,
 ) -> acp::Result<acp::Handled<acp::v1::Dispatch>> {
     match message {
+        acp::v1::Dispatch::Request(raw, responder) if raw.method() == SESSION_DELETE_METHOD => {
+            handle_ext_session_delete(raw.params().clone(), responder, &cx, state)?;
+            Ok(acp::Handled::Yes)
+        }
         acp::v1::Dispatch::Request(ref raw, ref _responder) => {
             let method = raw.method().to_owned();
             let params = raw.params().clone();

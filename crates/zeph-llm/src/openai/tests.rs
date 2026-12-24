@@ -2042,7 +2042,7 @@ fn cache_slug_localhost_with_port() {
 #[test]
 fn cache_slug_leaves_userinfo_out() {
     assert_eq!(
-        host_cache_slug("http://user:secret@llm.example.com:8000/v1"),
+        endpoint_cache_slug("http://user:secret@llm.example.com:8000/v1"),
         "llm_example_com_8000"
     );
 }
@@ -3815,4 +3815,60 @@ async fn list_models_retries_a_rate_limited_request() {
     crate::model_cache::ModelCache::for_slug(&provider.cache_slug()).invalidate();
 
     assert_eq!(models.unwrap()[0].id, "retried-model");
+}
+
+/// #7411: base URLs that differ only in path keep separate model lists.
+#[test]
+fn cache_slug_separates_base_url_paths() {
+    let urls = [
+        "https://gw.example/v1",
+        "https://gw.example/a-b/v1",
+        "https://gw.example/a/b/v1",
+        "https://gw.example/A/b/v1",
+    ];
+    let slugs: std::collections::HashSet<_> =
+        urls.iter().map(|url| endpoint_cache_slug(url)).collect();
+
+    assert_eq!(slugs.len(), urls.len(), "{slugs:?}");
+}
+
+/// The path is appended only when it names something other than the default API root.
+#[test]
+fn cache_slug_keeps_the_host_form_for_the_default_path() {
+    for url in [
+        "https://gw.example",
+        "https://gw.example/",
+        "https://gw.example/v1",
+        "https://gw.example/v1/?key=value#part",
+    ] {
+        assert_eq!(endpoint_cache_slug(url), "gw_example", "{url}");
+    }
+}
+
+/// The slug a config reader computes is the one the provider writes, and names one file.
+#[test]
+fn cache_slug_of_a_path_url_is_shared_by_reader_and_writer() {
+    let url = "http://user:secret@gw.example:8000/Team.a/v1/";
+    let provider = OpenAiProvider::new(OpenAiConfig {
+        api_key: "k".into(),
+        base_url: url.into(),
+        model: "model".into(),
+        max_tokens: 1024,
+        embedding_model: None,
+        reasoning_effort: None,
+        context_window: None,
+        completion_tokens_param: None,
+        vision: None,
+    });
+    let slug = provider.cache_slug();
+
+    assert_eq!(
+        crate::model_cache::writer_slug(zeph_config::ProviderKind::Compatible, Some(url)),
+        Some(slug.clone())
+    );
+    assert!(
+        slug.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'),
+        "{slug}"
+    );
+    assert!(!slug.contains("secret"), "{slug}");
 }

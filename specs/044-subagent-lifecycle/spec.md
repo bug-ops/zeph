@@ -907,8 +907,19 @@ The sub-agent loop (`handle_tool_step`, `crates/zeph-subagent/src/agent_loop.rs`
 ### Known limits
 
 - A model call canceled before the provider reports usage is not billed
-- A shell command abandoned by cancel gets no audit entry and no transactional rollback
 - The "Plan failed" message sends up to 500 characters of each failed task's output without the scrub above
+
+## 26. Foreground Cancel and Failure Notices (#7422, #7407)
+
+- A foreground `/agent spawn` and `/agent resume` run under a fresh cancel token wired to Ctrl+C before the sub-agent is spawned, so the first command of a session can be interrupted too
+- Cancelling that token cancels the sub-agent itself, dismisses a pending secret prompt or `ask_user` question and reports the run as cancelled. The parent does not wait for the sub-agent to unwind
+- A background sub-agent whose result cannot be collected, for any error, is reported with the scrubbed error text. A cancelled run stays `Canceled`, every other one is `Failed`
+- A foreground run that failed or was cancelled is reaped by the background poll without a second notice. A completed foreground run is still announced there, because the foreground reply carries only a 120-character status snippet
+
+### Key Invariants
+
+- NEVER reap a failed background sub-agent with only a log line
+- NEVER let a foreground wait ignore the turn cancel token
 
 ## 24. See Also
 

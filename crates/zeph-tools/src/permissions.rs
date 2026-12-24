@@ -50,6 +50,16 @@ impl PermissionPolicy {
     /// Check permission for a tool invocation. First matching glob wins.
     #[must_use]
     pub fn check(&self, tool_id: &str, input: &str) -> PermissionAction {
+        self.check_spellings(tool_id, &[input])
+    }
+
+    /// [`check`](Self::check) for one value that has several spellings, such as the absolute and
+    /// relative form of a path: the first rule that matches any of them decides.
+    pub(crate) fn check_spellings<S: AsRef<str>>(
+        &self,
+        tool_id: &str,
+        spellings: &[S],
+    ) -> PermissionAction {
         match self.autonomy_level {
             AutonomyLevel::ReadOnly => {
                 if READONLY_TOOLS.contains(&tool_id) {
@@ -63,10 +73,13 @@ impl PermissionPolicy {
                 let Some(rules) = self.rules.get(tool_id) else {
                     return PermissionAction::Ask;
                 };
-                let normalized = input.to_lowercase();
+                let normalized: Vec<String> = spellings
+                    .iter()
+                    .map(|s| s.as_ref().to_lowercase())
+                    .collect();
                 for rule in rules {
                     if let Ok(pat) = Pattern::new(&rule.pattern.to_lowercase())
-                        && pat.matches(&normalized)
+                        && normalized.iter().any(|value| pat.matches(value))
                     {
                         return rule.action;
                     }

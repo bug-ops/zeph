@@ -13,6 +13,8 @@ zeph --daemon
 
 The daemon bootstraps a complete agent using a `LoopbackChannel` for internal I/O, starts the A2A server, and runs under `DaemonSupervisor` with PID file lifecycle and graceful Ctrl-C shutdown. Connect a TUI client with `--connect` for real-time streaming interaction.
 
+Tool calls that need confirmation are declined by default, because nobody can be asked. See [Confirmations in Serve and Daemon Mode](../reference/security.md#confirmations-in-serve-and-daemon-mode).
+
 See the [Daemon Mode guide](../guides/daemon-mode.md) for configuration, usage, and architecture details.
 
 ## Daemon Supervisor

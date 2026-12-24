@@ -3,7 +3,9 @@
 
 //! Trust-level enforcement layer for tool execution.
 
-use zeph_common::{SkillName, TurnTrustFloor};
+use std::path::{Path, PathBuf};
+
+use zeph_common::{SkillName, ToolName, TurnTrustFloor};
 
 use crate::SkillTrustLevel;
 
@@ -44,6 +46,196 @@ pub(crate) fn quarantine_denial_message(tool_id: &str, active_skills: &[SkillNam
     }
 }
 
+/// Parameters that carry the target of a call to a tool without a row in [`RuleInput::of`].
+const TARGET_KEYS: [&str; 8] = [
+    "command",
+    "file_path",
+    "path",
+    "query",
+    "url",
+    "uri",
+    "source",
+    "destination",
+];
+
+/// What the permission rules of one call are matched against.
+struct RuleInput {
+    /// Each value is checked on its own; one value can have several spellings.
+    values: Vec<Vec<String>>,
+    /// The values as the model sent them, for the confirmation or denial.
+    shown: String,
+}
+
+impl RuleInput {
+    /// Takes only the parameters `tool_id` reads, so a key the tool ignores can neither satisfy
+    /// a rule nor describe the call. An unknown tool is checked against every [`TARGET_KEYS`]
+    /// value present.
+    fn of(
+        tool_id: &str,
+        params: &serde_json::Map<String, serde_json::Value>,
+        tool_dir: Option<&Path>,
+    ) -> Self {
+        // (keys read, keys that are file system paths, whether the tool has no row of its own)
+        let (keys, paths, unlisted): (&[&str], &[&str], bool) = match tool_id {
+            "bash" => (&["command"], &[], false),
+            "read"
+            | "write"
+            | "edit"
+            | "grep"
+            | "list_directory"
+            | "create_directory"
+            | "delete_path"
+            | "set_working_directory"
+            | "diagnostics"
+            | "read_file"
+            | "write_file" => (&["path"], &["path"], false),
+            "move_path" | "copy_path" => (
+                &["source", "destination"],
+                &["source", "destination"],
+                false,
+            ),
+            "find_path" => (&["pattern", "path"], &["path"], false),
+            "fetch" | "web_scrape" => (&["url"], &[], false),
+            "web_search" | "memory_search" => (&["query"], &[], false),
+            "search_code" => (&["query", "symbol"], &[], false),
+            // Their `path` is not a path below the working directory.
+            "load_skill" | "module_summary" => (&["path"], &[], false),
+            _ => (&TARGET_KEYS, &[], true),
+        };
+        let mut found: Vec<(&str, &str)> = keys
+            .iter()
+            .filter_map(|&key| Some((key, params.get(key)?.as_str()?)))
+            .collect();
+        if tool_id == "grep" && found.is_empty() {
+            found.push(("path", "."));
+        }
+
+        let mut values: Vec<Vec<String>> = found
+            .iter()
+            .map(|&(key, value)| {
+                if paths.contains(&key) {
+                    path_spellings(value, tool_dir)
+                } else {
+                    vec![value.to_owned()]
+                }
+            })
+            .collect();
+        if tool_id == "bash"
+            && let Some(line) = command_with_args(params)
+        {
+            values.push(vec![line]);
+        }
+
+        let shown = match found.as_slice() {
+            [(_, value)] if !unlisted => (*value).to_owned(),
+            [(_, source), (_, destination)] if matches!(tool_id, "move_path" | "copy_path") => {
+                format!("{source} -> {destination}")
+            }
+            _ => found
+                .iter()
+                .map(|(key, value)| format!("{key}: {value}"))
+                .collect::<Vec<_>>()
+                .join(", "),
+        };
+        Self { values, shown }
+    }
+
+    /// The strictest decision over all values: deny, then ask, then allow.
+    fn decide(&self, policy: &PermissionPolicy, tool_id: &str) -> PermissionAction {
+        let strictness = |action: &PermissionAction| match action {
+            PermissionAction::Allow => 0,
+            PermissionAction::Ask => 1,
+            _ => 2,
+        };
+        self.values
+            .iter()
+            .map(|spellings| policy.check_spellings(tool_id, spellings))
+            .max_by_key(strictness)
+            .unwrap_or_else(|| policy.check(tool_id, ""))
+    }
+}
+
+/// `command` followed by `args`, as the ACP `bash` runs them.
+///
+/// It is matched but not shown: the local shell ignores `args`, so showing them would let a call
+/// add harmless looking text to the prompt.
+fn command_with_args(params: &serde_json::Map<String, serde_json::Value>) -> Option<String> {
+    let command = params.get("command")?.as_str()?;
+    let args = params.get("args")?.as_array()?;
+    (!args.is_empty()).then(|| {
+        std::iter::once(command)
+            .chain(args.iter().filter_map(serde_json::Value::as_str))
+            .collect::<Vec<_>>()
+            .join(" ")
+    })
+}
+
+/// The absolute form of `path`, and the relative one when it is below the directory the tool
+/// resolves it against: `tool_dir`, or else the current directory.
+///
+/// Symbolic links are not resolved: a resolved form would stop matching the pattern the user wrote.
+fn path_spellings(path: &str, tool_dir: Option<&Path>) -> Vec<String> {
+    let path = Path::new(path);
+    let (absolute, base) = match tool_dir {
+        Some(dir) => (
+            crate::file::join_normalized(dir, path),
+            Some(dir.to_path_buf()),
+        ),
+        None => (
+            crate::file::absolute_path(path),
+            std::env::current_dir().ok(),
+        ),
+    };
+    let relative = base.and_then(|base| {
+        let below = absolute.strip_prefix(base).ok()?;
+        Some(if below.as_os_str().is_empty() {
+            ".".to_owned()
+        } else {
+            below.display().to_string()
+        })
+    });
+    std::iter::once(absolute.display().to_string())
+        .chain(relative)
+        .collect()
+}
+
+/// Tools that resolve a relative path against a directory of their own, not the process
+/// directory.
+///
+/// Path rules must match the file a tool opens, so the gate has to know that directory, for
+/// example the session directory of the IDE file tools in an ACP session.
+///
+/// # Examples
+///
+/// ```
+/// use zeph_tools::{ToolDirectory, ToolName};
+///
+/// let directory = ToolDirectory::new("/work/session", [ToolName::new("read_file")]);
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolDirectory {
+    dir: PathBuf,
+    tool_ids: Vec<ToolName>,
+}
+
+impl ToolDirectory {
+    /// `dir` must be the directory the tools named by `tool_ids` join relative paths to. Such
+    /// tools are expected not to expand `~`.
+    #[must_use]
+    pub fn new(dir: impl Into<PathBuf>, tool_ids: impl IntoIterator<Item = ToolName>) -> Self {
+        Self {
+            dir: dir.into(),
+            tool_ids: tool_ids.into_iter().collect(),
+        }
+    }
+
+    fn of_tool(&self, tool_id: &ToolName) -> Option<&Path> {
+        self.tool_ids
+            .contains(tool_id)
+            .then_some(self.dir.as_path())
+    }
+}
+
 /// Wraps an inner `ToolExecutor` and applies trust-level permission overlays.
 pub struct TrustGateExecutor<T: ToolExecutor> {
     inner: T,
@@ -54,6 +246,7 @@ pub struct TrustGateExecutor<T: ToolExecutor> {
     /// `QUARANTINE_DENIED`. `None` until [`with_mcp_tool_ids`](Self::with_mcp_tool_ids) attaches
     /// the handle published by the agent's single MCP tool-list writer.
     mcp_tool_ids: Option<McpToolIdsHandle>,
+    tool_directory: Option<ToolDirectory>,
 }
 
 impl<T: ToolExecutor + std::fmt::Debug> std::fmt::Debug for TrustGateExecutor<T> {
@@ -63,6 +256,7 @@ impl<T: ToolExecutor + std::fmt::Debug> std::fmt::Debug for TrustGateExecutor<T>
             .field("policy", &self.policy)
             .field("effective_trust", &self.effective_trust())
             .field("mcp_tool_ids", &self.mcp_tool_ids)
+            .field("tool_directory", &self.tool_directory)
             .finish()
     }
 }
@@ -75,7 +269,15 @@ impl<T: ToolExecutor> TrustGateExecutor<T> {
             policy,
             effective_trust: TurnTrustFloor::new(SkillTrustLevel::Trusted),
             mcp_tool_ids: None,
+            tool_directory: None,
         }
+    }
+
+    /// Matches the path rules of the tools in `directory` against that directory.
+    #[must_use]
+    pub fn with_tool_directory(mut self, directory: ToolDirectory) -> Self {
+        self.tool_directory = Some(directory);
+        self
     }
 
     /// Attaches the live MCP tool-id registry consulted by the Quarantine deny rule.
@@ -139,12 +341,9 @@ impl<T: ToolExecutor> TrustGateExecutor<T> {
     /// the policy itself is intentionally kept — `active_skills` is used only to make the
     /// denial message name the turn's active skill set instead of misattributing the block to
     /// `tool_id` itself.
-    fn check_trust(
-        &self,
-        tool_id: &str,
-        input: &str,
-        active_skills: &[SkillName],
-    ) -> Result<(), ToolError> {
+    fn check_trust(&self, call: &ToolCall) -> Result<(), ToolError> {
+        let tool_id = call.tool_id.as_str();
+        let active_skills = &call.attribution.active_skills;
         match self.effective_trust() {
             SkillTrustLevel::Blocked => {
                 return Err(ToolError::Blocked {
@@ -178,13 +377,18 @@ impl<T: ToolExecutor> TrustGateExecutor<T> {
             return Ok(());
         }
 
-        match self.policy.check(tool_id, input) {
+        let tool_dir = self
+            .tool_directory
+            .as_ref()
+            .and_then(|directory| directory.of_tool(&call.tool_id));
+        let input = RuleInput::of(tool_id, &call.params, tool_dir);
+        match input.decide(&self.policy, tool_id) {
             PermissionAction::Allow => Ok(()),
             PermissionAction::Ask => Err(ToolError::ConfirmationRequired {
-                command: input.to_owned(),
+                command: input.shown,
             }),
             _ => Err(ToolError::Blocked {
-                command: input.to_owned(),
+                command: input.shown,
             }),
         }
     }
@@ -234,20 +438,7 @@ impl<T: ToolExecutor> ToolExecutor for TrustGateExecutor<T> {
     }
 
     async fn execute_tool_call(&self, call: &ToolCall) -> Result<Option<ToolOutput>, ToolError> {
-        let input = call
-            .params
-            .get("command")
-            .or_else(|| call.params.get("file_path"))
-            .or_else(|| call.params.get("query"))
-            .or_else(|| call.params.get("url"))
-            .or_else(|| call.params.get("uri"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
-        self.check_trust(
-            call.tool_id.as_str(),
-            input,
-            &call.attribution.active_skills,
-        )?;
+        self.check_trust(call)?;
         self.inner.execute_tool_call(call).await
     }
 
@@ -314,21 +505,8 @@ impl<T: ToolExecutor> ToolExecutor for TrustGateExecutor<T> {
     /// executing the tool. The speculative engine calls this to skip dispatch for tools
     /// that require user approval.
     fn requires_confirmation(&self, call: &crate::executor::ToolCall) -> bool {
-        let input = call
-            .params
-            .get("command")
-            .or_else(|| call.params.get("file_path"))
-            .or_else(|| call.params.get("query"))
-            .or_else(|| call.params.get("url"))
-            .or_else(|| call.params.get("uri"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
         matches!(
-            self.check_trust(
-                call.tool_id.as_str(),
-                input,
-                &call.attribution.active_skills,
-            ),
+            self.check_trust(call),
             Err(ToolError::ConfirmationRequired { .. })
         )
     }
@@ -423,6 +601,319 @@ mod tests {
 
         let result = gate.execute_tool_call(&make_call("read")).await;
         assert!(result.is_ok());
+    }
+
+    fn call_with(tool_id: &str, params: &[(&str, &str)]) -> ToolCall {
+        let mut call = make_call(tool_id);
+        call.params = params
+            .iter()
+            .map(|(key, value)| ((*key).to_owned(), serde_json::Value::from(*value)))
+            .collect();
+        call
+    }
+
+    fn policy_for(tool_id: &str, rules: &[(&str, PermissionAction)]) -> PermissionPolicy {
+        let rules = rules
+            .iter()
+            .map(|(pattern, action)| crate::permissions::PermissionRule {
+                pattern: (*pattern).to_owned(),
+                action: *action,
+            })
+            .collect();
+        PermissionPolicy::new(std::collections::HashMap::from([(
+            tool_id.to_owned(),
+            rules,
+        )]))
+    }
+
+    fn gate_with_rules(
+        tool_id: &str,
+        rules: &[(&str, PermissionAction)],
+    ) -> TrustGateExecutor<MockExecutor> {
+        let gate = TrustGateExecutor::new(MockExecutor, policy_for(tool_id, rules));
+        gate.set_effective_trust(SkillTrustLevel::Trusted);
+        gate
+    }
+
+    /// A `deny` rule on a path must stop every file tool that touches it.
+    #[tokio::test]
+    async fn path_deny_rules_apply_to_every_file_tool() {
+        use PermissionAction::{Allow, Deny};
+
+        let calls: [(&str, &[(&str, &str)]); 11] = [
+            ("read", &[("path", "/work/secret/a")]),
+            ("write", &[("path", "/work/secret/a")]),
+            ("edit", &[("path", "/work/secret/a")]),
+            ("list_directory", &[("path", "/work/secret/a")]),
+            ("create_directory", &[("path", "/work/secret/a")]),
+            ("delete_path", &[("path", "/work/secret/a")]),
+            ("grep", &[("pattern", "x"), ("path", "/work/secret/a")]),
+            (
+                "move_path",
+                &[("source", "/work/secret/a"), ("destination", "/work/b")],
+            ),
+            (
+                "move_path",
+                &[("source", "/work/b"), ("destination", "/work/secret/a")],
+            ),
+            (
+                "copy_path",
+                &[("source", "/work/secret/a"), ("destination", "/work/b")],
+            ),
+            (
+                "copy_path",
+                &[("source", "/work/b"), ("destination", "/work/secret/a")],
+            ),
+        ];
+        for (tool_id, params) in calls {
+            let gate = gate_with_rules(tool_id, &[("*/secret/*", Deny), ("*", Allow)]);
+            let result = gate.execute_tool_call(&call_with(tool_id, params)).await;
+            assert_matches!(
+                result,
+                Err(ToolError::Blocked { .. }),
+                "{tool_id} {params:?}"
+            );
+        }
+    }
+
+    /// A key the tool does not read must neither satisfy a rule nor describe the call.
+    #[tokio::test]
+    async fn unread_parameter_does_not_steer_rules_or_the_prompt() {
+        let gate = gate_with_rules("write", &[("/work/safe/*", PermissionAction::Allow)]);
+        for extra in ["command", "file_path", "query", "url", "uri"] {
+            let call = call_with(
+                "write",
+                &[("path", "/work/other/a"), (extra, "/work/safe/a")],
+            );
+            let result = gate.execute_tool_call(&call).await;
+            assert!(gate.requires_confirmation(&call), "{extra}");
+            assert_matches!(
+                result,
+                Err(ToolError::ConfirmationRequired { ref command }) if command == "/work/other/a",
+                "{extra}: {result:?}"
+            );
+        }
+    }
+
+    /// `..` must not carry a path out of the directory an `allow` rule names.
+    #[tokio::test]
+    async fn parent_segments_do_not_satisfy_a_path_allow_rule() {
+        let gate = gate_with_rules("write", &[("/work/safe/*", PermissionAction::Allow)]);
+        let call = call_with("write", &[("path", "/work/safe/../other/a")]);
+        assert!(gate.requires_confirmation(&call));
+    }
+
+    fn assert_allowed(result: &Result<Option<ToolOutput>, ToolError>, case: &str) {
+        assert_matches!(result, Ok(Some(_)), "{case}");
+    }
+
+    /// The speculative engine must get the same answer as execution.
+    async fn decide(
+        gate: &TrustGateExecutor<MockExecutor>,
+        call: &ToolCall,
+    ) -> Result<Option<ToolOutput>, ToolError> {
+        let result = gate.execute_tool_call(call).await;
+        assert_eq!(
+            gate.requires_confirmation(call),
+            matches!(result, Err(ToolError::ConfirmationRequired { .. })),
+            "{}: {:?}",
+            call.tool_id.as_str(),
+            call.params
+        );
+        result
+    }
+
+    #[tokio::test]
+    async fn relative_and_absolute_patterns_match_both_spellings() {
+        use PermissionAction::{Allow, Deny};
+
+        let cwd = std::env::current_dir().unwrap();
+        let absolute = cwd.join("secrets/a").display().to_string();
+        let gate = gate_with_rules("write", &[("secrets/*", Deny), ("*", Allow)]);
+        for path in ["secrets/a", "./secrets/a", "x/../secrets/a", &absolute] {
+            let result = decide(&gate, &call_with("write", &[("path", path)])).await;
+            assert_matches!(result, Err(ToolError::Blocked { .. }), "{path}");
+        }
+
+        let pattern = format!("{}/secrets/*", cwd.display());
+        let gate = gate_with_rules("write", &[(&pattern, Deny), ("*", Allow)]);
+        let result = decide(&gate, &call_with("write", &[("path", "secrets/a")])).await;
+        assert_matches!(result, Err(ToolError::Blocked { .. }));
+
+        let gate = gate_with_rules("write", &[("src/*", Allow)]);
+        assert_allowed(
+            &decide(&gate, &call_with("write", &[("path", "src/a")])).await,
+            "src/a",
+        );
+        let result = decide(&gate, &call_with("write", &[("path", "src/../b")])).await;
+        assert_matches!(result, Err(ToolError::ConfirmationRequired { .. }));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn symbolic_links_are_not_resolved_for_matching() {
+        use PermissionAction::{Allow, Deny};
+
+        let root = tempfile::tempdir().unwrap();
+        let target = root.path().join("target");
+        std::fs::create_dir(&target).unwrap();
+        let link = root.path().join("safe");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        let pattern = format!("{}/*", link.display());
+        let gate = gate_with_rules("write", &[(&pattern, Allow), ("*", Deny)]);
+        let path = link.join("a").display().to_string();
+        assert_allowed(
+            &decide(&gate, &call_with("write", &[("path", &path)])).await,
+            &path,
+        );
+    }
+
+    /// Path rules over the real file executor: a denied call must leave the file system alone.
+    #[tokio::test]
+    async fn path_rules_guard_the_file_executor() {
+        use PermissionAction::{Allow, Deny};
+
+        let root = tempfile::tempdir().unwrap();
+        let denied = root.path().join("denied");
+        let denied_str = denied.display().to_string();
+        for rules in [
+            &[("*denied*", Deny)][..],
+            &[("*denied*", Deny), ("*", Allow)][..],
+        ] {
+            let gate = TrustGateExecutor::new(
+                crate::FileExecutor::new(vec![root.path().to_path_buf()]),
+                policy_for("write", rules),
+            );
+            gate.set_effective_trust(SkillTrustLevel::Trusted);
+            for extra in ["content", "command", "file_path"] {
+                let call = call_with(
+                    "write",
+                    &[("path", &denied_str), ("content", "x"), (extra, "ok")],
+                );
+                let result = gate.execute_tool_call(&call).await;
+                assert_matches!(result, Err(ToolError::Blocked { .. }), "{extra}");
+                assert!(!denied.exists(), "{extra}");
+            }
+        }
+
+        let allowed = root.path().join("allowed");
+        let pattern = format!("{}/*", root.path().display());
+        let gate = TrustGateExecutor::new(
+            crate::FileExecutor::new(vec![root.path().to_path_buf()]),
+            policy_for("write", &[(&pattern, Allow)]),
+        );
+        gate.set_effective_trust(SkillTrustLevel::Trusted);
+        let allowed_str = allowed.display().to_string();
+        let call = call_with("write", &[("path", &allowed_str), ("content", "x")]);
+        gate.execute_tool_call(&call).await.unwrap();
+        assert!(allowed.exists());
+    }
+
+    #[tokio::test]
+    async fn bash_args_are_matched_and_never_shown() {
+        use PermissionAction::{Allow, Deny};
+
+        let call = |command: &str, args: &[&str]| {
+            let mut call = call_with("bash", &[("command", command)]);
+            call.params
+                .insert("args".to_owned(), serde_json::json!(args));
+            call
+        };
+
+        let gate = gate_with_rules("bash", &[("*rm *", Deny), ("*", Allow)]);
+        let result = decide(&gate, &call("bash", &["-c", "rm x"])).await;
+        assert_matches!(
+            result,
+            Err(ToolError::Blocked { ref command }) if command == "bash"
+        );
+        let result = decide(&gate, &call("rm x", &["--dry-run"])).await;
+        assert_matches!(
+            result,
+            Err(ToolError::Blocked { ref command }) if command == "rm x"
+        );
+        assert_allowed(&decide(&gate, &call("ls", &[])).await, "empty args");
+
+        let gate = gate_with_rules("bash", &[("bash", Allow)]);
+        let result = decide(&gate, &call("bash", &["-c", "rm x"])).await;
+        assert_matches!(result, Err(ToolError::ConfirmationRequired { .. }));
+    }
+
+    #[tokio::test]
+    async fn unlisted_tool_shows_each_target_key() {
+        let gate = gate_with_rules("srv_tool", &[("*secret*", PermissionAction::Deny)]);
+        let call = call_with("srv_tool", &[("command", "ls"), ("path", "a")]);
+        let result = decide(&gate, &call).await;
+        assert_matches!(
+            result,
+            Err(ToolError::ConfirmationRequired { ref command }) if command == "command: ls, path: a"
+        );
+        let call = call_with("srv_tool", &[("command", "ls"), ("destination", "secret")]);
+        assert_matches!(decide(&gate, &call).await, Err(ToolError::Blocked { .. }));
+    }
+
+    #[tokio::test]
+    async fn two_path_tools_show_both_ends() {
+        let gate = gate_with_rules("move_path", &[]);
+        let call = call_with("move_path", &[("source", "a"), ("destination", "b")]);
+        assert_matches!(
+            decide(&gate, &call).await,
+            Err(ToolError::ConfirmationRequired { ref command }) if command == "a -> b"
+        );
+    }
+
+    /// A tool with a directory of its own is matched against that directory; every other tool
+    /// against the process directory.
+    #[tokio::test]
+    async fn path_rules_follow_the_directory_of_the_tool() {
+        use PermissionAction::{Allow, Deny};
+
+        let gate = |tool_id: &str, rules: &[(&str, PermissionAction)]| {
+            gate_with_rules(tool_id, rules).with_tool_directory(ToolDirectory::new(
+                "/work/session",
+                [ToolName::new("read_file")],
+            ))
+        };
+        let read = |path: &str| call_with("read_file", &[("path", path)]);
+
+        for (rule, path) in [
+            ("/work/session/secrets/*", "secrets/key"),
+            ("secrets/*", "/work/session/secrets/key"),
+            ("/work/session/~/*", "~/key"),
+        ] {
+            let gate = gate("read_file", &[(rule, Deny), ("*", Allow)]);
+            let result = decide(&gate, &read(path)).await;
+            assert_matches!(result, Err(ToolError::Blocked { .. }), "{rule} {path}");
+        }
+
+        let allow_src = gate("read_file", &[("src/*", Allow)]);
+        assert_allowed(&decide(&allow_src, &read("src/a")).await, "src/a");
+        let result = decide(&allow_src, &read("src/../x")).await;
+        assert_matches!(result, Err(ToolError::ConfirmationRequired { .. }));
+
+        let local = std::env::current_dir().unwrap().join("secrets/*");
+        let local = local.display().to_string();
+        let edit = call_with("edit", &[("path", "secrets/key")]);
+        let result = decide(&gate("edit", &[(&local, Deny), ("*", Allow)]), &edit).await;
+        assert_matches!(result, Err(ToolError::Blocked { .. }));
+        let session = gate("edit", &[("/work/session/*", Deny), ("*", Allow)]);
+        assert_allowed(&decide(&session, &edit).await, "edit");
+    }
+
+    /// `read_overflow` reads back the session's own truncated tool output, so it must not need a
+    /// confirmation that a serve or daemon session would decline.
+    #[tokio::test]
+    async fn read_overflow_needs_no_confirmation_without_a_rule() {
+        for level in [AutonomyLevel::Supervised, AutonomyLevel::ReadOnly] {
+            let gate = TrustGateExecutor::new(
+                MockExecutor,
+                PermissionPolicy::default().with_autonomy(level),
+            );
+            gate.set_effective_trust(SkillTrustLevel::Trusted);
+
+            let result = gate.execute_tool_call(&make_call("read_overflow")).await;
+            assert!(result.is_ok(), "{level:?}: {result:?}");
+        }
     }
 
     /// Regression test for #5575: `bash` has no explicit policy rule and is neither an

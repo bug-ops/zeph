@@ -7,7 +7,7 @@
 //! the [`Migration`](super::Migration) trait, and the [`MIGRATIONS`](super::MIGRATIONS)
 //! registry remain in the parent module.
 
-use super::{MigrateError, MigrationResult, section_header_present};
+use super::{MigrateError, MigrationResult, insert_below_header, section_header_present};
 
 /// Add commented-out `[session.recap]` block if absent (#3064).
 ///
@@ -309,20 +309,15 @@ pub fn migrate_session_persist_provider_overrides(
             sections_changed: Vec::new(),
         });
     }
-    // Also require the literal `"[session]\n"` anchor used by `replacen` below — guards
-    // against an inline-commented header (`[session]  # note`) passing `section_header_present`
-    // but not matching the anchor, which would otherwise report a change that never happened.
-    if !section_header_present(toml_src, "session") || !toml_src.contains("[session]\n") {
+    let comment = "# persist_provider_overrides = true  \
+        # persist generation overrides (e.g. reasoning_effort) alongside provider name (#4654)\n";
+    let Some(output) = insert_below_header(toml_src, "session", comment) else {
         return Ok(MigrationResult {
             output: toml_src.to_owned(),
             changed_count: 0,
             sections_changed: Vec::new(),
         });
-    }
-
-    let comment = "# persist_provider_overrides = true  \
-        # persist generation overrides (e.g. reasoning_effort) alongside provider name (#4654)\n";
-    let output = toml_src.replacen("[session]\n", &format!("[session]\n{comment}"), 1);
+    };
     Ok(MigrationResult {
         output,
         changed_count: 1,
@@ -353,23 +348,18 @@ pub fn migrate_session_persistence_config(toml_src: &str) -> Result<MigrationRes
             sections_changed: Vec::new(),
         });
     }
-    // Also require the literal `"[session]\n"` anchor used by `replacen` below — guards
-    // against an inline-commented header (`[session]  # note`) passing `section_header_present`
-    // but not matching the anchor, which would otherwise report a change that never happened.
-    if !section_header_present(toml_src, "session") || !toml_src.contains("[session]\n") {
-        return Ok(MigrationResult {
-            output: toml_src.to_owned(),
-            changed_count: 0,
-            sections_changed: Vec::new(),
-        });
-    }
-
     let session_keys = "# enabled = true  \
         # maintain a durable, replayable JSONL event log per session (spec-068, #5343)\n\
         # data_dir = \".zeph/sessions\"  # directory for per-session event logs\n\
         # encrypt = false  # opt-in AEAD encryption of session event logs (deferred to post-MVP)\n\
         # max_event_log_mb = 256  # event-log size (MB) that guards a rotate/condense trigger\n";
-    let output = toml_src.replacen("[session]\n", &format!("[session]\n{session_keys}"), 1);
+    let Some(output) = insert_below_header(toml_src, "session", session_keys) else {
+        return Ok(MigrationResult {
+            output: toml_src.to_owned(),
+            changed_count: 0,
+            sections_changed: Vec::new(),
+        });
+    };
 
     let condense_block = "\n# [session.condense] — durable context condensation policy (spec-068 §8, #5343).\n\
          # [session.condense]\n\

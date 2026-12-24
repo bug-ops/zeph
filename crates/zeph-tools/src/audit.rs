@@ -17,8 +17,12 @@
 //! Audit entries intentionally omit the raw cosine distance from anomaly detection
 //! (`embedding_anomalous` is a boolean flag) to prevent threshold reverse-engineering.
 
+use std::collections::VecDeque;
+use std::io::Write as _;
 use std::path::Path;
+use std::sync::Arc;
 
+use parking_lot::Mutex;
 use zeph_common::ToolName;
 use zeph_common::error_taxonomy::{ErrorDomain, ToolErrorCategory};
 pub use zeph_common::risk::VigilRiskLevel;
@@ -100,10 +104,12 @@ impl EgressEvent {
 /// that should emit audit records accepts the logger via a builder method
 /// (e.g. [`ShellExecutor::with_audit`](crate::ShellExecutor::with_audit)).
 ///
-/// # Thread safety
+/// # Thread safety and cancellation
 ///
-/// File writes are serialized through an internal `tokio::sync::Mutex<File>`.
-/// Multiple concurrent log calls are safe but may block briefly on the mutex.
+/// Records are queued in call order and written by [`flush`](Self::flush) on a blocking
+/// thread, so dropping the future of [`log`](Self::log) midway neither loses a queued record
+/// nor writes it twice. Code that cannot await, such as a `Drop` implementation, uses
+/// [`record`](Self::record); the entry is written by the next flush.
 #[derive(Debug)]
 pub struct AuditLogger {
     destination: AuditDestination,
@@ -112,7 +118,43 @@ pub struct AuditLogger {
 #[derive(Debug)]
 enum AuditDestination {
     Stdout,
-    File(tokio::sync::Mutex<tokio::fs::File>),
+    File(Arc<FileSink>),
+}
+
+impl AuditDestination {
+    fn file(file: std::fs::File) -> Self {
+        Self::File(Arc::new(FileSink {
+            queue: Mutex::new(VecDeque::new()),
+            file: Mutex::new(file),
+        }))
+    }
+}
+
+struct FileSink {
+    queue: Mutex<VecDeque<String>>,
+    file: Mutex<std::fs::File>,
+}
+
+// Queued lines carry command text, so `Debug` must not print them.
+impl std::fmt::Debug for FileSink {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FileSink").finish_non_exhaustive()
+    }
+}
+
+impl FileSink {
+    /// Write every queued line. The file lock is taken first so concurrent drains keep order.
+    fn drain(&self) {
+        let mut file = self.file.lock();
+        loop {
+            let Some(line) = self.queue.lock().pop_front() else {
+                return;
+            };
+            if let Err(e) = file.write_all(line.as_bytes()).and_then(|()| file.flush()) {
+                tracing::error!("failed to write audit log: {e}");
+            }
+        }
+    }
 }
 
 /// Why an invocation was refused, failed or altered, as written to `error_category`.
@@ -487,6 +529,8 @@ impl AuditEntry {
 /// {"type":"blocked","reason":"sudo"}
 /// {"type":"error","message":"exec failed"}
 /// {"type":"timeout"}
+/// {"type":"allowed"}
+/// {"type":"cancelled"}
 /// {"type":"rollback","restored":3,"deleted":1}
 /// ```
 #[derive(Debug, serde::Serialize)]
@@ -496,6 +540,12 @@ pub enum AuditResult {
     /// The tool executed successfully.
     #[serde(rename = "success")]
     Success,
+    /// A pre-execution check let the call through. Says nothing about how the call ended.
+    #[serde(rename = "allowed")]
+    Allowed,
+    /// The call was abandoned by the caller before it finished. It may have had effects.
+    #[serde(rename = "cancelled")]
+    Cancelled,
     /// The tool invocation was blocked by policy before execution.
     #[serde(rename = "blocked")]
     Blocked {
@@ -542,14 +592,12 @@ impl AuditLogger {
         let destination = match &config.destination {
             CfgDest::Stdout if tui_mode => {
                 tracing::warn!("TUI mode: audit stdout redirected to file audit.jsonl");
-                let std_file = zeph_common::fs_secure::append_private(Path::new("audit.jsonl"))?;
-                let file = tokio::fs::File::from_std(std_file);
-                AuditDestination::File(tokio::sync::Mutex::new(file))
+                AuditDestination::file(zeph_common::fs_secure::append_private(Path::new(
+                    "audit.jsonl",
+                ))?)
             }
             CfgDest::File(path) => {
-                let std_file = zeph_common::fs_secure::append_private(path)?;
-                let file = tokio::fs::File::from_std(std_file);
-                AuditDestination::File(tokio::sync::Mutex::new(file))
+                AuditDestination::file(zeph_common::fs_secure::append_private(path)?)
             }
             _ => AuditDestination::Stdout,
         };
@@ -562,43 +610,64 @@ impl AuditLogger {
     /// Serialization errors are logged via `tracing::error!` and silently swallowed so
     /// that audit failures never interrupt tool execution.
     pub async fn log(&self, entry: &AuditEntry) {
-        let json = match serde_json::to_string(entry) {
-            Ok(j) => j,
-            Err(err) => {
-                tracing::error!("audit entry serialization failed: {err}");
-                return;
-            }
-        };
+        self.record(entry);
+        self.flush().await;
+    }
 
-        match &self.destination {
-            AuditDestination::Stdout => {
-                tracing::info!(target: "audit", "{json}");
-            }
-            AuditDestination::File(file) => {
-                use tokio::io::AsyncWriteExt;
-                let mut f = file.lock().await;
-                let line = format!("{json}\n");
-                if let Err(e) = f.write_all(line.as_bytes()).await {
-                    tracing::error!("failed to write audit log: {e}");
-                } else if let Err(e) = f.flush().await {
-                    tracing::error!("failed to flush audit log: {e}");
-                }
-            }
+    /// Queue `entry` without waiting, for callers that cannot await.
+    ///
+    /// A file destination receives the entry at the next [`flush`](Self::flush), after every
+    /// entry queued earlier. A stdout destination emits it at once. Entries still queued when the
+    /// process is killed are lost.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use zeph_tools::{AuditEntry, AuditLogger, AuditResult, CallAttribution, ToolName};
+    ///
+    /// # async fn demo(logger: &AuditLogger) {
+    /// logger.record(&AuditEntry::new(
+    ///     ToolName::new("bash"),
+    ///     AuditResult::Cancelled,
+    ///     CallAttribution::default(),
+    /// ));
+    /// logger.flush().await;
+    /// # }
+    /// ```
+    pub fn record(&self, entry: &AuditEntry) {
+        self.enqueue(entry, "audit entry");
+    }
+
+    /// Write every entry queued before this call, in order.
+    ///
+    /// Call it at the next point that can await after [`record`](Self::record), and at shutdown.
+    /// Dropping the returned future does not stop a write that has started.
+    pub async fn flush(&self) {
+        let AuditDestination::File(sink) = &self.destination else {
+            return;
+        };
+        let sink = Arc::clone(sink);
+        if let Err(e) = tokio::task::spawn_blocking(move || sink.drain()).await {
+            tracing::error!("failed to flush audit log: {e}");
         }
     }
 
     /// Serialize an [`EgressEvent`] onto the same JSONL destination as [`AuditEntry`].
     ///
-    /// Ordering with respect to [`AuditLogger::log`] is preserved by the shared
-    /// `tokio::sync::Mutex<File>` that serializes all writes on the same destination.
+    /// Ordering with respect to [`AuditLogger::log`] is preserved by the shared queue.
     ///
     /// Serialization errors are logged via `tracing::error!` and silently swallowed
     /// so that egress logging failures never interrupt tool execution.
     pub async fn log_egress(&self, event: &EgressEvent) {
-        let json = match serde_json::to_string(event) {
+        self.enqueue(event, "egress event");
+        self.flush().await;
+    }
+
+    fn enqueue(&self, record: &impl serde::Serialize, what: &str) {
+        let json = match serde_json::to_string(record) {
             Ok(j) => j,
             Err(err) => {
-                tracing::error!("egress event serialization failed: {err}");
+                tracing::error!("{what} serialization failed: {err}");
                 return;
             }
         };
@@ -607,16 +676,7 @@ impl AuditLogger {
             AuditDestination::Stdout => {
                 tracing::info!(target: "audit", "{json}");
             }
-            AuditDestination::File(file) => {
-                use tokio::io::AsyncWriteExt;
-                let mut f = file.lock().await;
-                let line = format!("{json}\n");
-                if let Err(e) = f.write_all(line.as_bytes()).await {
-                    tracing::error!("failed to write egress log: {e}");
-                } else if let Err(e) = f.flush().await {
-                    tracing::error!("failed to flush egress log: {e}");
-                }
-            }
+            AuditDestination::File(sink) => sink.queue.lock().push_back(format!("{json}\n")),
         }
     }
 }
@@ -898,6 +958,48 @@ mod tests {
 
         let content = tokio::fs::read_to_string(&path).await.unwrap();
         assert!(content.contains("\"tool\":\"shell\""));
+    }
+
+    fn cancelled_entry(command: &str) -> AuditEntry {
+        AuditEntry {
+            command: command.to_owned(),
+            ..AuditEntry::new(
+                "shell".into(),
+                AuditResult::Cancelled,
+                crate::CallAttribution::default(),
+            )
+        }
+    }
+
+    #[tokio::test]
+    async fn recorded_entries_are_written_by_flush_in_call_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit.log");
+        let config = AuditConfig {
+            enabled: true,
+            destination: crate::config::AuditDestination::File(path.clone()),
+            ..Default::default()
+        };
+        let logger = AuditLogger::from_config(&config, false).await.unwrap();
+
+        logger.record(&cancelled_entry("first"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "");
+        assert!(!format!("{logger:?}").contains("first"));
+        logger.log(&cancelled_entry("second")).await;
+        logger.record(&cancelled_entry("third"));
+        logger.flush().await;
+        logger.flush().await;
+
+        let content = std::fs::read_to_string(&path).unwrap();
+        let commands: Vec<String> = content
+            .lines()
+            .map(|line| {
+                let value: serde_json::Value = serde_json::from_str(line).unwrap();
+                assert_eq!(value["result"]["type"], "cancelled");
+                value["command"].as_str().unwrap().to_owned()
+            })
+            .collect();
+        assert_eq!(commands, ["first", "second", "third"]);
     }
 
     #[tokio::test]

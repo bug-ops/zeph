@@ -1293,7 +1293,7 @@ Advertised commands:
 | `/help` | List all available slash commands |
 | `/model` | Show the current model or switch to a different one (`/model claude:claude-opus-4-8`) |
 | `/mode` | Show or change the session mode (`/mode architect`) |
-| `/clear` | Clear the conversation history for the current session |
+| `/clear` | Not available over ACP: the reply says to start a new session, and nothing is deleted |
 | `/compact` | Summarize and compress the conversation history to reduce token usage |
 
 `AvailableCommandsUpdate` is emitted at session start and whenever the command set changes (for example, after a mode switch that enables or disables commands). The IDE receives it as a session notification:
@@ -1309,7 +1309,6 @@ Advertised commands:
         { "name": "/help",    "description": "List all available slash commands" },
         { "name": "/model",   "description": "Show or switch the active LLM model" },
         { "name": "/mode",    "description": "Show or change the session mode" },
-        { "name": "/clear",   "description": "Clear conversation history" },
         { "name": "/compact", "description": "Summarize conversation history" }
       ]
     }
@@ -1456,6 +1455,12 @@ Zeph implements the `session/close` ACP method for explicit session teardown. Wh
 4. Fires any registered `SubagentStop` hooks
 
 This is cleaner than relying on idle reaping and ensures state is saved immediately.
+
+Idle reaping and eviction at `max_sessions` persist a session the same way, in the background. While a session is still being saved, `session/load`, `session/resume` and `session/delete` of its id fail with "session is closing" (at most about 17 seconds).
+
+`session/delete` and the deprecated `_session/delete` stop the session's agent, then remove the persisted session. No summary or digest of the deleted conversation is made.
+
+`session/cancel` sent while a prompt is still fetching resource links does not reach that prompt; `$/cancel_request` does.
 
 ## Capability Advertisement
 

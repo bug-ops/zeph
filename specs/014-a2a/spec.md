@@ -161,6 +161,9 @@ Terminal states: `completed | failed | canceled | rejected`
 - `AgentCard` must accurately reflect supported capabilities — no undeclared methods
 - `cancel` fails with `-32002` if task is in a terminal state — never silently succeed
 - History is append-only — never reorder or delete entries
+- A task served by the daemon cannot ask anyone to confirm a tool call: the daemon's loopback
+  channel declines unless `[security] unattended_confirmation = "approve"`
+  (spec [[068-session-persistence/spec]] §9.3)
 - Artifacts are immutable once created — no in-place updates
 - SSE stream must emit `[DONE]` on completion — clients depend on this terminator
 - SSRF protection: the address validated by DNS lookup + private-IP check MUST be the exact

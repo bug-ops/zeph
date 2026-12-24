@@ -617,7 +617,7 @@ impl<C: Channel> Agent<C> {
                 cross_boundary_mcp_to_acp: true,
                 ..zeph_tools::AuditEntry::new(
                     tool_name.into(),
-                    zeph_tools::AuditResult::Success,
+                    zeph_tools::AuditResult::Allowed,
                     zeph_tools::CallAttribution::default(),
                 )
             };

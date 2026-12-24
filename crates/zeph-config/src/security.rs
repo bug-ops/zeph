@@ -586,6 +586,31 @@ fn default_scope_name() -> String {
 
 // ── Agent security configuration ─────────────────────────────────────────────
 
+/// The answer to a tool confirmation when nobody can be asked, as under `zeph serve-sessions` and
+/// in daemon mode.
+///
+/// # Examples
+///
+/// ```
+/// use zeph_config::{SecurityConfig, UnattendedConfirmation};
+///
+/// let default: SecurityConfig = toml::from_str("")?;
+/// assert_eq!(default.unattended_confirmation, UnattendedConfirmation::Decline);
+///
+/// let approving: SecurityConfig = toml::from_str("unattended_confirmation = \"approve\"")?;
+/// assert_eq!(approving.unattended_confirmation, UnattendedConfirmation::Approve);
+/// # Ok::<(), toml::de::Error>(())
+/// ```
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UnattendedConfirmation {
+    /// Decline the call.
+    #[default]
+    Decline,
+    /// Run the call without asking.
+    Approve,
+}
+
 /// Agent security configuration, nested under `[security]` in TOML.
 ///
 /// Aggregates all security-related subsystems: content isolation, exfiltration guards,
@@ -612,6 +637,10 @@ pub struct SecurityConfig {
     /// Autonomy level controlling which tool actions require explicit user confirmation.
     #[serde(default)]
     pub autonomy_level: AutonomyLevel,
+    /// What `zeph serve-sessions` and daemon mode do with a tool call that needs confirmation,
+    /// since nobody can be asked there. Default: `decline`.
+    #[serde(default)]
+    pub unattended_confirmation: UnattendedConfirmation,
     #[serde(default)]
     pub content_isolation: ContentIsolationConfig,
     #[serde(default)]
@@ -669,6 +698,7 @@ impl Default for SecurityConfig {
         Self {
             redact_secrets: true,
             autonomy_level: AutonomyLevel::default(),
+            unattended_confirmation: UnattendedConfirmation::default(),
             content_isolation: ContentIsolationConfig::default(),
             exfiltration_guard: ExfiltrationGuardConfig::default(),
             memory_validation: MemoryWriteValidationConfig::default(),
@@ -750,6 +780,21 @@ impl Default for TimeoutConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unattended_confirmation_rejects_unknown_values() {
+        for bad in ["\"ask\"", "\"Approve\"", "true"] {
+            let toml = format!("unattended_confirmation = {bad}");
+            assert!(
+                toml::from_str::<SecurityConfig>(&toml).is_err(),
+                "unattended_confirmation = {bad} must be rejected"
+            );
+        }
+        assert_eq!(
+            SecurityConfig::default().unattended_confirmation,
+            UnattendedConfirmation::Decline
+        );
+    }
 
     #[test]
     fn decay_per_turn_rejects_out_of_range_and_nan() {

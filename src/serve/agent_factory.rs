@@ -246,7 +246,9 @@ pub(crate) async fn build_agent_factory(
         turn_trust_floor.clone(),
     );
 
-    let build_agent = move |channel| {
+    let build_agent = move |channel: LoopbackChannel| {
+        let channel = channel
+            .with_unattended_confirmation(deps.session_config.security.unattended_confirmation);
         // Capture before apply_session_config consumes deps.session_config (mirrors
         // spawn_acp_agent's debug_config capture in src/acp.rs).
         let debug_config = deps.session_config.debug_config.clone();
@@ -467,6 +469,9 @@ pub(crate) async fn build_agent_factory(
         );
         if let Some(head) = rl_head {
             agent = agent.with_rl_head(head);
+        }
+        if let Some(logger) = deps.audit_logger {
+            agent = agent.with_audit_logger(logger);
         }
         if debug_config.enabled {
             // Session-id subdirectory prefix (I2, matches spawn_acp_agent) so concurrent
@@ -2057,6 +2062,28 @@ mod tests {
     /// this must stay at least as large or it would silently shrink that protection back down.
     const TEST_THREAD_STACK_SIZE: usize = 32 * 1024 * 1024;
 
+    /// Runs an async test body on its own thread with [`TEST_THREAD_STACK_SIZE`].
+    fn run_on_large_stack<F>(name: &str, body: impl FnOnce() -> F + Send + 'static)
+    where
+        F: std::future::Future<Output = ()>,
+    {
+        let result = std::thread::Builder::new()
+            .name(name.to_owned())
+            .stack_size(TEST_THREAD_STACK_SIZE)
+            .spawn(|| {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("failed to build test runtime")
+                    .block_on(body());
+            })
+            .expect("failed to spawn test thread")
+            .join();
+        if let Err(e) = result {
+            std::panic::resume_unwind(e);
+        }
+    }
+
     /// R3 (SEC-H1 guardrail, #5973/#5977): `build_agent_factory` must give each session its
     /// OWN `TrustGateExecutor` trust-state instance — not share one gated executor (and its
     /// single mutable `effective_trust` atomic) across every `/sessions` agent built from the
@@ -2078,44 +2105,20 @@ mod tests {
     /// unbounded recursion.
     #[test]
     fn build_agent_factory_gates_trust_state_independently_per_session() {
-        let result = std::thread::Builder::new()
-            .name("agent-factory-trust-state-test".into())
-            .stack_size(TEST_THREAD_STACK_SIZE)
-            .spawn(|| {
-                tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .expect("failed to build test runtime")
-                    .block_on(
-                        build_agent_factory_gates_trust_state_independently_per_session_body(),
-                    );
-            })
-            .expect("failed to spawn test thread")
-            .join();
-        if let Err(e) = result {
-            std::panic::resume_unwind(e);
-        }
+        run_on_large_stack(
+            "agent-factory-trust-state-test",
+            build_agent_factory_gates_trust_state_independently_per_session_body,
+        );
     }
 
     /// Spec 090/091 wiring: `ServeAgentDeps::interaction` must reach each session's `Agent`.
     /// Large-stack thread for the same reason as the trust-state test above (#6699).
     #[test]
     fn build_agent_factory_wires_interaction_config() {
-        let result = std::thread::Builder::new()
-            .name("agent-factory-interaction-test".into())
-            .stack_size(TEST_THREAD_STACK_SIZE)
-            .spawn(|| {
-                tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .expect("failed to build test runtime")
-                    .block_on(build_agent_factory_wires_interaction_config_body());
-            })
-            .expect("failed to spawn test thread")
-            .join();
-        if let Err(e) = result {
-            std::panic::resume_unwind(e);
-        }
+        run_on_large_stack(
+            "agent-factory-interaction-test",
+            build_agent_factory_wires_interaction_config_body,
+        );
     }
 
     /// #7146: two agents built for the SAME session id on one shared supervisor (a serve session
@@ -2123,21 +2126,10 @@ mod tests {
     /// second spawn replaces the first agent's `cancel_bridge` entry (#7136).
     #[test]
     fn build_agent_factory_scopes_task_names_per_agent_instance() {
-        let result = std::thread::Builder::new()
-            .name("agent-factory-task-scope-test".into())
-            .stack_size(TEST_THREAD_STACK_SIZE)
-            .spawn(|| {
-                tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .expect("failed to build test runtime")
-                    .block_on(build_agent_factory_scopes_task_names_per_agent_instance_body());
-            })
-            .expect("failed to spawn test thread")
-            .join();
-        if let Err(e) = result {
-            std::panic::resume_unwind(e);
-        }
+        run_on_large_stack(
+            "agent-factory-task-scope-test",
+            build_agent_factory_scopes_task_names_per_agent_instance_body,
+        );
     }
 
     async fn build_agent_factory_scopes_task_names_per_agent_instance_body() {
@@ -2350,6 +2342,185 @@ mod tests {
             "a [tools.policy] deny rule for \"shell\" must block the call through a \
              /sessions-built agent's executor, got {result:?}"
         );
+    }
+
+    /// #7405: entries queued by a session's cancelled calls are written when the session ends, so
+    /// the agent needs the process's audit logger, as in the other entry points.
+    #[tokio::test]
+    async fn a_session_shutdown_writes_the_queued_audit_entries() {
+        let memory = make_memory().await;
+        let cid = memory.sqlite().create_conversation().await.unwrap();
+        let config = zeph_core::config::Config::default();
+        let session_config = zeph_core::AgentSessionConfig::from_config(&config, 4096);
+        let (condenser, token_counter) = make_test_condenser();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit.jsonl");
+        let audit_config = zeph_tools::AuditConfig {
+            enabled: true,
+            destination: zeph_tools::AuditDestination::File(path.clone()),
+            ..Default::default()
+        };
+        let logger = Arc::new(
+            zeph_tools::AuditLogger::from_config(&audit_config, false)
+                .await
+                .unwrap(),
+        );
+        let mut deps = make_gate_test_deps(
+            memory,
+            session_config,
+            condenser,
+            token_counter,
+            crate::agent_setup::PolicyGatePieces::default(),
+        );
+        deps.audit_logger = Some(Arc::clone(&logger));
+        let session_id = zeph_common::SessionId::new("audit-flush-test-session");
+        let (_, build_agent) = Box::pin(build_agent_factory(deps, session_id, cid, false)).await;
+        let (channel, _handle) = zeph_core::LoopbackChannel::pair(8);
+        let mut agent = build_agent(channel);
+        logger.record(&zeph_tools::AuditEntry::new(
+            zeph_tools::ToolName::new("bash"),
+            zeph_tools::AuditResult::Cancelled,
+            zeph_tools::CallAttribution::default(),
+        ));
+
+        Box::pin(agent.shutdown_session(zeph_core::ShutdownLlmWork::Skip)).await;
+
+        let content = tokio::fs::read_to_string(&path).await.unwrap();
+        let entries: Vec<serde_json::Value> = content
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(entries.len(), 1, "{content}");
+        assert_eq!(entries[0]["result"]["type"], "cancelled", "{content}");
+    }
+
+    /// Runs one `/sessions` turn that makes `calls` and returns each tool result's status.
+    async fn statuses_of_a_serve_turn(
+        unattended: zeph_config::UnattendedConfirmation,
+        permission_policy: zeph_tools::PermissionPolicy,
+        dir: &std::path::Path,
+        calls: &[(&str, serde_json::Value)],
+    ) -> Vec<zeph_tools::ToolStatus> {
+        let memory = make_memory().await;
+        let cid = memory.sqlite().create_conversation().await.unwrap();
+        let mut config = zeph_core::config::Config::default();
+        config.security.unattended_confirmation = unattended;
+        let session_config = zeph_core::AgentSessionConfig::from_config(&config, 4096);
+        let (condenser, token_counter) = make_test_condenser();
+        let mut deps = make_gate_test_deps(
+            memory,
+            session_config,
+            condenser,
+            token_counter,
+            crate::agent_setup::PolicyGatePieces::default(),
+        );
+        deps.provider = crate::agent_setup::mock_tool_turn(calls);
+        deps.permission_policy = permission_policy;
+        deps.shell_ingredients.config.allowed_paths = vec![dir.display().to_string()];
+        deps.tool_executor = Arc::new(zeph_tools::FileExecutor::new(vec![dir.to_path_buf()]));
+        let session_id = zeph_common::SessionId::new("unattended-confirmation-test-session");
+        let (_, build_agent) = Box::pin(build_agent_factory(deps, session_id, cid, false)).await;
+        let (channel, handle) = zeph_core::LoopbackChannel::pair(64);
+
+        Box::pin(crate::agent_setup::tool_statuses_after_turn(
+            build_agent(channel),
+            handle,
+        ))
+        .await
+    }
+
+    /// Nobody can be asked on a `/sessions` channel: a call that needs confirmation, through a
+    /// confirm pattern or an `ask` rule, runs only with `unattended_confirmation = "approve"`.
+    #[test]
+    fn serve_session_answers_confirmations_by_configured_policy() {
+        run_on_large_stack(
+            "agent-factory-confirmation-test",
+            serve_session_answers_confirmations_by_configured_policy_body,
+        );
+    }
+
+    async fn serve_session_answers_confirmations_by_configured_policy_body() {
+        use zeph_config::UnattendedConfirmation::{Approve, Decline};
+
+        let confirm_pattern = zeph_tools::PermissionPolicy::from_legacy(&[], &["touch".to_owned()]);
+        let ask_rule = zeph_tools::PermissionPolicy::new(std::collections::HashMap::from([(
+            "bash".to_owned(),
+            vec![zeph_tools::PermissionRule {
+                pattern: "touch *".to_owned(),
+                action: zeph_tools::PermissionAction::Ask,
+            }],
+        )]));
+        for policy in [confirm_pattern, ask_rule] {
+            for unattended in [Decline, Approve] {
+                let dir = tempfile::tempdir().unwrap();
+                let marker = dir.path().join("marker");
+                let command = format!("touch {}", marker.display());
+
+                let statuses = Box::pin(statuses_of_a_serve_turn(
+                    unattended,
+                    policy.clone(),
+                    dir.path(),
+                    &[("bash", serde_json::json!({ "command": command }))],
+                ))
+                .await;
+
+                let expected = match unattended {
+                    Decline => {
+                        zeph_tools::ToolStatus::Synthetic(zeph_tools::SyntheticKind::Declined)
+                    }
+                    Approve => zeph_tools::ToolStatus::Success,
+                };
+                assert_eq!(statuses, [expected], "{unattended:?}");
+                assert_eq!(marker.exists(), unattended == Approve, "{unattended:?}");
+            }
+        }
+    }
+
+    /// An `allow` rule opts one tool in while every other confirmation is still declined.
+    #[test]
+    fn serve_session_allow_rule_opts_in_one_tool() {
+        run_on_large_stack(
+            "agent-factory-allow-rule-test",
+            serve_session_allow_rule_opts_in_one_tool_body,
+        );
+    }
+
+    async fn serve_session_allow_rule_opts_in_one_tool_body() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("note.txt");
+        let policy = zeph_tools::PermissionPolicy::new(std::collections::HashMap::from([(
+            "write".to_owned(),
+            vec![zeph_tools::PermissionRule {
+                pattern: "*".to_owned(),
+                action: zeph_tools::PermissionAction::Allow,
+            }],
+        )]));
+
+        let statuses = Box::pin(statuses_of_a_serve_turn(
+            zeph_config::UnattendedConfirmation::Decline,
+            policy,
+            dir.path(),
+            &[
+                (
+                    "write",
+                    serde_json::json!({ "path": file, "content": "one" }),
+                ),
+                (
+                    "edit",
+                    serde_json::json!({ "path": file, "old_string": "one", "new_string": "two" }),
+                ),
+            ],
+        ))
+        .await;
+
+        assert_eq!(
+            statuses,
+            [
+                zeph_tools::ToolStatus::Success,
+                zeph_tools::ToolStatus::Synthetic(zeph_tools::SyntheticKind::Declined),
+            ]
+        );
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "one");
     }
 
     /// #5958 regression: `gate_serve_session_executor`'s `trajectory` parameter must actually
@@ -2891,23 +3062,10 @@ mod tests {
     #[cfg(all(feature = "acp-http", feature = "session"))]
     #[test]
     fn build_combined_deps_wires_policy_gate_through_to_session_agent() {
-        let result = std::thread::Builder::new()
-            .name("combined-deps-policy-gate-test".into())
-            .stack_size(TEST_THREAD_STACK_SIZE)
-            .spawn(|| {
-                tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .expect("failed to build test runtime")
-                    .block_on(
-                        build_combined_deps_wires_policy_gate_through_to_session_agent_body(),
-                    );
-            })
-            .expect("failed to spawn test thread")
-            .join();
-        if let Err(e) = result {
-            std::panic::resume_unwind(e);
-        }
+        run_on_large_stack(
+            "combined-deps-policy-gate-test",
+            build_combined_deps_wires_policy_gate_through_to_session_agent_body,
+        );
     }
 
     #[cfg(all(feature = "acp-http", feature = "session"))]

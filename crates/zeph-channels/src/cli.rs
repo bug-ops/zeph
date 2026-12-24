@@ -834,8 +834,11 @@ impl Channel for CliChannel {
             return Ok(false);
         }
         let guard = OwnedElicitGuard::acquire(&self.stdin_coord).await;
-        let prompt = format!("{prompt} [y/N]: ");
-        let result = read_prompt_line(&guard, self.shutdown.clone(), prompt).await?;
+        // The line editor redraws a single terminal row, so a long question must not be part
+        // of its prompt.
+        println!("{prompt}");
+        let answer_prompt = "[y/N]: ".to_owned();
+        let result = read_prompt_line(&guard, self.shutdown.clone(), answer_prompt).await?;
 
         match result {
             ReadLineResult::Line(line) => Ok(line.trim().eq_ignore_ascii_case("y")),

@@ -452,20 +452,39 @@ The actor is spawned via `TaskSupervisor::spawn("serve.session.<id>", ...)`. `Ag
 
 ```
 LiveSessionRegistry  (serves mode only; distinct from TUI's SessionRegistry/tabs)
-= parking_lot::Mutex<HashMap<SessionId, SessionActorHandle>>
+= parking_lot::Mutex<{ live: HashMap<SessionId, SessionActorHandle>,
+                       draining: Vec<{ id, interrupt, done }>,
+                       stopping: bool }>
 
 SessionActorHandle {
-    tx:       mpsc::Sender<SessionCommand>,
-    tx_out:   broadcast::Sender<SessionOutput>,
+    tx:          mpsc::Sender<SessionCommand>,
+    tx_out:      broadcast::Sender<SessionOutput>,
     last_active: Instant,
+    cancel:      CancellationToken,   // close gracefully
+    interrupt:   CancellationToken,   // cancel the turn, drop queued prompts
+    done:        CancellationToken,   // fires once the actor and its agent are gone
+    idle:        Arc<AtomicBool>,     // the agent waits for its next prompt
 }
 ```
 
-The mutex is bookkeeping only, never held across `.await`. Connect to existing session: look up handle, subscribe to broadcast, send prompts via mpsc. Connect to absent session: replay → spawn `SessionActor` → register → attach.
+The mutex is bookkeeping only, never held across `.await`. Connect to existing session: look up handle, subscribe to broadcast, send prompts via mpsc. Connect to absent session: wait for a previous actor of the id to finish draining (at most 20 s, before the reactivation lock), then replay → spawn `SessionActor` → register → attach. An id that is still draining after that wait, or any reactivation while the server is stopping, answers `503`; an unknown id answers `404`.
 
-**Idle eviction** (`serve.evict` task): periodically scan registry; sessions with no attached broadcast receivers for `serve.session_idle_ttl_secs` → send `Shutdown`, flush log writer, mark `acp_sessions.status = 'idle'`, remove handle from registry.
+**Close modes.** `close(id, mode)` moves a session from `live` to `draining`:
 
-**Graceful shutdown:** `TaskSupervisor::shutdown_all(timeout)` sends `Shutdown` to all actor tasks, then waits for log flush before exit.
+| Mode | Used by | Accepted prompts | Running turn |
+|------|---------|------------------|--------------|
+| Graceful | idle eviction | all run | finishes |
+| Interrupt | `DELETE`, server stop | dropped | cancelled; dropped if it has not ended after 5 s |
+
+`close(id, Interrupt)` also interrupts a session that is already draining. After the agent loop ends the actor runs `Agent::shutdown_session`, bounded to 10 s plus 3 s grace; an interrupt that arrives during that shutdown skips its remaining LLM work.
+
+**Idle eviction** (`serve.evict` task): periodically scan the registry; sessions that are between turns, have no attached broadcast receivers and were unused for `serve.session_idle_ttl_secs` are closed gracefully. A running turn is never evicted.
+
+**Server stop:** on SIGTERM/Ctrl-C (or a listener failure) the registry stops accepting reactivations, interrupts every live and draining session and waits up to 20 s for their `done` tokens, while the listeners close. It runs again after the listeners are gone, for a session registered by a request that was in flight, and `TaskSupervisor::shutdown_all` follows. An event stream holds no sender of its session, so it ends with the session and does not block the stop. Container stop timeouts must allow about 20 s.
+
+**Known limit:** `LoopbackChannel` observes a withdrawn prompt only in `recv`, and reports a session as busy from that point on. The plan scheduler calls `recv` inside a turn, which would queue a prompt without its token and mark the running turn idle. It cannot happen today, because `/plan` needs a trusted channel and `LoopbackChannel` is not one.
+
+**Tool confirmations:** nobody can be asked over the serve API, so `LoopbackChannel::confirm` answers from `[security] unattended_confirmation`: `decline` (default) or `approve`. A channel built by `LoopbackChannel::pair` declines until `with_unattended_confirmation` sets another policy. Daemon mode follows the same key. A permission rule that allows a tool keeps that call from needing confirmation. The key covers every other confirmation on the channel too: risk escalations, the memory consent gate and sub-agent secret requests. A declined call is reported as such, and the warning it logs never contains the prompt. ACP sessions, including those under `--acp`, are outside the key and approve.
 
 ### 9.4 HTTP/SSE API
 
@@ -480,7 +499,7 @@ Bearer authentication via BLAKE3 + `subtle::ConstantTimeEq` (reuse `zeph-gateway
 | GET | `/sessions/:id/events` | Stream all events SSE (for TUI/CLI attach) |
 | POST | `/sessions/:id/answer` | Answer the pending `ask_user` question: `{ question_id, reply }` where `reply` is `{type:"text",text}`, `{type:"selected",indices:[0-based]}` or `{type:"cancel"}`; 204 resolved, 404 unknown session, 409 stale/not pending, 422 malformed or non-matching reply |
 | POST | `/sessions/:id/fork` | Fork at optional `seq`; returns `{ new_session_id }` |
-| DELETE | `/sessions/:id` | Archive/delete session |
+| DELETE | `/sessions/:id` | Interrupt and close the live or draining session (204; 404 otherwise) |
 
 Prompt response uses SSE with event types: `token`, `tool_call`, `tool_result`, `turn_complete`, `ask_user`, `error`.
 
@@ -729,6 +748,7 @@ A channel that owns its own display buffer (`CliChannel`, `TuiChannel`) MUST NOT
 - **NEVER** materialize the full reconstructed history in `/history` before bounding to last-N — bound before formatting (INV-SP-6).
 - **NEVER** push backfilled display history into `input_history` — display-only hydration is a separate code path from readline recall population (§13.7).
 - **NEVER** elevate the resume-visibility invariant (INV-SP-5) to `specs/001-system-invariants/spec.md` — it is conditional on display ownership, not universal.
+- **NEVER** approve a confirmation on a serve or daemon loopback channel unless `[security] unattended_confirmation = "approve"`.
 - **NEVER** wrap session sequence or event counters when storing them in signed SQLite `INTEGER` or PostgreSQL `BIGINT` columns — reject values outside the signed database range with an integrity error.
 
 ---

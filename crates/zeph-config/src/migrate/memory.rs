@@ -7,7 +7,10 @@
 //! the [`Migration`](super::Migration) trait, and the [`MIGRATIONS`](super::MIGRATIONS)
 //! registry remain in the parent module.
 
-use super::{MigrateError, MigrationResult, insert_after_section, section_header_present};
+use super::{
+    MigrateError, MigrationResult, insert_after_section, insert_below_header,
+    section_header_present,
+};
 
 /// Add a commented-out `[memory.forgetting]` section if absent (#2397).
 ///
@@ -751,55 +754,36 @@ pub fn migrate_qdrant_timeout_secs(toml_src: &str) -> Result<MigrationResult, Mi
 /// This function is infallible in practice; the `Result` return type matches the
 /// migration function convention for use in chained pipelines.
 pub fn migrate_fidelity_timeout_defaults(toml_src: &str) -> Result<MigrationResult, MigrateError> {
-    let has_embed = toml_src.contains("embed_timeout_secs");
-    let has_compress = toml_src.contains("compress_timeout_secs");
+    let mut comment = String::new();
+    if !toml_src.contains("compress_timeout_secs") {
+        comment.push_str(
+            "# compress_timeout_secs = 30  \
+             # timeout in seconds for the LLM compress call in fidelity scoring\n",
+        );
+    }
+    if !toml_src.contains("embed_timeout_secs") {
+        comment.push_str(
+            "# embed_timeout_secs = 30  \
+             # timeout in seconds for embed calls in fidelity scoring\n",
+        );
+    }
 
-    if (has_embed && has_compress) || !section_header_present(toml_src, "memory.fidelity") {
+    let output = (!comment.is_empty())
+        .then(|| insert_below_header(toml_src, "memory.fidelity", &comment))
+        .flatten();
+    let Some(output) = output else {
         return Ok(MigrationResult {
             output: toml_src.to_owned(),
             changed_count: 0,
             sections_changed: Vec::new(),
         });
-    }
+    };
 
-    let mut output = toml_src.to_owned();
-    let mut changed = false;
-
-    if !has_embed {
-        let comment = "# embed_timeout_secs = 30  \
-            # timeout in seconds for embed calls in fidelity scoring\n";
-        output = output.replacen(
-            "[memory.fidelity]\n",
-            &format!("[memory.fidelity]\n{comment}"),
-            1,
-        );
-        changed = true;
-    }
-
-    if !has_compress {
-        let comment = "# compress_timeout_secs = 30  \
-            # timeout in seconds for the LLM compress call in fidelity scoring\n";
-        output = output.replacen(
-            "[memory.fidelity]\n",
-            &format!("[memory.fidelity]\n{comment}"),
-            1,
-        );
-        changed = true;
-    }
-
-    if changed {
-        Ok(MigrationResult {
-            output,
-            changed_count: 1,
-            sections_changed: vec!["memory.fidelity".to_owned()],
-        })
-    } else {
-        Ok(MigrationResult {
-            output: toml_src.to_owned(),
-            changed_count: 0,
-            sections_changed: Vec::new(),
-        })
-    }
+    Ok(MigrationResult {
+        output,
+        changed_count: 1,
+        sections_changed: vec!["memory.fidelity".to_owned()],
+    })
 }
 
 /// Add a commented-out `[memory.type_aware_compose]` section if absent (spec 004-16, #6086).

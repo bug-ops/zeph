@@ -119,7 +119,6 @@ pub(super) fn build_available_commands() -> Vec<AvailableCommand> {
                 "code | architect | ask",
             )),
         ),
-        AvailableCommand::new("clear", "Clear session history"),
         AvailableCommand::new("compact", "Summarize and compact context"),
         AvailableCommand::new("review", "Review recent changes (read-only)").input(
             AvailableCommandInput::Unstructured(UnstructuredCommandInput::new("path (optional)")),

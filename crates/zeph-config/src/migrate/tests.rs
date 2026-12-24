@@ -10,8 +10,8 @@ use std::assert_matches;
 fn migrations_registry_has_all_steps() {
     assert_eq!(
         MIGRATIONS.len(),
-        125,
-        "MIGRATIONS registry must contain all 125 sequential steps"
+        126,
+        "MIGRATIONS registry must contain all 126 sequential steps"
     );
     for m in MIGRATIONS.iter() {
         assert!(
@@ -1801,15 +1801,6 @@ fn migrate_mcp_elicitation_skips_when_no_mcp_section() {
 }
 
 #[test]
-fn migrate_mcp_elicitation_skips_without_trailing_newline() {
-    // Edge case: `[mcp]` at EOF with no `\n` — replacen would be a no-op.
-    let src = "[mcp]";
-    let result = migrate_mcp_elicitation_config(src).expect("migrate");
-    assert_eq!(result.changed_count, 0);
-    assert_eq!(result.output, src);
-}
-
-#[test]
 fn migrate_mcp_elicitation_skips_on_commented_mcp_header() {
     // A commented `# [mcp]` header (e.g. written by the ConfigMigrator catch-all pass
     // when the whole section was absent) must not be treated as an active section —
@@ -2205,7 +2196,7 @@ fn migrate_focus_auto_consolidate_noop_when_only_commented_section() {
 
 #[test]
 fn registry_has_fifty_entries() {
-    assert_eq!(MIGRATIONS.len(), 125);
+    assert_eq!(MIGRATIONS.len(), 126);
 }
 
 /// Mirrors the SC-003 wire-X-into-registry check below for `MigrateTuiPanelSizing` (#6675):
@@ -2445,6 +2436,7 @@ fn registry_preserves_order_matches_dispatch() {
         "migrate_acp_model_keys",
         "migrate_planner_max_tokens_default",
         "migrate_trajectory_tool_pairs",
+        "migrate_unattended_confirmation",
     ];
     let actual: Vec<&str> = MIGRATIONS.iter().map(|m| m.name()).collect();
     assert_eq!(actual, expected);
@@ -6007,5 +5999,144 @@ fn trajectory_tool_pairs_advisory_skips_configured_rules() {
         let result = migrate_trajectory_tool_pairs(input).unwrap();
         assert_eq!(result.changed_count, 0, "{input}");
         assert_eq!(result.output, input);
+    }
+}
+
+// ── migrate_unattended_confirmation ────────────────────────────────────
+
+#[test]
+fn unattended_confirmation_advisory_is_added_once_inside_security() {
+    let src = "[security]\nredact_secrets = true\n\n[agent]\nname = \"z\"\n";
+    let first = migrate_unattended_confirmation(src).unwrap();
+    assert_eq!(first.changed_count, 1);
+    assert!(
+        first
+            .output
+            .starts_with("[security]\n# unattended_confirmation = \"decline\""),
+        "{}",
+        first.output
+    );
+    first.output.parse::<toml_edit::DocumentMut>().unwrap();
+    let second = migrate_unattended_confirmation(&first.output).unwrap();
+    assert_eq!(second.changed_count, 0);
+    assert_eq!(second.output, first.output);
+}
+
+#[test]
+fn unattended_confirmation_advisory_is_a_commented_block_without_a_security_section() {
+    for src in [
+        "",
+        "[agent]\nname = \"z\"",
+        "[security.trajectory]\nhigh_at = 4.0\n",
+    ] {
+        let first = migrate_unattended_confirmation(src).unwrap();
+        assert_eq!(first.changed_count, 1, "{src}");
+        assert!(
+            first
+                .output
+                .contains("\n# [security]\n# unattended_confirmation"),
+            "{}",
+            first.output
+        );
+        first.output.parse::<toml_edit::DocumentMut>().unwrap();
+        assert_eq!(
+            migrate_unattended_confirmation(&first.output)
+                .unwrap()
+                .changed_count,
+            0
+        );
+    }
+}
+
+#[test]
+fn unattended_confirmation_advisory_skips_a_present_key() {
+    for src in [
+        "[security]\nunattended_confirmation = \"approve\"\n",
+        "security = { unattended_confirmation = \"decline\" }\n",
+        "[security]\n#unattended_confirmation = \"approve\"\n",
+    ] {
+        let result = migrate_unattended_confirmation(src).unwrap();
+        assert_eq!(result.changed_count, 0, "{src}");
+        assert_eq!(result.output, src);
+    }
+}
+
+// ── insertion below spaced, commented, EOF and CRLF headers (#7419) ─────
+
+type Step = fn(&str) -> Result<MigrationResult, MigrateError>;
+
+#[test]
+fn header_anchored_steps_insert_once_below_any_header_form() {
+    let steps: [(Step, &str, &str); 7] = [
+        (
+            migrate_sandbox_egress_filter,
+            "tools.sandbox",
+            "# denied_domains",
+        ),
+        (
+            migrate_fidelity_timeout_defaults,
+            "memory.fidelity",
+            "# embed_timeout_secs",
+        ),
+        (
+            migrate_mcp_elicitation_config,
+            "mcp",
+            "# elicitation_enabled",
+        ),
+        (
+            migrate_mcp_max_connect_attempts,
+            "mcp",
+            "# max_connect_attempts",
+        ),
+        (
+            migrate_mcp_retry_and_tool_timeout,
+            "mcp",
+            "# tool_timeout_secs",
+        ),
+        (
+            migrate_session_persist_provider_overrides,
+            "session",
+            "# persist_provider_overrides",
+        ),
+        (
+            migrate_session_persistence_config,
+            "session",
+            "# max_event_log_mb",
+        ),
+    ];
+    for (step, section, marker) in steps {
+        let spaced = format!("[ {section} ]");
+        let commented = format!("[{section}] # note");
+        let plain = format!("[{section}]");
+        for (header, eol, body) in [
+            (&commented, "\n", "x = 1\n"),
+            (&spaced, "\n", "x = 1\n"),
+            (&plain, "", ""),
+            (&plain, "\r\n", "x = 1\r\n"),
+        ] {
+            let src = format!("{header}{eol}{body}");
+            let first = step(&src).expect("first migrate");
+            assert_eq!(first.changed_count, 1, "{src:?}");
+            let line_end = if eol.is_empty() { "\n" } else { eol };
+            assert!(
+                first.output.starts_with(&format!("{header}{line_end}# ")),
+                "{:?}",
+                first.output
+            );
+            assert_eq!(first.output.matches(marker).count(), 1, "{src:?}");
+            if eol == "\r\n" {
+                let inserted = first.output.split("x = 1").next().unwrap();
+                assert_eq!(
+                    inserted.matches('\n').count(),
+                    inserted.matches("\r\n").count(),
+                    "{:?}",
+                    first.output
+                );
+            }
+            first.output.parse::<DocumentMut>().expect("valid TOML");
+            let second = step(&first.output).expect("second migrate");
+            assert_eq!(second.changed_count, 0, "{src:?}");
+            assert_eq!(second.output, first.output);
+        }
     }
 }

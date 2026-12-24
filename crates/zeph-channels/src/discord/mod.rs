@@ -249,6 +249,20 @@ impl crate::confirm::ConfirmLoop for DiscordChannel {
     async fn confirm_send_prompt(&mut self, text: &str) -> Result<(), ChannelError> {
         self.send(text).await
     }
+
+    async fn confirm_send_literal(&mut self, text: &str) -> Result<(), ChannelError> {
+        let channel_id = self
+            .channel_id
+            .as_deref()
+            .ok_or(ChannelError::NoActiveSession)?;
+        for block in crate::confirm::code_blocks(text, MAX_MESSAGE_LEN) {
+            self.rest
+                .send_message(channel_id, &block)
+                .await
+                .map_err(ChannelError::other)?;
+        }
+        Ok(())
+    }
 }
 
 impl Channel for DiscordChannel {
@@ -682,6 +696,32 @@ mod tests {
         let result = timeout_fut.await;
         // Should time out (Err), not receive a message.
         assert!(result.is_err(), "expected timeout Err, got recv result");
+    }
+
+    #[tokio::test]
+    async fn confirmation_prompt_reaches_discord_as_a_code_block() {
+        use crate::confirm::ConfirmLoop as _;
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"id": "9"})))
+            .mount(&server)
+            .await;
+        let mut channel = make_channel();
+        channel.rest = rest::RestClient::with_base_url(server.uri(), "test-token".into());
+        channel.channel_id = Some("123".into());
+        let prompt = "Allow command: echo ||hidden|| <@1> [l](u)?";
+
+        channel.confirm_send_literal(prompt).await.unwrap();
+
+        let requests = server.received_requests().await.unwrap();
+        let body: serde_json::Value = requests[0].body_json().unwrap();
+        assert_eq!(
+            body["content"].as_str(),
+            Some(format!("```\n{prompt}\n```").as_str())
+        );
     }
 
     #[tokio::test]

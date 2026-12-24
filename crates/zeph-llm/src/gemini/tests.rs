@@ -2279,3 +2279,80 @@ async fn gemini_with_client_does_not_follow_a_redirect() {
     assert!(error.contains("308"), "a 3xx is an API error: {error}");
     assert!(target.received_requests().await.unwrap().is_empty());
 }
+
+async fn serve_json(content_type: &str, body: String) -> wiremock::MockServer {
+    let server = wiremock::MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_raw(body, content_type))
+        .mount(&server)
+        .await;
+    server
+}
+
+/// Drain a streamed reply and return the usage the provider recorded for it.
+async fn streamed_usage(events: &[&str]) -> Option<crate::provider::ResponseUsage> {
+    use tokio_stream::StreamExt as _;
+
+    let body: Vec<String> = events
+        .iter()
+        .map(|e| format!("data: {e}\r\n\r\n"))
+        .collect();
+    let server = serve_json("text/event-stream", body.concat()).await;
+    let p = GeminiProvider::new("key".into(), "gemini-2.0-flash".into(), 1024)
+        .with_base_url(server.uri());
+    let stream = p.chat_stream(&[msg(Role::User, "hi")]).await.unwrap();
+    let _: Vec<_> = stream.collect().await;
+    p.last_response_usage()
+}
+
+#[tokio::test]
+async fn chat_stream_records_the_last_usage_metadata() {
+    let usage = streamed_usage(&[
+        r#"{"candidates":[{"content":{"parts":[{"text":"a"}]}}],"usageMetadata":{"promptTokenCount":7,"candidatesTokenCount":1}}"#,
+        r#"{"usageMetadata":{"promptTokenCount":7,"candidatesTokenCount":3}}"#,
+    ])
+    .await
+    .expect("usage recorded");
+
+    assert_eq!((usage.input, usage.output), (7, 3));
+}
+
+#[tokio::test]
+async fn chat_stream_without_usage_metadata_records_nothing() {
+    let usage = streamed_usage(&[r#"{"candidates":[{"content":{"parts":[{"text":"a"}]}}]}"#]).await;
+
+    assert!(usage.is_none());
+}
+
+/// Embed against a reply `body` and return what reached the embedding usage sink.
+async fn embed_usage(body: &str) -> Vec<crate::CallUsage> {
+    let server = serve_json("application/json", body.to_owned()).await;
+    let p = GeminiProvider::new("key".into(), "gemini-2.0-flash".into(), 1024)
+        .with_base_url(server.uri())
+        .with_embedding_model("gemini-embedding-001");
+    let calls = std::sync::Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let recorded = std::sync::Arc::clone(&calls);
+    let provider = crate::any::AnyProvider::Gemini(p)
+        .with_embed_usage_sink(std::sync::Arc::new(move |call| recorded.lock().push(call)));
+    provider.embed("hi").await.unwrap();
+    calls.lock().clone()
+}
+
+#[tokio::test]
+async fn embed_reports_prompt_tokens_to_the_usage_sink() {
+    let calls =
+        embed_usage(r#"{"embedding":{"values":[0.5]},"usageMetadata":{"promptTokenCount":5}}"#)
+            .await;
+
+    assert_eq!(calls.len(), 1);
+    assert_eq!((calls[0].usage.input, calls[0].usage.output), (5, 0));
+    assert_eq!(calls[0].model, "gemini-embedding-001");
+    assert_eq!(calls[0].provider_kind, "cloud");
+}
+
+#[tokio::test]
+async fn embed_without_usage_metadata_reports_nothing() {
+    let calls = embed_usage(r#"{"embedding":{"values":[0.5]}}"#).await;
+
+    assert_eq!(calls, []);
+}

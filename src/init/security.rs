@@ -234,6 +234,20 @@ fn parse_daily_cap_dollars(s: &str) -> u32 {
     })
 }
 
+fn prompt_unattended_confirmation() -> anyhow::Result<zeph_config::UnattendedConfirmation> {
+    let approve = Confirm::new()
+        .with_prompt(
+            "Run tool calls that need confirmation in `serve-sessions` and daemon mode? (nobody can be asked there; default: decline them)",
+        )
+        .default(false)
+        .interact()?;
+    Ok(if approve {
+        zeph_config::UnattendedConfirmation::Approve
+    } else {
+        zeph_config::UnattendedConfirmation::Decline
+    })
+}
+
 pub(super) fn step_security(state: &mut WizardState) -> anyhow::Result<()> {
     println!("== Security ==\n");
     println!(
@@ -251,6 +265,8 @@ pub(super) fn step_security(state: &mut WizardState) -> anyhow::Result<()> {
         )
         .default(true)
         .interact()?;
+
+    state.unattended_confirmation = prompt_unattended_confirmation()?;
 
     let daily_cap_dollars: String = Input::new()
         .with_prompt(

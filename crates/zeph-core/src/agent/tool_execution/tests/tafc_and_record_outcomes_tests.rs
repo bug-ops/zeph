@@ -508,6 +508,76 @@ async fn native_tool_network_error_records_tool_failure_not_success() {
     );
 }
 
+// #7431: a rate-limited call never ran, so the active skill gets neither a success nor a failure.
+#[tokio::test]
+async fn rate_limited_result_records_no_skill_outcome() {
+    use crate::agent::agent_tests::{MockChannel, create_test_registry, mock_provider};
+    use zeph_memory::semantic::SemanticMemory;
+
+    struct RateLimitedExecutor;
+    impl ToolExecutor for RateLimitedExecutor {
+        fn execute(
+            &self,
+            _response: &str,
+        ) -> impl Future<Output = Result<Option<ToolOutput>, ToolError>> + Send {
+            std::future::ready(Ok(None))
+        }
+
+        fn execute_tool_call(
+            &self,
+            call: &ToolCall,
+        ) -> impl Future<Output = Result<Option<ToolOutput>, ToolError>> + Send {
+            std::future::ready(Ok(Some(ToolOutput::synthetic(
+                call.tool_id.clone(),
+                "rate limited",
+                zeph_tools::SyntheticKind::RateLimited,
+            ))))
+        }
+        zeph_tools::tool_executor_no_inner_defaults!();
+    }
+
+    let memory = SemanticMemory::new(
+        ":memory:",
+        "http://127.0.0.1:1",
+        None,
+        zeph_llm::any::AnyProvider::Mock(zeph_llm::mock::MockProvider::default()),
+        "test-model",
+    )
+    .await
+    .unwrap();
+    let cid = memory.sqlite().create_conversation().await.unwrap();
+
+    let mut agent = crate::agent::Agent::new(
+        mock_provider(vec![]),
+        MockChannel::new(vec![]),
+        create_test_registry(),
+        None,
+        5,
+        RateLimitedExecutor,
+    )
+    .with_memory(std::sync::Arc::new(memory), cid, 50, 5, 50);
+    agent
+        .services
+        .skill
+        .active_skill_names
+        .push(crate::agent::state::skill_name("test-skill"));
+
+    let tool_calls = vec![make_tool_use_request("id-limited", "memory_search")];
+    agent
+        .handle_native_tool_calls(None, &tool_calls)
+        .await
+        .unwrap();
+
+    let mem = agent.services.memory.persistence.memory.as_ref().unwrap();
+    let row: Option<(String,)> = zeph_db::query_as(
+        "SELECT outcome FROM skill_outcomes WHERE skill_name = 'test-skill' LIMIT 1",
+    )
+    .fetch_optional(mem.sqlite().pool())
+    .await
+    .unwrap();
+    assert!(row.is_none(), "unexpected skill outcome: {row:?}");
+}
+
 // Regression guard for a critic-flagged follow-up to #5584: record_gate_feedback must not
 // reset UtilityScorer::consecutive_low, the counter note_action owns for the utility_window
 // cross-iteration hard-break. Gate-intercepted (Respond/Retrieve/Verify/Stop) results are

@@ -156,7 +156,8 @@ pub struct GonkaProvider {
     timeout: Duration,
     /// Embedding model name, separate from the chat model stored in `inner`.
     embedding_model: Option<String>,
-    usage: UsageTracker,
+    /// Shared only with [`Self::sharing_usage_clone`]; a [`Clone`] starts an empty one.
+    usage: Arc<UsageTracker>,
     embed_meter: Option<EmbedMeter>,
     /// Optional TUI status sender; when set, key lifecycle events are forwarded.
     pub(crate) status_tx: Option<StatusSender>,
@@ -187,7 +188,7 @@ impl Clone for GonkaProvider {
             client: self.client.clone(),
             timeout: self.timeout,
             embedding_model: self.embedding_model.clone(),
-            usage: UsageTracker::default(),
+            usage: Arc::default(),
             embed_meter: self.embed_meter.clone(),
             status_tx: self.status_tx.clone(),
             provider_name: self.provider_name.clone(),
@@ -219,7 +220,7 @@ impl GonkaProvider {
             client,
             timeout: cfg.timeout,
             embedding_model: cfg.embedding_model,
-            usage: UsageTracker::default(),
+            usage: Arc::default(),
             embed_meter: None,
             status_tx: None,
             provider_name: "gonka".to_owned(),
@@ -237,6 +238,14 @@ impl GonkaProvider {
     pub fn with_provider_name(mut self, name: impl Into<String>) -> Self {
         self.provider_name = name.into();
         self
+    }
+
+    /// A clone that reads and writes this instance's usage, for a stream that reports its
+    /// usage only after the call returned.
+    pub(crate) fn sharing_usage_clone(&self) -> Self {
+        let mut clone = self.clone();
+        clone.usage = Arc::clone(&self.usage);
+        clone
     }
 
     pub(crate) fn set_embed_meter(&mut self, meter: EmbedMeter) {
@@ -462,7 +471,11 @@ impl LlmProvider for GonkaProvider {
             return Err(crate::http::map_error_response(status, &text, "gonka"));
         }
 
-        Ok(openai_sse_to_stream(response, "gonka", None))
+        Ok(openai_sse_to_stream(
+            response,
+            "gonka",
+            Some(Arc::clone(&self.usage)),
+        ))
     }
 
     async fn embed(&self, text: &str) -> Result<Vec<f32>, LlmError> {

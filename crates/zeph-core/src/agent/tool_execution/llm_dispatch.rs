@@ -189,6 +189,9 @@ impl<C: Channel> Agent<C> {
     ) -> Result<Option<ChatResponse>, crate::agent::error::AgentError> {
         let streaming_engine = self.streaming_speculation_engine();
 
+        // Taken before the request is sent, so time to first token and failed-call latency include
+        // opening the stream.
+        let started = std::time::Instant::now();
         let opened_stream = if streaming_engine.is_some() {
             match self
                 .provider
@@ -218,8 +221,8 @@ impl<C: Channel> Agent<C> {
                 threshold,
                 self.speculative_dispatch_gate(),
                 tool_defs.iter().collect(),
+                started,
             );
-            let started = std::time::Instant::now();
             let drain_fut = tokio::time::timeout(llm_timeout, drainer.drive().instrument(llm_span));
             let timeout_result = tokio::select! {
                 r = drain_fut => r,
@@ -458,5 +461,118 @@ impl<C: Channel> Agent<C> {
                     memcot_state,
                 })
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use zeph_config::tools::{SpeculationMode, SpeculativeConfig};
+    use zeph_llm::any::AnyProvider;
+    use zeph_llm::claude::ClaudeProvider;
+    use zeph_llm::provider::{Message, Role, ToolDefinition};
+
+    use crate::agent::Agent;
+    use crate::agent::agent_tests::{MockChannel, MockToolExecutor, create_test_registry};
+    use crate::agent::speculative::SpeculationEngine;
+
+    const OPEN_DELAY: Duration = Duration::from_millis(300);
+
+    /// Serves one Claude SSE reply whose response headers arrive only after `OPEN_DELAY`.
+    fn delayed_claude_endpoint() -> String {
+        const EVENTS: [(&str, &str); 6] = [
+            (
+                "message_start",
+                r#"{"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","content":[],"model":"claude-sonnet-5","stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":10,"output_tokens":0}}}"#,
+            ),
+            (
+                "content_block_start",
+                r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#,
+            ),
+            (
+                "content_block_delta",
+                r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hi"}}"#,
+            ),
+            (
+                "content_block_stop",
+                r#"{"type":"content_block_stop","index":0}"#,
+            ),
+            (
+                "message_delta",
+                r#"{"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":1}}"#,
+            ),
+            ("message_stop", r#"{"type":"message_stop"}"#),
+        ];
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let mut reader = BufReader::new(listener.accept().unwrap().0);
+            let mut length = 0;
+            let mut line = String::new();
+            while reader.read_line(&mut line).unwrap() > 2 {
+                if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = value.trim().parse().unwrap();
+                }
+                line.clear();
+            }
+            reader.read_exact(&mut vec![0; length]).unwrap();
+            std::thread::sleep(OPEN_DELAY);
+            let body = EVENTS
+                .map(|(name, data)| format!("event: {name}\ndata: {data}\n\n"))
+                .concat();
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\n\
+                 connection: close\r\n\r\n{body}",
+                body.len()
+            );
+            reader.get_mut().write_all(reply.as_bytes()).unwrap();
+        });
+        base_url
+    }
+
+    /// #7410: the time to first token starts when the request is sent, not when draining starts.
+    #[tokio::test]
+    async fn speculative_ttft_includes_the_stream_open() {
+        let provider = ClaudeProvider::new("k".into(), "claude-sonnet-5".into(), 1024)
+            .with_base_url(delayed_claude_endpoint());
+        let engine = SpeculationEngine::new(
+            Arc::new(MockToolExecutor::no_tools()),
+            SpeculativeConfig {
+                mode: SpeculationMode::Decoding,
+                ..SpeculativeConfig::default()
+            },
+        );
+        let mut agent = Agent::new(
+            AnyProvider::Claude(provider),
+            MockChannel::new(vec![]),
+            create_test_registry(),
+            None,
+            5,
+            MockToolExecutor::no_tools(),
+        )
+        .with_speculation_engine(Some(Arc::new(engine)));
+        agent
+            .msg
+            .messages
+            .push(Message::from_legacy(Role::User, "hi"));
+        let tools = [ToolDefinition {
+            name: "read".into(),
+            description: String::new(),
+            parameters: serde_json::json!({"type": "object"}),
+            output_schema: None,
+        }];
+
+        let response = agent
+            .dispatch_chat_with_tools(&tools, Duration::from_secs(30), tracing::Span::none())
+            .await
+            .unwrap();
+
+        assert!(response.is_some());
+        let ttft = agent.runtime.metrics.stream_ttft_ms.expect("streamed");
+        assert!(u128::from(ttft) >= OPEN_DELAY.as_millis(), "{ttft}");
     }
 }

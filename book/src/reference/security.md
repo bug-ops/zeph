@@ -262,7 +262,7 @@ The `security.autonomy_level` setting controls the agent's tool access scope:
 
 | Level | Tools Available | Confirmations |
 |-------|----------------|---------------|
-| `readonly` | `read`, `find_path`, `list_directory`, `grep`, `web_scrape`, `fetch` | N/A (write tools hidden) |
+| `readonly` | `read`, `find_path`, `list_directory`, `grep`, `web_scrape`, `fetch`, `load_skill`, `invoke_skill`, `read_overflow` | N/A (write tools hidden) |
 | `supervised` | All tools per permission policy | Yes, for destructive patterns |
 | `full` | All tools | No confirmations |
 
@@ -281,6 +281,55 @@ Key security properties:
 - Tools with all-deny rules are excluded from the LLM system prompt, preventing the model from attempting to use them
 - Legacy `blocked_commands` and `confirm_patterns` are auto-migrated to equivalent permission rules when `[tools.permissions]` is absent
 - Default action when no rule matches is `Ask` (confirmation required)
+
+## Confirmations in Serve and Daemon Mode
+
+`zeph serve-sessions` and `zeph --daemon` have nobody to ask, so they **decline every confirmation by default**. The tool call does not run, its result is reported as declined, and a warning is logged.
+
+In the default `supervised` mode every tool without a permission rule needs confirmation, so without `[tools.permissions]` these tools are declined: `write`, `edit`, `create_directory`, `delete_path`, `move_path`, `copy_path`, `memory_search`, `memory_save`, `web_search`, `search_code`, `diagnostics`, and any other tool not listed here. These still run: `read`, `find_path`, `grep`, `list_directory`, `web_scrape`, `fetch`, `load_skill`, `invoke_skill`, `read_overflow` (reads back a truncated tool output), MCP tools, and `bash` commands that match no `confirm_patterns` entry. Risk escalations, the memory consent gate, and sub-agent secret requests are declined too.
+
+There are two ways to opt in.
+
+Approve every confirmation:
+
+```toml
+[security]
+unattended_confirmation = "approve"  # default: "decline"
+```
+
+Or allow single tools with permission rules:
+
+```toml
+[tools.permissions]
+bash = [
+  # The default `confirm_patterns`; in serve and daemon mode `ask` means declined.
+  { pattern = "*rm *", action = "ask" },
+  { pattern = "*git push -f*", action = "ask" },
+  { pattern = "*git push --force*", action = "ask" },
+  { pattern = "*drop table*", action = "ask" },
+  { pattern = "*drop database*", action = "ask" },
+  { pattern = "*truncate *", action = "ask" },
+  { pattern = "*$(*", action = "ask" },
+  { pattern = "*`*", action = "ask" },
+  { pattern = "*<(*", action = "ask" },
+  { pattern = "*>(*", action = "ask" },
+  { pattern = "*<<<*", action = "ask" },
+  { pattern = "*eval *", action = "ask" },
+  { pattern = "*", action = "allow" },
+]
+write = [{ pattern = "*", action = "allow" }]
+edit = [{ pattern = "*", action = "allow" }]
+```
+
+Rules to keep in mind:
+
+- Once `[tools.permissions]` exists, `confirm_patterns` and `blocked_commands` are no longer turned into `bash` rules. Without a `bash` entry, every `bash` command needs confirmation and is declined. `blocked_commands` stay blocked by the shell itself.
+- Rules for file tools such as `write` and `edit` match the path, so they can be limited to a directory, for example `{ pattern = "src/*", action = "allow" }`. See [Tool System — Permissions](../advanced/tools.md#permissions) for what each tool is matched against.
+- With `autonomy_level = "full"` no tool call asks, so only risk escalations, the consent gate, and secret requests are left to decline.
+- A rule for a tool replaces its exemption: an `ask` rule for `read` or for an MCP tool declines it too.
+- An `allow` rule does not answer the memory consent gate or a risk escalation. Only `unattended_confirmation = "approve"` does.
+
+The `-y`/`--auto` flag does not apply to serve or daemon mode. ACP sessions, including those served by `zeph serve-sessions --acp`, are not affected by `unattended_confirmation`. `zeph --init` asks for the value, and `zeph --migrate-config` adds it to an existing file, commented out.
 
 ## Audit Logging
 

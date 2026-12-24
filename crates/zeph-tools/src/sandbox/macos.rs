@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex};
 use tempfile::NamedTempFile;
 use tracing::warn;
 
-use super::{Sandbox, SandboxError, SandboxPolicy, SandboxProfile};
+use super::{Sandbox, SandboxError, SandboxGuard, SandboxPolicy, SandboxProfile};
 
 /// Directories under `$HOME` whose entire subtrees are denied for file-read.
 ///
@@ -118,9 +118,9 @@ impl Sandbox for MacosSandbox {
         &self,
         cmd: &mut tokio::process::Command,
         policy: &SandboxPolicy,
-    ) -> Result<(), SandboxError> {
+    ) -> Result<SandboxGuard, SandboxError> {
         if policy.profile == SandboxProfile::Off {
-            return Ok(());
+            return Ok(SandboxGuard::default());
         }
 
         // Verify sandbox-exec is available.
@@ -145,8 +145,9 @@ impl Sandbox for MacosSandbox {
             .push(tmp);
 
         rewrite_command_with_sandbox_exec(cmd, &sandbox_exec, &profile_path);
+        cmd.stdin(std::process::Stdio::null());
 
-        Ok(())
+        Ok(SandboxGuard::default())
     }
 }
 

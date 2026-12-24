@@ -14,8 +14,9 @@ use std::sync::Arc;
 use agent_client_protocol as acp;
 use futures::FutureExt as _;
 use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
 use zeph_common::http::{BodyLimit, BodyReadError, read_capped};
-use zeph_core::channel::ChannelMessage;
+use zeph_core::channel::{ChannelMessage, RevocableMessage};
 #[cfg(test)]
 use zeph_core::{ContentIsolationConfig, ContentSanitizer};
 use zeph_core::{ContentSource, ContentSourceKind, LoopbackEvent, StopHint};
@@ -314,6 +315,7 @@ impl Drop for PromptChannelGuard<'_> {
         if entry.generation != self.generation {
             return;
         }
+        *entry.current_prompt.lock() = None;
         *entry.output_rx.lock() = Some(rx);
     }
 }
@@ -343,8 +345,9 @@ impl ZephAcpAgentState {
     fn acquire_prompt_channels(
         &self,
         session_id: &acp::v1::schema::SessionId,
+        prompt: &CancellationToken,
     ) -> acp::Result<(
-        mpsc::Sender<ChannelMessage>,
+        mpsc::Sender<RevocableMessage>,
         mpsc::Receiver<LoopbackEvent>,
         u64,
     )> {
@@ -358,6 +361,8 @@ impl ZephAcpAgentState {
             .take()
             .ok_or_else(|| acp::Error::internal_error().data("prompt already in progress"))?;
         while rx.try_recv().is_ok() {}
+        // Under the sessions lock, so `session/cancel` hits this prompt or none (#7433).
+        *entry.current_prompt.lock() = Some(prompt.clone());
         entry.touch();
         Ok((entry.input_tx.clone(), rx, entry.generation))
     }
@@ -376,6 +381,7 @@ impl ZephAcpAgentState {
     pub(crate) async fn do_prompt(
         &self,
         args: acp::v1::schema::PromptRequest,
+        prompt: CancellationToken,
     ) -> acp::Result<acp::v1::schema::PromptResponse> {
         tracing::debug!(session_id = %args.session_id, "ACP prompt");
 
@@ -390,6 +396,14 @@ impl ZephAcpAgentState {
         let (text, attachments) = self
             .collect_prompt_content(&args.prompt, &session_cwd)
             .await?;
+        // Cancelled while its content was being fetched.
+        if prompt.is_cancelled() {
+            return Ok(build_prompt_response(
+                acp::v1::schema::StopReason::Cancelled,
+                #[cfg(feature = "unstable-session-usage")]
+                zeph_llm::provider::TokenUsage::default(),
+            ));
+        }
 
         let trimmed_text = text.trim_start();
         // #6673: `/review` must go through the normal acquire_prompt_channels/drain turn path
@@ -414,7 +428,8 @@ impl ZephAcpAgentState {
             text
         };
 
-        let (input_tx, output_rx, generation) = self.acquire_prompt_channels(&args.session_id)?;
+        let (input_tx, output_rx, generation) =
+            self.acquire_prompt_channels(&args.session_id, &prompt)?;
         let mut channel_guard =
             PromptChannelGuard::new(self, args.session_id.clone(), generation, output_rx);
 
@@ -446,15 +461,18 @@ impl ZephAcpAgentState {
         }
 
         input_tx
-            .send(ChannelMessage {
-                text: text.clone(),
-                attachments,
-                is_guest_context: false,
-                is_from_bot: false,
-                // #6419: thread the connection's authenticated identity (#5868) into the
-                // cross-thread store owner key (#6389), instead of falling back to the
-                // shared DEFAULT_OWNER_KEY="local" bucket used by CLI/TUI/Telegram.
-                owner_key: Some(self.owner_key.clone()),
+            .send(RevocableMessage {
+                message: ChannelMessage {
+                    text: text.clone(),
+                    attachments,
+                    is_guest_context: false,
+                    is_from_bot: false,
+                    // #6419: thread the connection's authenticated identity (#5868) into the
+                    // cross-thread store owner key (#6389), instead of falling back to the
+                    // shared DEFAULT_OWNER_KEY="local" bucket used by CLI/TUI/Telegram.
+                    owner_key: Some(self.owner_key.clone()),
+                },
+                cancel: prompt.clone(),
             })
             .await
             .map_err(|_| acp::Error::internal_error().data("agent channel closed"))?;
@@ -464,7 +482,12 @@ impl ZephAcpAgentState {
         // task is aborted while suspended inside `drain_agent_events`, the guard's `Drop`
         // restores it — the session is never left permanently wedged.
         let drain = self
-            .drain_agent_events(&args.session_id, channel_guard.rx_mut(), cancel_signal)
+            .drain_agent_events(
+                &args.session_id,
+                channel_guard.rx_mut(),
+                cancel_signal,
+                &prompt,
+            )
             .await;
 
         // `channel_guard` is dropped when it falls out of scope at the end of this function
@@ -600,6 +623,7 @@ impl ZephAcpAgentState {
         session_id: &acp::v1::schema::SessionId,
         rx: &mut mpsc::Receiver<LoopbackEvent>,
         cancel_signal: Option<std::sync::Arc<tokio::sync::Notify>>,
+        prompt: &CancellationToken,
     ) -> DrainResult {
         let mut cancelled = false;
         let mut stop_hint: Option<StopHint> = None;
@@ -607,14 +631,19 @@ impl ZephAcpAgentState {
         #[cfg(feature = "unstable-session-usage")]
         let mut turn_usage = zeph_llm::provider::TokenUsage::default();
         loop {
-            let event = if let Some(ref signal) = cancel_signal {
-                tokio::select! {
-                    biased;
-                    () = signal.notified() => { cancelled = true; break; }
-                    ev = rx.recv() => ev,
+            let interrupted = async {
+                match &cancel_signal {
+                    Some(signal) => signal.notified().await,
+                    None => std::future::pending().await,
                 }
-            } else {
-                rx.recv().await
+            };
+            // The token is level-triggered: a cancel whose permit was already drained still ends
+            // the prompt.
+            let event = tokio::select! {
+                biased;
+                () = prompt.cancelled() => { cancelled = true; break; }
+                () = interrupted => { cancelled = true; break; }
+                ev = rx.recv() => ev,
             };
             let Some(event) = event else { break };
             if let LoopbackEvent::Stop(hint) = event {
@@ -771,6 +800,7 @@ mod output_rx_leak_regression_tests {
     use zeph_core::channel::{Channel as _, LoopbackChannel};
     use zeph_llm::any::AnyProvider;
 
+    use super::super::session::session_channel;
     use super::super::{AgentSpawner, SessionConfigSeed, ZephAcpAgent};
     use super::*;
 
@@ -783,11 +813,11 @@ mod output_rx_leak_regression_tests {
         id: &str,
     ) -> (acp::v1::schema::SessionId, LoopbackChannel) {
         let session_id = acp::v1::schema::SessionId::new(id.to_owned());
-        let (channel, handle) = LoopbackChannel::pair(4);
+        let (channel, io) = session_channel(4);
         let provider_override = Arc::new(RwLock::new(None::<AnyProvider>));
         let (notify_tx, notify_rx) = mpsc::channel(256);
         let entry = ZephAcpAgent::make_session_entry(
-            handle,
+            io,
             "claude:opus".to_owned(),
             std::path::PathBuf::from("."),
             None,
@@ -829,7 +859,10 @@ mod output_rx_leak_regression_tests {
         drop(channel);
 
         let err = agent
-            .do_prompt(text_prompt_request(session_id.clone(), "hello"))
+            .do_prompt(
+                text_prompt_request(session_id.clone(), "hello"),
+                CancellationToken::new(),
+            )
             .await
             .expect_err("input_tx.send must fail since input_rx was dropped");
         // Pin down *why* it failed, not just that it failed — otherwise this test would
@@ -844,7 +877,7 @@ mod output_rx_leak_regression_tests {
 
         // Before the #6661 fix, `output_rx` stayed `None` forever after this early
         // return, so every subsequent prompt failed with "prompt already in progress".
-        let reacquired = agent.acquire_prompt_channels(&session_id);
+        let reacquired = agent.acquire_prompt_channels(&session_id, &CancellationToken::new());
         assert!(
             reacquired.is_ok(),
             "output_rx must be restored after do_prompt's early return: {:?}",
@@ -868,7 +901,11 @@ mod output_rx_leak_regression_tests {
 
         let agent_for_task = Arc::clone(&agent);
         let request = text_prompt_request(session_id.clone(), "hello");
-        let task = tokio::spawn(async move { agent_for_task.do_prompt(request).await });
+        let task = tokio::spawn(async move {
+            agent_for_task
+                .do_prompt(request, CancellationToken::new())
+                .await
+        });
 
         // `input_tx.send` resolves immediately (buffer has room, receiver alive), and
         // nothing else awaits before the drain loop's `rx.recv()`, so a few scheduler
@@ -888,7 +925,7 @@ mod output_rx_leak_regression_tests {
             "task must have been cancelled, not panicked"
         );
 
-        let reacquired = agent.acquire_prompt_channels(&session_id);
+        let reacquired = agent.acquire_prompt_channels(&session_id, &CancellationToken::new());
         assert!(
             reacquired.is_ok(),
             "output_rx must be restored after do_prompt is aborted mid-drain: {:?}",
@@ -918,7 +955,10 @@ mod output_rx_leak_regression_tests {
 
         for attempt in 0..2 {
             let result = agent
-                .do_prompt(text_prompt_request(session_id.clone(), "hello"))
+                .do_prompt(
+                    text_prompt_request(session_id.clone(), "hello"),
+                    CancellationToken::new(),
+                )
                 .await;
             assert!(
                 result.is_ok(),
@@ -941,7 +981,9 @@ mod output_rx_leak_regression_tests {
         let agent = ZephAcpAgent::new(spawner, 4, 1800, None);
         let (session_id, _stale_channel) = register_test_session(&agent, "reload-session");
 
-        let (_input_tx, rx, generation) = agent.acquire_prompt_channels(&session_id).unwrap();
+        let (_input_tx, rx, generation) = agent
+            .acquire_prompt_channels(&session_id, &CancellationToken::new())
+            .unwrap();
         let guard = PromptChannelGuard::new(&agent, session_id.clone(), generation, rx);
 
         // Simulate `do_close_session`/`do_delete_session` removing the entry (freeing the id)
@@ -950,11 +992,11 @@ mod output_rx_leak_regression_tests {
         // `SessionId` — the only way a fresh entry can land under a live id, since both
         // load/resume early-return without inserting if the id is still present. The fresh
         // entry gets a new generation and owns its own live channel.
-        let (mut new_channel, new_handle) = LoopbackChannel::pair(4);
+        let (mut new_channel, new_io) = session_channel(4);
         let provider_override = Arc::new(RwLock::new(None::<AnyProvider>));
         let (notify_tx, notify_rx) = mpsc::channel(256);
         let fresh_entry = ZephAcpAgent::make_session_entry(
-            new_handle,
+            new_io,
             "claude:opus".to_owned(),
             std::path::PathBuf::from("."),
             None,
@@ -976,7 +1018,9 @@ mod output_rx_leak_regression_tests {
         // output_rx with the old, now-dead receiver from the pre-reload turn.
         drop(guard);
 
-        let (_, mut rx_after, _) = agent.acquire_prompt_channels(&session_id).unwrap();
+        let (_, mut rx_after, _) = agent
+            .acquire_prompt_channels(&session_id, &CancellationToken::new())
+            .unwrap();
 
         // Tag the reloaded session's own channel with a marker event, sent only *after*
         // acquiring — `acquire_prompt_channels` now also drains anything already queued
@@ -1006,7 +1050,9 @@ mod output_rx_leak_regression_tests {
         let agent = ZephAcpAgent::new(spawner, 4, 1800, None);
         let (session_id, mut channel) = register_test_session(&agent, "stale-events-session");
 
-        let (_input_tx, rx, generation) = agent.acquire_prompt_channels(&session_id).unwrap();
+        let (_input_tx, rx, generation) = agent
+            .acquire_prompt_channels(&session_id, &CancellationToken::new())
+            .unwrap();
         let guard = PromptChannelGuard::new(&agent, session_id.clone(), generation, rx);
 
         // Simulate the still-running agent loop queuing further events (including a
@@ -1022,7 +1068,9 @@ mod output_rx_leak_regression_tests {
 
         // Before the #6667 fix, this would immediately observe the stale `Status`/`Flush`
         // events left over from the aborted turn instead of an empty channel.
-        let (_, mut restored_rx, _) = agent.acquire_prompt_channels(&session_id).unwrap();
+        let (_, mut restored_rx, _) = agent
+            .acquire_prompt_channels(&session_id, &CancellationToken::new())
+            .unwrap();
         assert!(
             restored_rx.try_recv().is_err(),
             "restored receiver must not carry over stale queued events"
@@ -1048,7 +1096,9 @@ mod output_rx_leak_regression_tests {
         // First turn: acquire, then drop immediately with nothing queued yet — mirrors a
         // normal completion where `drain_agent_events` already consumed the turn's own
         // terminating `Flush` before returning.
-        let (_input_tx, rx, generation) = agent.acquire_prompt_channels(&session_id).unwrap();
+        let (_input_tx, rx, generation) = agent
+            .acquire_prompt_channels(&session_id, &CancellationToken::new())
+            .unwrap();
         let guard = PromptChannelGuard::new(&agent, session_id.clone(), generation, rx);
         drop(guard);
 
@@ -1060,7 +1110,9 @@ mod output_rx_leak_regression_tests {
         // Before the S1 fix, the next turn's `acquire_prompt_channels` would hand back this
         // leftover `Flush` as-is, so `drain_agent_events` would treat it as the very first
         // event of the *new* turn and stop immediately.
-        let (_, mut rx_next, _) = agent.acquire_prompt_channels(&session_id).unwrap();
+        let (_, mut rx_next, _) = agent
+            .acquire_prompt_channels(&session_id, &CancellationToken::new())
+            .unwrap();
         assert!(
             rx_next.try_recv().is_err(),
             "next turn's receiver must not carry over a Flush queued after the prior turn's Drop"
@@ -1083,7 +1135,9 @@ mod output_rx_leak_regression_tests {
         let agent = ZephAcpAgent::new(spawner, 4, 1800, None);
         let (session_id, mut channel) = register_test_session(&agent, "live-receiver-session");
 
-        let (_input_tx, rx, generation) = agent.acquire_prompt_channels(&session_id).unwrap();
+        let (_input_tx, rx, generation) = agent
+            .acquire_prompt_channels(&session_id, &CancellationToken::new())
+            .unwrap();
         let guard = PromptChannelGuard::new(&agent, session_id.clone(), generation, rx);
 
         // A stale event to be drained, same setup as the sibling test above.
@@ -1094,7 +1148,9 @@ mod output_rx_leak_regression_tests {
 
         drop(guard);
 
-        let (_, mut restored_rx, _) = agent.acquire_prompt_channels(&session_id).unwrap();
+        let (_, mut restored_rx, _) = agent
+            .acquire_prompt_channels(&session_id, &CancellationToken::new())
+            .unwrap();
 
         // Sent on the original sender *after* reacquiring — only observable if the receiver
         // handed back is still wired to this channel's sender.
@@ -1123,7 +1179,9 @@ mod output_rx_leak_regression_tests {
         let agent = ZephAcpAgent::new(spawner, 4, 1800, None);
         let (session_id, _channel) = register_test_session(&agent, "removed-entry-session");
 
-        let (_input_tx, rx, generation) = agent.acquire_prompt_channels(&session_id).unwrap();
+        let (_input_tx, rx, generation) = agent
+            .acquire_prompt_channels(&session_id, &CancellationToken::new())
+            .unwrap();
         let guard = PromptChannelGuard::new(&agent, session_id.clone(), generation, rx);
 
         // Simulate `do_close_session`/`do_delete_session` racing the in-flight turn.
@@ -1165,10 +1223,16 @@ mod output_rx_leak_regression_tests {
             // Simulate a turn already in flight by taking the receiver out directly, exactly
             // what `do_prompt`'s own `acquire_prompt_channels` call would have done.
             let _held = agent
-                .acquire_prompt_channels(&session_id)
+                .acquire_prompt_channels(&session_id, &CancellationToken::new())
                 .expect("first acquire must succeed");
 
-            let err = match agent.do_prompt(text_prompt_request(session_id, text)).await {
+            let err = match agent
+                .do_prompt(
+                    text_prompt_request(session_id, text),
+                    CancellationToken::new(),
+                )
+                .await
+            {
                 Ok(resp) => panic!(
                     "{text:?} must be rejected while another turn is in progress, not silently \
                      accepted as an ordinary prompt (got {:?})",
@@ -1183,6 +1247,109 @@ mod output_rx_leak_regression_tests {
                  other prompt for input {text:?}, got: {err}"
             );
         }
+    }
+
+    /// Let the spawned prompt task reach its drain loop on the current-thread runtime.
+    async fn park_in_drain() {
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    fn spawn_prompt(
+        agent: &Arc<ZephAcpAgent>,
+        session_id: &acp::v1::schema::SessionId,
+        text: &str,
+        prompt: CancellationToken,
+    ) -> tokio::task::JoinHandle<acp::Result<acp::v1::schema::PromptResponse>> {
+        let agent = Arc::clone(agent);
+        let request = text_prompt_request(session_id.clone(), text);
+        tokio::spawn(async move { agent.do_prompt(request, prompt).await })
+    }
+
+    /// #7433: a prompt cancelled while it waits behind a running turn never reaches the agent,
+    /// whatever happens to the cancel permit, and the next prompt does.
+    #[tokio::test]
+    async fn cancelled_queued_prompt_never_runs() {
+        let spawner: AgentSpawner = Arc::new(|_ch, _ctx, _sc| Box::pin(async {}));
+        let agent = Arc::new(ZephAcpAgent::new(spawner, 4, 1800, None));
+        // The channel is not read: the agent is busy with a self-started turn.
+        let (session_id, mut channel) = register_test_session(&agent, "cancel-queued");
+
+        let queued = spawn_prompt(&agent, &session_id, "first", CancellationToken::new());
+        park_in_drain().await;
+        agent
+            .do_cancel(acp::v1::schema::CancelNotification::new(session_id.clone()))
+            .await
+            .unwrap();
+        let response = queued.await.unwrap().unwrap();
+        assert_eq!(response.stop_reason, acp::v1::schema::StopReason::Cancelled);
+
+        let agent_loop = tokio::spawn(async move {
+            let msg = channel.recv().await.unwrap().expect("a prompt");
+            channel.flush_chunks().await.unwrap();
+            msg.text
+        });
+        let response = agent
+            .do_prompt(
+                text_prompt_request(session_id, "second"),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.stop_reason, acp::v1::schema::StopReason::EndTurn);
+        assert_eq!(agent_loop.await.unwrap(), "second");
+    }
+
+    /// #7433: the prompt token alone ends the prompt, so a cancel whose permit was already
+    /// drained still gets its response and frees the session.
+    #[tokio::test]
+    async fn cancelled_token_without_a_permit_ends_the_prompt() {
+        let spawner: AgentSpawner = Arc::new(|_ch, _ctx, _sc| Box::pin(async {}));
+        let agent = Arc::new(ZephAcpAgent::new(spawner, 4, 1800, None));
+        let (session_id, _channel) = register_test_session(&agent, "cancel-token-only");
+
+        let prompt = CancellationToken::new();
+        let task = spawn_prompt(&agent, &session_id, "hello", prompt.clone());
+        park_in_drain().await;
+        prompt.cancel();
+        let response = task.await.unwrap().unwrap();
+
+        assert_eq!(response.stop_reason, acp::v1::schema::StopReason::Cancelled);
+        assert!(
+            agent
+                .acquire_prompt_channels(&session_id, &CancellationToken::new())
+                .is_ok()
+        );
+    }
+
+    /// #7433: `$/cancel_request` for a second prompt leaves the first turn running and the
+    /// second never runs.
+    #[cfg(feature = "unstable-cancel-request")]
+    #[tokio::test]
+    async fn withdrawing_a_second_prompt_leaves_the_first_running() {
+        let spawner: AgentSpawner = Arc::new(|_ch, _ctx, _sc| Box::pin(async {}));
+        let agent = Arc::new(ZephAcpAgent::new(spawner, 4, 1800, None));
+        let (session_id, mut channel) = register_test_session(&agent, "cancel-second");
+
+        let first_token = CancellationToken::new();
+        let first = spawn_prompt(&agent, &session_id, "first", first_token.clone());
+        park_in_drain().await;
+        let second = CancellationToken::new();
+        agent.withdraw_prompt(&session_id, &second);
+        let response = agent
+            .do_prompt(text_prompt_request(session_id.clone(), "second"), second)
+            .await
+            .unwrap();
+        assert_eq!(response.stop_reason, acp::v1::schema::StopReason::Cancelled);
+        park_in_drain().await;
+        assert!(!first.is_finished(), "the first prompt must keep running");
+
+        let msg = channel.recv().await.unwrap().expect("the first prompt");
+        assert_eq!(msg.text, "first");
+        agent.withdraw_prompt(&session_id, &first_token);
+        let response = first.await.unwrap().unwrap();
+        assert_eq!(response.stop_reason, acp::v1::schema::StopReason::Cancelled);
     }
 }
 

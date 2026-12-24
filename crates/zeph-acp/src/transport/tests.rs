@@ -1162,3 +1162,41 @@ async fn session_messages_returns_events_for_known_session() {
     assert_eq!(arr[0]["payload"], "hello");
     assert!(arr[0]["created_at"].is_string());
 }
+
+/// A server stop must not wait for clients that keep an event stream open (#7416).
+#[tokio::test]
+async fn cancelling_the_shutdown_token_ends_the_open_event_streams() {
+    use axum::body::to_bytes;
+
+    let stop = tokio_util::sync::CancellationToken::new();
+    // Held to the end of the test: dropping the connections would end the streams by itself.
+    let state = test_state().with_shutdown(stop.clone());
+    let router = acp_router(state.clone());
+    let post = Request::builder()
+        .method("POST")
+        .uri("/acp")
+        .body(Body::from(
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}"#,
+        ))
+        .unwrap();
+    let posted = router.clone().oneshot(post).await.unwrap();
+    assert_eq!(posted.status(), StatusCode::OK);
+    let get = Request::builder()
+        .method("GET")
+        .uri("/acp")
+        .header("acp-session-id", &posted.headers()["acp-session-id"])
+        .body(Body::empty())
+        .unwrap();
+    let listening = router.oneshot(get).await.unwrap();
+    assert_eq!(listening.status(), StatusCode::OK);
+
+    stop.cancel();
+
+    let ended = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        to_bytes(posted.into_body(), 65536).await.unwrap();
+        to_bytes(listening.into_body(), 65536).await.unwrap();
+    })
+    .await;
+    assert!(ended.is_ok(), "an event stream stayed open after the stop");
+    drop(state);
+}

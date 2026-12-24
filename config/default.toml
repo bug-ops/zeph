@@ -980,6 +980,8 @@ handler_timeout_secs = 300
 redact_secrets = true
 # Tool access level: "readonly" (observe only), "supervised" (default, with confirmations), "full" (all tools, no confirmations)
 autonomy_level = "supervised"
+# Tool confirmations in `serve-sessions` and daemon mode, where nobody can be asked: "decline" (default) or "approve"
+unattended_confirmation = "decline"
 
 [security.guardrail]
 # Enable the LLM-based guardrail content classifier (default: false)

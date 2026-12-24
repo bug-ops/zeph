@@ -7,7 +7,10 @@
 //! the [`Migration`](super::Migration) trait, and the [`MIGRATIONS`](super::MIGRATIONS)
 //! registry remain in the parent module.
 
-use super::{MigrateError, MigrationResult, insert_after_section, section_header_present};
+use super::{
+    MigrateError, MigrationResult, insert_after_section, insert_below_header,
+    section_header_present,
+};
 use regex::Regex;
 use toml_edit::DocumentMut;
 
@@ -355,15 +358,6 @@ pub fn migrate_sandbox_config(toml_src: &str) -> Result<MigrationResult, Migrate
 ///
 /// Returns [`MigrateError`] if the TOML document cannot be parsed.
 pub fn migrate_sandbox_egress_filter(toml_src: &str) -> Result<MigrationResult, MigrateError> {
-    // Only inject when [tools.sandbox] already exists.
-    if !section_header_present(toml_src, "tools.sandbox") {
-        return Ok(MigrationResult {
-            output: toml_src.to_owned(),
-            changed_count: 0,
-            sections_changed: Vec::new(),
-        });
-    }
-
     let already_has_denied =
         toml_src.contains("denied_domains") || toml_src.contains("# denied_domains");
     let already_has_fail =
@@ -391,11 +385,13 @@ pub fn migrate_sandbox_egress_filter(toml_src: &str) -> Result<MigrationResult, 
         );
     }
 
-    let output = toml_src.replacen(
-        "[tools.sandbox]\n",
-        &format!("[tools.sandbox]\n{comment}"),
-        1,
-    );
+    let Some(output) = insert_below_header(toml_src, "tools.sandbox", &comment) else {
+        return Ok(MigrationResult {
+            output: toml_src.to_owned(),
+            changed_count: 0,
+            sections_changed: Vec::new(),
+        });
+    };
     Ok(MigrationResult {
         output,
         changed_count: 1,

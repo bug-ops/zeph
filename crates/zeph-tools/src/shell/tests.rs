@@ -357,18 +357,17 @@ async fn multi_block_status_and_envelope_come_from_the_same_block() {
     assert_eq!(envelope.exit_code, 3);
 }
 
-#[tokio::test]
+#[test]
 #[cfg(not(target_os = "windows"))]
-async fn sandbox_launch_failure_is_shell_permanent_failure_error() {
+fn sandbox_launch_failure_is_shell_permanent_failure_error() {
     let (_, out) = {
         let run = spawn_error_run(&std::io::Error::other("boom"));
         assert_eq!(run.termination, BashTermination::LaunchFailed);
         run.into_pair()
     };
     let executor = ShellExecutor::new(&default_config());
-    let err = executor
-        .classify_and_audit("x", &out, BashTermination::LaunchFailed, 1, 0)
-        .await
+    let (_, err) = executor
+        .classify_failure(&out, BashTermination::LaunchFailed, 1)
         .expect("launch failure must be an error");
     assert_matches!(
         err,
@@ -4145,7 +4144,7 @@ async fn background_run_reports_real_exit_code_and_ignores_output_text() {
 }
 
 #[test]
-fn tool_status_predicates_differ_only_on_nonzero_exit() {
+fn tool_status_predicates_differ_on_nonzero_exit_and_rate_limit() {
     let statuses = [
         ToolStatus::Success,
         ToolStatus::from_exit_code(2),
@@ -4159,5 +4158,398 @@ fn tool_status_predicates_differ_only_on_nonzero_exit() {
         .into_iter()
         .filter(|s| s.is_failure() != s.aborts_dependants())
         .collect();
-    assert_eq!(differing, vec![ToolStatus::from_exit_code(2)]);
+    assert_eq!(
+        differing,
+        vec![
+            ToolStatus::from_exit_code(2),
+            ToolStatus::Synthetic(crate::SyntheticKind::RateLimited),
+        ]
+    );
+}
+
+// --- sandbox, confirmation and abandoned runs (#7421, #7428, #7405) ---
+
+/// Refuses one variable, as a backend with a launcher outside the sandbox does.
+#[cfg(unix)]
+#[derive(Debug)]
+struct RefusingSandbox;
+
+#[cfg(unix)]
+impl Sandbox for RefusingSandbox {
+    fn name(&self) -> &'static str {
+        "refusing"
+    }
+
+    fn supports(&self, _policy: &SandboxPolicy) -> Result<(), crate::sandbox::SandboxError> {
+        Ok(())
+    }
+
+    fn admits_env_var(&self, name: &str, _policy: &SandboxPolicy) -> bool {
+        name != "REFUSED_VAR"
+    }
+
+    fn wrap(
+        &self,
+        _cmd: &mut tokio::process::Command,
+        _policy: &SandboxPolicy,
+    ) -> Result<SandboxGuard, crate::sandbox::SandboxError> {
+        Ok(SandboxGuard::default())
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn variables_refused_by_the_sandbox_do_not_reach_the_command() {
+    let executor = ShellExecutor::new(&default_config()).with_sandbox(
+        std::sync::Arc::new(RefusingSandbox),
+        SandboxPolicy::default(),
+    );
+    executor.set_skill_env(Some(
+        ["REFUSED_VAR", "ADMITTED_VAR"]
+            .map(|name| (name.to_owned(), "set".to_owned()))
+            .into_iter()
+            .collect(),
+    ));
+
+    let response = "```bash\necho \"[${REFUSED_VAR-unset}][$ADMITTED_VAR]\"\n```";
+    let output = executor.execute(response).await.unwrap().unwrap();
+
+    assert!(
+        output.summary.contains("[unset][set]"),
+        "{}",
+        output.summary
+    );
+}
+
+/// Replaces the `Command` the way the real backends do, so anything set before `wrap` is lost.
+#[cfg(unix)]
+#[derive(Debug, Default)]
+struct ReplacingSandbox {
+    wraps: std::sync::atomic::AtomicUsize,
+    fail: bool,
+}
+
+#[cfg(unix)]
+impl Sandbox for ReplacingSandbox {
+    fn name(&self) -> &'static str {
+        "replacing"
+    }
+
+    fn supports(&self, _policy: &SandboxPolicy) -> Result<(), crate::sandbox::SandboxError> {
+        Ok(())
+    }
+
+    fn wrap(
+        &self,
+        cmd: &mut tokio::process::Command,
+        _policy: &SandboxPolicy,
+    ) -> Result<SandboxGuard, crate::sandbox::SandboxError> {
+        self.wraps.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if self.fail {
+            return Err(crate::sandbox::SandboxError::Policy("refused".to_owned()));
+        }
+        let original = cmd.as_std();
+        let mut replaced = tokio::process::Command::new(original.get_program());
+        replaced.args(original.get_args()).stdin(Stdio::null());
+        *cmd = replaced;
+        Ok(SandboxGuard::default())
+    }
+}
+
+#[cfg(unix)]
+fn run_call(command: &str, background: bool, cwd: Option<&std::path::Path>) -> ToolCall {
+    ToolCall {
+        tool_id: ToolName::new("bash"),
+        params: [
+            ("command".to_owned(), serde_json::json!(command)),
+            ("background".to_owned(), serde_json::json!(background)),
+        ]
+        .into_iter()
+        .collect(),
+        context: cwd.map(|cwd| crate::ExecutionContext::new().with_cwd(cwd)),
+        ..Default::default()
+    }
+}
+
+/// Run `command` in the foreground, then in the background, and return both outputs.
+#[cfg(unix)]
+async fn run_on_both_paths(
+    executor: &ShellExecutor,
+    completions: &mut tokio::sync::mpsc::Receiver<BackgroundCompletion>,
+    command: &str,
+    cwd: &std::path::Path,
+) -> [String; 2] {
+    let foreground = executor
+        .execute_tool_call(&run_call(command, false, Some(cwd)))
+        .await
+        .unwrap()
+        .unwrap();
+    executor
+        .execute_tool_call(&run_call(command, true, Some(cwd)))
+        .await
+        .unwrap();
+    let background = tokio::time::timeout(Duration::from_secs(20), completions.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(background.success, "{}", background.output);
+    [foreground.summary, background.output]
+}
+
+#[cfg(unix)]
+async fn assert_sandboxed_paths_keep_cwd_and_env(sandbox: Arc<dyn Sandbox>) {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().canonicalize().unwrap();
+    let config = ShellConfig {
+        env_blocklist: vec!["CARGO_PKG_".to_owned()],
+        allowed_paths: vec![cwd.to_str().unwrap().to_owned()],
+        ..default_config()
+    };
+    let policy = SandboxPolicy {
+        allow_read: vec![cwd.clone()],
+        allow_write: vec![cwd.clone()],
+        ..SandboxPolicy::default()
+    };
+    let (tx, mut completions) = tokio::sync::mpsc::channel(4);
+    let executor = ShellExecutor::new(&config)
+        .with_sandbox(sandbox, policy)
+        .with_background_completion_tx(tx);
+
+    let outputs = run_on_both_paths(
+        &executor,
+        &mut completions,
+        r#"pwd -P; echo "pkg=${CARGO_PKG_NAME:-hidden}""#,
+        &cwd,
+    )
+    .await;
+
+    for output in outputs {
+        assert!(output.contains(cwd.to_str().unwrap()), "{output}");
+        assert!(output.contains("pkg=hidden"), "{output}");
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn sandbox_wraps_foreground_and_background_runs_alike() {
+    let sandbox = Arc::new(ReplacingSandbox::default());
+    assert_sandboxed_paths_keep_cwd_and_env(sandbox.clone()).await;
+    assert_eq!(sandbox.wraps.load(std::sync::atomic::Ordering::SeqCst), 2);
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn macos_sandbox_keeps_cwd_and_env_on_both_paths() {
+    let sandbox = crate::sandbox::build_sandbox(true).unwrap();
+    assert_sandboxed_paths_keep_cwd_and_env(Arc::from(sandbox)).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn failing_sandbox_never_runs_a_background_command() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let marker = root.join("ran");
+    let config = ShellConfig {
+        allowed_paths: vec![root.to_str().unwrap().to_owned()],
+        ..default_config()
+    };
+    let sandbox = Arc::new(ReplacingSandbox {
+        fail: true,
+        ..Default::default()
+    });
+    let (tx, mut completions) = tokio::sync::mpsc::channel(1);
+    let executor = ShellExecutor::new(&config)
+        .with_sandbox(sandbox, SandboxPolicy::default())
+        .with_background_completion_tx(tx);
+
+    executor
+        .execute_tool_call(&run_call(
+            &format!("touch {}", marker.display()),
+            true,
+            None,
+        ))
+        .await
+        .unwrap();
+    let completion = tokio::time::timeout(Duration::from_secs(10), completions.recv())
+        .await
+        .unwrap()
+        .unwrap();
+
+    assert!(!completion.success);
+    assert!(completion.output.contains("sandbox setup failed"));
+    assert!(!marker.exists());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn confirmed_call_runs_in_foreground_and_background() {
+    let config = ShellConfig {
+        confirm_patterns: vec!["echo confirm-me".to_owned()],
+        blocked_commands: vec!["forbidden-tool".to_owned()],
+        ..default_config()
+    };
+    let (tx, mut completions) = tokio::sync::mpsc::channel(1);
+    let executor = ShellExecutor::new(&config).with_background_completion_tx(tx);
+
+    for background in [false, true] {
+        let call = run_call("echo confirm-me", background, None);
+        assert_matches!(
+            executor.execute_tool_call(&call).await,
+            Err(ToolError::ConfirmationRequired { .. })
+        );
+        let output = executor
+            .execute_tool_call_confirmed(&call)
+            .await
+            .unwrap()
+            .unwrap();
+        if background {
+            let done = tokio::time::timeout(Duration::from_secs(10), completions.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(done.output.contains("confirm-me"), "{}", done.output);
+        } else {
+            assert!(output.summary.contains("confirm-me"), "{}", output.summary);
+        }
+
+        let blocked = run_call("forbidden-tool --now", background, None);
+        assert_matches!(
+            executor.execute_tool_call_confirmed(&blocked).await,
+            Err(ToolError::Blocked { .. })
+        );
+    }
+}
+
+/// A command whose grandchild leaves `marker` behind unless the process group is killed.
+#[cfg(unix)]
+fn leaves_a_grandchild(marker: &std::path::Path) -> String {
+    format!("sh -c 'sleep 1; touch {}' & sleep 60", marker.display())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn dropping_a_foreground_run_kills_its_grandchild() {
+    let dir = tempfile::tempdir().unwrap();
+    let marker = dir.path().join("survived");
+    let executor = ShellExecutor::new(&default_config());
+    let call = run_call(&leaves_a_grandchild(&marker), false, None);
+
+    tokio::time::timeout(
+        Duration::from_millis(300),
+        executor.execute_tool_call(&call),
+    )
+    .await
+    .unwrap_err();
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+
+    assert!(!marker.exists(), "the grandchild outlived the dropped run");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn supervisor_shutdown_kills_a_background_run_and_its_grandchild() {
+    let dir = tempfile::tempdir().unwrap();
+    let marker = dir.path().join("survived");
+    let supervisor = TaskSupervisor::new(CancellationToken::new());
+    let executor = ShellExecutor::new(&default_config()).with_task_supervisor(supervisor.clone());
+
+    executor
+        .execute_tool_call(&run_call(&leaves_a_grandchild(&marker), true, None))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    supervisor.shutdown_all(Duration::from_millis(200)).await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+
+    assert!(!marker.exists(), "the grandchild outlived the supervisor");
+}
+
+/// How a transactional run that modified a file ends.
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy)]
+enum Ending {
+    Finished,
+    Cancelled,
+    Dropped,
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn abandoned_run_is_rolled_back_and_audited_as_cancelled_once() {
+    for ending in [Ending::Finished, Ending::Cancelled, Ending::Dropped] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let file = root.join("target.txt");
+        let log_path = root.join("audit.jsonl");
+        std::fs::write(&file, b"original").unwrap();
+        let audit_config = crate::config::AuditConfig {
+            destination: crate::config::AuditDestination::File(log_path.clone()),
+            ..Default::default()
+        };
+        let logger = Arc::new(
+            AuditLogger::from_config(&audit_config, false)
+                .await
+                .unwrap(),
+        );
+        let config = ShellConfig {
+            transactional: true,
+            auto_rollback: true,
+            allowed_paths: vec![root.to_str().unwrap().to_owned()],
+            ..default_config()
+        };
+        let token = CancellationToken::new();
+        let executor = ShellExecutor::new(&config)
+            .with_audit(Arc::clone(&logger))
+            .with_cancel_token(token.clone());
+        let pause = match ending {
+            Ending::Finished => "true",
+            Ending::Cancelled | Ending::Dropped => "sleep 60",
+        };
+        let call = run_call(
+            &format!("echo modified > {}; {pause}", file.display()),
+            false,
+            None,
+        );
+
+        match ending {
+            Ending::Finished => {
+                executor.execute_tool_call(&call).await.unwrap();
+            }
+            Ending::Cancelled => {
+                let cancel = async {
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                    token.cancel();
+                };
+                let (result, ()) = tokio::join!(executor.execute_tool_call(&call), cancel);
+                assert_matches!(result, Err(ToolError::Cancelled));
+            }
+            Ending::Dropped => {
+                tokio::time::timeout(
+                    Duration::from_millis(300),
+                    executor.execute_tool_call(&call),
+                )
+                .await
+                .unwrap_err();
+                logger.flush().await;
+            }
+        }
+
+        let results: Vec<String> = std::fs::read_to_string(&log_path)
+            .unwrap()
+            .lines()
+            .map(|line| {
+                let entry: serde_json::Value = serde_json::from_str(line).unwrap();
+                entry["result"]["type"].as_str().unwrap().to_owned()
+            })
+            .collect();
+        let content = std::fs::read_to_string(&file).unwrap();
+        if matches!(ending, Ending::Finished) {
+            assert_eq!(results, ["success"], "{ending:?}");
+            assert_eq!(content, "modified\n", "{ending:?}");
+        } else {
+            assert_eq!(results, ["rollback", "cancelled"], "{ending:?}");
+            assert_eq!(content, "original", "{ending:?}");
+        }
+    }
 }

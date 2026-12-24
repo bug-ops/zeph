@@ -10,7 +10,6 @@ use zeph_common::money::Cents;
 
 use super::Agent;
 use super::agent_supervisor::TaskClass;
-use super::state::RuntimeOverrides;
 use crate::channel::Channel;
 use crate::config::CandleSource;
 use zeph_llm::provider::LlmProvider as _;
@@ -591,19 +590,12 @@ impl<C: Channel> Agent<C> {
     ) {
         let configured_name = entry.effective_name();
 
-        let embed_usage = self
-            .runtime
-            .metrics
-            .usage_queue
-            .sink(zeph_memory::UsageSource::Background);
-        self.set_provider(provider.with_embed_usage_sink(embed_usage));
-        self.runtime.providers.runtime_overrides = RuntimeOverrides::default();
+        self.install_provider(provider);
         self.runtime.config.model_name = entry.effective_model();
         self.runtime
             .config
             .active_provider_name
             .clone_from(&configured_name);
-        self.runtime.providers.cached_prompt_tokens = 0;
         self.runtime.providers.server_compaction_active = entry.server_compaction;
         self.runtime.metrics.extended_context = entry.enable_extended_context;
 
@@ -1215,6 +1207,40 @@ mod tests {
         assert_eq!(queued.len(), 1);
         assert_eq!(queued[0].0, zeph_memory::UsageSource::Background);
         assert_eq!(queued[0].1.usage.input, 7);
+    }
+
+    /// #7408: a provider swapped in by an ACP model switch is set up like a `/provider` switch.
+    #[tokio::test]
+    async fn acp_override_bills_embed_calls_and_resets_provider_state() {
+        let entry = ProviderEntry {
+            base_url: Some(embeddings_endpoint()),
+            embedding_model: Some("text-embedding-3-small".to_owned()),
+            ..make_entry("compat", ProviderKind::Compatible, Some("m"))
+        };
+        let provider =
+            crate::provider_factory::build_provider_for_switch(&entry, &ollama_snapshot(), None)
+                .unwrap();
+        let slot = std::sync::Arc::new(parking_lot::RwLock::new(Some(provider)));
+        let mut agent = Agent::new(
+            mock_provider(vec![]),
+            MockChannel::new(vec![]),
+            create_test_registry(),
+            None,
+            5,
+            MockToolExecutor::no_tools(),
+        )
+        .with_provider_override(slot);
+        agent.runtime.providers.runtime_overrides.reasoning = true;
+        agent.runtime.providers.cached_prompt_tokens = 9;
+
+        agent.apply_provider_override();
+        agent.provider.embed("hello").await.unwrap();
+
+        let queued = agent.runtime.metrics.usage_queue.take();
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].1.usage.input, 7);
+        assert!(!agent.has_reasoning_override());
+        assert_eq!(agent.runtime.providers.cached_prompt_tokens, 0);
     }
 
     /// No reset notice when no runtime override was ever active on the old provider.

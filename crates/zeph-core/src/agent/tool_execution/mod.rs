@@ -541,6 +541,12 @@ impl<C: Channel> Agent<C> {
                 query_embedding: None,
             });
         };
+        let cancel = self.runtime.lifecycle.cancel_token.clone();
+        if cancel.is_cancelled() {
+            return Ok(CacheCheckResult::Miss {
+                query_embedding: None,
+            });
+        }
         // Clone content to avoid borrow conflict when calling self methods below.
         let content = content.to_owned();
         let key =
@@ -549,12 +555,7 @@ impl<C: Channel> Agent<C> {
         // Fast path: exact-match lookup (sub-ms).
         if let Ok(Some(cached)) = cache.get(&key).await {
             tracing::debug!("response cache hit (exact match)");
-            let cleaned = self.scan_output_and_warn(&cached);
-            if !cleaned.is_empty() {
-                let display = self.maybe_redact(&cleaned);
-                self.channel.send(&display).await?;
-            }
-            return Ok(CacheCheckResult::Hit(cleaned));
+            return self.send_cached_response(&cached, &cancel).await;
         }
 
         // Semantic fallback: embed once, search by similarity.
@@ -569,8 +570,14 @@ impl<C: Channel> Agent<C> {
             );
             let embed_timeout =
                 std::time::Duration::from_secs(self.runtime.config.timeouts.embedding_seconds);
-            match tokio::time::timeout(embed_timeout, self.embedding_provider.embed(&content)).await
-            {
+            let embed =
+                tokio::time::timeout(embed_timeout, self.embedding_provider.embed(&content));
+            let Some(embedded) = cancel.run_until_cancelled(embed).await else {
+                return Ok(CacheCheckResult::Miss {
+                    query_embedding: None,
+                });
+            };
+            match embedded {
                 Err(_elapsed) => {
                     tracing::warn!("semantic cache: embed() timed out, skipping semantic cache");
                 }
@@ -582,12 +589,7 @@ impl<C: Channel> Agent<C> {
                     {
                         Ok(Some((response, score))) => {
                             tracing::debug!(score, max_candidates, "response cache hit (semantic)",);
-                            let cleaned = self.scan_output_and_warn(&response);
-                            if !cleaned.is_empty() {
-                                let display = self.maybe_redact(&cleaned);
-                                self.channel.send(&display).await?;
-                            }
-                            return Ok(CacheCheckResult::Hit(cleaned));
+                            return self.send_cached_response(&response, &cancel).await;
                         }
                         Ok(None) => {
                             tracing::debug!(
@@ -614,6 +616,25 @@ impl<C: Channel> Agent<C> {
         Ok(CacheCheckResult::Miss {
             query_embedding: None,
         })
+    }
+
+    /// Send a cached reply, unless the turn was cancelled during the lookup.
+    async fn send_cached_response(
+        &mut self,
+        cached: &str,
+        cancel: &tokio_util::sync::CancellationToken,
+    ) -> Result<CacheCheckResult, super::error::AgentError> {
+        if cancel.is_cancelled() {
+            return Ok(CacheCheckResult::Miss {
+                query_embedding: None,
+            });
+        }
+        let cleaned = self.scan_output_and_warn(cached);
+        if !cleaned.is_empty() {
+            let display = self.maybe_redact(&cleaned);
+            self.channel.send(&display).await?;
+        }
+        Ok(CacheCheckResult::Hit(cleaned))
     }
 
     #[tracing::instrument(name = "core.tool.store_response_in_cache", skip_all, level = "debug")]

@@ -1,7 +1,12 @@
 // SPDX-FileCopyrightText: 2026 Andrei G <bug-ops>
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use tokio_util::sync::CancellationToken;
 use zeph_common::money::Cents;
+use zeph_config::UnattendedConfirmation;
 
 /// Validated status text accepted by [`Channel::send_status`] and the typed status update
 /// carried by [`LoopbackEvent::Status`], re-exported so channel adapters need no direct
@@ -922,15 +927,62 @@ pub trait AskUserResponder: Send + Sync {
     ) -> std::pin::Pin<Box<dyn Future<Output = Result<AskUserOutcome, ChannelError>> + Send + '_>>;
 }
 
+/// A [`ChannelMessage`] that its sender may withdraw until the agent takes it.
+///
+/// Sent to a [`LoopbackChannel`] built with [`LoopbackChannel::with_revocable_input`]: a message
+/// whose `cancel` token is cancelled by the time the agent dequeues it is dropped.
+///
+/// # Examples
+///
+/// ```
+/// use tokio_util::sync::CancellationToken;
+/// use zeph_core::channel::{ChannelMessage, RevocableMessage};
+///
+/// let cancel = CancellationToken::new();
+/// let queued = RevocableMessage {
+///     message: ChannelMessage {
+///         text: "hello".to_owned(),
+///         attachments: Vec::new(),
+///         is_guest_context: false,
+///         is_from_bot: false,
+///         owner_key: None,
+///     },
+///     cancel: cancel.clone(),
+/// };
+/// cancel.cancel();
+/// assert!(queued.cancel.is_cancelled());
+/// ```
+#[derive(Debug, Clone)]
+pub struct RevocableMessage {
+    /// The message to deliver.
+    pub message: ChannelMessage,
+    /// Cancelling this token before the agent dequeues the message withdraws it.
+    pub cancel: CancellationToken,
+}
+
+enum LoopbackInput {
+    Plain(tokio::sync::mpsc::Receiver<ChannelMessage>),
+    Revocable(tokio::sync::mpsc::Receiver<RevocableMessage>),
+}
+
 /// Headless channel bridging an A2A `TaskProcessor` with the agent loop.
 pub struct LoopbackChannel {
-    input_rx: tokio::sync::mpsc::Receiver<ChannelMessage>,
+    // A revocable message's token is checked only in `recv`, so this channel must not gain
+    // `try_recv`: the agent's queue drain would lift messages out early. An in-turn `recv`
+    // (the plan scheduler's, unreachable here because `/plan` needs a trusted channel) would
+    // queue a message without its token and report a running turn as idle.
+    input: LoopbackInput,
+    idle: Option<Arc<AtomicBool>>,
     output_tx: tokio::sync::mpsc::Sender<LoopbackEvent>,
     ask_user_responder: Option<std::sync::Arc<dyn AskUserResponder>>,
+    unattended_confirmation: UnattendedConfirmation,
 }
 
 impl LoopbackChannel {
     /// Create a linked `(LoopbackChannel, LoopbackHandle)` pair.
+    ///
+    /// The channel declines every [`Channel::confirm`] call until
+    /// [`with_unattended_confirmation`](Self::with_unattended_confirmation) says otherwise.
     #[must_use]
     pub fn pair(buffer: usize) -> (Self, LoopbackHandle) {
         let (input_tx, input_rx) = tokio::sync::mpsc::channel(buffer);
@@ -938,9 +990,11 @@ impl LoopbackChannel {
         let cancel_signal = std::sync::Arc::new(tokio::sync::Notify::new());
         (
             Self {
-                input_rx,
+                input: LoopbackInput::Plain(input_rx),
                 output_tx,
                 ask_user_responder: None,
+                idle: None,
+                unattended_confirmation: UnattendedConfirmation::Decline,
             },
             LoopbackHandle {
                 input_tx,
@@ -986,6 +1040,78 @@ impl LoopbackChannel {
         self.ask_user_responder = Some(responder);
         self
     }
+
+    /// Answer every [`Channel::confirm`] call with `policy`, without asking anyone.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use zeph_config::UnattendedConfirmation;
+    /// use zeph_core::channel::{Channel, LoopbackChannel};
+    ///
+    /// # #[tokio::main(flavor = "current_thread")]
+    /// # async fn main() -> Result<(), zeph_core::channel::ChannelError> {
+    /// let (mut channel, _handle) = LoopbackChannel::pair(4);
+    /// assert!(!channel.confirm("run it?").await?);
+    ///
+    /// let mut channel = channel.with_unattended_confirmation(UnattendedConfirmation::Approve);
+    /// assert!(channel.confirm("run it?").await?);
+    /// # Ok(())
+    /// # }
+    /// ```
+    #[must_use]
+    pub fn with_unattended_confirmation(mut self, policy: UnattendedConfirmation) -> Self {
+        self.unattended_confirmation = policy;
+        self
+    }
+
+    /// Read input from `rx` instead of [`LoopbackHandle::input_tx`], dropping every message
+    /// withdrawn before the agent takes it.
+    ///
+    /// Call it before the first [`Channel::recv`]. The handle's `input_tx` is closed by this
+    /// call, so a caller that still sends on it gets an error instead of a silently lost message.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use zeph_core::channel::LoopbackChannel;
+    ///
+    /// let (channel, handle) = LoopbackChannel::pair(4);
+    /// let (_tx, rx) = tokio::sync::mpsc::channel(4);
+    /// let _channel = channel.with_revocable_input(rx);
+    /// assert!(handle.input_tx.is_closed());
+    /// ```
+    #[must_use]
+    pub fn with_revocable_input(
+        mut self,
+        rx: tokio::sync::mpsc::Receiver<RevocableMessage>,
+    ) -> Self {
+        self.input = LoopbackInput::Revocable(rx);
+        self
+    }
+
+    /// Report through `idle` that the agent waits for input: set while [`Channel::recv`] is
+    /// awaited, cleared when that future returns or is dropped.
+    ///
+    /// A multi-session server reads it to tell a session between turns from a busy one.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::sync::Arc;
+    /// use std::sync::atomic::{AtomicBool, Ordering};
+    /// use zeph_core::channel::LoopbackChannel;
+    ///
+    /// let idle = Arc::new(AtomicBool::new(false));
+    /// let (channel, _handle) = LoopbackChannel::pair(4);
+    /// let _channel = channel.with_idle_flag(Arc::clone(&idle));
+    /// assert!(!idle.load(Ordering::Acquire));
+    /// ```
+    #[must_use]
+    pub fn with_idle_flag(mut self, idle: Arc<AtomicBool>) -> Self {
+        self.idle = Some(idle);
+        self
+    }
 }
 
 impl Channel for LoopbackChannel {
@@ -998,7 +1124,21 @@ impl Channel for LoopbackChannel {
     }
 
     async fn recv(&mut self) -> Result<Option<ChannelMessage>, ChannelError> {
-        Ok(self.input_rx.recv().await)
+        let _idle = self.idle.as_deref().map(|idle| {
+            idle.store(true, Ordering::Release);
+            std::mem::DropGuard::new(idle, |idle| idle.store(false, Ordering::Release))
+        });
+        match &mut self.input {
+            LoopbackInput::Plain(rx) => Ok(rx.recv().await),
+            LoopbackInput::Revocable(rx) => loop {
+                match rx.recv().await {
+                    Some(queued) if queued.cancel.is_cancelled() => {
+                        tracing::debug!("loopback: dropping a withdrawn message");
+                    }
+                    queued => return Ok(queued.map(|q| q.message)),
+                }
+            },
+        }
     }
 
     async fn send(&mut self, text: &str) -> Result<(), ChannelError> {
@@ -1063,7 +1203,18 @@ impl Channel for LoopbackChannel {
         &mut self,
         _prompt: &str,
     ) -> impl std::future::Future<Output = Result<bool, ChannelError>> + Send {
-        std::future::ready(Ok(true))
+        let approved = match self.unattended_confirmation {
+            UnattendedConfirmation::Approve => true,
+            UnattendedConfirmation::Decline => {
+                // The prompt is not logged: it can carry a command with secrets in it.
+                tracing::warn!(
+                    "declined a confirmation nobody can answer; set [security] \
+                     unattended_confirmation = \"approve\" or add an allow rule for the tool"
+                );
+                false
+            }
+        };
+        std::future::ready(Ok(approved))
     }
 
     fn ask_user_support(&self) -> AskUserSupport {
@@ -1608,10 +1759,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn loopback_confirm_auto_approves() {
+    async fn loopback_confirm_declines_by_default() {
         let (mut channel, _handle) = LoopbackChannel::pair(8);
-        let result = channel.confirm("are you sure?").await.unwrap();
-        assert!(result);
+        assert!(!channel.confirm("are you sure?").await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn loopback_confirm_approves_when_opted_in() {
+        let (channel, _handle) = LoopbackChannel::pair(8);
+        let mut channel = channel.with_unattended_confirmation(UnattendedConfirmation::Approve);
+        assert!(channel.confirm("are you sure?").await.unwrap());
     }
 
     #[tokio::test]
@@ -1851,5 +2008,33 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn revocable_input_skips_withdrawn_messages_and_ends_with_the_senders() {
+        let (channel, _handle) = LoopbackChannel::pair(4);
+        let (tx, rx) = tokio::sync::mpsc::channel(4);
+        let mut channel = channel.with_revocable_input(rx);
+        let withdrawn = CancellationToken::new();
+        for (text, cancel) in [
+            ("withdrawn", withdrawn.clone()),
+            ("kept", CancellationToken::new()),
+        ] {
+            let message = ChannelMessage {
+                text: text.to_owned(),
+                attachments: Vec::new(),
+                is_guest_context: false,
+                is_from_bot: false,
+                owner_key: None,
+            };
+            tx.send(RevocableMessage { message, cancel }).await.unwrap();
+        }
+        // Withdrawn while queued, which is what `session/cancel` does.
+        withdrawn.cancel();
+        drop(tx);
+
+        let first = channel.recv().await.unwrap().expect("the kept message");
+        assert_eq!(first.text, "kept");
+        assert!(channel.recv().await.unwrap().is_none());
     }
 }

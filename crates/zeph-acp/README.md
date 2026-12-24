@@ -77,8 +77,10 @@ The `cancel_signal` is shared with the agent's `LoopbackHandle` so that an IDE c
 ```rust
 pub struct SessionContext {
     pub session_id: acp::SessionId,
-    pub conversation_id: ConversationId,
+    pub conversation_id: Option<ConversationId>,
     pub working_dir: PathBuf,
+    pub usage_queue: UsageQueue,
+    pub discarded: CancellationToken, // cancelled when the session is being deleted
 }
 ```
 
@@ -465,7 +467,7 @@ During orchestrator runs `ZephAcpAgent` emits `SessionUpdate::Plan` events as th
 | `/help` | Show available slash commands |
 | `/model` | Switch the active model |
 | `/mode` | Change the session mode (`ask` / `code` / `architect`) |
-| `/clear` | Clear the current conversation history |
+| `/clear` | Not available over ACP: the reply says to start a new session |
 | `/compact` | Trigger a manual context compaction |
 | `/review` | Review recent changes (read-only); takes an optional path argument |
 

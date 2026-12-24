@@ -65,6 +65,38 @@ pub fn strip_control_chars_preserve_whitespace(s: &str) -> String {
     s.chars().filter(|&c| !is_stripped_char(c)).collect()
 }
 
+/// Replace every character that can hide or reorder text on screen with its escape sequence.
+///
+/// Covers control characters (newline, tab, `\r`, ESC and the C1 range included), the shared
+/// bypass-codepoint denylist and the line and paragraph separators. Use it where a person decides
+/// on the exact text, such as a confirmation prompt; the `strip_*` helpers would drop the
+/// characters and hide that they were there.
+///
+/// Backslashes are not escaped, so the output is for reading only and must not be parsed.
+///
+/// # Examples
+///
+/// ```
+/// use zeph_common::sanitize::escape_invisible;
+///
+/// assert_eq!(escape_invisible("ls\rrm x"), r"ls\rrm x");
+/// ```
+#[must_use]
+pub fn escape_invisible(s: &str) -> String {
+    let mut escaped = String::with_capacity(s.len());
+    for c in s.chars() {
+        if c.is_control()
+            || crate::patterns::is_bypass_codepoint(c)
+            || matches!(c, '\u{2028}' | '\u{2029}')
+        {
+            escaped.extend(c.escape_default());
+        } else {
+            escaped.push(c);
+        }
+    }
+    escaped
+}
+
 /// Returns `true` for every character [`strip_control_chars_preserve_whitespace`] removes:
 /// control characters other than `\t`, `\n`, `\r` (including DEL and the C1 range) and the
 /// shared bypass-codepoint denylist.
@@ -109,6 +141,16 @@ mod tests {
         let result = strip_control_chars(bidi);
         assert!(!result.contains('\u{202A}'));
         assert!(!result.contains('\u{202C}'));
+    }
+
+    #[test]
+    fn escape_invisible_shows_hidden_characters() {
+        assert_eq!(
+            escape_invisible("a\r\x1b[2K\n\t\u{9b}\u{202e}\u{200b}\u{2028}\u{2029}"),
+            r"a\r\u{1b}[2K\n\t\u{9b}\u{202e}\u{200b}\u{2028}\u{2029}"
+        );
+        let plain = r"grep -F 'a\nb' é 漢 $HOME";
+        assert_eq!(escape_invisible(plain), plain);
     }
 
     #[test]

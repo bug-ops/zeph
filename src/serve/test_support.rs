@@ -228,6 +228,11 @@ impl ServeTestHarness {
         )
     }
 
+    /// The registry behind [`Self::router`].
+    pub(crate) fn registry(&self) -> Arc<LiveSessionRegistry> {
+        Arc::clone(&self.state.registry)
+    }
+
     /// Register a live session directly in the registry, bypassing `SessionActor::spawn` —
     /// mirrors `handlers::tests::insert_live_session`. Returns the receiving half of the
     /// session's command mailbox and the sender half of its output broadcast, so a test can both
@@ -248,6 +253,9 @@ impl ServeTestHarness {
                 tx_out: tx_out.clone(),
                 last_active: std::time::Instant::now(),
                 cancel: tokio_util::sync::CancellationToken::new(),
+                interrupt: tokio_util::sync::CancellationToken::new(),
+                done: tokio_util::sync::CancellationToken::new(),
+                idle: std::sync::Arc::default(),
                 resume_banner_sent: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 pending_resume_banner: None,
                 ask_user: std::sync::Arc::new(zeph_core::serve::ServeAskUserResponder::new(
@@ -429,6 +437,7 @@ mod tests {
         let harness = ServeTestHarness::new_no_persistence().await;
         harness.insert_live_session("s1");
         let router = harness.router();
+        let done = harness.registry().get(&SessionId::new("s1")).unwrap().done;
 
         let first = router
             .clone()
@@ -442,6 +451,8 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(first.status(), StatusCode::NO_CONTENT);
+        // No actor behind the harness entry: end its drain by hand.
+        done.cancel();
 
         let second = router
             .oneshot(

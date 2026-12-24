@@ -258,6 +258,7 @@ pub(crate) struct WizardState {
     pub(crate) egress_logging_enabled: bool,
     pub(crate) vigil_enabled: bool,
     pub(crate) vigil_strict_mode: bool,
+    pub(crate) unattended_confirmation: zeph_config::UnattendedConfirmation,
     // Logging
     pub(crate) log_file: String,
     pub(crate) log_level: String,
@@ -581,6 +582,7 @@ impl Default for WizardState {
             egress_logging_enabled: true,
             vigil_enabled: true,
             vigil_strict_mode: false,
+            unattended_confirmation: zeph_config::UnattendedConfirmation::default(),
             log_file: String::new(),
             log_level: String::new(),
             log_rotation: String::new(),
@@ -1414,6 +1416,7 @@ pub(crate) fn build_config(state: &WizardState) -> Config {
     config.tools.egress.enabled = state.egress_logging_enabled;
     config.security.vigil.enabled = state.vigil_enabled;
     config.security.vigil.strict_mode = state.vigil_strict_mode;
+    config.security.unattended_confirmation = state.unattended_confirmation;
     config.tools.shell.transactional = state.shell_transactional;
     config.tools.shell.auto_rollback = state.shell_auto_rollback;
     config.tools.shell.checkpoints_enabled = state.shell_checkpoints_enabled;
@@ -2757,6 +2760,22 @@ mod tests {
             semantic_enabled: true,
             ..WizardState::default()
         }
+    }
+
+    #[test]
+    fn build_config_applies_the_unattended_confirmation_answer() {
+        use zeph_config::UnattendedConfirmation;
+
+        let mut state = single_provider_state();
+        assert_eq!(
+            build_config(&state).security.unattended_confirmation,
+            UnattendedConfirmation::Decline
+        );
+        state.unattended_confirmation = UnattendedConfirmation::Approve;
+        assert_eq!(
+            build_config(&state).security.unattended_confirmation,
+            UnattendedConfirmation::Approve
+        );
     }
 
     #[test]

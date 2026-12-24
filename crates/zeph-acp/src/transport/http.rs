@@ -46,6 +46,8 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream};
 #[cfg(feature = "acp-http")]
 use tokio::sync::{Mutex, broadcast};
 #[cfg(feature = "acp-http")]
+use tokio_util::sync::CancellationToken;
+#[cfg(feature = "acp-http")]
 use zeph_common::task_supervisor::{RestartPolicy, TaskDescriptor, TaskSupervisor};
 
 #[cfg(feature = "acp-http")]
@@ -201,6 +203,8 @@ pub struct AcpHttpState {
     pub(crate) ready: Arc<AtomicBool>,
     /// Supervisor for long-lived HTTP-level background tasks (reaper).
     task_supervisor: Arc<TaskSupervisor>,
+    /// Ends every open event stream when cancelled.
+    streams_closed: CancellationToken,
 }
 
 #[cfg(feature = "acp-http")]
@@ -213,7 +217,7 @@ impl AcpHttpState {
     ///
     /// [`mark_ready`]: AcpHttpState::mark_ready
     pub fn new(spawner: SendAgentSpawner, server_config: AcpServerConfig) -> Self {
-        let reaper_cancel = tokio_util::sync::CancellationToken::new();
+        let reaper_cancel = CancellationToken::new();
         let task_supervisor = Arc::new(TaskSupervisor::new(reaper_cancel));
         Self {
             connections: Arc::new(DashMap::new()),
@@ -224,7 +228,29 @@ impl AcpHttpState {
             started_at: Instant::now(),
             ready: Arc::new(AtomicBool::new(false)),
             task_supervisor,
+            streams_closed: CancellationToken::new(),
         }
+    }
+
+    /// End the open event streams when `shutdown` is cancelled (builder-style).
+    ///
+    /// An event stream otherwise ends only when its connection does, so a server with a graceful
+    /// shutdown would wait for every attached client. Pass the token that stops the server.
+    ///
+    /// # Examples
+    ///
+    /// ```rust,no_run
+    /// # fn wire(state: zeph_acp::AcpHttpState) {
+    /// let stop = tokio_util::sync::CancellationToken::new();
+    /// let router = zeph_acp::acp_router(state.with_shutdown(stop.clone()));
+    /// // Serve `router` with a graceful shutdown that waits for `stop`.
+    /// # let _ = router;
+    /// # }
+    /// ```
+    #[must_use]
+    pub fn with_shutdown(mut self, shutdown: CancellationToken) -> Self {
+        self.streams_closed = shutdown;
+        self
     }
 
     /// Attach a `SQLite` store for the session history REST endpoints.
@@ -443,6 +469,25 @@ pub(crate) fn create_connection(
     Ok((session_id, handle))
 }
 
+/// Every line the agent of `handle` writes from now on, until `shutdown` is cancelled.
+#[cfg(feature = "acp-http")]
+fn event_stream(
+    handle: &ConnectionHandle,
+    shutdown: CancellationToken,
+) -> Sse<impl futures::Stream<Item = Result<Event, std::convert::Infallible>> + use<>> {
+    let mut rx = handle.output_tx.subscribe();
+    let stream = async_stream::stream! {
+        while let Some(Ok(line)) = shutdown.run_until_cancelled(rx.recv()).await {
+            yield Ok(Event::default().event("message").data(line));
+        }
+    };
+    Sse::new(stream).keep_alive(
+        KeepAlive::new()
+            .interval(Duration::from_secs(15))
+            .text("ping"),
+    )
+}
+
 /// `POST /acp` — receive a JSON-RPC request line, stream responses as SSE.
 ///
 /// If `Acp-Session-Id` header is present, routes to the existing connection.
@@ -490,22 +535,7 @@ pub async fn post_handler(
     }
     handle.touch();
 
-    let mut rx = handle.output_tx.subscribe();
-    let stream = async_stream::stream! {
-        while let Ok(line) = rx.recv().await {
-            yield Ok::<_, std::convert::Infallible>(
-                Event::default().event("message").data(line)
-            );
-        }
-    };
-
-    let sse = Sse::new(stream).keep_alive(
-        KeepAlive::new()
-            .interval(Duration::from_secs(15))
-            .text("ping"),
-    );
-
-    let mut response = sse.into_response();
+    let mut response = event_stream(&handle, state.streams_closed.clone()).into_response();
     response.headers_mut().insert(
         "acp-session-id",
         session_id
@@ -545,20 +575,7 @@ pub async fn get_handler(
         .map(|r| Arc::clone(&*r))
         .ok_or(StatusCode::NOT_FOUND)?;
 
-    let mut rx = handle.output_tx.subscribe();
-    let stream = async_stream::stream! {
-        while let Ok(line) = rx.recv().await {
-            yield Ok::<_, std::convert::Infallible>(
-                Event::default().event("message").data(line)
-            );
-        }
-    };
-
-    Ok(Sse::new(stream).keep_alive(
-        KeepAlive::new()
-            .interval(Duration::from_secs(15))
-            .text("ping"),
-    ))
+    Ok(event_stream(&handle, state.streams_closed.clone()))
 }
 
 /// `GET /sessions` — list all persisted ACP sessions ordered by last activity.

@@ -1,0 +1,20 @@
+---
+source: crates/zeph-tui/src/widgets/confirm.rs
+expression: "rendered(&prompt, 60, 20)"
+---
+                                                            
+                                                            
+                                                            
+                                                            
+                                                            
+               ╭───────── Confirm ──────────╮               
+               │                            │               
+               │ Allow command: find . -name│               
+               │ '*.log' -name '*.log' -name│               
+               │ '*.log' -name '*.log' -name│               
+               │ '*.log' -name '*.log' -name│               
+               │    '*.log' -name '*.log'   │               
+               │          -delete?          │               
+               │                            │               
+               │        [Y]es / [N]o        │               
+               ╰────────────────────────────╯

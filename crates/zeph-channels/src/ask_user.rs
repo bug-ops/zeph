@@ -186,6 +186,10 @@ mod tests {
             self.sent.push(text.to_owned());
             Ok(())
         }
+
+        async fn confirm_send_literal(&mut self, text: &str) -> Result<(), ChannelError> {
+            self.confirm_send_prompt(text).await
+        }
     }
 
     fn fake(replies: &[&str]) -> Fake {

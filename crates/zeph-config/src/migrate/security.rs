@@ -12,7 +12,7 @@
 
 use toml_edit::{DocumentMut, Item, TableLike, Value};
 
-use super::{MigrateError, MigrationResult, insert_after_section};
+use super::{MigrateError, MigrationResult, insert_after_section, insert_below_header};
 
 /// The guardrail timeout the shipped configs used to write out.
 const OLD_GUARDRAIL_TIMEOUT_MS: i64 = 500;
@@ -256,6 +256,58 @@ pub fn migrate_trajectory_tool_pairs(toml_src: &str) -> Result<MigrationResult, 
         output: insert_after_section(toml_src, "security.trajectory", TOOL_PAIRS_ADVISORY),
         changed_count: 1,
         sections_changed: vec!["security.trajectory.tool_pairs".to_owned()],
+    })
+}
+
+const UNATTENDED_CONFIRMATION_ADVISORY: &str = "# unattended_confirmation = \"decline\"  # serve and daemon mode: \"decline\" or \"approve\"\n";
+
+/// Adds `[security] unattended_confirmation`, commented out, to configs that do not have the key,
+/// so operators learn that serve and daemon mode decline tool confirmations and how to opt in.
+///
+/// # Errors
+///
+/// Returns [`MigrateError`] when `toml_src` is not valid TOML.
+///
+/// # Examples
+///
+/// ```
+/// use zeph_config::migrate::migrate_unattended_confirmation;
+///
+/// let out = migrate_unattended_confirmation("[security]\nredact_secrets = true\n")?;
+/// assert!(out.output.starts_with("[security]\n# unattended_confirmation = \"decline\""));
+/// # Ok::<(), zeph_config::migrate::MigrateError>(())
+/// ```
+pub fn migrate_unattended_confirmation(toml_src: &str) -> Result<MigrationResult, MigrateError> {
+    let doc = toml_src.parse::<DocumentMut>()?;
+    let configured = doc
+        .get("security")
+        .and_then(|security| security.get("unattended_confirmation"))
+        .is_some();
+    let advertised = toml_src.lines().any(|line| {
+        line.trim_start()
+            .strip_prefix('#')
+            .is_some_and(|rest| rest.trim_start().starts_with("unattended_confirmation"))
+    });
+    if configured || advertised {
+        return Ok(MigrationResult {
+            output: toml_src.to_owned(),
+            changed_count: 0,
+            sections_changed: Vec::new(),
+        });
+    }
+    let output = insert_below_header(toml_src, "security", UNATTENDED_CONFIRMATION_ADVISORY)
+        .unwrap_or_else(|| {
+            let gap = if toml_src.is_empty() || toml_src.ends_with('\n') {
+                ""
+            } else {
+                "\n"
+            };
+            format!("{toml_src}{gap}\n# [security]\n{UNATTENDED_CONFIRMATION_ADVISORY}")
+        });
+    Ok(MigrationResult {
+        output,
+        changed_count: 1,
+        sections_changed: vec!["security.unattended_confirmation".to_owned()],
     })
 }
 

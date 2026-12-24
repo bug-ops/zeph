@@ -18,7 +18,7 @@ use std::sync::Arc;
 
 use crate::adversarial_policy::{PolicyDecision, PolicyLlmClient, PolicyValidator};
 use crate::audit::{AuditEntry, AuditLogger, AuditResult};
-use crate::executor::{ClaimSource, ToolCall, ToolError, ToolExecutor, ToolOutput};
+use crate::executor::{ToolCall, ToolError, ToolExecutor, ToolOutput};
 use crate::registry::ToolDef;
 
 /// Wraps an inner `ToolExecutor`, running an LLM-based adversarial policy check
@@ -75,8 +75,7 @@ impl<T: ToolExecutor> AdversarialPolicyGateExecutor<T> {
         match decision {
             PolicyDecision::Allow => {
                 tracing::debug!(tool = %call.tool_id, "adversarial policy: allow");
-                self.write_audit(call, "allow", AuditResult::Success, None)
-                    .await;
+                self.write_audit(call, "allow", AuditResult::Allowed).await;
                 Ok(())
             }
             PolicyDecision::Deny { reason } => {
@@ -91,7 +90,6 @@ impl<T: ToolExecutor> AdversarialPolicyGateExecutor<T> {
                     AuditResult::Blocked {
                         reason: reason.clone(),
                     },
-                    None,
                 )
                 .await;
                 // MED-03: do NOT surface the LLM reason to the main LLM.
@@ -108,13 +106,8 @@ impl<T: ToolExecutor> AdversarialPolicyGateExecutor<T> {
                     "adversarial policy: check failed"
                 );
                 if self.validator.fail_open() {
-                    self.write_audit(
-                        call,
-                        &format!("error:{message}"),
-                        AuditResult::Success,
-                        None,
-                    )
-                    .await;
+                    self.write_audit(call, &format!("error:{message}"), AuditResult::Allowed)
+                        .await;
                     Ok(())
                 } else {
                     // Operator-facing audit reason distinguishes a timeout (config/latency
@@ -133,7 +126,6 @@ impl<T: ToolExecutor> AdversarialPolicyGateExecutor<T> {
                         call,
                         &format!("error:{message}"),
                         AuditResult::Blocked { reason },
-                        None,
                     )
                     .await;
                     Err(ToolError::Blocked {
@@ -144,17 +136,10 @@ impl<T: ToolExecutor> AdversarialPolicyGateExecutor<T> {
         }
     }
 
-    async fn write_audit(
-        &self,
-        call: &ToolCall,
-        decision: &str,
-        result: AuditResult,
-        claim_source: Option<ClaimSource>,
-    ) {
+    async fn write_audit(&self, call: &ToolCall, decision: &str, result: AuditResult) {
         let Some(audit) = &self.audit else { return };
         let entry = AuditEntry {
             command: params_summary(&call.params),
-            claim_source,
             adversarial_policy_decision: Some(decision.to_owned()),
             ..AuditEntry::new(call.tool_id.clone(), result, call.attribution.clone())
         };
@@ -183,17 +168,7 @@ impl<T: ToolExecutor> ToolExecutor for AdversarialPolicyGateExecutor<T> {
 
     async fn execute_tool_call(&self, call: &ToolCall) -> Result<Option<ToolOutput>, ToolError> {
         self.check_policy(call).await?;
-        let output = self.inner.execute_tool_call(call).await?;
-        if let Some(ref out) = output {
-            self.write_audit(
-                call,
-                "allow:executed",
-                AuditResult::Success,
-                out.claim_source,
-            )
-            .await;
-        }
-        Ok(output)
+        self.inner.execute_tool_call(call).await
     }
 
     // MED-04: policy also enforced on confirmed calls.
@@ -202,17 +177,7 @@ impl<T: ToolExecutor> ToolExecutor for AdversarialPolicyGateExecutor<T> {
         call: &ToolCall,
     ) -> Result<Option<ToolOutput>, ToolError> {
         self.check_policy(call).await?;
-        let output = self.inner.execute_tool_call_confirmed(call).await?;
-        if let Some(ref out) = output {
-            self.write_audit(
-                call,
-                "allow:executed",
-                AuditResult::Success,
-                out.claim_source,
-            )
-            .await;
-        }
-        Ok(output)
+        self.inner.execute_tool_call_confirmed(call).await
     }
 
     fn set_skill_env(&self, env: Option<std::collections::HashMap<String, String>>) {
@@ -854,45 +819,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn audit_entry_propagates_claim_source() {
-        use tempfile::TempDir;
-
-        #[derive(Debug)]
-        struct InnerWithClaimSource;
-
-        impl ToolExecutor for InnerWithClaimSource {
-            fn execute(
-                &self,
-                _: &str,
-            ) -> impl std::future::Future<Output = Result<Option<ToolOutput>, ToolError>> + Send
-            {
-                std::future::ready(Ok(None))
-            }
-
-            fn execute_tool_call(
-                &self,
-                call: &ToolCall,
-            ) -> impl std::future::Future<Output = Result<Option<ToolOutput>, ToolError>> + Send
-            {
-                std::future::ready(Ok(Some(ToolOutput {
-                    tool_name: call.tool_id.clone(),
-                    summary: "ok".into(),
-                    blocks_executed: 1,
-                    filter_stats: None,
-                    diff: None,
-                    streamed: false,
-                    terminal_id: None,
-                    locations: None,
-                    raw_response: None,
-                    claim_source: Some(crate::executor::ClaimSource::Shell),
-                    ..Default::default()
-                })))
-            }
-
-            crate::tool_executor_no_inner_defaults!();
-        }
-
-        let dir = TempDir::new().unwrap();
+    async fn allowed_call_writes_no_outcome_entry() {
+        let dir = tempfile::tempdir().unwrap();
         let log_path = dir.path().join("audit.log");
         let audit_config = crate::config::AuditConfig {
             enabled: true,
@@ -906,19 +834,23 @@ mod tests {
         );
 
         let (_, llm) = MockLlm::new("ALLOW");
-        let gate = AdversarialPolicyGateExecutor::new(
-            InnerWithClaimSource,
-            make_validator(false),
-            Arc::new(llm),
-        )
-        .with_audit(Arc::clone(&audit_logger));
+        let (_, inner) = MockInner::new();
+        let gate = AdversarialPolicyGateExecutor::new(inner, make_validator(false), Arc::new(llm))
+            .with_audit(audit_logger);
 
         gate.execute_tool_call(&make_call("shell")).await.unwrap();
+        gate.execute_tool_call_confirmed(&make_call("shell"))
+            .await
+            .unwrap();
 
-        let content = tokio::fs::read_to_string(&log_path).await.unwrap();
-        assert!(
-            content.contains("\"shell\""),
-            "claim_source must be propagated into the post-execution audit entry"
-        );
+        let content = std::fs::read_to_string(&log_path).unwrap();
+        let results: Vec<String> = content
+            .lines()
+            .map(|line| {
+                let entry: serde_json::Value = serde_json::from_str(line).unwrap();
+                entry["result"]["type"].as_str().unwrap().to_owned()
+            })
+            .collect();
+        assert_eq!(results, ["allowed", "allowed"]);
     }
 }

@@ -242,7 +242,7 @@ impl AnyProvider {
     /// Covers the providers routers and wrappers embed with. Chat calls are not affected, so it
     /// combines with [`Self::metered`] without reporting anything twice. Attach it before the
     /// provider is cloned: earlier clones keep their previous sink. Backends that are free
-    /// (Ollama, Candle) or whose endpoint reports no usage (Gemini) report nothing.
+    /// (Ollama, Candle) or whose endpoint reports no usage report nothing.
     ///
     /// # Examples
     ///
@@ -270,6 +270,10 @@ impl AnyProvider {
             Self::Gonka(mut p) => {
                 p.set_embed_meter(EmbedMeter::new(sink, "cloud"));
                 Self::Gonka(p)
+            }
+            Self::Gemini(mut p) => {
+                p.set_embed_meter(EmbedMeter::new(sink, "cloud"));
+                Self::Gemini(p)
             }
             Self::Cocoon(mut p) => {
                 p.set_embed_meter(EmbedMeter::new(sink, "cloud"));
@@ -392,6 +396,10 @@ impl AnyProvider {
             Self::Claude(p) => Self::Claude(p.sharing_usage_clone()),
             Self::OpenAi(p) => Self::OpenAi(p.sharing_usage_clone()),
             Self::Compatible(p) => Self::Compatible(p.sharing_usage_clone()),
+            Self::Gemini(p) => Self::Gemini(p.sharing_usage_clone()),
+            #[cfg(feature = "gonka")]
+            Self::Gonka(p) => Self::Gonka(Box::new(p.sharing_usage_clone())),
+            Self::Cocoon(p) => Self::Cocoon(Box::new(p.sharing_usage_clone())),
             Self::Masked(masked) => {
                 let mut reader = masked.clone();
                 reader.inner = Box::new(masked.inner.usage_reader());

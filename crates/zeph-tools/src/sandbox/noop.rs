@@ -3,7 +3,7 @@
 
 //! No-op sandbox backend used when no OS-native implementation is available.
 
-use super::{Sandbox, SandboxError, SandboxPolicy};
+use super::{Sandbox, SandboxError, SandboxGuard, SandboxPolicy};
 
 /// Identity sandbox that passes the command through unchanged.
 ///
@@ -28,8 +28,8 @@ impl Sandbox for NoopSandbox {
         &self,
         _cmd: &mut tokio::process::Command,
         _policy: &SandboxPolicy,
-    ) -> Result<(), SandboxError> {
-        Ok(())
+    ) -> Result<SandboxGuard, SandboxError> {
+        Ok(SandboxGuard::default())
     }
 }
 

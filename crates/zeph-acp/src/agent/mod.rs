@@ -25,7 +25,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use zeph_common::task_supervisor::TaskSupervisor;
-use zeph_core::channel::{ChannelMessage, LoopbackChannel};
+use zeph_core::channel::{LoopbackChannel, RevocableMessage};
 use zeph_core::{ContentSanitizer, LoopbackEvent, StopHint};
 use zeph_llm::any::AnyProvider;
 use zeph_llm::provider::LlmProvider as _;
@@ -78,6 +78,10 @@ pub struct SessionContext {
     /// title generation. The spawner attaches it with `Agent::with_session_usage_queue`, or
     /// those calls are not billed.
     pub usage_queue: zeph_core::UsageQueue,
+    /// Cancelled when the session is being deleted, before its input closes. The spawner then
+    /// calls `Agent::run_with_discard` and `Agent::shutdown_session` with
+    /// `ShutdownLlmWork::Skip`, so that nothing of the deleted conversation is summarized.
+    pub discarded: CancellationToken,
 }
 
 /// IDE-proxied capabilities passed to the agent loop per session.
@@ -313,7 +317,9 @@ pub(crate) struct SessionConfigSeed {
 static SESSION_ENTRY_GENERATION: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) struct SessionEntry {
-    pub(crate) input_tx: mpsc::Sender<ChannelMessage>,
+    pub(crate) input_tx: mpsc::Sender<RevocableMessage>,
+    /// Token of the prompt in flight; `session/cancel` cancels it (#7433).
+    pub(crate) current_prompt: Mutex<Option<CancellationToken>>,
     /// Receiver is owned solely by the `prompt()` handler.
     /// `Mutex` instead of `RefCell` so `SessionEntry` is `Send`.
     pub(crate) output_rx: Mutex<Option<mpsc::Receiver<LoopbackEvent>>>,
@@ -340,6 +346,8 @@ pub(crate) struct SessionEntry {
     first_prompt_done: AtomicBool,
     /// Shared with this session's agent through [`SessionContext::usage_queue`].
     pub(crate) usage_queue: zeph_core::UsageQueue,
+    /// Shared with this session's agent through [`SessionContext::discarded`].
+    pub(crate) discarded: CancellationToken,
     /// Auto-generated session title; populated after first prompt via `SessionTitle` event.
     title: Mutex<Option<String>>,
     /// Whether extended thinking is enabled for this session.
@@ -360,12 +368,11 @@ pub(crate) struct SessionEntry {
     /// *after* the entry is already behind `self.sessions`' lock — the loop task is spawned
     /// once `session_ctx` is ready, which depends on async work (conversation resolution)
     /// that happens after the entry is constructed — so it needs interior mutability to be
-    /// set through a shared reference (see `set_agent_loop_handle`). `do_close_session` and
-    /// `do_delete_session` `take()` and abort+await it (bounded) before removing the entry,
-    /// so a subsequent reload/resume can never race a still-running loop left over from a
-    /// closed/deleted session generation (#6674). `Drop` also aborts it unconditionally as a
-    /// safety net for the other entry-removal path (LRU eviction in `do_fork_session`/
-    /// `do_resume_session`), mirroring `elicitation_bridge_handle`'s existing pattern.
+    /// set through a shared reference (see `set_agent_loop_handle`). Every removal (close,
+    /// delete, idle reaping, LRU eviction) drains the loop under a reservation of the id, so a
+    /// subsequent reload/resume can never race a still-running loop left over from an earlier
+    /// session generation (#6674). `Drop` also aborts it unconditionally as a safety net,
+    /// mirroring `elicitation_bridge_handle`'s existing pattern.
     pub(crate) agent_loop_handle: Mutex<Option<JoinHandle<()>>>,
     /// The title generation call, billed to `usage_queue`: `do_close_session` waits for it so the
     /// agent's final usage drain includes it.
@@ -522,19 +529,23 @@ pub struct ZephAcpAgentState {
 pub type ZephAcpAgent = ZephAcpAgentState;
 
 impl ZephAcpAgentState {
-    /// Returns the `cancel_signal` for `session_id`, if the session is currently in memory.
+    /// Withdraw one prompt on behalf of the ACP `$/cancel_request` for its request.
     ///
-    /// Used to bridge the real ACP `$/cancel_request` protocol notification onto the same
-    /// internal signal `session/cancel` already notifies (see `handlers/prompt.rs`).
+    /// The running turn is interrupted only when that prompt is the session's current one, so a
+    /// cancel for a second prompt cannot end the first (see `handlers/prompt.rs`).
     #[cfg(feature = "unstable-cancel-request")]
-    pub(crate) fn session_cancel_signal(
+    pub(crate) fn withdraw_prompt(
         &self,
         session_id: &acp::v1::schema::SessionId,
-    ) -> Option<Arc<tokio::sync::Notify>> {
-        self.sessions
-            .lock()
-            .get(session_id)
-            .map(|entry| Arc::clone(&entry.cancel_signal))
+        prompt: &CancellationToken,
+    ) {
+        prompt.cancel();
+        let sessions = self.sessions.lock();
+        if let Some(entry) = sessions.get(session_id)
+            && entry.current_prompt.lock().as_ref() == Some(prompt)
+        {
+            cancel_turn(&entry.cancel_signal);
+        }
     }
 
     #[cfg_attr(
@@ -848,6 +859,10 @@ impl ZephAcpAgentState {
     ) -> acp::Result<()> {
         tracing::debug!(session_id = %args.session_id, "ACP cancel");
         if let Some(entry) = self.sessions.lock().get(&args.session_id) {
+            // Before the interrupt, so that a prompt queued behind the running turn never starts.
+            if let Some(prompt) = entry.current_prompt.lock().as_ref() {
+                prompt.cancel();
+            }
             // A prompt in flight holds the output receiver.
             if entry.output_rx.lock().is_none() {
                 cancel_turn(&entry.cancel_signal);
@@ -1351,7 +1366,6 @@ mod notify_timeout_tests {
     use std::sync::Arc;
 
     use parking_lot::RwLock;
-    use zeph_core::channel::LoopbackChannel;
     use zeph_llm::any::AnyProvider;
 
     use super::*;
@@ -1371,11 +1385,11 @@ mod notify_timeout_tests {
         let agent = make_agent_for_timeout();
         let session_id = acp::v1::schema::SessionId::new("timeout-test".to_owned());
 
-        let (_, handle) = LoopbackChannel::pair(4);
+        let (_, io) = session::session_channel(4);
         let provider_override = Arc::new(RwLock::new(None::<AnyProvider>));
         let (notify_tx, notify_rx) = mpsc::channel(256);
         let entry = ZephAcpAgent::make_session_entry(
-            handle,
+            io,
             "test-model".to_owned(),
             std::path::PathBuf::from("."),
             None,

@@ -47,13 +47,17 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
+use tokio_util::sync::CancellationToken;
 use zeph_common::task_supervisor::{RestartPolicy, TaskDescriptor, TaskSupervisor};
-use zeph_core::serve::LiveSessionRegistry;
+use zeph_core::serve::{CloseMode, LiveSessionRegistry};
 
 use self::deps::ServeAgentDeps;
 
 /// How often `serve.evict` scans [`LiveSessionRegistry::idle_candidates`].
 const EVICT_SCAN_INTERVAL: Duration = Duration::from_mins(1);
+
+/// Time the sessions get to end their turn and persist their state at server stop.
+const SESSION_STOP_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// CLI-supplied overrides for `zeph serve-sessions` (spec-068 §9, #5343).
 pub(crate) struct ServeSessionsArgs {
@@ -188,22 +192,58 @@ pub(crate) async fn handle_serve_sessions_command(
     tracing::info!(addr = %http_addr, max_sessions, "zeph serve-sessions listening");
 
     let router = router::build_router(state, auth_token.as_deref(), serve_config.require_auth);
-    let shutdown_cancel = cancel.clone();
-    axum::serve(
+    let (result, ()) = tokio::join!(
+        serve_listener(listener, router, cancel.clone()),
+        stop_on_signal(&cancel, &registry),
+    );
+    finish_serve(&registry, &supervisor).await;
+    result.map_err(|e| anyhow::anyhow!("http server error: {e}"))?;
+    tracing::info!("zeph serve-sessions: shutdown complete");
+    Ok(())
+}
+
+/// The router of the ACP listener. Its event streams end when `cancel` fires, so that the graceful
+/// shutdown does not wait for the attached clients.
+#[cfg(feature = "acp-http")]
+fn acp_listener_router(state: zeph_acp::AcpHttpState, cancel: &CancellationToken) -> axum::Router {
+    zeph_acp::acp_router(state.with_shutdown(cancel.clone()))
+}
+
+/// Serve `router` until `cancel` fires, cancelling it when the server ends by itself so that the
+/// other parts of the process stop too.
+async fn serve_listener(
+    listener: tokio::net::TcpListener,
+    router: axum::Router,
+    cancel: CancellationToken,
+) -> std::io::Result<()> {
+    let result = axum::serve(
         listener,
         router.into_make_service_with_connect_info::<SocketAddr>(),
     )
-    .with_graceful_shutdown(async move {
-        wait_for_shutdown_signal().await;
-        tracing::info!("zeph serve-sessions: shutdown signal received");
-        shutdown_cancel.cancel();
-    })
-    .await
-    .map_err(|e| anyhow::anyhow!("http server error: {e}"))?;
+    .with_graceful_shutdown(cancel.clone().cancelled_owned())
+    .await;
+    cancel.cancel();
+    result
+}
 
+/// Wait for SIGTERM/Ctrl-C, or for `cancel` when a listener failed, then cancel `cancel` and end
+/// every session while the listeners close: an attached event stream ends with its session.
+async fn stop_on_signal(cancel: &CancellationToken, registry: &LiveSessionRegistry) {
+    tokio::select! {
+        () = wait_for_shutdown_signal() => {
+            tracing::info!("zeph serve-sessions: shutdown signal received");
+        }
+        () = cancel.cancelled() => {}
+    }
+    cancel.cancel();
+    registry.shutdown(SESSION_STOP_TIMEOUT).await;
+}
+
+/// Stop what is left once the listeners are closed.
+async fn finish_serve(registry: &LiveSessionRegistry, supervisor: &TaskSupervisor) {
+    // A request in flight during the first stop may have registered a session since.
+    registry.shutdown(SESSION_STOP_TIMEOUT).await;
     supervisor.shutdown_all(Duration::from_secs(30)).await;
-    tracing::info!("zeph serve-sessions: shutdown complete");
-    Ok(())
 }
 
 /// Run `zeph serve-sessions --acp`: serve's `/sessions*` HTTP/SSE API and the ACP-HTTP
@@ -287,7 +327,7 @@ async fn run_serve_with_acp(
     // process exit; routing it through the shared `supervisor` would need an `AcpHttpState` API
     // change and is deliberately deferred as follow-up scope, not part of #5420.
     acp_http_state.start_reaper();
-    let acp_router = zeph_acp::acp_router(acp_http_state);
+    let acp_router = acp_listener_router(acp_http_state, &cancel);
 
     let http_listener = tokio::net::TcpListener::bind(http_addr)
         .await
@@ -300,53 +340,18 @@ async fn run_serve_with_acp(
 
     let http_router = router::build_router(state, auth_token.as_deref(), serve_config.require_auth);
 
-    // N3 (critic round 2): exactly one SIGTERM/Ctrl-C -> cancel producer, shared by both
-    // servers' graceful shutdown. Embedding the signal-wait inside both `.with_graceful_shutdown`
-    // closures (the single-server pattern above) would mean neither one actually drives the
-    // other's shutdown — each would independently wait on its own signal instead of one firing
-    // `cancel` for both to observe via `cancel.cancelled()`.
-    let shutdown_cancel = cancel.clone();
-    let shutdown_producer = async move {
-        wait_for_shutdown_signal().await;
-        tracing::info!("zeph serve-sessions: shutdown signal received");
-        shutdown_cancel.cancel();
-    };
-    // S1 (code review 2026-07-04): `tokio::join!` runs every future to completion and never
-    // cancels early — without the `.cancel()` call on each future's own completion (`Ok` or
-    // `Err`), a fatal error on one listener would leave `join!` blocked on `shutdown_producer`
-    // (awaiting a signal that may never come) while the *other* listener keeps silently
-    // accepting connections, and the error would only surface after an external SIGTERM/Ctrl-C.
-    // Cancelling here converges any fatal exit on the one shared token immediately, draining the
-    // sibling listener and surfacing the error via the `?`s below without waiting on anything
-    // external. `CancellationToken::cancel()` is idempotent, so this is safe to call redundantly
-    // alongside `shutdown_producer`'s own cancel on a graceful signal-driven shutdown.
-    let http_shutdown_cancel = cancel.clone();
-    let http_done_cancel = cancel.clone();
-    let serve_http = async move {
-        let result = axum::serve(
-            http_listener,
-            http_router.into_make_service_with_connect_info::<SocketAddr>(),
-        )
-        .with_graceful_shutdown(async move { http_shutdown_cancel.cancelled().await })
-        .await;
-        http_done_cancel.cancel();
-        result
-    };
-    let acp_shutdown_cancel = cancel.clone();
-    let acp_done_cancel = cancel.clone();
-    let serve_acp = async move {
-        let result = axum::serve(acp_listener, acp_router)
-            .with_graceful_shutdown(async move { acp_shutdown_cancel.cancelled().await })
-            .await;
-        acp_done_cancel.cancel();
-        result
-    };
-
-    let ((), http_result, acp_result) = tokio::join!(shutdown_producer, serve_http, serve_acp);
+    // S1 (code review 2026-07-04): `tokio::join!` never cancels early, so each listener cancels
+    // the one shared token when it ends (`Ok` or `Err`), and the single signal producer
+    // returns on that token too: a fatal error on one listener stops the whole process.
+    let ((), http_result, acp_result) = tokio::join!(
+        stop_on_signal(&cancel, &registry),
+        serve_listener(http_listener, http_router, cancel.clone()),
+        serve_listener(acp_listener, acp_router, cancel.clone()),
+    );
+    finish_serve(&registry, &supervisor).await;
     http_result.map_err(|e| anyhow::anyhow!("http server error: {e}"))?;
     acp_result.map_err(|e| anyhow::anyhow!("ACP http server error: {e}"))?;
 
-    supervisor.shutdown_all(Duration::from_secs(30)).await;
     tracing::info!("zeph serve-sessions: shutdown complete (combined ACP-HTTP mode)");
     Ok(())
 }
@@ -542,12 +547,11 @@ fn spawn_evict_task(
     });
 }
 
-/// `serve.evict` (spec §9.3): periodically scans `registry` for idle candidates (no attached
-/// broadcast subscribers, `last_active` older than `ttl`) and cancels each one's own
-/// [`zeph_core::serve::SessionActorHandle::cancel`] token — the same mechanism a caller would use
-/// to end one specific session gracefully, distinct from process-wide shutdown.
+/// `serve.evict` (spec §9.3): periodically scans `registry` for idle candidates (between turns,
+/// no attached broadcast subscribers, `last_active` older than `ttl`) and closes each one
+/// gracefully.
 ///
-/// Uses `registry.remove` (not `registry.get`, which refreshes `last_active`) so an eviction scan
+/// Uses `registry.close` (not `registry.get`, which refreshes `last_active`) so an eviction scan
 /// itself never resets the idle timer it is reading. There is a small window between
 /// `idle_candidates` returning a snapshot and this loop iterating it where a session could
 /// legitimately regain an active subscriber — evicting it anyway in that rare case is a
@@ -568,9 +572,8 @@ async fn evict_loop(
             }
             _ = ticker.tick() => {
                 for id in registry.idle_candidates(ttl) {
-                    if let Some(handle) = registry.remove(&id) {
+                    if registry.close(&id, CloseMode::Graceful) {
                         tracing::info!(session_id = %id.as_str(), "serve.evict: evicting idle session");
-                        handle.cancel.cancel();
                     }
                 }
             }
@@ -597,5 +600,105 @@ async fn wait_for_shutdown_signal() {
     #[cfg(not(unix))]
     {
         let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+#[cfg(test)]
+mod server_stop_tests {
+    use std::time::Duration;
+
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio_util::sync::CancellationToken;
+    use zeph_common::SessionId;
+
+    use super::test_support::ServeTestHarness;
+    use super::{serve_listener, stop_on_signal};
+
+    /// #7416: the server stop must end with an event stream still attached.
+    #[tokio::test]
+    async fn an_attached_event_stream_does_not_block_the_server_stop() {
+        let harness = ServeTestHarness::new_no_persistence().await;
+        let (_mailbox, tx_out) = harness.insert_live_session("s1");
+        drop(tx_out);
+        let registry = harness.registry();
+        let (interrupt, done) = {
+            let handle = registry.get(&SessionId::new("s1")).unwrap();
+            (handle.interrupt, handle.done)
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let cancel = CancellationToken::new();
+
+        // Stands in for the actor, which ends when it is interrupted.
+        let actor = async {
+            interrupt.cancelled().await;
+            done.cancel();
+        };
+        let client = async {
+            let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+            stream
+                .write_all(b"GET /sessions/s1/events HTTP/1.1\r\nhost: localhost\r\n\r\n")
+                .await
+                .unwrap();
+            let mut head = [0; 12];
+            stream.read_exact(&mut head).await.unwrap();
+            assert_eq!(&head, b"HTTP/1.1 200");
+            cancel.cancel();
+            stream.read_to_end(&mut Vec::new()).await.unwrap();
+        };
+
+        let (served, (), (), ()) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(
+                serve_listener(listener, harness.router(), cancel.clone()),
+                stop_on_signal(&cancel, &registry),
+                actor,
+                client,
+            )
+        })
+        .await
+        .expect("the server must stop with a stream attached");
+        served.unwrap();
+    }
+
+    /// The same for the ACP listener of the combined mode.
+    #[cfg(feature = "acp-http")]
+    #[tokio::test]
+    async fn an_attached_acp_event_stream_does_not_block_the_server_stop() {
+        const INITIALIZE: &str =
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}"#;
+        let state = zeph_acp::AcpHttpState::new(
+            std::sync::Arc::new(|_channel, _ctx, _session| Box::pin(async {})),
+            zeph_acp::AcpServerConfig {
+                max_sessions: 1,
+                session_idle_timeout_secs: 60,
+                ..zeph_acp::AcpServerConfig::default()
+            },
+        );
+        state.mark_ready();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let cancel = CancellationToken::new();
+        let router = super::acp_listener_router(state, &cancel);
+
+        let client = async {
+            let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let request = format!(
+                "POST /acp HTTP/1.1\r\nhost: localhost\r\ncontent-length: {}\r\n\r\n{INITIALIZE}",
+                INITIALIZE.len()
+            );
+            stream.write_all(request.as_bytes()).await.unwrap();
+            let mut head = [0; 12];
+            stream.read_exact(&mut head).await.unwrap();
+            assert_eq!(&head, b"HTTP/1.1 200");
+            cancel.cancel();
+            stream.read_to_end(&mut Vec::new()).await.unwrap();
+        };
+
+        let (served, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(serve_listener(listener, router, cancel.clone()), client)
+        })
+        .await
+        .expect("the server must stop with an ACP stream attached");
+        served.unwrap();
     }
 }

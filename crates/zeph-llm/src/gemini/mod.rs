@@ -3,6 +3,8 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::sync::Arc;
+use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 use zeph_common::ToolCallId;
@@ -22,7 +24,7 @@ use crate::tool_pairing::{
     downgraded_tool_result_text, downgraded_tool_use_text, unmatched_tool_result_ids,
     unmatched_tool_use_ids,
 };
-use crate::usage::UsageTracker;
+use crate::usage::{EmbedMeter, EmbeddingUsage, UsageTracker};
 
 const MAX_RETRIES: u32 = 3;
 const DEFAULT_BASE_URL: &str = "https://generativelanguage.googleapis.com";
@@ -36,7 +38,9 @@ pub struct GeminiProvider {
     model: String,
     max_output_tokens: u32,
     embedding_model: Option<String>,
-    usage: UsageTracker,
+    /// Shared only with [`Self::sharing_usage_clone`]; a [`Clone`] starts an empty one.
+    usage: Arc<UsageTracker>,
+    embed_meter: Option<EmbedMeter>,
     generation_overrides: Option<GenerationOverrides>,
     status_tx: Option<StatusSender>,
     thinking_level: Option<ThinkingLevel>,
@@ -59,6 +63,7 @@ impl fmt::Debug for GeminiProvider {
             .field("max_output_tokens", &self.max_output_tokens)
             .field("embedding_model", &self.embedding_model)
             .field("usage", &self.usage)
+            .field("embed_meter", &self.embed_meter.is_some())
             .field("generation_overrides", &self.generation_overrides)
             .field("status_tx", &self.status_tx.is_some())
             .field("thinking_level", &self.thinking_level)
@@ -78,7 +83,8 @@ impl Clone for GeminiProvider {
             model: self.model.clone(),
             max_output_tokens: self.max_output_tokens,
             embedding_model: self.embedding_model.clone(),
-            usage: UsageTracker::default(),
+            usage: Arc::default(),
+            embed_meter: self.embed_meter.clone(),
             generation_overrides: self.generation_overrides.clone(),
             status_tx: self.status_tx.clone(),
             thinking_level: self.thinking_level,
@@ -99,7 +105,8 @@ impl GeminiProvider {
             model,
             max_output_tokens,
             embedding_model: None,
-            usage: UsageTracker::default(),
+            usage: Arc::default(),
+            embed_meter: None,
             generation_overrides: None,
             status_tx: None,
             thinking_level: None,
@@ -381,11 +388,7 @@ impl GeminiProvider {
         let resp: GenerateContentResponse = serde_json::from_str(&body)?;
 
         if let Some(ref u) = resp.usage_metadata {
-            self.usage.record(Some(ResponseUsage {
-                input: u.prompt_token_count,
-                output: u.candidates_token_count,
-                ..ResponseUsage::default()
-            }));
+            self.usage.record(Some(u.into()));
         }
 
         resp.candidates
@@ -454,11 +457,7 @@ impl GeminiProvider {
         let resp: GenerateContentResponse = serde_json::from_str(&body)?;
 
         if let Some(ref u) = resp.usage_metadata {
-            self.usage.record(Some(ResponseUsage {
-                input: u.prompt_token_count,
-                output: u.candidates_token_count,
-                ..ResponseUsage::default()
-            }));
+            self.usage.record(Some(u.into()));
         }
 
         parse_tool_response(resp)
@@ -1291,11 +1290,21 @@ struct GeminiCandidate {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct UsageMetadata {
+pub(crate) struct UsageMetadata {
     #[serde(default)]
     prompt_token_count: u64,
     #[serde(default)]
     candidates_token_count: u64,
+}
+
+impl From<&UsageMetadata> for ResponseUsage {
+    fn from(meta: &UsageMetadata) -> Self {
+        Self {
+            input: meta.prompt_token_count,
+            output: meta.candidates_token_count,
+            ..Self::default()
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -1356,6 +1365,8 @@ struct EmbedPart<'a> {
 #[derive(Deserialize)]
 struct EmbedContentResponse {
     embedding: EmbedValues,
+    #[serde(default, rename = "usageMetadata")]
+    usage_metadata: Option<UsageMetadata>,
 }
 
 #[derive(Deserialize)]
@@ -1368,6 +1379,18 @@ struct EmbedValues {
 // ---------------------------------------------------------------------------
 
 impl GeminiProvider {
+    pub(crate) fn set_embed_meter(&mut self, meter: EmbedMeter) {
+        self.embed_meter = Some(meter);
+    }
+
+    /// A clone that reads and writes this instance's usage, for a stream that reports its
+    /// usage only after the call returned.
+    pub(crate) fn sharing_usage_clone(&self) -> Self {
+        let mut clone = self.clone();
+        clone.usage = Arc::clone(&self.usage);
+        clone
+    }
+
     pub(crate) fn take_superseded_usage(&self) -> Vec<crate::provider::ResponseUsage> {
         self.usage.take_superseded()
     }
@@ -1411,7 +1434,7 @@ impl LlmProvider for GeminiProvider {
     )]
     async fn chat_stream(&self, messages: &[Message]) -> Result<ChatStream, LlmError> {
         let response = self.send_stream_request(messages).await?;
-        Ok(gemini_sse_to_stream(response))
+        Ok(gemini_sse_to_stream(response, Arc::clone(&self.usage)))
     }
 
     fn supports_streaming(&self) -> bool {
@@ -1461,6 +1484,7 @@ impl LlmProvider for GeminiProvider {
 
         let body_bytes = serde_json::to_vec(&body)?;
 
+        let started = Instant::now();
         let response = send_with_retry(
             "gemini",
             MAX_RETRIES,
@@ -1493,6 +1517,12 @@ impl LlmProvider for GeminiProvider {
         }
 
         let resp: EmbedContentResponse = serde_json::from_str(&body_text)?;
+        if let Some(meter) = &self.embed_meter {
+            let usage = resp
+                .usage_metadata
+                .map(|meta| EmbeddingUsage::new(meta.prompt_token_count));
+            meter.report(&self.provider_name, model, usage, started);
+        }
         if resp.embedding.values.is_empty() {
             return Err(LlmError::EmptyResponse {
                 provider: "gemini".into(),

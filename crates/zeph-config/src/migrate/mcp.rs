@@ -7,7 +7,7 @@
 //! the [`Migration`](super::Migration) trait, and the [`MIGRATIONS`](super::MIGRATIONS)
 //! registry remain in the parent module.
 
-use super::{MigrateError, MigrationResult, section_header_present};
+use super::{MigrateError, MigrationResult, insert_below_header, section_header_present};
 
 /// Migrate `[[mcp.servers]]` entries to add `trust_level = "trusted"` for any entry
 /// that lacks an explicit `trust_level`.
@@ -79,12 +79,8 @@ pub fn migrate_mcp_trust_levels(toml_src: &str) -> Result<MigrationResult, Migra
 ///
 /// All elicitation fields have `#[serde(default)]` so existing configs parse without changes.
 ///
-/// Idempotent: the guard for the anchor section checks for an *active* `[mcp]` header via
-/// [`section_header_present`], not a naive substring match on `"[mcp]\n"` — the latter also
-/// matches inside a commented `# [mcp]` header (e.g. the stub the `ConfigMigrator` catch-all
-/// pass writes when the whole section is absent), which would splice this step's advisory
-/// comment into the middle of that commented block on a later run instead of staying a no-op
-/// (#6018).
+/// Idempotent: the block is inserted only below an *active* `[mcp]` header line, never inside a
+/// commented `# [mcp]` stub such as the one the `ConfigMigrator` catch-all pass writes (#6018).
 ///
 /// # Errors
 ///
@@ -100,23 +96,18 @@ pub fn migrate_mcp_elicitation_config(toml_src: &str) -> Result<MigrationResult,
         });
     }
 
-    // Only inject under an active [mcp] section. Also guards against Windows line endings
-    // or `[mcp]` at EOF, where the literal `"[mcp]\n"` anchor used by `replacen` below
-    // would not match.
-    if !section_header_present(toml_src, "mcp") || !toml_src.contains("[mcp]\n") {
-        return Ok(MigrationResult {
-            output: toml_src.to_owned(),
-            changed_count: 0,
-            sections_changed: Vec::new(),
-        });
-    }
-
     let comment = "# elicitation_enabled = false          \
         # opt-in: servers may request user input mid-task (#3141)\n\
         # elicitation_timeout = 120            # seconds to wait for user response\n\
         # elicitation_queue_capacity = 16      # beyond this limit requests are auto-declined\n\
         # elicitation_warn_sensitive_fields = true  # warn before prompting for password/token/etc.\n";
-    let output = toml_src.replacen("[mcp]\n", &format!("[mcp]\n{comment}"), 1);
+    let Some(output) = insert_below_header(toml_src, "mcp", comment) else {
+        return Ok(MigrationResult {
+            output: toml_src.to_owned(),
+            changed_count: 0,
+            sections_changed: Vec::new(),
+        });
+    };
 
     Ok(MigrationResult {
         output,
@@ -131,10 +122,7 @@ pub fn migrate_mcp_elicitation_config(toml_src: &str) -> Result<MigrationResult,
 /// configs omit it and get the default value of `3`. This migration surfaces the key
 /// as a comment so users can discover and tune it.
 ///
-/// Idempotent: the anchor guard requires an *active* `[mcp]` header via
-/// [`section_header_present`] rather than a naive substring match on `"[mcp]\n"`, which
-/// would also match inside a commented `# [mcp]` header (#6018, same defect shape as
-/// [`migrate_mcp_elicitation_config`]).
+/// Idempotent: the key is inserted only below an *active* `[mcp]` header line (#6018).
 ///
 /// # Errors
 ///
@@ -148,17 +136,15 @@ pub fn migrate_mcp_max_connect_attempts(toml_src: &str) -> Result<MigrationResul
         });
     }
 
-    if !section_header_present(toml_src, "mcp") || !toml_src.contains("[mcp]\n") {
+    let comment = "# max_connect_attempts = 3  \
+        # startup retry count per server (1 = no retry, 1..=10, backoff: 500ms/1s/2s/...)\n";
+    let Some(output) = insert_below_header(toml_src, "mcp", comment) else {
         return Ok(MigrationResult {
             output: toml_src.to_owned(),
             changed_count: 0,
             sections_changed: Vec::new(),
         });
-    }
-
-    let comment = "# max_connect_attempts = 3  \
-        # startup retry count per server (1 = no retry, 1..=10, backoff: 500ms/1s/2s/...)\n";
-    let output = toml_src.replacen("[mcp]\n", &format!("[mcp]\n{comment}"), 1);
+    };
 
     Ok(MigrationResult {
         output,
@@ -173,59 +159,42 @@ pub fn migrate_mcp_max_connect_attempts(toml_src: &str) -> Result<MigrationResul
 /// Both keys have `#[serde(default)]` and require no user action; this migration surfaces them
 /// so operators can discover and tune the new retry and per-call timeout settings.
 ///
-/// Idempotent: the anchor guard requires an *active* `[mcp]` header via
-/// [`section_header_present`] rather than a naive substring match on `"[mcp]\n"`, which
-/// would also match inside a commented `# [mcp]` header (#6018, same defect shape as
-/// [`migrate_mcp_elicitation_config`]).
+/// Idempotent: the keys are inserted only below an *active* `[mcp]` header line (#6018).
 ///
 /// # Errors
 ///
-/// Returns `Ok` with unchanged output when either key is already present or `[mcp]` is absent.
+/// Returns `Ok` with unchanged output when both keys are already present or `[mcp]` is absent.
 pub fn migrate_mcp_retry_and_tool_timeout(toml_src: &str) -> Result<MigrationResult, MigrateError> {
-    let has_backoff = toml_src.contains("startup_retry_backoff_ms");
-    let has_timeout = toml_src.contains("tool_timeout_secs");
+    let mut comment = String::new();
+    if !toml_src.contains("tool_timeout_secs") {
+        comment.push_str(
+            "# tool_timeout_secs = 60  \
+             # per-call timeout for tools/call requests; when absent, per-server timeout is used\n",
+        );
+    }
+    if !toml_src.contains("startup_retry_backoff_ms") {
+        comment.push_str(
+            "# startup_retry_backoff_ms = 1000  \
+             # base backoff ms between startup retries (doubles per attempt, cap 8000 ms)\n",
+        );
+    }
 
-    if (has_backoff && has_timeout)
-        || !section_header_present(toml_src, "mcp")
-        || !toml_src.contains("[mcp]\n")
-    {
+    let output = (!comment.is_empty())
+        .then(|| insert_below_header(toml_src, "mcp", &comment))
+        .flatten();
+    let Some(output) = output else {
         return Ok(MigrationResult {
             output: toml_src.to_owned(),
             changed_count: 0,
             sections_changed: Vec::new(),
         });
-    }
+    };
 
-    let mut output = toml_src.to_owned();
-    let mut changed = false;
-
-    if !has_backoff {
-        let comment = "# startup_retry_backoff_ms = 1000  \
-            # base backoff ms between startup retries (doubles per attempt, cap 8000 ms)\n";
-        output = output.replacen("[mcp]\n", &format!("[mcp]\n{comment}"), 1);
-        changed = true;
-    }
-
-    if !has_timeout {
-        let comment = "# tool_timeout_secs = 60  \
-            # per-call timeout for tools/call requests; when absent, per-server timeout is used\n";
-        output = output.replacen("[mcp]\n", &format!("[mcp]\n{comment}"), 1);
-        changed = true;
-    }
-
-    if changed {
-        Ok(MigrationResult {
-            output,
-            changed_count: 1,
-            sections_changed: vec!["mcp".to_owned()],
-        })
-    } else {
-        Ok(MigrationResult {
-            output: toml_src.to_owned(),
-            changed_count: 0,
-            sections_changed: Vec::new(),
-        })
-    }
+    Ok(MigrationResult {
+        output,
+        changed_count: 1,
+        sections_changed: vec!["mcp".to_owned()],
+    })
 }
 
 /// Add `media_passthrough = false` to every existing `[[mcp.servers]]` entry that lacks it,

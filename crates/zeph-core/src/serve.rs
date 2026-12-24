@@ -26,22 +26,26 @@
 //! `spawn_oneshot` task is a *thin coordinator*, never the agent driver itself: it awaits the
 //! thread's completion signal and, on process-wide supervisor shutdown, forwards cancellation
 //! onto the session's own [`CancellationToken`] (distinct from the supervisor's) so idle
-//! eviction (spec §9.3) can cancel exactly one session without tearing down every live actor,
-//! while `drive` only ever needs to select on a single cancellation source regardless of trigger.
+//! eviction (spec §9.3) can close exactly one session without tearing down every live actor.
+//!
+//! The registry, not the supervisor, owns the drain of a closed session: it keeps the session's
+//! `done` token until the actor is gone, so that a server stop can wait for every actor to run
+//! its shutdown, and a reactivation never opens a log a previous actor still writes (#7416).
 
 use std::collections::HashMap;
 use std::future::Future;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{Notify, broadcast, mpsc};
 use tokio_util::sync::CancellationToken;
 use zeph_common::SessionId;
 use zeph_common::task_supervisor::{BlockingHandle, TaskSupervisor};
 
-use crate::agent::Agent;
-use crate::channel::{ChannelMessage, LoopbackChannel, LoopbackEvent, LoopbackHandle};
+use crate::agent::{Agent, ShutdownLlmWork};
+use crate::channel::{ChannelMessage, LoopbackChannel, LoopbackEvent, RevocableMessage};
 
 mod ask_user;
 
@@ -59,6 +63,15 @@ const SESSION_ACTOR_STACK_SIZE: usize = 8 * 1024 * 1024;
 /// (e.g. `zeph-acp`'s A2A bridge).
 const LOOPBACK_CHANNEL_CAPACITY: usize = 8;
 
+/// Time an interrupted turn gets to end before the agent loop is dropped.
+const INTERRUPT_TURN_GRACE: Duration = Duration::from_secs(5);
+/// Time the shutdown of a session gets before its remaining LLM work is skipped.
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
+/// Time a shutdown that skips its LLM work gets to persist the rest.
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(3);
+/// Longest wait of [`LiveSessionRegistry::get_or_reactivate`] for a previous actor to drain.
+const REACTIVATE_DRAIN_WAIT: Duration = Duration::from_secs(20);
+
 /// A command sent to a live [`SessionActor`] (spec §9.2).
 #[derive(Debug)]
 pub enum SessionCommand {
@@ -67,12 +80,57 @@ pub enum SessionCommand {
         /// The prompt text.
         text: String,
     },
-    /// Interrupt the agent's current operation (mirrors the existing `LoopbackHandle` cancel
-    /// signal used by every other headless channel consumer).
+    /// Interrupt the agent's current operation. It waits in the mailbox behind a prompt that
+    /// has not reached the agent yet.
     Cancel,
     /// Gracefully end the actor: closes the agent's channel input, letting `Agent::run` observe
     /// channel closure and exit its loop on its own rather than being aborted mid-turn.
     Shutdown,
+}
+
+/// How [`LiveSessionRegistry::close`] ends a session.
+///
+/// # Examples
+///
+/// ```
+/// use zeph_common::SessionId;
+/// use zeph_core::serve::{CloseMode, LiveSessionRegistry};
+///
+/// let registry = LiveSessionRegistry::new();
+/// assert!(!registry.close(&SessionId::new("unknown"), CloseMode::Interrupt));
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CloseMode {
+    /// Let the turn in flight and the prompts already accepted finish.
+    Graceful,
+    /// Cancel the turn in flight and drop the queued prompts.
+    Interrupt,
+}
+
+/// Why [`LiveSessionRegistry::get_or_reactivate`] has no session to offer.
+///
+/// # Examples
+///
+/// ```
+/// use zeph_core::serve::ReactivateError;
+///
+/// assert_eq!(ReactivateError::NotFound.to_string(), "no such session");
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum ReactivateError {
+    /// The session could not be opened.
+    #[error("no such session")]
+    NotFound,
+    /// The previous actor of the session is still draining, or the registry is stopping.
+    #[error("the session is still draining or the server is stopping")]
+    Unavailable,
+}
+
+/// The two ways a session is told to end.
+#[derive(Clone)]
+struct SessionStop {
+    close: CancellationToken,
+    interrupt: CancellationToken,
 }
 
 /// An event streamed out of a live [`SessionActor`] (spec §9.2).
@@ -169,20 +227,27 @@ impl SessionActor {
         let ask_user_for_thread = Arc::clone(&ask_user);
         let id_str = session_id.as_str().to_owned();
 
-        // Per-session cancellation, distinct from the supervisor's process-wide token, so idle
-        // eviction can target exactly this session (spec §9.3) without tearing down every live
-        // actor. The coordinator forwards a supervisor-wide shutdown onto this same token.
-        let session_cancel = CancellationToken::new();
-        let session_cancel_for_thread = session_cancel.clone();
-        let session_cancel_for_coordinator = session_cancel.clone();
+        // Per-session tokens, distinct from the supervisor's process-wide one, so that one session
+        // can be closed (spec §9.3) without tearing down every live actor.
+        let stop = SessionStop {
+            close: CancellationToken::new(),
+            interrupt: CancellationToken::new(),
+        };
+        let stop_for_thread = stop.clone();
+        let done = CancellationToken::new();
+        let done_guard = done.clone().drop_guard();
+        let idle = Arc::new(AtomicBool::new(false));
+        let idle_for_thread = Arc::clone(&idle);
 
-        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
         let thread_name = format!("serve-session-{id_str}");
         let thread_session_id = id_str.clone();
         let spawn_result = std::thread::Builder::new()
             .name(thread_name)
             .stack_size(SESSION_ACTOR_STACK_SIZE)
             .spawn(move || {
+                // Declared first, so `done` fires once the agent and its event-log lock are
+                // gone. A thread that never starts drops it with this closure.
+                let _done = done_guard;
                 let rt = match tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
@@ -194,22 +259,25 @@ impl SessionActor {
                             error = %e,
                             "failed to build session actor tokio runtime"
                         );
-                        let _ = done_tx.send(());
                         return;
                     }
                 };
                 let (channel, handle) = LoopbackChannel::pair(LOOPBACK_CHANNEL_CAPACITY);
-                let channel = channel.with_ask_user_responder(ask_user_for_thread);
+                let (input_tx, input_rx) = mpsc::channel(LOOPBACK_CHANNEL_CAPACITY);
+                let channel = channel
+                    .with_revocable_input(input_rx)
+                    .with_idle_flag(idle_for_thread)
+                    .with_ask_user_responder(ask_user_for_thread);
                 let agent = build_agent(channel);
                 let local = tokio::task::LocalSet::new();
                 rt.block_on(local.run_until(Self::drive(
                     agent,
-                    handle,
+                    input_tx,
+                    handle.output_rx,
                     cmd_rx,
                     tx_out_for_actor,
-                    session_cancel_for_thread,
+                    stop_for_thread,
                 )));
-                let _ = done_tx.send(());
             });
 
         if let Err(e) = spawn_result {
@@ -221,11 +289,13 @@ impl SessionActor {
         let registry_for_coordinator = Arc::clone(registry);
         let session_id_for_coordinator = session_id.clone();
         let tx_for_coordinator = cmd_tx.clone();
+        let done_for_coordinator = done.clone();
+        let close_for_coordinator = stop.close.clone();
         let blocking_handle = supervisor.spawn_oneshot(name, move || {
             Self::coordinate(
-                done_rx,
+                done_for_coordinator,
                 supervisor_cancel,
-                session_cancel_for_coordinator,
+                close_for_coordinator,
                 registry_for_coordinator,
                 session_id_for_coordinator,
                 tx_for_coordinator,
@@ -237,7 +307,10 @@ impl SessionActor {
                 tx: cmd_tx,
                 tx_out,
                 last_active: Instant::now(),
-                cancel: session_cancel,
+                cancel: stop.close,
+                interrupt: stop.interrupt,
+                done,
+                idle,
                 resume_banner_sent: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 pending_resume_banner: resume_banner.map(Arc::from),
                 ask_user,
@@ -264,108 +337,203 @@ impl SessionActor {
     /// concurrent reactivation that has already `insert`ed a fresh handle under the same
     /// `session_id` is never evicted by this now-dead coordinator.
     async fn coordinate(
-        done_rx: tokio::sync::oneshot::Receiver<()>,
+        done: CancellationToken,
         supervisor_cancel: CancellationToken,
         session_cancel: CancellationToken,
         registry: Arc<LiveSessionRegistry>,
         session_id: SessionId,
         tx: mpsc::Sender<SessionCommand>,
     ) {
-        let mut done_rx = done_rx;
         tokio::select! {
-            _ = &mut done_rx => {}
+            () = done.cancelled() => {}
             () = supervisor_cancel.cancelled() => {
                 session_cancel.cancel();
-                let _ = done_rx.await;
+                done.cancelled().await;
             }
         }
         registry.remove_if_current(&session_id, &tx);
     }
 
-    /// Bridge `cmd_rx` into the agent's `LoopbackChannel` input and forward the channel's output
-    /// as [`SessionOutput`] over `tx_out`, while concurrently driving `agent.run()` to
-    /// completion. A single `tokio::select!` loop — no raw `tokio::spawn` — per the non-blocking
-    /// contract (CLAUDE.md Async & Background Tasks).
+    /// Bridge `cmd_rx` into the agent's channel input and forward the channel's output as
+    /// [`SessionOutput`] over `tx_out`, while driving `agent.run()` to completion, then shut the
+    /// session down so that its state is persisted and its usage drained.
     ///
     /// Must run inside a `tokio::task::LocalSet` (or be `.await`ed directly, never spawned via
     /// a `Send`-bound spawner) because `Agent<C>`'s futures are `!Send`.
-    ///
-    /// `cancel` cancelling (via `TaskSupervisor::shutdown_all`) is treated the same as
-    /// [`SessionCommand::Shutdown`] — a graceful flush (drop the channel's input sender, let
-    /// `Agent::run` observe closure and exit, drain buffered output) rather than the abrupt
-    /// task-abort `shutdown_all` would otherwise apply. Abrupt abort is still safe (INV-SP-2
-    /// torn-tail truncation covers a torn trailing write) but an explicit flush avoids leaving a
-    /// truncated trailing event on every shutdown.
     async fn drive(
         mut agent: Agent<LoopbackChannel>,
-        handle: LoopbackHandle,
+        input_tx: mpsc::Sender<RevocableMessage>,
+        mut output_rx: mpsc::Receiver<LoopbackEvent>,
         mut cmd_rx: mpsc::Receiver<SessionCommand>,
         tx_out: broadcast::Sender<SessionOutput>,
-        cancel: CancellationToken,
+        stop: SessionStop,
     ) {
-        let LoopbackHandle {
+        // Turns listen on the agent's own signal, not on the one in `LoopbackHandle`.
+        let cancel_signal = agent.cancel_signal();
+        Self::run_turns(
+            &mut agent,
             input_tx,
-            mut output_rx,
-            cancel_signal,
-        } = handle;
+            &mut output_rx,
+            &mut cmd_rx,
+            &tx_out,
+            &stop,
+            &cancel_signal,
+        )
+        .await;
+        drop(cmd_rx);
+        Self::shut_down(
+            &mut agent,
+            &mut output_rx,
+            &tx_out,
+            &stop.interrupt,
+            &cancel_signal,
+        )
+        .await;
+    }
+
+    /// Run the agent loop until its input closes or an interrupted turn overstays.
+    ///
+    /// A select arm never awaits a send, which would stop the output drain the agent waits on:
+    /// at most one prompt is held, sent once the channel has room. A close forwards the prompts
+    /// already accepted; an interrupt drops them.
+    async fn run_turns(
+        agent: &mut Agent<LoopbackChannel>,
+        input_tx: mpsc::Sender<RevocableMessage>,
+        output_rx: &mut mpsc::Receiver<LoopbackEvent>,
+        cmd_rx: &mut mpsc::Receiver<SessionCommand>,
+        tx_out: &broadcast::Sender<SessionOutput>,
+        stop: &SessionStop,
+        cancel_signal: &Notify,
+    ) {
         let mut input_tx = Some(input_tx);
-
+        let mut pending: Option<String> = None;
+        let mut closing = false;
+        let mut close_seen = false;
+        let mut interrupted = false;
+        let mut overdue = std::pin::pin!(tokio::time::sleep(INTERRUPT_TURN_GRACE));
         let mut agent_run = std::pin::pin!(agent.run());
-        let mut agent_done = false;
 
-        while !agent_done {
+        loop {
             tokio::select! {
                 biased;
                 result = &mut agent_run => {
-                    agent_done = true;
                     if let Err(e) = result {
                         tracing::warn!(error = %e, "session actor: agent run ended with error");
                         let _ = tx_out.send(SessionOutput::Error(e.to_string()));
                     }
+                    break;
                 }
-                Some(event) = output_rx.recv() => {
-                    if let Some(output) = translate_loopback_event(event) {
-                        let _ = tx_out.send(output);
-                    }
-                }
-                () = cancel.cancelled(), if input_tx.is_some() => {
-                    tracing::info!("session actor: supervisor shutdown, flushing and exiting");
+                () = stop.interrupt.cancelled(), if !interrupted => {
+                    tracing::info!("session actor: interrupting");
+                    interrupted = true;
+                    pending = None;
                     input_tx = None;
+                    cancel_signal.notify_waiters();
+                    cancel_signal.notify_one();
+                    overdue
+                        .as_mut()
+                        .reset(tokio::time::Instant::now() + INTERRUPT_TURN_GRACE);
                 }
-                cmd = cmd_rx.recv() => {
+                () = &mut overdue, if interrupted => {
+                    tracing::warn!("session actor: the interrupted turn did not end in time");
+                    break;
+                }
+                () = stop.close.cancelled(), if !close_seen => {
+                    tracing::info!("session actor: closing");
+                    close_seen = true;
+                    // Refuses new commands and still yields the accepted ones.
+                    cmd_rx.close();
+                }
+                Some(event) = output_rx.recv() => forward_output(event, tx_out),
+                permit = async {
+                    match &input_tx {
+                        Some(tx) => tx.clone().reserve_owned().await,
+                        None => std::future::pending().await,
+                    }
+                }, if pending.is_some() => {
+                    if let (Ok(permit), Some(text)) = (permit, pending.take()) {
+                        tracing::debug!("session actor: forwarding prompt to agent channel");
+                        permit.send(RevocableMessage {
+                            message: prompt_message(text),
+                            cancel: stop.interrupt.clone(),
+                        });
+                    }
+                }
+                cmd = cmd_rx.recv(), if pending.is_none() && !closing && !interrupted => {
                     match cmd {
-                        Some(SessionCommand::Prompt { text }) => {
-                            if let Some(tx) = &input_tx {
-                                let msg = ChannelMessage {
-                                    text,
-                                    attachments: Vec::new(),
-                                    is_guest_context: false,
-                                    is_from_bot: false,
-                                    owner_key: None,
-                                };
-                                tracing::debug!("session actor: forwarding prompt to agent channel");
-                                let _ = tx.send(msg).await;
-                                tracing::debug!("session actor: prompt forwarded");
-                            }
-                        }
+                        Some(SessionCommand::Prompt { text }) => pending = Some(text),
                         Some(SessionCommand::Cancel) => cancel_signal.notify_one(),
-                        Some(SessionCommand::Shutdown) | None => {
-                            // Drop the sender: `Agent::run`'s `next_event()` observes the closed
-                            // channel and returns `Ok(None)`, ending the loop gracefully (see
-                            // `crates/zeph-core/src/agent/mod.rs::next_event` doc comment).
-                            input_tx = None;
-                        }
+                        Some(SessionCommand::Shutdown) | None => closing = true,
                     }
                 }
             }
-        }
-
-        // Drain any output events buffered just before the agent loop ended.
-        while let Ok(event) = output_rx.try_recv() {
-            if let Some(output) = translate_loopback_event(event) {
-                let _ = tx_out.send(output);
+            if closing && pending.is_none() {
+                // `Agent::run` observes the closed input and ends its loop.
+                input_tx = None;
             }
         }
+    }
+
+    /// Persist the session and drain its usage, reading the output meanwhile: the shutdown
+    /// reports its status through the same bounded channel.
+    ///
+    /// An overrun, or an interrupt that arrives during a graceful shutdown, skips the remaining
+    /// LLM work.
+    async fn shut_down(
+        agent: &mut Agent<LoopbackChannel>,
+        output_rx: &mut mpsc::Receiver<LoopbackEvent>,
+        tx_out: &broadcast::Sender<SessionOutput>,
+        interrupt: &CancellationToken,
+        cancel_signal: &Notify,
+    ) {
+        let interrupted_before = interrupt.is_cancelled();
+        let mut skipping = false;
+        {
+            let mut shutdown = std::pin::pin!(agent.shutdown_session(ShutdownLlmWork::Run));
+            let mut deadline = std::pin::pin!(tokio::time::sleep(SHUTDOWN_TIMEOUT));
+            loop {
+                // `shutdown` is polled first, so that it listens before it is signalled.
+                tokio::select! {
+                    biased;
+                    () = &mut shutdown => break,
+                    () = interrupt.cancelled(), if !skipping && !interrupted_before => {
+                        skipping = true;
+                        cancel_signal.notify_waiters();
+                        deadline.as_mut().reset(tokio::time::Instant::now() + SHUTDOWN_GRACE);
+                    }
+                    () = &mut deadline => {
+                        if skipping {
+                            tracing::warn!("session actor: shutdown did not end in time");
+                            break;
+                        }
+                        skipping = true;
+                        cancel_signal.notify_waiters();
+                        deadline.as_mut().reset(tokio::time::Instant::now() + SHUTDOWN_GRACE);
+                    }
+                    Some(event) = output_rx.recv() => forward_output(event, tx_out),
+                }
+            }
+        }
+        // Drain any output events buffered just before the end.
+        while let Ok(event) = output_rx.try_recv() {
+            forward_output(event, tx_out);
+        }
+    }
+}
+
+fn prompt_message(text: String) -> ChannelMessage {
+    ChannelMessage {
+        text,
+        attachments: Vec::new(),
+        is_guest_context: false,
+        is_from_bot: false,
+        owner_key: None,
+    }
+}
+
+fn forward_output(event: LoopbackEvent, tx_out: &broadcast::Sender<SessionOutput>) {
+    if let Some(output) = translate_loopback_event(event) {
+        let _ = tx_out.send(output);
     }
 }
 
@@ -404,10 +572,16 @@ pub struct SessionActorHandle {
     /// [`LiveSessionRegistry::idle_candidates`] for TTL eviction.
     pub last_active: Instant,
     /// Cancelling this token ends exactly this session's actor gracefully — the same effect as
-    /// sending [`SessionCommand::Shutdown`], but usable without an owned mpsc permit. What
-    /// `serve.evict` idle eviction (spec §9.3) calls to target one session without affecting any
-    /// other live actor. Distinct from the process-wide `TaskSupervisor` cancellation token.
+    /// sending [`SessionCommand::Shutdown`], but usable without an owned mpsc permit. Distinct
+    /// from the process-wide `TaskSupervisor` cancellation token.
     pub cancel: CancellationToken,
+    /// Cancelling this token cancels the turn in flight, drops the queued prompts and ends the
+    /// actor.
+    pub interrupt: CancellationToken,
+    /// Fires once the actor's agent, and with it the session's event-log lock, is gone.
+    pub done: CancellationToken,
+    /// Set while the agent waits for input; a session with a running turn is never idle.
+    pub idle: Arc<AtomicBool>,
     /// Resume-banner single-emission guard (spec-068 §13.5, AC-24): when more than one
     /// display-owning channel attaches to the same live session, exactly one attach must
     /// render the banner. `Arc`-shared across every `Clone` of this handle so all attach
@@ -451,9 +625,11 @@ impl SessionActorHandle {
 /// `sessions` mutex is never held across `.await`; [`Self::get_or_reactivate`]'s
 /// `reactivation_lock` is a separate `tokio::sync::Mutex` deliberately held across `.await` for
 /// its entire critical section — see that method's doc comment.
+///
+/// A closed session stays known as *draining* until its actor is gone.
 #[derive(Default)]
 pub struct LiveSessionRegistry {
-    sessions: Mutex<HashMap<SessionId, SessionActorHandle>>,
+    sessions: Mutex<Sessions>,
     /// Serializes [`Self::get_or_reactivate`]'s check-build-insert critical section (N1,
     /// impl-critic re-verify finding): without it, two concurrent requests for the same
     /// evicted-but-durable session both miss the fast-path `get`, both independently replay and
@@ -467,6 +643,40 @@ pub struct LiveSessionRegistry {
     reactivation_lock: tokio::sync::Mutex<()>,
 }
 
+#[derive(Default)]
+struct Sessions {
+    live: HashMap<SessionId, SessionActorHandle>,
+    draining: Vec<Draining>,
+    stopping: bool,
+}
+
+/// What the registry keeps of a closed session until its actor is gone.
+struct Draining {
+    id: SessionId,
+    interrupt: CancellationToken,
+    done: CancellationToken,
+}
+
+impl Draining {
+    fn start(id: SessionId, handle: SessionActorHandle, mode: CloseMode) -> Self {
+        if mode == CloseMode::Interrupt {
+            handle.interrupt.cancel();
+        }
+        handle.cancel.cancel();
+        Self {
+            id,
+            interrupt: handle.interrupt,
+            done: handle.done,
+        }
+    }
+}
+
+impl Sessions {
+    fn forget_drained(&mut self) {
+        self.draining.retain(|d| !d.done.is_cancelled());
+    }
+}
+
 impl LiveSessionRegistry {
     /// Construct an empty registry.
     #[must_use]
@@ -478,15 +688,99 @@ impl LiveSessionRegistry {
     #[must_use]
     pub fn get(&self, id: &SessionId) -> Option<SessionActorHandle> {
         let mut sessions = self.sessions.lock();
-        let handle = sessions.get_mut(id)?;
+        let handle = sessions.live.get_mut(id)?;
         handle.last_active = Instant::now();
         Some(handle.clone())
     }
 
     /// Register a freshly spawned actor's handle, replacing (and dropping, without aborting) any
     /// prior entry under the same id.
+    ///
+    /// Once [`Self::shutdown`] has started the session is interrupted at once.
     pub fn insert(&self, id: SessionId, handle: SessionActorHandle) {
-        self.sessions.lock().insert(id, handle);
+        let mut sessions = self.sessions.lock();
+        if sessions.stopping {
+            handle.interrupt.cancel();
+            handle.cancel.cancel();
+        }
+        sessions.live.insert(id, handle);
+    }
+
+    /// End a session and keep it as draining until its actor is gone.
+    ///
+    /// [`CloseMode::Interrupt`] also interrupts a session that is already draining. Returns
+    /// `false` when `id` is neither live nor draining.
+    pub fn close(&self, id: &SessionId, mode: CloseMode) -> bool {
+        let mut sessions = self.sessions.lock();
+        sessions.forget_drained();
+        if let Some(handle) = sessions.live.remove(id) {
+            sessions
+                .draining
+                .push(Draining::start(id.clone(), handle, mode));
+            return true;
+        }
+        let mut found = false;
+        for draining in sessions.draining.iter().filter(|d| d.id == *id) {
+            found = true;
+            if mode == CloseMode::Interrupt {
+                draining.interrupt.cancel();
+            }
+        }
+        found
+    }
+
+    /// Stop the registry: refuse reactivations, interrupt every live and draining session and
+    /// wait until their actors are gone, or until `timeout`.
+    ///
+    /// Sessions that outlive `timeout` are named in a warning. Calling it again is harmless, and
+    /// waits for any session inserted meanwhile.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # #[tokio::main(flavor = "current_thread")]
+    /// # async fn main() {
+    /// use std::time::Duration;
+    /// use zeph_core::serve::LiveSessionRegistry;
+    ///
+    /// let registry = LiveSessionRegistry::new();
+    /// registry.shutdown(Duration::from_secs(1)).await;
+    /// assert!(registry.is_empty());
+    /// # }
+    /// ```
+    #[tracing::instrument(name = "core.serve.registry.shutdown", skip_all, level = "debug")]
+    pub async fn shutdown(&self, timeout: Duration) {
+        let draining: Vec<(SessionId, CancellationToken)> = {
+            let mut sessions = self.sessions.lock();
+            sessions.stopping = true;
+            let live = std::mem::take(&mut sessions.live);
+            sessions.draining.extend(
+                live.into_iter()
+                    .map(|(id, handle)| Draining::start(id, handle, CloseMode::Interrupt)),
+            );
+            sessions.forget_drained();
+            sessions
+                .draining
+                .iter()
+                .map(|d| {
+                    d.interrupt.cancel();
+                    (d.id.clone(), d.done.clone())
+                })
+                .collect()
+        };
+        let all_done = async {
+            for (_, done) in &draining {
+                done.cancelled().await;
+            }
+        };
+        if tokio::time::timeout(timeout, all_done).await.is_err() {
+            let left: Vec<&str> = draining
+                .iter()
+                .filter(|(_, done)| !done.is_cancelled())
+                .map(|(id, _)| id.as_str())
+                .collect();
+            tracing::warn!(sessions = ?left, "serve sessions still draining at shutdown");
+        }
     }
 
     /// Look up a live session, reactivating it via `reactivate` if it isn't currently live —
@@ -496,16 +790,21 @@ impl LiveSessionRegistry {
     /// spawn-then-`insert()` sequence has no such guarantee under concurrency).
     ///
     /// Fast path (the common case — session already live): a plain `get()`, no lock contention
-    /// with any in-flight reactivation elsewhere. Slow path (session absent): acquires
-    /// `reactivation_lock`, then re-checks `get()` *under the lock* — if a concurrent caller won
-    /// the race and already reactivated `id` while this caller was waiting for the lock, that
-    /// caller's `insert` is visible here and `reactivate` is never invoked a second time. Only
-    /// the loser of the race skips calling `reactivate`; the winner runs it exactly once.
+    /// with any in-flight reactivation elsewhere. Slow path (session absent): waits, holding no
+    /// lock, for a previous actor of `id` to drain, then acquires `reactivation_lock` and
+    /// re-checks under it — if a concurrent caller won the race and already reactivated `id`,
+    /// that caller's `insert` is visible here and `reactivate` is never invoked a second time.
     ///
     /// `reactivate` is expected to build+spawn the actor and `insert` it into `self` before
     /// resolving — it runs to completion holding `reactivation_lock`, so its own `insert` is
     /// safely serialized against any other concurrent `get_or_reactivate` call for the same
     /// (or a different) id.
+    ///
+    /// # Errors
+    ///
+    /// [`ReactivateError::NotFound`] when `reactivate` yields nothing, and
+    /// [`ReactivateError::Unavailable`] when a previous actor of `id` does not drain in time or
+    /// the registry is stopping.
     #[tracing::instrument(
         name = "core.serve.registry.get_or_reactivate",
         skip_all,
@@ -516,19 +815,45 @@ impl LiveSessionRegistry {
         &self,
         id: &SessionId,
         reactivate: F,
-    ) -> Option<SessionActorHandle>
+    ) -> Result<SessionActorHandle, ReactivateError>
     where
         F: FnOnce() -> Fut,
         Fut: Future<Output = Option<SessionActorHandle>>,
     {
-        if let Some(handle) = self.get(id) {
-            return Some(handle);
+        let deadline = tokio::time::Instant::now() + REACTIVATE_DRAIN_WAIT;
+        loop {
+            if let Some(handle) = self.get(id) {
+                return Ok(handle);
+            }
+            for done in self.draining_of(id)? {
+                tokio::time::timeout_at(deadline, done.cancelled())
+                    .await
+                    .map_err(|_| ReactivateError::Unavailable)?;
+            }
+            let _guard = self.reactivation_lock.lock().await;
+            if let Some(handle) = self.get(id) {
+                return Ok(handle);
+            }
+            // Closed again while this caller waited for the lock: wait for that drain too.
+            if self.draining_of(id)?.is_empty() {
+                return reactivate().await.ok_or(ReactivateError::NotFound);
+            }
         }
-        let _guard = self.reactivation_lock.lock().await;
-        if let Some(handle) = self.get(id) {
-            return Some(handle);
+    }
+
+    /// The `done` tokens of the actors of `id` still draining.
+    fn draining_of(&self, id: &SessionId) -> Result<Vec<CancellationToken>, ReactivateError> {
+        let mut sessions = self.sessions.lock();
+        if sessions.stopping {
+            return Err(ReactivateError::Unavailable);
         }
-        reactivate().await
+        sessions.forget_drained();
+        Ok(sessions
+            .draining
+            .iter()
+            .filter(|d| d.id == *id)
+            .map(|d| d.done.clone())
+            .collect())
     }
 
     /// Remove `id`'s entry only if it is still the exact handle identified by `tx` (compared via
@@ -537,39 +862,36 @@ impl LiveSessionRegistry {
     ///
     /// Used by [`SessionActor`]'s coordinator (M1) to reap its own registry entry on completion
     /// without racing a concurrent reactivation (D-12) that has already `insert`ed a *fresh*
-    /// handle under the same id — a plain `remove(id)` there would delete the new entry too, an
-    /// unconditional key-based removal cannot tell "my own now-dead entry" from "a different,
-    /// live entry that happens to share this id".
+    /// handle under the same id — a plain key-based removal there would delete the new entry too,
+    /// as it cannot tell "my own now-dead entry" from "a different, live entry that happens to
+    /// share this id".
     pub fn remove_if_current(
         &self,
         id: &SessionId,
         tx: &mpsc::Sender<SessionCommand>,
     ) -> Option<SessionActorHandle> {
         let mut sessions = self.sessions.lock();
-        if sessions.get(id).is_some_and(|h| h.tx.same_channel(tx)) {
-            sessions.remove(id)
+        if sessions.live.get(id).is_some_and(|h| h.tx.same_channel(tx)) {
+            sessions.live.remove(id)
         } else {
             None
         }
     }
 
-    /// Remove a session's handle (used by idle eviction and explicit shutdown), returning it if
-    /// present.
-    pub fn remove(&self, id: &SessionId) -> Option<SessionActorHandle> {
-        self.sessions.lock().remove(id)
-    }
-
-    /// Session ids with no attached broadcast receivers (`receiver_count() == 0`) whose
-    /// `last_active` is at least `ttl` old — eviction candidates for a `serve.evict` task
-    /// (spec §9.3).
+    /// Session ids between turns, with no attached broadcast receivers
+    /// (`receiver_count() == 0`), whose `last_active` is at least `ttl` old — eviction candidates
+    /// for a `serve.evict` task (spec §9.3).
     #[must_use]
     pub fn idle_candidates(&self, ttl: Duration) -> Vec<SessionId> {
         let sessions = self.sessions.lock();
         let now = Instant::now();
         sessions
+            .live
             .iter()
             .filter(|(_, handle)| {
-                handle.tx_out.receiver_count() == 0 && now.duration_since(handle.last_active) >= ttl
+                handle.tx_out.receiver_count() == 0
+                    && handle.idle.load(Ordering::Acquire)
+                    && now.duration_since(handle.last_active) >= ttl
             })
             .map(|(id, _)| id.clone())
             .collect()
@@ -578,13 +900,13 @@ impl LiveSessionRegistry {
     /// Ids of all live sessions currently tracked, in arbitrary order.
     #[must_use]
     pub fn ids(&self) -> Vec<SessionId> {
-        self.sessions.lock().keys().cloned().collect()
+        self.sessions.lock().live.keys().cloned().collect()
     }
 
     /// Number of live sessions currently tracked.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.sessions.lock().len()
+        self.sessions.lock().live.len()
     }
 
     /// `true` when no sessions are tracked.
@@ -608,6 +930,9 @@ mod tests {
             tx_out,
             last_active: Instant::now(),
             cancel: CancellationToken::new(),
+            interrupt: CancellationToken::new(),
+            done: CancellationToken::new(),
+            idle: Arc::new(AtomicBool::new(true)),
             resume_banner_sent: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             pending_resume_banner: None,
             ask_user: Arc::new(ServeAskUserResponder::new(broadcast::channel(1).0)),
@@ -652,13 +977,83 @@ mod tests {
     }
 
     #[test]
-    fn registry_remove_drops_entry() {
+    fn registry_close_keeps_a_session_as_draining_until_done() {
         let registry = LiveSessionRegistry::new();
         let id = SessionId::new("s1");
-        registry.insert(id.clone(), make_handle());
-        assert!(registry.remove(&id).is_some());
+        let handle = make_handle();
+        assert!(!registry.close(&id, CloseMode::Interrupt));
+        registry.insert(id.clone(), handle.clone());
+
+        assert!(registry.close(&id, CloseMode::Graceful));
         assert!(registry.get(&id).is_none());
         assert!(registry.is_empty());
+        assert!(handle.cancel.is_cancelled() && !handle.interrupt.is_cancelled());
+
+        assert!(registry.close(&id, CloseMode::Interrupt));
+        assert!(handle.interrupt.is_cancelled());
+
+        handle.done.cancel();
+        assert!(!registry.close(&id, CloseMode::Interrupt));
+    }
+
+    #[tokio::test]
+    async fn reactivation_waits_for_the_previous_actor() {
+        let registry = LiveSessionRegistry::new();
+        let id = SessionId::new("s1");
+        let old = make_handle();
+        registry.insert(id.clone(), old.clone());
+        registry.close(&id, CloseMode::Graceful);
+
+        let drain = async {
+            tokio::task::yield_now().await;
+            old.done.cancel();
+        };
+        let reactivate = registry.get_or_reactivate(&id, || async {
+            assert!(old.done.is_cancelled(), "the old actor still runs");
+            Some(make_handle())
+        });
+        let (result, ()) = tokio::join!(reactivate, drain);
+        assert!(result.is_ok());
+    }
+
+    /// A drain holds no lock: it delays neither another session nor the registry's callers.
+    #[tokio::test(start_paused = true)]
+    async fn a_stuck_drain_is_unavailable_and_delays_no_other_session() {
+        let registry = LiveSessionRegistry::new();
+        let stuck = SessionId::new("stuck");
+        registry.insert(stuck.clone(), make_handle());
+        registry.close(&stuck, CloseMode::Graceful);
+        let started = tokio::time::Instant::now();
+        let other = SessionId::new("other");
+
+        let (first, second) = tokio::join!(
+            registry.get_or_reactivate(&stuck, || async { Some(make_handle()) }),
+            async {
+                let result = registry
+                    .get_or_reactivate(&other, || async { Some(make_handle()) })
+                    .await;
+                (result.is_ok(), started.elapsed())
+            }
+        );
+
+        assert_eq!(first.err(), Some(ReactivateError::Unavailable));
+        assert_eq!(second, (true, Duration::ZERO));
+    }
+
+    #[tokio::test]
+    async fn a_stopping_registry_refuses_reactivation_and_interrupts_late_sessions() {
+        let registry = LiveSessionRegistry::new();
+        registry.shutdown(Duration::from_secs(1)).await;
+        let id = SessionId::new("late");
+
+        let refused = registry
+            .get_or_reactivate(&id, || async { Some(make_handle()) })
+            .await;
+        assert_eq!(refused.err(), Some(ReactivateError::Unavailable));
+
+        let late = make_handle();
+        registry.insert(id, late.clone());
+        assert!(late.interrupt.is_cancelled());
     }
 
     #[test]
@@ -740,7 +1135,7 @@ mod tests {
 
         for task in tasks {
             assert!(
-                task.await.unwrap().is_some(),
+                task.await.unwrap().is_ok(),
                 "every concurrent caller must resolve to a live handle, win or lose the race"
             );
         }
@@ -799,6 +1194,18 @@ mod tests {
     }
 
     #[test]
+    fn registry_idle_candidates_skips_a_session_with_a_running_turn() {
+        let registry = LiveSessionRegistry::new();
+        let handle = make_handle();
+        handle.idle.store(false, Ordering::Release);
+        registry.insert(SessionId::new("s1"), handle);
+        assert_eq!(
+            registry.idle_candidates(Duration::ZERO),
+            [] as [zeph_common::SessionId; 0]
+        );
+    }
+
+    #[test]
     fn registry_idle_candidates_returns_expired_unattached_sessions() {
         let registry = LiveSessionRegistry::new();
         let id = SessionId::new("s1");
@@ -811,19 +1218,235 @@ mod tests {
         assert_eq!(candidates, vec![id]);
     }
 
+    fn actor_agent(
+        provider: zeph_llm::any::AnyProvider,
+    ) -> (
+        Agent<LoopbackChannel>,
+        mpsc::Sender<RevocableMessage>,
+        mpsc::Receiver<LoopbackEvent>,
+    ) {
+        use crate::agent::agent_tests::{MockToolExecutor, create_test_registry};
+
+        let (channel, handle) = LoopbackChannel::pair(8);
+        let (input_tx, input_rx) = mpsc::channel(8);
+        let agent = Agent::new(
+            provider,
+            channel.with_revocable_input(input_rx),
+            create_test_registry(),
+            None,
+            5,
+            MockToolExecutor::no_tools(),
+        );
+        (agent, input_tx, handle.output_rx)
+    }
+
+    type Recorded = Arc<std::sync::Mutex<Vec<Vec<zeph_llm::provider::Message>>>>;
+
+    /// LLM calls of the mock model: `recorded` holds the finished ones; `started` reaches 1 with
+    /// the first call and exceeds 1 if a call starts while an abandoned one never finished.
+    struct Calls {
+        recorded: Recorded,
+        started: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl Calls {
+        fn finished(&self) -> usize {
+            self.recorded.lock().unwrap().len()
+        }
+
+        fn peak(&self) -> usize {
+            self.started.load(Ordering::SeqCst)
+        }
+    }
+
+    /// Spawn an actor over a mock model that answers after `delay_ms`, registered as `id`.
+    fn spawn_recording_actor(
+        registry: &Arc<LiveSessionRegistry>,
+        id: &SessionId,
+        delay_ms: u64,
+        usage: crate::UsageQueue,
+    ) -> (SessionActorHandle, Calls, TaskSupervisor) {
+        use crate::agent::agent_tests::{MockToolExecutor, create_test_registry};
+
+        let (mock, recorded) = zeph_llm::mock::MockProvider::default()
+            .with_delay(delay_ms)
+            .with_recording();
+        let (mock, started) = mock.with_concurrency_tracking();
+        let supervisor = TaskSupervisor::new(CancellationToken::new());
+        let (handle, _blocking) = SessionActor::spawn(
+            &supervisor,
+            registry,
+            id,
+            move |channel| {
+                Agent::new(
+                    zeph_llm::any::AnyProvider::Mock(mock),
+                    channel,
+                    create_test_registry(),
+                    None,
+                    5,
+                    MockToolExecutor::no_tools(),
+                )
+                .with_usage_queue(usage)
+            },
+            16,
+            None,
+        );
+        registry.insert(id.clone(), handle.clone());
+        (handle, Calls { recorded, started }, supervisor)
+    }
+
+    async fn wait_until(mut condition: impl FnMut() -> bool) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !condition() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("condition not reached in time");
+    }
+
+    async fn send_prompts(handle: &SessionActorHandle, count: usize) {
+        for n in 0..count {
+            handle
+                .tx
+                .send(SessionCommand::Prompt {
+                    text: format!("prompt {n}"),
+                })
+                .await
+                .unwrap();
+        }
+    }
+
+    async fn done_within(handle: &SessionActorHandle, limit: Duration) {
+        tokio::time::timeout(limit, handle.done.cancelled())
+            .await
+            .expect("the actor must end in time");
+    }
+
+    #[tokio::test]
+    async fn interrupt_ends_a_long_llm_call_and_drops_the_queued_prompts() {
+        let registry = Arc::new(LiveSessionRegistry::new());
+        let id = SessionId::new("interrupt");
+        let (handle, calls, _supervisor) =
+            spawn_recording_actor(&registry, &id, 30_000, crate::UsageQueue::default());
+        // More than the channel holds, so one stays pending in `drive`.
+        send_prompts(&handle, 14).await;
+        wait_until(|| calls.peak() == 1).await;
+
+        assert!(registry.close(&id, CloseMode::Interrupt));
+
+        done_within(&handle, Duration::from_secs(4)).await;
+        assert_eq!(calls.peak(), 1, "no LLM call starts after an interrupt");
+        assert_eq!(calls.finished(), 0, "the running call is abandoned");
+    }
+
+    #[tokio::test]
+    async fn graceful_close_runs_every_accepted_prompt() {
+        let registry = Arc::new(LiveSessionRegistry::new());
+        let id = SessionId::new("graceful");
+        let (handle, calls, _supervisor) =
+            spawn_recording_actor(&registry, &id, 20, crate::UsageQueue::default());
+        send_prompts(&handle, 14).await;
+
+        assert!(registry.close(&id, CloseMode::Graceful));
+
+        done_within(&handle, Duration::from_secs(10)).await;
+        assert_eq!(calls.finished(), 14);
+    }
+
+    #[tokio::test]
+    async fn a_session_is_idle_only_between_turns() {
+        let registry = Arc::new(LiveSessionRegistry::new());
+        let id = SessionId::new("idle");
+        let (handle, calls, _supervisor) =
+            spawn_recording_actor(&registry, &id, 300, crate::UsageQueue::default());
+        wait_until(|| handle.idle.load(Ordering::Acquire)).await;
+
+        send_prompts(&handle, 1).await;
+        wait_until(|| calls.peak() == 1).await;
+        assert_eq!(
+            registry.idle_candidates(Duration::ZERO),
+            Vec::<SessionId>::new()
+        );
+
+        wait_until(|| registry.idle_candidates(Duration::ZERO) == vec![id.clone()]).await;
+    }
+
+    /// The server stop: the supervisor is cancelled, then the registry waits for every actor's
+    /// shutdown, which drains the queued usage.
+    #[tokio::test]
+    async fn a_server_stop_drains_the_queued_usage_of_every_session() {
+        for round in 0..5 {
+            let registry = Arc::new(LiveSessionRegistry::new());
+            let id = SessionId::new(format!("stop-{round}"));
+            let usage = crate::UsageQueue::default();
+            let (handle, _calls, supervisor) =
+                spawn_recording_actor(&registry, &id, 0, usage.clone());
+            wait_until(|| handle.idle.load(Ordering::Acquire)).await;
+            usage.sink(zeph_memory::UsageSource::Background)(zeph_llm::CallUsage {
+                provider_name: "p".to_owned(),
+                provider_kind: "cloud",
+                model: "m".to_owned(),
+                usage: zeph_llm::provider::ResponseUsage::default(),
+                latency_ms: 1,
+                ttft_ms: None,
+            });
+
+            supervisor.cancellation_token().cancel();
+            registry.shutdown(Duration::from_secs(10)).await;
+
+            assert!(handle.done.is_cancelled());
+            assert!(usage.take().is_empty(), "the shutdown must drain the usage");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_turn_that_ignores_the_interrupt_is_dropped() {
+        let (mut agent, input_tx, mut output_rx) = actor_agent(zeph_llm::any::AnyProvider::Mock(
+            zeph_llm::mock::MockProvider::default().with_delay(60_000),
+        ));
+        let (cmd_tx, mut cmd_rx) = mpsc::channel(4);
+        let (tx_out, _sub) = broadcast::channel(16);
+        let stop = SessionStop {
+            close: CancellationToken::new(),
+            interrupt: CancellationToken::new(),
+        };
+        cmd_tx
+            .send(SessionCommand::Prompt {
+                text: "hello".to_owned(),
+            })
+            .await
+            .unwrap();
+        // Not the agent's signal, so the turn never learns of the interrupt.
+        let deaf = Notify::new();
+        let started = tokio::time::Instant::now();
+
+        tokio::join!(
+            SessionActor::run_turns(
+                &mut agent,
+                input_tx,
+                &mut output_rx,
+                &mut cmd_rx,
+                &tx_out,
+                &stop,
+                &deaf,
+            ),
+            async {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                stop.interrupt.cancel();
+            }
+        );
+
+        let elapsed = started.elapsed();
+        assert!(elapsed >= Duration::from_secs(1) + INTERRUPT_TURN_GRACE);
+        assert!(elapsed < Duration::from_secs(30), "{elapsed:?}");
+    }
+
     #[tokio::test]
     async fn session_actor_drive_shuts_down_cleanly_on_command() {
-        use crate::agent::Agent;
-        use crate::agent::agent_tests::{MockToolExecutor, create_test_registry, mock_provider};
+        use crate::agent::agent_tests::mock_provider;
 
-        // `LoopbackChannel::pair` gives exactly the (channel, handle) split `SessionActor::drive`
-        // bridges between — the same split every other headless channel consumer (A2A) uses.
-        let (channel, handle) = LoopbackChannel::pair(8);
-        let provider = mock_provider(vec!["ok".to_owned()]);
-        let registry = create_test_registry();
-        let executor = MockToolExecutor::no_tools();
-        let agent: Agent<LoopbackChannel> =
-            Agent::new(provider, channel, registry, None, 5, executor);
+        let (agent, input_tx, output_rx) = actor_agent(mock_provider(vec!["ok".to_owned()]));
 
         let (cmd_tx, cmd_rx) = mpsc::channel::<SessionCommand>(4);
         let (tx_out, _sub) = broadcast::channel::<SessionOutput>(16);
@@ -847,10 +1470,14 @@ mod tests {
             Duration::from_secs(10),
             Box::pin(SessionActor::drive(
                 agent,
-                handle,
+                input_tx,
+                output_rx,
                 cmd_rx,
                 tx_out,
-                CancellationToken::new(),
+                SessionStop {
+                    close: CancellationToken::new(),
+                    interrupt: CancellationToken::new(),
+                },
             )),
         )
         .await

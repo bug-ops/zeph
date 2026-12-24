@@ -18,6 +18,7 @@ use zeph_config::{ServiceSpeed, StreamLimits};
 use crate::claude::StreamUsage;
 use crate::claude::reply::{lenient_transformation, refusal_details, refusal_from_json};
 use crate::error::{ApiErrorDetail, LlmError, check_refusal};
+use crate::gemini::UsageMetadata;
 use crate::openai::{OpenAiUsage, check_refusal_field};
 use crate::provider::{ChatStream, StreamChunk, ThinkingBlock, ToolUseRequest};
 use crate::thinking_replay::ThinkingReplay;
@@ -324,8 +325,18 @@ fn take_recovered_replay(state: &mut ClaudeSseState) -> Option<ToolSseEvent> {
 }
 
 /// Convert a Gemini streaming response into a `ChatStream`.
-pub(crate) fn gemini_sse_to_stream(response: reqwest::Response) -> ChatStream {
-    stateless_sse_to_stream(response, parse_gemini_sse_event)
+///
+/// The `usageMetadata` of an event replaces what `usage` holds, so the last one, which carries
+/// the totals, is what stays.
+pub(crate) fn gemini_sse_to_stream(
+    response: reqwest::Response,
+    usage: Arc<UsageTracker>,
+) -> ChatStream {
+    let events = response.bytes_stream().eventsource();
+    Box::pin(events.filter_map(move |event| match event {
+        Ok(event) => parse_gemini_sse_event(&event.data, &usage),
+        Err(e) => Some(Err(LlmError::SseParse(e.to_string()))),
+    }))
 }
 
 /// Convert an `OpenAI` streaming response into a `ChatStream`.
@@ -396,20 +407,6 @@ impl OpenAiStreamState {
     fn take_refusal(&mut self) -> Result<(), LlmError> {
         check_refusal_field(&self.provider, Some(&std::mem::take(&mut self.text)))
     }
-}
-
-/// Shared helper for stateless SSE providers: applies `parse_fn` to each event and
-/// wraps parse errors in `LlmError::SseParse`.
-fn stateless_sse_to_stream(
-    response: reqwest::Response,
-    parse_fn: fn(&str) -> Option<Result<StreamChunk, LlmError>>,
-) -> ChatStream {
-    let event_stream = response.bytes_stream().eventsource();
-    let mapped = event_stream.filter_map(move |event| match event {
-        Ok(event) => parse_fn(&event.data),
-        Err(e) => Some(Err(LlmError::SseParse(e.to_string()))),
-    });
-    Box::pin(mapped)
 }
 
 /// Handle one Claude event on the text-streaming path.
@@ -774,7 +771,10 @@ struct OpenAiStreamDelta {
     refusal: Option<String>,
 }
 
-fn parse_gemini_sse_event(data: &str) -> Option<Result<StreamChunk, LlmError>> {
+fn parse_gemini_sse_event(
+    data: &str,
+    usage: &UsageTracker,
+) -> Option<Result<StreamChunk, LlmError>> {
     let resp: GeminiStreamResponse = match serde_json::from_str(data) {
         Ok(r) => r,
         Err(e) => {
@@ -783,6 +783,10 @@ fn parse_gemini_sse_event(data: &str) -> Option<Result<StreamChunk, LlmError>> {
             ))));
         }
     };
+
+    if let Some(meta) = &resp.usage_metadata {
+        usage.record(Some(meta.into()));
+    }
 
     let parts = resp.candidates.first()?.content.as_ref()?.parts.as_slice();
 
@@ -838,6 +842,8 @@ fn parse_gemini_sse_event(data: &str) -> Option<Result<StreamChunk, LlmError>> {
 
 #[derive(Deserialize)]
 struct GeminiStreamResponse {
+    #[serde(default, rename = "usageMetadata")]
+    usage_metadata: Option<UsageMetadata>,
     #[serde(default)]
     candidates: Vec<GeminiStreamCandidate>,
 }
@@ -1311,7 +1317,7 @@ mod tests {
     #[test]
     fn gemini_parse_text_chunk() {
         let data = r#"{"candidates":[{"content":{"parts":[{"text":"Hello"}]}}]}"#;
-        let result = parse_gemini_sse_event(data);
+        let result = parse_gemini_sse_event(data, &UsageTracker::default());
         let chunk = result.unwrap().unwrap();
         assert_matches!(chunk, StreamChunk::Content(s) if s == "Hello");
     }
@@ -1320,7 +1326,7 @@ mod tests {
     fn gemini_parse_thinking_chunk() {
         let data =
             r#"{"candidates":[{"content":{"parts":[{"text":"Let me think","thought":true}]}}]}"#;
-        let result = parse_gemini_sse_event(data);
+        let result = parse_gemini_sse_event(data, &UsageTracker::default());
         let chunk = result.unwrap().unwrap();
         assert_matches!(chunk, StreamChunk::Thinking(s) if s == "Let me think");
     }
@@ -1328,20 +1334,20 @@ mod tests {
     #[test]
     fn gemini_parse_empty_text_skipped() {
         let data = r#"{"candidates":[{"content":{"parts":[{"text":""}]}}]}"#;
-        let result = parse_gemini_sse_event(data);
+        let result = parse_gemini_sse_event(data, &UsageTracker::default());
         assert!(result.is_none());
     }
 
     #[test]
     fn gemini_parse_no_candidates_skipped() {
         let data = r#"{"candidates":[]}"#;
-        let result = parse_gemini_sse_event(data);
+        let result = parse_gemini_sse_event(data, &UsageTracker::default());
         assert!(result.is_none());
     }
 
     #[test]
     fn gemini_parse_invalid_json_error() {
-        let result = parse_gemini_sse_event("not json");
+        let result = parse_gemini_sse_event("not json", &UsageTracker::default());
         let err = result.unwrap().unwrap_err();
         assert!(err.to_string().contains("failed to parse Gemini SSE data"));
     }
@@ -1349,7 +1355,7 @@ mod tests {
     #[test]
     fn gemini_parse_thought_false_emitted_as_content() {
         let data = r#"{"candidates":[{"content":{"parts":[{"text":"Regular","thought":false}]}}]}"#;
-        let result = parse_gemini_sse_event(data);
+        let result = parse_gemini_sse_event(data, &UsageTracker::default());
         let chunk = result.unwrap().unwrap();
         assert_matches!(chunk, StreamChunk::Content(s) if s == "Regular");
     }
@@ -1358,7 +1364,7 @@ mod tests {
     fn gemini_parse_multi_part_thinking_priority() {
         // Multi-part event with both thinking and content parts — thinking takes priority.
         let data = r#"{"candidates":[{"content":{"parts":[{"text":"reasoning","thought":true},{"text":"answer"}]}}]}"#;
-        let result = parse_gemini_sse_event(data);
+        let result = parse_gemini_sse_event(data, &UsageTracker::default());
         let chunk = result.unwrap().unwrap();
         assert_matches!(chunk, StreamChunk::Thinking(s) if s == "reasoning");
     }
@@ -1366,7 +1372,7 @@ mod tests {
     #[test]
     fn gemini_parse_single_function_call() {
         let data = r#"{"candidates":[{"content":{"parts":[{"functionCall":{"name":"get_weather","args":{"city":"Paris"}}}]}}]}"#;
-        let result = parse_gemini_sse_event(data);
+        let result = parse_gemini_sse_event(data, &UsageTracker::default());
         let chunk = result.unwrap().unwrap();
         match chunk {
             StreamChunk::ToolUse(calls) => {
@@ -1381,7 +1387,7 @@ mod tests {
     #[test]
     fn gemini_parse_multiple_function_calls() {
         let data = r#"{"candidates":[{"content":{"parts":[{"functionCall":{"name":"tool_a","args":{}}},{"functionCall":{"name":"tool_b","args":{"x":1}}}]}}]}"#;
-        let result = parse_gemini_sse_event(data);
+        let result = parse_gemini_sse_event(data, &UsageTracker::default());
         let chunk = result.unwrap().unwrap();
         match chunk {
             StreamChunk::ToolUse(calls) => {
@@ -1398,7 +1404,7 @@ mod tests {
     fn gemini_parse_function_call_no_args() {
         // Missing `args` field — should default to empty object.
         let data = r#"{"candidates":[{"content":{"parts":[{"functionCall":{"name":"ping"}}]}}]}"#;
-        let result = parse_gemini_sse_event(data);
+        let result = parse_gemini_sse_event(data, &UsageTracker::default());
         let chunk = result.unwrap().unwrap();
         match chunk {
             StreamChunk::ToolUse(calls) => {
@@ -1415,7 +1421,7 @@ mod tests {
     fn gemini_parse_function_call_null_args() {
         // Explicit `null` args — should also default to empty object.
         let data = r#"{"candidates":[{"content":{"parts":[{"functionCall":{"name":"ping","args":null}}]}}]}"#;
-        let result = parse_gemini_sse_event(data);
+        let result = parse_gemini_sse_event(data, &UsageTracker::default());
         let chunk = result.unwrap().unwrap();
         match chunk {
             StreamChunk::ToolUse(calls) => {
@@ -1431,7 +1437,7 @@ mod tests {
     fn gemini_parse_mixed_text_and_function_call() {
         // Text alongside functionCall — tool call takes priority, text is dropped.
         let data = r#"{"candidates":[{"content":{"parts":[{"text":"Let me look that up"},{"functionCall":{"name":"search","args":{"q":"rust"}}}]}}]}"#;
-        let result = parse_gemini_sse_event(data);
+        let result = parse_gemini_sse_event(data, &UsageTracker::default());
         let chunk = result.unwrap().unwrap();
         match chunk {
             StreamChunk::ToolUse(calls) => {
@@ -1446,7 +1452,7 @@ mod tests {
     fn gemini_parse_function_call_with_thinking() {
         // Thinking + functionCall — tool call takes priority.
         let data = r#"{"candidates":[{"content":{"parts":[{"text":"reasoning","thought":true},{"functionCall":{"name":"calc","args":{}}}]}}]}"#;
-        let result = parse_gemini_sse_event(data);
+        let result = parse_gemini_sse_event(data, &UsageTracker::default());
         let chunk = result.unwrap().unwrap();
         match chunk {
             StreamChunk::ToolUse(calls) => {
@@ -1462,7 +1468,7 @@ mod tests {
         // Empty name is passed through — caller is responsible for validation.
         let data =
             r#"{"candidates":[{"content":{"parts":[{"functionCall":{"name":"","args":{}}}]}}]}"#;
-        let result = parse_gemini_sse_event(data);
+        let result = parse_gemini_sse_event(data, &UsageTracker::default());
         let chunk = result.unwrap().unwrap();
         match chunk {
             StreamChunk::ToolUse(calls) => {
@@ -1477,7 +1483,7 @@ mod tests {
     fn gemini_parse_text_only_unaffected() {
         // Regression: pure text events must still return Content.
         let data = r#"{"candidates":[{"content":{"parts":[{"text":"Hello world"}]}}]}"#;
-        let result = parse_gemini_sse_event(data);
+        let result = parse_gemini_sse_event(data, &UsageTracker::default());
         let chunk = result.unwrap().unwrap();
         assert_matches!(chunk, StreamChunk::Content(s) if s == "Hello world");
     }

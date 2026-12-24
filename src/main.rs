@@ -139,6 +139,24 @@ mod tui_bridge;
 mod tui_remote;
 mod url_scheme;
 
+/// Forwards the status channel to the log, for processes without a UI (daemon, ACP and session
+/// servers): an unread channel would hide status updates and one-shot notices such as an OAuth
+/// authorization URL. `source` names the process kind in each record.
+#[cfg(any(feature = "a2a", feature = "session", feature = "acp"))]
+async fn log_status_events(mut rx: zeph_llm::status::StatusReceiver, source: &'static str) {
+    use zeph_llm::status::{StatusEvent, StatusUpdate};
+
+    while let Some(event) = rx.next_event().await {
+        match event {
+            StatusEvent::Notice(notice) => tracing::info!(source, %notice, "status notice"),
+            StatusEvent::Update(StatusUpdate::Set(status)) => {
+                tracing::debug!(source, %status, "status");
+            }
+            StatusEvent::Update(StatusUpdate::Clear) => {}
+        }
+    }
+}
+
 use clap::Parser;
 use cli::Cli;
 

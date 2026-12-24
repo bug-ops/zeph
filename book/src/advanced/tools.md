@@ -73,9 +73,13 @@ On Linux (requires `sandbox` feature), commands are wrapped with `bwrap <ns-flag
 
 1. **Namespace isolation** — unshare UTS, IPC, PID (process tree), and optionally USER with UID/GID mapping
 2. **Bind-mount filtering** — only paths listed in `allow_read`/`allow_write` are bind-mounted into the container; rest of filesystem is inaccessible
-3. **seccomp BPF filter** — blocks 16 privilege-escalation syscalls (ptrace, execve-family variants, bpf, perf_event_open, etc.) via deny-list
+3. **seccomp BPF filter** — blocks 16 privilege-escalation syscalls (ptrace, bpf, perf_event_open, mount, keyctl, etc.) via deny-list. Debuggers and profilers such as `strace`, `gdb` and `perf` therefore do not work inside the sandbox
 
 Landlock filesystem rules (when available) provide an additional capability-based filter.
+
+A sandboxed command on Linux also runs in its own session without a controlling terminal, and all its processes end together with the sandbox. Stopping such a command gives it no `SIGTERM` grace period, so `trap` handlers do not run.
+
+The sandbox is started with the environment of the command. Variables that change what the dynamic loader or the shell runs (`LD_*`, `GLIBC_TUNABLES`, `GCONV_PATH`, `LOCPATH`, `SHELLOPTS`, `BASHOPTS`) are therefore withheld from sandboxed commands.
 
 **Default policy:**
 - Deny all access except read/write to configured paths
@@ -146,6 +150,22 @@ background_timeout_secs = 1800    # timeout for background commands in seconds (
 ```
 
 When a background task exceeds `background_timeout_secs`, it is killed and a completion stub with `exit_code=124` is sent on the next turn.
+
+Background commands run under the same sandbox, environment filtering and confirmation rules as foreground ones.
+
+## ShellExecutor — Process Groups
+
+On Unix every command runs in its own process group. A timeout, a cancelled turn or a stopping Zeph ends the whole group, including processes the command started, so background commands do not outlive Zeph. Outside the Linux sandbox the group first gets `SIGTERM` and 250 ms to clean up. A cancelled command is recorded as `cancelled` in the audit log and, with auto-rollback enabled, its file changes are rolled back.
+
+This has three consequences:
+
+- A command that prompts on the terminal (`ssh`, `gpg`, a Git credential prompt) cannot read the answer and ends at the timeout. Use keys or a credential helper that need no prompt.
+- `Ctrl+C` in the terminal no longer reaches running commands directly. If Zeph is killed without a chance to clean up, a command can keep running.
+- A process that starts its own session (`setsid`, many daemons) is not ended with the group. Inside the Linux sandbox it ends with the sandbox all the same.
+
+## Confirmation Prompts
+
+A prompt for `bash` shows the command that will run. A prompt for any other tool names the tool and its target (a path, URL or query), not the content the call carries. Control characters, bidirectional overrides and zero-width characters appear as escape sequences. A command or target longer than 1000 characters is cut, and the prompt states how much is shown. A background command is named as such. Where the question does not fit on screen, the answer row stays visible and the cut is marked. Telegram receives the prompt as plain text, Discord and Slack in a code block, so no markup is applied to the command. A Telegram guest context cannot show a question and declines it.
 
 ## DiagnosticsExecutor
 
@@ -711,7 +731,27 @@ When no goal is active, TACO is disabled and all tool output is preserved.
 
 ## Permissions
 
-The `[tools.permissions]` section defines pattern-based access control per tool. Each tool ID maps to an ordered array of rules. Rules use glob patterns matched case-insensitively against the tool input (command string for `bash`, file path for file tools). First matching rule wins; if no rule matches, the default action is `Ask`.
+The `[tools.permissions]` section defines pattern-based access control per tool. Each tool ID maps to an ordered array of rules. Rules use glob patterns matched case-insensitively against the tool input. First matching rule wins; if no rule matches, the default action is `Ask`. `*` also matches `/`.
+
+The input depends on the tool, and the other parameters of a call are ignored:
+
+| Tool | Matched input |
+|------|---------------|
+| `bash` | the command; in ACP sessions also the command joined with its `args` |
+| `read`, `write`, `edit`, `grep`, `list_directory`, `create_directory`, `delete_path`, `set_working_directory`, `diagnostics`, `read_file`, `write_file` | `path` (`grep` without one: `.`) |
+| `move_path`, `copy_path` | `source` and `destination` |
+| `find_path` | `pattern`, and `path` in ACP sessions |
+| `web_scrape`, `fetch` | `url` |
+| `web_search`, `memory_search` | `query` |
+| `search_code` | `query` and `symbol` |
+| `load_skill`, `module_summary` | `path`, as written |
+| any other tool, MCP tools included | each of `command`, `file_path`, `path`, `query`, `url`, `uri`, `source`, `destination` that the call has |
+
+When a call has several values, each one is checked and the strictest result wins: `deny`, then `ask`, then `allow`.
+
+A file path is matched as the tool opens it: `~` is expanded and `.` and `..` are collapsed. A relative path starts at the working directory of Zeph. In ACP sessions the file tools the IDE serves (`read_file`, `write_file`, `list_directory`, `find_path`) start at the session directory the IDE sends, in its resolved form, and do not expand `~`; `edit`, `grep` and the other local tools still use the directory of Zeph. A path below that directory is matched both as an absolute and as a relative path, so `secrets/*` and `/work/project/secrets/*` both match `./secrets/key` in `/work/project`. Symbolic links are not resolved for matching; the `allowed_paths` sandbox is checked after they are resolved. `~` is never expanded in a pattern: one that starts with `~` does not match, so write `/home/me/.ssh/*` rather than `~/.ssh/*`.
+
+A rule sees the path named in the call, not every file a tool visits below it: a `deny` on `secrets/*` does not keep `grep` on `.` out of `secrets/`, and a recursive `delete_path`, or moving or copying `secrets` or a parent directory, still reaches the files in it. A second rule for the directory itself (`secrets`) stops calls that name it, not calls on a parent. Use [`deny_read`](../reference/security.md#file-read-sandbox) to keep reads out.
 
 Three actions are available:
 

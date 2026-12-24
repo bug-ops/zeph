@@ -74,7 +74,7 @@ SO THAT I can pinpoint the expensive or slow turn instead of only seeing a daily
 ## 5. Resolved Decisions
 
 - **RESOLVED (was: new table vs. columns)**: A dedicated `usage_records` table (own autoincrement PK; nullable `message_id` FK → `messages.id ON DELETE CASCADE`; nullable `conversation_id`; `source` discriminator). A new table avoids widening the hot `messages` row, and the nullable `message_id` accommodates background/orchestration rows that have no conversational message. A partial-unique index on `message_id` (WHERE NOT NULL) keeps conversational rows 1:1.
-- **RESOLVED (was: TTFT capture point)**: Non-streaming path records a TTFB proxy in `zeph-llm`'s per-provider `UsageTracker`, measured per-attempt inside `retry::send_with_retry` (or the equivalent per-attempt retry loop for gonka) so a retried call's value is never inflated by the backoff sleep between attempts, and exposed via `LlmProvider::last_ttft_ms()` (delegated through `AnyProvider`/`MaskedProvider`/`TriageRouter` to whichever concrete provider handled the call). The one production streaming path (speculative decoding) records true TTFT separately, at its own stream-consumption point in `zeph-core` (`agent::speculative::stream_drainer::SpeculativeStreamDrainer::drive`, elapsed time to the first SSE event), which `Agent::build_usage_record` prefers over the provider-level TTFB proxy when present. Candle (in-process) leaves it `NULL`.
+- **RESOLVED (was: TTFT capture point)**: Non-streaming path records a TTFB proxy in `zeph-llm`'s per-provider `UsageTracker`, measured per-attempt inside `retry::send_with_retry` (or the equivalent per-attempt retry loop for gonka) so a retried call's value is never inflated by the backoff sleep between attempts, and exposed via `LlmProvider::last_ttft_ms()` (delegated through `AnyProvider`/`MaskedProvider`/`TriageRouter` to whichever concrete provider handled the call). The one production streaming path (speculative decoding) records true TTFT separately, at its own stream-consumption point in `zeph-core` (`agent::speculative::stream_drainer::SpeculativeStreamDrainer::drive`, elapsed time from just before the stream request is sent to the first SSE event, opening the stream included), which `Agent::build_usage_record` prefers over the provider-level TTFB proxy when present. Candle (in-process) leaves it `NULL`.
 - **RESOLVED (was: reconciliation scope)**: Every `CostTracker`-feeding site (turn loop, `plan.rs` planner + aggregator, `scheduler_loop.rs` ensemble members) emits a `usage_records` row using the same computed cost, so current-day `SUM` reconciles with the aggregate. See §3 invariants.
 
 ## Typed Usage (PR #7140, #7148)
@@ -95,7 +95,7 @@ SO THAT I can pinpoint the expensive or slow turn instead of only seeing a daily
 - A billed plan-cache adaptation that falls back to the planner is recorded too, also when planning then fails; both rows carry the whole planning latency
 - Cocoon and Gonka copy usage before returning a response decode error
 - The shutdown session digest is recorded as `shutdown_summary`
-- Known limits (unbilled): standalone CLI commands without an agent (`knowledge`, `bench`, `--experiment-run`, #7335); Gonka and Cocoon streamed replies, which do not ask for usage; Gemini streamed replies and embeddings, which record none; a session title call that finishes after the 5 s join at ACP `session/close`; ACP session delete, idle reaping and eviction, which abort the agent loop without a drain; `serve-sessions` agents, which never run the shutdown drain
+- Known limits (unbilled): standalone CLI commands without an agent (`knowledge`, `bench`, `--experiment-run`, #7335); Gonka and Cocoon streamed replies, which do not ask for usage and are recorded only when the server sends a usage chunk unasked; a session title call that finishes after the 5 s join at ACP `session/close`; a drain of an evicted or deleted ACP session that is still running when the process stops
 
 ## Metering Boundary and Usage Queue (#7292-#7297)
 
@@ -115,8 +115,9 @@ SO THAT I can pinpoint the expensive or slow turn instead of only seeing a daily
 
 ## Embedding and Streamed Usage, Close Drain (#7327, #7333, #7336, #7367)
 
-- OpenAI, Compatible, Gonka and Cocoon embedding calls report usage, also through router, triage, masked and metered wrappers; `text-embedding-3-small`, `-3-large` and `-ada-002` are priced by input tokens
+- OpenAI, Compatible, Gemini, Gonka and Cocoon embedding calls report usage, also through router, triage, masked and metered wrappers (Gemini: `usageMetadata.promptTokenCount`, #7409); `text-embedding-3-small`, `-3-large` and `-ada-002` are priced by input tokens
 - Streamed OpenAI and Compatible requests send `stream_options.include_usage` and record the trailing usage chunk
+- Streamed Gemini replies record the last `usageMetadata` of the stream (#7409)
 - `tokens_per_sec` needs a measured first token from a streamed call. The first-byte proxy still fills `ttft_ms` but never yields `tokens_per_sec`
 - ACP `session/close` waits up to 5 s for the title call, then ends the agent's input so it drains and bills its usage (`Agent::shutdown_session`, which leaves the MCP manager and graph extraction shared by other sessions running)
 

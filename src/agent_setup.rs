@@ -2237,9 +2237,30 @@ pub(crate) fn apply_common_tool_gating(
     turn_trust_floor: zeph_common::TurnTrustFloor,
     mcp_tool_ids: zeph_tools::McpToolIdsHandle,
 ) -> zeph_tools::DynExecutor {
-    let gated = zeph_tools::TrustGateExecutor::new(inner, permission_policy.clone())
+    apply_tool_gating_in_directory(
+        inner,
+        permission_policy,
+        turn_trust_floor,
+        mcp_tool_ids,
+        None,
+    )
+}
+
+/// [`apply_common_tool_gating`] for a session whose `tool_directory` tools resolve relative paths
+/// against a directory of their own, such as the IDE file tools of an ACP session.
+pub(crate) fn apply_tool_gating_in_directory(
+    inner: zeph_tools::DynExecutor,
+    permission_policy: &zeph_tools::PermissionPolicy,
+    turn_trust_floor: zeph_common::TurnTrustFloor,
+    mcp_tool_ids: zeph_tools::McpToolIdsHandle,
+    tool_directory: Option<zeph_tools::ToolDirectory>,
+) -> zeph_tools::DynExecutor {
+    let mut gated = zeph_tools::TrustGateExecutor::new(inner, permission_policy.clone())
         .with_trust_floor(turn_trust_floor)
         .with_mcp_tool_ids(mcp_tool_ids);
+    if let Some(directory) = tool_directory {
+        gated = gated.with_tool_directory(directory);
+    }
     zeph_tools::DynExecutor(Arc::new(gated))
 }
 
@@ -3405,6 +3426,71 @@ pub(crate) fn start_mcp_oauth_connect(
             });
         }
     }
+}
+
+/// Test support: a provider that asks for `calls` in its first reply and then answers in text.
+#[cfg(all(test, any(feature = "a2a", feature = "session")))]
+pub(crate) fn mock_tool_turn(calls: &[(&str, serde_json::Value)]) -> zeph_llm::any::AnyProvider {
+    use zeph_llm::provider::{ChatResponse, ToolUseRequest};
+
+    let requests = calls
+        .iter()
+        .enumerate()
+        .map(|(index, (name, input))| ToolUseRequest {
+            id: format!("call-{index}").into(),
+            name: (*name).into(),
+            input: input.clone(),
+        })
+        .collect();
+    let (provider, _) = zeph_llm::mock::MockProvider::default().with_tool_use(vec![
+        ChatResponse::tool_use(None, requests),
+        ChatResponse::text("done"),
+    ]);
+    zeph_llm::any::AnyProvider::Mock(provider)
+}
+
+/// Test support: drive `agent` through one turn and return the status of every tool result it
+/// showed.
+#[cfg(all(test, any(feature = "a2a", feature = "session")))]
+pub(crate) async fn tool_statuses_after_turn(
+    mut agent: zeph_core::agent::Agent<zeph_core::LoopbackChannel>,
+    mut handle: zeph_core::LoopbackHandle,
+) -> Vec<zeph_tools::ToolStatus> {
+    let message = zeph_core::ChannelMessage {
+        text: "go".to_owned(),
+        attachments: Vec::new(),
+        is_guest_context: false,
+        is_from_bot: false,
+        owner_key: None,
+    };
+    handle
+        .input_tx
+        .send(message)
+        .await
+        .expect("agent loop is receiving");
+    drop(handle.input_tx);
+    let mut statuses = Vec::new();
+    let mut record = |event| {
+        if let zeph_core::LoopbackEvent::ToolOutput(output) = event {
+            statuses.push(output.status);
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        let run = agent.run();
+        tokio::pin!(run);
+        loop {
+            tokio::select! {
+                result = &mut run => break result.expect("agent loop ends cleanly"),
+                Some(event) = handle.output_rx.recv() => record(event),
+            }
+        }
+    })
+    .await
+    .expect("agent turn must finish");
+    while let Ok(event) = handle.output_rx.try_recv() {
+        record(event);
+    }
+    statuses
 }
 
 /// Test support (#7111, #7126): drive `agent` through one plain-text turn and return the MCP tool
@@ -4993,7 +5079,7 @@ mod tests {
              (#6565), got: {content}"
         );
         assert!(
-            content.contains("\"type\":\"success\""),
+            content.contains("\"type\":\"allowed\""),
             "declarative PolicyGateExecutor allow decision must also be recorded in the audit \
              log, got: {content}"
         );

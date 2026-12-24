@@ -888,6 +888,9 @@ pub(crate) struct OrchestrationState {
     /// Bounded to [`PEER_INBOX_CAPACITY`] entries (oldest evicted first) so a chatty sub-agent
     /// cannot grow this unboundedly; backs the `/agent inbox` slash command.
     pub(crate) peer_inbox: std::collections::VecDeque<zeph_subagent::peer::PeerMessage>,
+    /// Foreground sub-agent runs whose failure or cancel the user has already seen. They stay
+    /// registered until joinable; the background poll then reaps them without a second notice.
+    pub(crate) reported_subagent_runs: HashSet<String>,
 }
 
 /// Maximum number of parent-addressed peer messages retained in

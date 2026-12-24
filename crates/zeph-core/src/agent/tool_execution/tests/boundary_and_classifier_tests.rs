@@ -685,6 +685,13 @@ async fn sanitize_tool_output_cross_boundary_resolves_real_mcp_server_id() {
 
     assert_eq!(
         entry
+            .pointer("/result/type")
+            .and_then(serde_json::Value::as_str),
+        Some("allowed"),
+        "the entry records a gate decision, not an outcome: {entry}"
+    );
+    assert_eq!(
+        entry
             .get("mcp_server_id")
             .and_then(serde_json::Value::as_str),
         Some("github"),

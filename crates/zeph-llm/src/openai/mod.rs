@@ -168,9 +168,11 @@ use crate::usage::{EmbedMeter, EmbeddingUsage, UsageTracker};
 const MAX_RETRIES: u32 = 3;
 
 /// Model cache slug of an OpenAI-shaped endpoint: its sanitized hostname, and its port when the
-/// URL names one, so two servers on one host keep separate lists. Userinfo is left out, because
-/// the slug is a file name.
-pub(crate) fn host_cache_slug(base_url: &str) -> String {
+/// URL names one, so two servers on one host keep separate lists. A path other than `/v1` is
+/// appended with every byte outside `[a-z0-9]` hex-escaped, so two APIs behind one gateway do
+/// too, also on a case-insensitive file system. Userinfo is left out, because the slug is a file
+/// name.
+pub(crate) fn endpoint_cache_slug(base_url: &str) -> String {
     let authority = base_url
         .trim_prefix("https://")
         .trim_prefix("http://")
@@ -180,16 +182,32 @@ pub(crate) fn host_cache_slug(base_url: &str) -> String {
     let host_port = authority
         .rsplit_once('@')
         .map_or(authority, |(_, host_port)| host_port);
-    let slug: String = host_port
+    let mut slug: String = host_port
         .chars()
         .map(|c| if matches!(c, '.' | '-' | ':') { '_' } else { c })
         .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
         .collect();
     if slug.is_empty() {
-        "openai".to_string()
-    } else {
-        slug
+        slug.push_str("openai");
     }
+    let url = url::Url::parse(base_url).ok().filter(url::Url::has_host);
+    let path = url
+        .as_ref()
+        .map_or("", |url| url.path().trim_end_matches('/'));
+    if !matches!(path, "" | "/v1") {
+        for byte in path.bytes() {
+            if byte.is_ascii_lowercase() || byte.is_ascii_digit() {
+                slug.push(char::from(byte));
+            } else {
+                slug.extend(['_', hex_digit(byte >> 4), hex_digit(byte & 0x0f)]);
+            }
+        }
+    }
+    slug
+}
+
+fn hex_digit(nibble: u8) -> char {
+    char::from_digit(u32::from(nibble), 16).unwrap_or('0')
 }
 
 /// [`LlmProvider`] backend for the `OpenAI` API (and compatible endpoints).
@@ -557,13 +575,13 @@ impl OpenAiProvider {
         })
     }
 
-    /// Derive a filesystem-safe cache slug from the provider's base URL hostname.
+    /// Derive a filesystem-safe cache slug from the provider's base URL: host, port and path.
     ///
     /// Only ASCII alphanumeric characters and underscores are kept to prevent
     /// path traversal via unusual base URLs.
     #[must_use]
     pub fn cache_slug(&self) -> String {
-        host_cache_slug(&self.base_url)
+        endpoint_cache_slug(&self.base_url)
     }
 
     /// Fetch the list of available models from GET `{base_url}/models` and cache them.

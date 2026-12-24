@@ -1,13 +1,17 @@
 // SPDX-FileCopyrightText: 2026 Andrei G <bug-ops>
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-/// Build the prompt string the same way `process_pending_secret_requests` does.
-fn build_prompt(secret_key: &str, reason: Option<&str>) -> String {
-    format!(
-        "Sub-agent requests secret '{}'. Allow?{}",
-        crate::text::truncate_to_chars(secret_key, 100),
-        reason.map_or_default(|r| format!(" Reason: {}", crate::text::truncate_to_chars(r, 200)))
-    )
+#![cfg(feature = "scheduler")]
+
+use crate::agent::scheduler_loop::secret_request_prompt as build_prompt;
+
+#[test]
+fn reason_invisible_characters_shown_escaped() {
+    let prompt = build_prompt("MY_SECRET", Some("read only\r\u{202e}write"));
+    assert!(
+        prompt.ends_with(r"Reason: read only\r\u{202e}write"),
+        "{prompt}"
+    );
 }
 
 #[test]

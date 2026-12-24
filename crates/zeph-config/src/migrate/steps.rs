@@ -135,8 +135,8 @@ use super::{
     migrate_telemetry_config, migrate_tools_compression_config, migrate_trace_metadata,
     migrate_trajectory_tool_pairs, migrate_tui_delights, migrate_tui_mouse,
     migrate_tui_panel_sizing, migrate_tui_theme_config, migrate_tui_theme_defaults,
-    migrate_utility_high_gain_tools, migrate_vigil_config, migrate_worktree_config,
-    migrate_worktree_git_timeout, migrate_worktree_quota_fields,
+    migrate_unattended_confirmation, migrate_utility_high_gain_tools, migrate_vigil_config,
+    migrate_worktree_config, migrate_worktree_git_timeout, migrate_worktree_quota_fields,
 };
 
 // ── Wrapper structs for all 73 sequential migration steps ───────────────────────────────────────
@@ -1613,5 +1613,17 @@ impl Migration for MigrateTrajectoryToolPairs {
 
     fn apply(&self, toml_src: &str) -> Result<MigrationResult, MigrateError> {
         migrate_trajectory_tool_pairs(toml_src)
+    }
+}
+
+/// Step 126 — advertise `[security] unattended_confirmation`.
+pub(super) struct MigrateUnattendedConfirmation;
+impl Migration for MigrateUnattendedConfirmation {
+    fn name(&self) -> &'static str {
+        "migrate_unattended_confirmation"
+    }
+
+    fn apply(&self, toml_src: &str) -> Result<MigrationResult, MigrateError> {
+        migrate_unattended_confirmation(toml_src)
     }
 }
