@@ -12,6 +12,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Instant;
 
 use tokio_stream::StreamExt;
 use tracing::debug;
@@ -75,6 +76,8 @@ pub struct SpeculativeStreamDrainer {
     /// turn-set and `requires` rules as the normal path.
     gate: DispatchGate,
     required: RequiredArgs,
+    /// When the request that opened `stream` was sent.
+    started: Instant,
     /// Per-tool-index partial JSON parser.
     parsers: HashMap<usize, PartialJsonParser>,
 }
@@ -86,7 +89,8 @@ impl SpeculativeStreamDrainer {
     /// by `engine.try_dispatch`. `gate` is the snapshot taken for the current request; it is
     /// required so no caller can speculate without the turn-set, `requires`, tools-enabled and
     /// quota rules the normal path obeys. `required` comes from the tool definitions of the same
-    /// request.
+    /// request. `started` must be taken before that request was sent: time to first token is
+    /// measured from it.
     #[must_use]
     pub fn new(
         stream: ToolSseStream,
@@ -94,6 +98,7 @@ impl SpeculativeStreamDrainer {
         confidence_threshold: f32,
         gate: DispatchGate,
         required: RequiredArgs,
+        started: Instant,
     ) -> Self {
         Self {
             stream,
@@ -101,6 +106,7 @@ impl SpeculativeStreamDrainer {
             confidence_threshold,
             gate,
             required,
+            started,
             parsers: HashMap::new(),
         }
     }
@@ -144,7 +150,7 @@ impl SpeculativeStreamDrainer {
     ///
     /// Returns the assembled `ChatResponse` — identical contract to
     /// `LlmProvider::chat_with_tools` — paired with the true time-to-first-token in
-    /// milliseconds (issue #6549): the elapsed time from the start of this call to the first
+    /// milliseconds (issue #6549): the elapsed time from the sending of the request to the first
     /// SSE event received, `None` if the stream ended without ever yielding one. This is the
     /// only production streaming path that feeds the per-message usage ledger (speculative
     /// decoding, `SpeculationMode::Decoding`/`Both`) — capturing it here, at the actual
@@ -163,13 +169,12 @@ impl SpeculativeStreamDrainer {
         let mut tool_meta: HashMap<usize, (zeph_common::ToolCallId, String)> = HashMap::new();
         // Track which tool indices have had their speculation fired.
         let mut dispatched: std::collections::HashSet<usize> = std::collections::HashSet::new();
-        let drive_start = std::time::Instant::now();
         let mut ttft_ms: Option<u64> = None;
 
         while let Some(event) = self.stream.next().await {
             if ttft_ms.is_none() {
                 ttft_ms =
-                    Some(u64::try_from(drive_start.elapsed().as_millis()).unwrap_or(u64::MAX));
+                    Some(u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX));
             }
             match event {
                 ToolSseEvent::ToolBlockStart { index, id, name } => {
@@ -305,6 +310,7 @@ mod tests {
             0.8,
             DispatchGate::open(),
             RequiredArgs::default(),
+            std::time::Instant::now(),
         );
         assert!(drainer.parsers.is_empty());
     }
@@ -403,6 +409,7 @@ mod tests {
             0.0,
             DispatchGate::open(),
             required_args("bash", &["command"]),
+            std::time::Instant::now(),
         );
         let DrainedTurn {
             response: result, ..
@@ -471,6 +478,7 @@ mod tests {
             0.8,
             DispatchGate::open(),
             RequiredArgs::default(),
+            std::time::Instant::now(),
         );
         let DrainedTurn {
             response: result,
@@ -540,6 +548,7 @@ mod tests {
             0.8,
             DispatchGate::open(),
             RequiredArgs::default(),
+            std::time::Instant::now(),
         );
         let DrainedTurn {
             response: result,
@@ -556,49 +565,8 @@ mod tests {
     #[tokio::test]
     async fn drive_tool_call_complete_returns_ordered_tool_use() {
         use zeph_config::tools::SpeculativeConfig;
-        use zeph_tools::{ToolCall, ToolError, ToolExecutor, ToolOutput};
-
-        struct NullExec;
-        impl ToolExecutor for NullExec {
-            fn execute(
-                &self,
-                _: &str,
-            ) -> impl std::future::Future<Output = Result<Option<ToolOutput>, ToolError>> + Send
-            {
-                std::future::ready(Ok(None))
-            }
-            fn execute_tool_call(
-                &self,
-                _: &ToolCall,
-            ) -> impl std::future::Future<Output = Result<Option<ToolOutput>, ToolError>> + Send
-            {
-                std::future::ready(Ok(None))
-            }
-            fn is_tool_speculatable(&self, _: &str) -> bool {
-                false
-            }
-            fn execute_tool_call_confirmed(
-                &self,
-                call: &ToolCall,
-            ) -> impl std::future::Future<Output = Result<Option<ToolOutput>, ToolError>> + Send
-            {
-                self.execute_tool_call(call)
-            }
-            fn checkpoint_undo(&self, _n: usize) -> zeph_tools::CheckpointActionResult {
-                zeph_tools::CheckpointActionResult::unsupported()
-            }
-            fn checkpoint_redo(&self) -> zeph_tools::CheckpointActionResult {
-                zeph_tools::CheckpointActionResult::unsupported()
-            }
-            fn checkpoint_list(&self) -> zeph_tools::CheckpointListResult {
-                zeph_tools::CheckpointListResult::default()
-            }
-            fn requires_confirmation(&self, _call: &ToolCall) -> bool {
-                false
-            }
-        }
         let engine = Arc::new(super::super::SpeculationEngine::new(
-            Arc::new(NullExec),
+            Arc::new(super::super::tests::AlwaysOkExecutor),
             SpeculativeConfig::default(),
         ));
         let thinking = |text: &str| zeph_llm::provider::ThinkingBlock::Thinking {
@@ -626,6 +594,7 @@ mod tests {
             0.8,
             DispatchGate::open(),
             RequiredArgs::default(),
+            std::time::Instant::now(),
         );
         let DrainedTurn {
             response: result, ..
@@ -694,6 +663,7 @@ mod tests {
             0.0,
             DispatchGate::open(),
             required,
+            std::time::Instant::now(),
         )
         .drive()
         .await
@@ -753,6 +723,7 @@ mod tests {
             0.0,
             gate,
             required_args("test", &["command"]),
+            std::time::Instant::now(),
         );
         drainer.drive().await.unwrap();
         engine
@@ -807,6 +778,7 @@ mod tests {
                 0.8,
                 DispatchGate::open(),
                 RequiredArgs::default(),
+                std::time::Instant::now(),
             )
             .drive()
             .await
@@ -853,6 +825,7 @@ mod tests {
             0.8,
             DispatchGate::open(),
             RequiredArgs::default(),
+            std::time::Instant::now(),
         )
         .drive()
         .await
@@ -886,6 +859,7 @@ mod tests {
             0.8,
             DispatchGate::open(),
             RequiredArgs::default(),
+            std::time::Instant::now(),
         )
         .drive()
         .await
@@ -960,6 +934,7 @@ mod tests {
             0.8,
             DispatchGate::open(),
             RequiredArgs::default(),
+            std::time::Instant::now(),
         );
         let result = drainer.drive().await;
         assert!(result.is_err());
@@ -986,6 +961,7 @@ mod tests {
             0.8,
             DispatchGate::open(),
             RequiredArgs::default(),
+            std::time::Instant::now(),
         );
 
         let DrainedTurn { response, .. } = drainer.drive().await.unwrap();

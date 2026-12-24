@@ -44,6 +44,7 @@ related:
 | 1.15 | 2026-11-24 | developer | SDK 5.x migration (#6905): `agent-client-protocol` pinned `~5.5.1` (schema 1.21.2 comes in transitively; the direct `agent-client-protocol-schema` dependency is removed and `agent_client_protocol_schema::v1` paths became `agent_client_protocol::v1::schema`). `unstable-session-fork`, `unstable-session-usage` and `unstable-llm-providers` forward to the SDK gates; `unstable-elicitation`, `unstable-auth-methods` and `unstable-cancel-request` are local-only gates. Providers `headers` use the SDK `IndexMap`. #7114: a loopback/private http IDE MCP grant is rejected at config load. #7189: `usage_update` carries a display-only session cost; ACP sessions with `[cost] enabled` also persist usage rows to the database (`build_usage_record` now returns rows, as for other channels). |
 | 1.16 | 2026-12-22 | sdd | Model keys are `{provider name}:{model}` and sessions start on the default provider (#7308, #7309); per-session usage queue (#7297); CI deny gate is `cargo deny --features full --config .github/deny.toml check` plus `cargo deny --manifest-path fuzz/Cargo.toml --all-features --config .github/deny.toml check advisories bans sources` (#7315). |
 | 1.17 | 2026-12-23 | sdd | `session/close` drains off the dispatch loop with the id reserved; cancel and close reach the running turn (#7336). |
+| 1.18 | 2026-12-23 | developer | Idle reaping and LRU eviction drain like `session/close`; `session/delete` drains with `SessionContext::discarded` set (#7415), also for `_session/delete`; one cancel token per prompt (#7433); `/clear` refused over ACP (#7426). |
 
 > [!note] 2026-07 stale-body audit — resolved in v1.10
 > A 2026-07 audit found the top summary (line 22) and changelog table were updated for the 1.8
@@ -101,7 +102,7 @@ AcpSessionManager
 ```
 
 - Sessions are stateful: each has its own conversation history + tool context
-- **LRU eviction**: oldest unused session is dropped when capacity is reached
+- **LRU eviction**: the oldest idle session is drained and removed when capacity is reached (#7415)
 - Session fork: create a new session branching from an existing session at a given turn
 - Session resume: reconnect to an existing session by ID
 
@@ -294,9 +295,23 @@ string for diagnostics (e.g., `"user_initiated"`, `"timeout"`, `"error"`).
 #### Close drain and turn cancel (#7336)
 
 - The close handler removes the session and reserves its id on the dispatch loop, then drains off the loop (`cx.spawn`) and responds when the drain ends; other requests on the connection are not blocked
-- Until the close responds, `session/load`, `session/resume`, `session/fork` and `session/delete` of that id fail with "session is closing"
+- Until the close responds, `session/load`, `session/resume` and `session/delete` of that id fail with "session is closing"
 - A draining session does not count toward `max_sessions`; the drain is bounded (about 17 s at most)
 - `session/cancel`, `$/cancel_request`, `session/close` and `session/delete` all reach the running turn through `cancel_turn`. `session/cancel` with no prompt in flight does not cancel the next prompt
+
+#### One drain for every removal (#7415)
+
+- `session/close`, the idle reaper and LRU eviction (`session/new`, `load`, `fork`, `resume`) remove the session, reserve its id under the same sessions lock and drain it the same way: the agent ends by itself, persists its state and records its usage, then the config snapshot is written. Evictions drain in a supervised task and never delay the request that caused them
+- `session/delete` reserves the id, runs off the dispatch loop, cancels `SessionContext::discarded` **before** the input closes, drains, then deletes the store row and returns the store error if that fails. No config snapshot is written
+- A discarded agent runs through `Agent::run_with_discard` and `shutdown_session(ShutdownLlmWork::Skip)`: no autoDream, trace extraction, session summary or digest is made from a deleted conversation
+- Limits: a drain still running when the connection's agent stops is dropped, so its usage is lost
+
+#### One cancel token per prompt (#7433)
+
+- Every `session/prompt` carries its own token to the agent's input channel. `session/cancel` cancels the token of the prompt in flight, `$/cancel_request` only the token of its own request, so neither can cancel another prompt
+- A cancelled prompt that the agent has not taken yet never runs
+- Known limit: `session/cancel` sent while a prompt still fetches its resource links finds no token, so that prompt runs; `$/cancel_request` covers this phase
+- `/clear` is not available over ACP (#7426): the reply says to start a new session, and no history is deleted
 
 ### session/resume
 
@@ -316,7 +331,7 @@ Remove a session from the `session/list` registry. Previously gated behind `unst
 The `unstable-session-delete` Zeph feature flag has been removed entirely (2026-08 audit, spec
 029 §3.3); all cfg gates removed.
 
-Custom `_session/delete` extension (backward compat) is retained alongside the standard method.
+Custom `_session/delete` extension (backward compat) is retained alongside the standard method. It ends the session the same way (#7415), off the dispatch loop, and answers `{deleted}`: true when there was a live session or a persisted row, false otherwise or when the row could not be deleted.
 
 ### session/logout
 
@@ -497,7 +512,7 @@ exposing tools over ACP.
 | `unstable-logout` | **DELETED** (2026-08 audit) | Stabilized — logout handler is unconditional. Cargo feature removed entirely (spec 029 §3.3). |
 | `unstable-session-add-dirs` | **DELETED** (2026-08 audit) | Stabilized — `additional_directories` field is plain `Vec<PathBuf>`, unconditional since schema 0.13.6. Cargo feature removed entirely (spec 029 §3.3). |
 | `unstable-message-id` | **DELETED** (2026-08 audit) | Inbound message-id echo is unconditional; the previously-retained no-op Cargo feature has now been removed entirely (spec 029 §3.3). |
-| `unstable-cancel-request` | **active (local-only gate)** | Implemented (#5362). Core `1.1.0` made `$/cancel_request` unconditional and dropped the `unstable_cancel_request` feature entirely, so this Zeph flag no longer forwards to any upstream feature — it is now purely a local opt-in for the zeph-acp bridge itself. Not in `default`. The `session/prompt` handler (`agent/handlers/prompt.rs`) bridges `Responder::cancellation()`, scoped to that specific JSON-RPC request, onto the session's existing `cancel_signal: Arc<Notify>` (the same signal `session/cancel` notifies in `agent/handlers/cancel.rs`) via a short-lived watcher task that races cancellation against prompt completion. A low-level `CancelRequestNotification` handler is also registered in the `Agent.builder()` chain (`agent/mod.rs`) for tracing-only observability — the SDK updates per-request cancellation markers automatically regardless of whether a handler is registered. |
+| `unstable-cancel-request` | **active (local-only gate)** | Implemented (#5362). Core `1.1.0` made `$/cancel_request` unconditional and dropped the `unstable_cancel_request` feature entirely, so this Zeph flag no longer forwards to any upstream feature — it is now purely a local opt-in for the zeph-acp bridge itself. Not in `default`. The `session/prompt` handler (`agent/handlers/prompt.rs`) bridges `Responder::cancellation()`, scoped to that specific JSON-RPC request, onto that prompt's cancel token (#7433) via a short-lived watcher task that races cancellation against prompt completion; the running turn is interrupted through `cancel_signal` only while the session still holds the same token. A low-level `CancelRequestNotification` handler is also registered in the `Agent.builder()` chain (`agent/mod.rs`) for tracing-only observability — the SDK updates per-request cancellation markers automatically regardless of whether a handler is registered. |
 | `unstable-session-model` | **DELETED** | Removed entirely — `session/set_model` RPC deleted upstream. Feature name removed from Cargo.toml and root `Cargo.toml`. Model switching survives via `set_config_option`. |
 
 > **DELETED flags** (2026-08 feature-flag audit): formerly `= []` no-op tombstones retained for
@@ -592,10 +607,10 @@ Resolution order (`ZephAcpAgent::inherited_session_config`), in `crates/zeph-acp
 2. **Persisted close-time snapshot** — if not in memory, the session's `acp_sessions` row is
    checked for a config snapshot (`current_model`, `temperature_preset`, `thinking_enabled`,
    `auto_approve_level` columns, migration `105_acp_session_config`). The snapshot is written by
-   `do_close_session` immediately before the in-memory entry is removed, so a session closed via
-   `session/close` and later resumed inherits its last-known config even across process restarts.
-3. **Configured defaults** — if neither is available (the source was evicted rather than closed
-   gracefully — LRU capacity pressure or the idle reaper — or predates the snapshot migration),
+   the session drain, so a session closed or evicted and later resumed inherits its last-known
+   config even across process restarts.
+3. **Configured defaults** — if neither is available (the drain has not finished, or the session
+   predates the snapshot migration),
    inheritance falls back to the same defaults `session/new` uses.
 
 Additionally, an inherited `model` that is no longer present in the current
@@ -604,17 +619,14 @@ created) falls back to `initial_model()` rather than handing the spawner a dangl
 
 ### Key Invariants
 
-- Eviction paths (idle reaper timeout, LRU capacity eviction in `session/new`, `session/fork`, and
-  `session/resume`) do **not** write a config snapshot — only graceful `session/close` does. A
-  session that was evicted rather than closed falls back to configured defaults on later
-  resume/fork; this is a known, documented boundary, not a bug.
+- Eviction paths (idle reaper timeout and LRU capacity eviction) write the snapshot like
+  `session/close`, since both use the same drain (#7415). `session/delete` writes none.
 - The snapshot is best-effort: a write failure is logged (`tracing::warn!`) and does not fail
   `session/close`, since losing the config snapshot is far less severe than failing to close the
   session.
-- `session/fork`'s inheritance lookup runs before the LRU capacity-eviction pass in the same
-  handler, since that pass does not exclude the fork source from eviction candidates (pre-existing
-  behavior, unchanged by this feature) — reading inheritance first avoids a race where forking
-  could otherwise evict the very session it inherits from.
+- `session/fork`'s inheritance lookup runs before the LRU capacity eviction in the same handler,
+  since the fork source is an eviction candidate — reading inheritance first keeps its config
+  even when forking evicts it.
 
 ---
 
@@ -804,7 +816,7 @@ work is wiring this existing data to ACP session usage protocol messages.
 Schema 0.13.1 (PR #1216, SDK 0.12.0 PR #165) introduced `session/delete` as an unstable
 standard method for removing sessions from `session/list`.
 
-**Current Zeph state**: Zeph implements a custom `_session/delete` extension (in `custom.rs:131`).
+**Current Zeph state**: Zeph implements a custom `_session/delete` extension (in `agent/handlers/delete_session.rs`).
 The `_` prefix on custom extensions is now required by schema 0.12.0 (PR #883 — empty extensions
 without `_` prefix are rejected).
 

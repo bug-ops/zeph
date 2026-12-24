@@ -686,6 +686,7 @@ destination = "stdout"      # "stdout" or file path
 
 [security]
 redact_secrets = true       # Redact API keys/tokens in LLM responses
+unattended_confirmation = "decline"  # serve and daemon mode: "decline" or "approve" tool confirmations
 
 [security.content_isolation]
 enabled = true              # Master switch for untrusted content sanitizer
@@ -1051,7 +1052,7 @@ See [Model Orchestrator](../advanced/orchestrator.md) for multi-provider routing
 | `ZEPH_OBSERVABILITY_EXPORTER` | Tracing exporter: `none` or `otlp` (default: `none`, requires `otel` feature) |
 | `ZEPH_OBSERVABILITY_ENDPOINT` | OTLP gRPC endpoint (default: `http://localhost:4317`) |
 | `ZEPH_COST_ENABLED` | Enable cost tracking (default: false) |
-| `ZEPH_COST_MAX_DAILY_CENTS` | Daily spending limit in cents (default: 500) |
+| `ZEPH_COST_MAX_DAILY_CENTS` | Daily spending limit in cents (default: 2500) |
 | `ZEPH_STT_PROVIDER` | STT provider: `whisper` or `candle-whisper` (default: `whisper`, requires `stt` feature) |
 | `ZEPH_STT_MODEL` | STT model name (default: `whisper-1`) |
 | `ZEPH_STT_BASE_URL` | STT server base URL (e.g. `http://127.0.0.1:8080/v1` for local whisper.cpp) |

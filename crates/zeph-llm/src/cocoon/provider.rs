@@ -119,7 +119,8 @@ pub struct CocoonProvider {
     client: Arc<CocoonClient>,
     /// Embedding model name, separate from the chat model stored in `inner`.
     embedding_model: Option<String>,
-    usage: UsageTracker,
+    /// Shared only with [`Self::sharing_usage_clone`]; a [`Clone`] starts an empty one.
+    usage: Arc<UsageTracker>,
     embed_meter: Option<EmbedMeter>,
     /// Optional TUI status sender.
     pub(crate) status_tx: Option<StatusSender>,
@@ -146,7 +147,7 @@ impl Clone for CocoonProvider {
             inner: self.inner.clone(),
             client: Arc::clone(&self.client),
             embedding_model: self.embedding_model.clone(),
-            usage: UsageTracker::default(),
+            usage: Arc::default(),
             embed_meter: self.embed_meter.clone(),
             status_tx: self.status_tx.clone(),
             provider_name: self.provider_name.clone(),
@@ -197,7 +198,7 @@ impl CocoonProvider {
             inner,
             client,
             embedding_model,
-            usage: UsageTracker::default(),
+            usage: Arc::default(),
             embed_meter: None,
             status_tx: None,
             provider_name: "cocoon".to_owned(),
@@ -215,6 +216,14 @@ impl CocoonProvider {
     pub fn with_provider_name(mut self, name: impl Into<String>) -> Self {
         self.provider_name = name.into();
         self
+    }
+
+    /// A clone that reads and writes this instance's usage, for a stream that reports its
+    /// usage only after the call returned.
+    pub(crate) fn sharing_usage_clone(&self) -> Self {
+        let mut clone = self.clone();
+        clone.usage = Arc::clone(&self.usage);
+        clone
     }
 
     pub(crate) fn set_embed_meter(&mut self, meter: EmbedMeter) {
@@ -381,7 +390,11 @@ impl LlmProvider for CocoonProvider {
                 let text = crate::http::read_body(response).await?;
                 return Err(crate::http::api_failure("cocoon", status, &text));
             }
-            Ok(openai_sse_to_stream(response, "cocoon", None))
+            Ok(openai_sse_to_stream(
+                response,
+                "cocoon",
+                Some(Arc::clone(&self.usage)),
+            ))
         }
         .instrument(span)
         .await

@@ -63,10 +63,10 @@ pub fn writer_slug(kind: ProviderKind, base_url: Option<&str>) -> Option<String>
         ProviderKind::Ollama => Some(crate::ollama::cache_slug_for(
             base_url.unwrap_or("http://localhost:11434"),
         )),
-        ProviderKind::OpenAi => Some(crate::openai::host_cache_slug(
+        ProviderKind::OpenAi => Some(crate::openai::endpoint_cache_slug(
             base_url.unwrap_or("https://api.openai.com/v1"),
         )),
-        ProviderKind::Compatible => base_url.map(crate::openai::host_cache_slug),
+        ProviderKind::Compatible => base_url.map(crate::openai::endpoint_cache_slug),
         ProviderKind::Claude => Some("claude".to_owned()),
         ProviderKind::Gemini => Some("gemini".to_owned()),
         _ => None,
@@ -239,7 +239,7 @@ mod tests {
         let base_url = "http://llm.example.com:8000/v1";
         assert_eq!(
             writer_slug(ProviderKind::Compatible, Some(base_url)),
-            Some(crate::openai::host_cache_slug(base_url))
+            Some(crate::openai::endpoint_cache_slug(base_url))
         );
         assert_eq!(writer_slug(ProviderKind::Compatible, None), None);
         assert_ne!(

@@ -151,7 +151,8 @@ pub use risk_chain::{ChainPattern, RiskChainAccumulator, RiskChainVerdict, RiskT
 #[cfg(target_os = "macos")]
 pub use sandbox::MacosSandbox;
 pub use sandbox::{
-    NoopSandbox, Sandbox, SandboxError, SandboxPolicy, build_sandbox, build_sandbox_with_policy,
+    NoopSandbox, Sandbox, SandboxError, SandboxGuard, SandboxPolicy, build_sandbox,
+    build_sandbox_with_policy,
 };
 pub use schema_filter::{
     DependencyExclusion, InclusionReason, ToolDependencyGraph, ToolEmbedding, ToolFilterResult,
@@ -176,7 +177,7 @@ pub use shell::{
 pub use time::GetCurrentTimeExecutor;
 pub use tool_filter::ToolFilter;
 pub use tool_source::{BodyAuthor, ResolvedToolSource};
-pub use trust_gate::TrustGateExecutor;
+pub use trust_gate::{ToolDirectory, TrustGateExecutor};
 pub use trust_level::SkillTrustLevel;
 pub use utility::{
     UtilityAction, UtilityContext, UtilityScore, UtilityScorer, has_explicit_tool_request,

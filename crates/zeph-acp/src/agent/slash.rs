@@ -11,7 +11,6 @@
 //! (#6673 — see `is_acp_native_slash_command`'s doc in `mod.rs` for why).
 
 use agent_client_protocol as acp;
-use zeph_core::channel::ChannelMessage;
 
 #[cfg(test)]
 use super::{AgentSpawner, ProviderFactory, SessionConfigSeed, ZephAcpAgent};
@@ -90,43 +89,10 @@ impl ZephAcpAgentState {
                 }
                 format!("Switched to mode: {arg}")
             }
-            "/clear" => {
-                if let Some(ref store) = self.store {
-                    let sid = session_id.to_string();
-                    let store = store.clone();
-                    let owner_key = self.owner_key.clone();
-                    // EXEMPT(#5144): fire-and-forget DB delete+recreate; independent per-session
-                    // operation — supervisor adds no meaningful lifecycle observability here.
-                    tokio::spawn(async move {
-                        // Scoped to owner (#5868): this is our own session (already established
-                        // for this connection), so `_for_owner` here is a defense-in-depth match
-                        // of the create below, not a new access-control decision.
-                        if let Err(e) = store.delete_acp_session_for_owner(&sid, &owner_key).await {
-                            tracing::warn!(error = %e, "failed to clear session history");
-                        }
-                        if let Err(e) = store.create_acp_session(&sid, Some(&owner_key)).await {
-                            tracing::warn!(error = %e, "failed to recreate session after clear");
-                        }
-                    });
-                }
-                // Send sentinel to clear in-memory agent context.
-                let tx = self
-                    .sessions
-                    .lock()
-                    .get(session_id)
-                    .map(|e| e.input_tx.clone());
-                if let Some(tx) = tx {
-                    let _ = tx.try_send(ChannelMessage {
-                        text: "/clear".to_owned(),
-                        attachments: vec![],
-                        is_guest_context: false,
-                        is_from_bot: false,
-                        // #6419: see do_prompt above.
-                        owner_key: Some(self.owner_key.clone()),
-                    });
-                }
-                "Session history cleared.".to_owned()
-            }
+            // #7426: refused, not forwarded — the durable session cannot be cleared from here.
+            "/clear" => "/clear is not available over ACP. Start a new session to begin with an \
+                         empty conversation."
+                .to_owned(),
             _ => {
                 return Err(acp::Error::invalid_request().data(format!("unknown command: {cmd}")));
             }
@@ -195,9 +161,9 @@ mod slash_command_wiring_tests {
     use std::sync::Arc;
 
     use parking_lot::RwLock;
-    use zeph_core::channel::LoopbackChannel;
     use zeph_llm::any::AnyProvider;
 
+    use super::super::session::session_channel;
     use super::*;
 
     /// Builds a bare agent (no registered session), optionally with a provider factory.
@@ -228,11 +194,11 @@ mod slash_command_wiring_tests {
     ) {
         let (agent, session_id) = make_agent(provider_factory, available_models);
 
-        let (_, handle) = LoopbackChannel::pair(4);
+        let (_, io) = session_channel(4);
         let provider_override = Arc::new(RwLock::new(None::<AnyProvider>));
         let (notify_tx, notify_rx) = mpsc::channel(4);
         let entry = ZephAcpAgent::make_session_entry(
-            handle,
+            io,
             "test-model".to_owned(),
             std::path::PathBuf::from("."),
             None,
@@ -417,6 +383,7 @@ mod owner_key_threading_tests {
     use zeph_core::channel::{Channel as _, LoopbackChannel};
     use zeph_llm::any::AnyProvider;
 
+    use super::super::session::session_channel;
     use super::*;
 
     /// Builds an agent with the given connection `owner_key` and one registered session,
@@ -429,11 +396,11 @@ mod owner_key_threading_tests {
         let agent = ZephAcpAgent::new(spawner, 4, 1800, None).with_owner_key(owner_key);
         let session_id = acp::v1::schema::SessionId::new("owner-key-test".to_owned());
 
-        let (channel, handle) = LoopbackChannel::pair(4);
+        let (channel, io) = session_channel(4);
         let provider_override = Arc::new(RwLock::new(None::<AnyProvider>));
         let (notify_tx, notify_rx) = mpsc::channel(4);
         let entry = ZephAcpAgent::make_session_entry(
-            handle,
+            io,
             "test-model".to_owned(),
             std::path::PathBuf::from("."),
             None,
@@ -475,7 +442,7 @@ mod owner_key_threading_tests {
         });
 
         agent
-            .do_prompt(review_request)
+            .do_prompt(review_request, tokio_util::sync::CancellationToken::new())
             .await
             .expect("/review must succeed");
 
@@ -499,24 +466,19 @@ mod owner_key_threading_tests {
     }
 
     #[tokio::test]
-    async fn clear_command_threads_connection_owner_key_into_channel_message() {
+    async fn clear_command_is_refused_and_nothing_reaches_the_agent() {
         let (agent, session_id, mut channel) = make_agent_with_owner_key("acp:bob");
 
         agent
             .handle_slash_command(&session_id, "/clear")
             .await
-            .expect("/clear must succeed");
+            .expect("/clear must be answered");
 
-        let msg = channel
-            .recv()
-            .await
-            .expect("recv must not error")
-            .expect("/clear must forward a sentinel ChannelMessage");
-        assert_eq!(msg.text, "/clear");
-        assert_eq!(
-            msg.owner_key.as_deref(),
-            Some("acp:bob"),
-            "/clear sentinel must carry the connection's owner_key, not fall back to None/local"
+        // Dropping the entry closes the input, so `recv` ends instead of waiting.
+        agent.sessions.lock().remove(&session_id);
+        assert!(
+            channel.recv().await.expect("recv must not error").is_none(),
+            "/clear must not forward anything to the agent"
         );
     }
 }

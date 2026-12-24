@@ -3241,3 +3241,29 @@ async fn blank_reply_after_tool_result_and_checkpoint_is_not_a_fallback() {
     assert_matches!(&reply, ChatResponse::Text { text, .. } if text.is_empty());
     assert_eq!(*second_calls.lock().unwrap(), 0);
 }
+
+/// #7409: usage that Gemini reports while the stream is consumed reaches the router.
+#[tokio::test]
+async fn router_reads_gemini_stream_usage_after_the_stream_ends() {
+    let server = wiremock::MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_raw(
+            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"ok\"}]}}],\
+             \"usageMetadata\":{\"promptTokenCount\":3,\"candidatesTokenCount\":2}}\r\n\r\n",
+            "text/event-stream",
+        ))
+        .mount(&server)
+        .await;
+    let gemini = crate::gemini::GeminiProvider::new("k".into(), "gemini-2.0-flash".into(), 1024)
+        .with_base_url(server.uri());
+    let r = RouterProvider::new(vec![AnyProvider::Gemini(gemini)]);
+
+    let stream = r
+        .chat_stream(&[Message::from_legacy(Role::User, "q")])
+        .await
+        .unwrap();
+    collect_stream(stream).await.unwrap();
+
+    let usage = r.last_response_usage().expect("usage recorded");
+    assert_eq!((usage.input, usage.output), (3, 2));
+}

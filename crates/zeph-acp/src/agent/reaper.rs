@@ -7,7 +7,6 @@
 //! logic so session-lifecycle capacity management is isolated from dispatch logic in
 //! [`super`].
 
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use agent_client_protocol as acp;
@@ -21,10 +20,10 @@ impl ZephAcpAgentState {
     /// The task runs until the agent's `reaper_cancel` token is cancelled.
     /// Registered in `task_supervisor` for lifecycle observability.
     ///
-    /// Note: sessions evicted by the idle reaper are forcibly removed without sending a
-    /// cumulative usage summary. Only graceful `do_close_session` emits a final `UsageUpdate`.
+    /// An evicted session is drained like a closed one, so its state is persisted and its usage
+    /// recorded; no cumulative usage summary is sent to the client.
     pub fn start_idle_reaper(&self) {
-        let sessions = Arc::clone(&self.sessions);
+        let drain = self.session_drain();
         let idle_timeout = self.idle_timeout;
         let cancel = self.reaper_cancel.clone();
         self.task_supervisor.spawn(TaskDescriptor {
@@ -34,7 +33,7 @@ impl ZephAcpAgentState {
                 base_delay: std::time::Duration::from_secs(1),
             },
             factory: move || {
-                let sessions = Arc::clone(&sessions);
+                let drain = drain.clone();
                 let cancel = cancel.clone();
                 async move {
                     let mut interval = tokio::time::interval(std::time::Duration::from_mins(1));
@@ -54,24 +53,24 @@ impl ZephAcpAgentState {
                         .unwrap_or(u64::MAX);
                         let idle_timeout_ms =
                             u64::try_from(idle_timeout.as_millis()).unwrap_or(u64::MAX);
-                        let expired: Vec<acp::v1::schema::SessionId> = sessions
-                            .lock()
-                            .iter()
-                            .filter(|(_, e)| {
-                                let idle_ms =
-                                    now_ms.saturating_sub(e.last_active_ms.load(Ordering::Relaxed));
-                                e.output_rx.lock().is_some() && idle_ms > idle_timeout_ms
-                            })
-                            .map(|(id, _)| id.clone())
-                            .collect();
-                        for id in expired {
-                            if let Some(entry) = sessions.lock().remove(&id) {
-                                entry.cancel_signal.notify_one();
-                                tracing::debug!(
-                                    session_id = %id,
-                                    "evicted idle ACP session (timeout)"
-                                );
-                            }
+                        let expired: Vec<_> = {
+                            let mut sessions = drain.sessions().lock();
+                            let ids: Vec<acp::v1::schema::SessionId> = sessions
+                                .iter()
+                                .filter(|(_, e)| {
+                                    let idle_ms = now_ms
+                                        .saturating_sub(e.last_active_ms.load(Ordering::Relaxed));
+                                    e.output_rx.lock().is_some() && idle_ms > idle_timeout_ms
+                                })
+                                .map(|(id, _)| id.clone())
+                                .collect();
+                            ids.iter()
+                                .filter_map(|id| drain.take(&mut sessions, id))
+                                .inspect(|_| tracing::debug!("evicted idle ACP session (timeout)"))
+                                .collect()
+                        };
+                        for closing in expired {
+                            drain.spawn(closing);
                         }
                     }
                 }
@@ -79,41 +78,34 @@ impl ZephAcpAgentState {
         });
     }
 
-    /// Cancel the idle reaper task.
+    /// Cancel the idle reaper task, and with it the drains still running.
     pub fn shutdown(&self) {
         self.reaper_cancel.cancel();
     }
-    /// Evict the oldest idle session when the session limit is reached.
+
+    /// Evict the oldest idle session when the session limit is reached, draining it in the
+    /// background. A draining session no longer counts toward the limit.
     ///
     /// Idle is defined as: `output_rx` is `Some` (no prompt in flight).
-    /// The two separate `self.sessions.lock()` calls below are intentional: the first is
-    /// scoped to just the `.iter()` scan + `min_by_key` that picks the victim, so the lock
-    /// isn't held for that O(n) work any longer than necessary; the second (re-)acquires it to
-    /// remove the victim. That second guard, via `if let`'s temporary lifetime extension, stays
-    /// held for the rest of the block — including `entry.cancel_signal.notify_one()` and
-    /// `entry`'s `Drop` (which now also aborts its agent-loop `JoinHandle`, #6674) — which is
-    /// safe only because nothing on either path touches `self.sessions` again.
     pub(crate) fn evict_oldest_idle_session_if_full(&self) -> acp::Result<()> {
-        if self.sessions.lock().len() < self.max_sessions {
-            return Ok(());
-        }
-        let evict_id = {
-            let sessions = self.sessions.lock();
-            sessions
+        let drain = self.session_drain();
+        let closing = {
+            let mut sessions = self.sessions.lock();
+            if sessions.len() < self.max_sessions {
+                return Ok(());
+            }
+            let oldest = sessions
                 .iter()
                 .filter(|(_, e)| e.output_rx.lock().is_some())
                 .min_by_key(|(_, e)| e.last_active_ms.load(Ordering::Relaxed))
-                .map(|(id, _)| id.clone())
+                .map(|(id, _)| id.clone());
+            oldest.and_then(|id| drain.take(&mut sessions, &id))
         };
-        match evict_id {
-            Some(id) => {
-                if let Some(entry) = self.sessions.lock().remove(&id) {
-                    entry.cancel_signal.notify_one();
-                    tracing::debug!(session_id = %id, "evicted idle ACP session (LRU)");
-                }
-                Ok(())
-            }
-            None => Err(acp::Error::internal_error().data("session limit reached")),
-        }
+        let Some(closing) = closing else {
+            return Err(acp::Error::internal_error().data("session limit reached"));
+        };
+        tracing::debug!("evicted idle ACP session (LRU)");
+        drain.spawn(closing);
+        Ok(())
     }
 }

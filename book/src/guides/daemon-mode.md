@@ -54,7 +54,9 @@ The daemon:
 4. Runs under `DaemonSupervisor` with health monitoring
 5. Handles Ctrl-C for graceful shutdown (removes PID file)
 
-The agent uses a `LoopbackChannel` internally, which auto-approves confirmation prompts and bridges I/O between the A2A task processor and the agent loop via tokio mpsc channels.
+The agent uses a `LoopbackChannel` internally, which bridges I/O between the A2A task processor and the agent loop via tokio mpsc channels.
+
+Nobody can be asked to confirm a tool call in daemon mode, so by default every call that needs confirmation is declined. With the default `supervised` autonomy level and no `[tools.permissions]`, that covers file writes and edits, memory tools, web search, and most other tools that change something. Opt in with `[security] unattended_confirmation = "approve"`, or allow single tools with permission rules. See [Confirmations in Serve and Daemon Mode](../reference/security.md#confirmations-in-serve-and-daemon-mode) for the full list and examples.
 
 ## Connecting the TUI
 

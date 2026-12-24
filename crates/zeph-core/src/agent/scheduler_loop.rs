@@ -2176,14 +2176,7 @@ impl<C: crate::channel::Channel> Agent<C> {
                 }
                 continue;
             }
-            let prompt = format!(
-                "Sub-agent requests secret '{}'. Allow?{}",
-                crate::text::truncate_to_chars(&req.secret_key, 100),
-                req.reason.as_deref().map_or_default(|r| format!(
-                    " Reason: {}",
-                    crate::text::truncate_to_chars(r, 200)
-                ))
-            );
+            let prompt = secret_request_prompt(&req.secret_key, req.reason.as_deref());
             let approved = tokio::select! {
                 biased;
                 () = cancel.cancelled() => false,
@@ -2218,6 +2211,19 @@ impl<C: crate::channel::Channel> Agent<C> {
             }
         }
     }
+}
+
+/// The question put to the user for a sub-agent secret request, with both values bounded and
+/// invisible characters in the sub-agent's `reason` shown escaped.
+pub(super) fn secret_request_prompt(secret_key: &str, reason: Option<&str>) -> String {
+    format!(
+        "Sub-agent requests secret '{}'. Allow?{}",
+        crate::text::truncate_to_chars(secret_key, 100),
+        reason.map_or_default(|r| format!(
+            " Reason: {}",
+            crate::text::truncate_to_chars(&zeph_common::sanitize::escape_invisible(r), 200)
+        ))
+    )
 }
 
 /// Credential-scrub `msg` when `redact` is set.

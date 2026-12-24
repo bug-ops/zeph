@@ -296,6 +296,15 @@ impl<C: Channel> Agent<C> {
             tool_name,
             resolved,
         } = context;
+        // A rate-limited call never ran: it says nothing about the active skill either way.
+        if matches!(
+            outcome,
+            ToolResultKind::Ok(zeph_tools::ToolStatus::Synthetic(
+                zeph_tools::SyntheticKind::RateLimited
+            ))
+        ) {
+            return false;
+        }
         if outcome.is_failure() {
             let kind = tool_err_category.take().map_or_else(
                 || match outcome {

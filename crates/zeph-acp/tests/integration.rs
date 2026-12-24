@@ -3164,3 +3164,85 @@ async fn close_drains_off_the_dispatch_loop_and_reserves_the_id() {
         })
         .await;
 }
+
+/// Spawner whose agent loop stays in its drain, after the input has ended, until `release` is
+/// notified; it then reports whether the session was discarded.
+fn slow_drain_spawner(
+    release: Arc<tokio::sync::Notify>,
+    drained_tx: tokio::sync::mpsc::UnboundedSender<bool>,
+) -> AgentSpawner {
+    Arc::new(move |mut channel, _ctx, session| {
+        let release = Arc::clone(&release);
+        let drained_tx = drained_tx.clone();
+        Box::pin(async move {
+            while matches!(channel.recv().await, Ok(Some(_))) {}
+            release.notified().await;
+            let _ = drained_tx.send(session.discarded.is_cancelled());
+        })
+    })
+}
+
+fn ext_session_delete(session_id: &str) -> acp::v1::schema::ClientRequest {
+    let params = serde_json::json!({ "session_id": session_id }).to_string();
+    let params = Arc::from(serde_json::value::RawValue::from_string(params).expect("json"));
+    acp::v1::schema::ClientRequest::ExtMethodRequest(acp::v1::schema::ExtRequest::new(
+        "_session/delete",
+        params,
+    ))
+}
+
+/// #7415: the deprecated `_session/delete` drains the session like `session/delete`, without
+/// holding back the other requests of the connection.
+#[tokio::test(flavor = "current_thread")]
+async fn ext_session_delete_drains_the_session_off_the_dispatch_loop() {
+    let local = tokio::task::LocalSet::new();
+    Box::pin(local.run_until(async {
+        let workdir = temp_workdir();
+        let release = Arc::new(tokio::sync::Notify::new());
+        let (drained_tx, mut drained) = tokio::sync::mpsc::unbounded_channel();
+        let (sw, sr, cw, cr) = duplex_pair();
+        let server_fut = serve_connection(
+            slow_drain_spawner(Arc::clone(&release), drained_tx),
+            test_config("test-agent"),
+            sw,
+            sr,
+            "acp-local".to_owned(),
+        );
+        let client_fut = acp::Client
+            .v1()
+            .connect_with(acp::ByteStreams::new(cw, cr), async |cx| {
+                cx.send_request(acp::v1::schema::InitializeRequest::new(
+                    acp::schema::ProtocolVersion::LATEST,
+                ))
+                .block_task()
+                .await?;
+                let created = cx
+                    .send_request(acp::v1::schema::NewSessionRequest::new(workdir.path()))
+                    .block_task()
+                    .await?;
+                let id = created.session_id.to_string();
+
+                let first = cx.send_request(ext_session_delete(&id));
+                let unknown = cx
+                    .send_request(ext_session_delete("no-such-session"))
+                    .block_task()
+                    .await?;
+                assert_eq!(unknown["deleted"], false);
+                let again = cx.send_request(ext_session_delete(&id)).block_task().await;
+                let refused = format!("{:?}", again.expect_err("the id is reserved"));
+                assert!(refused.contains("session is closing"), "{refused}");
+
+                release.notify_one();
+                assert_eq!(first.block_task().await?["deleted"], true);
+                assert_eq!(drained.recv().await, Some(true), "discarded and drained");
+                Ok(())
+            });
+        tokio::select! {
+            res = server_fut => panic!("server exited before client: {res:?}"),
+            result = client_fut => {
+                assert!(result.is_ok(), "_session/delete failed: {result:?}");
+            }
+        }
+    }))
+    .await;
+}

@@ -120,6 +120,10 @@ impl<C: Channel> Agent<C> {
         self.tool_executor.set_skill_env(None);
         tracing::info!("{log_msg}");
         self.update_metrics(|m| m.cancellations += 1);
+        // Writes what the drop guards of abandoned calls queued.
+        if let Some(ref logger) = self.tool_orchestrator.audit_logger {
+            logger.flush().await;
+        }
         self.persist_cancelled_tool_results(tool_calls, None).await;
         if let Err(e) = self.channel.send("[Cancelled]").await {
             tracing::warn!(
@@ -575,13 +579,17 @@ impl<C: Channel> Agent<C> {
         // `ToolDispatchContext`, so the cache-lookup gate below, the cache-store gate in
         // `apply_tier_results`, the trust ratchet and sanitization share one registry scan.
 
+        // At Critical risk the policy gate refuses every call; a cached result must not bypass it.
+        let risk_critical =
+            *self.services.security.trajectory_risk_slot.read() == zeph_tools::RiskLevel::Critical;
         // Cache lookup: hits pre-built before dispatch; cache store happens after join_all.
         let cache_hits: Vec<Option<zeph_tools::ToolOutput>> = calls
             .iter()
             .zip(args_hashes.iter())
             .zip(repeat_blocked.iter())
             .map(|((call, &hash), &blocked)| {
-                if blocked
+                if risk_critical
+                    || blocked
                     || !zeph_tools::is_cacheable(
                         call.tool_id.as_str(),
                         mcp_tool_ids.contains(call.tool_id.as_str()),
@@ -1409,7 +1417,7 @@ impl<C: Channel> Agent<C> {
         clippy::type_complexity,
         reason = "execute_tier_join keeps the existing concrete type visible at the boundary where it is consumed"
     )]
-    async fn execute_tier_join(
+    pub(super) async fn execute_tier_join(
         &mut self,
         futs: Vec<ToolExecFut>,
         cancel: &tokio_util::sync::CancellationToken,
@@ -1418,32 +1426,34 @@ impl<C: Channel> Agent<C> {
         Option<Vec<Result<Option<zeph_tools::ToolOutput>, zeph_tools::ToolError>>>,
         crate::agent::error::AgentError,
     > {
-        let mut join_fut = std::pin::pin!(futures::future::join_all(futs));
         // Take elicitation_rx out of self so we can hold &mut self for handling.
         let mut elicitation_rx = self.services.mcp.elicitation_rx.take();
-        let result = loop {
-            tokio::select! {
-                // A canceled elicitation can let the tool finish at once; cancel must still win.
-                biased;
-                () = cancel.cancelled() => {
-                    self.services.mcp.elicitation_rx = elicitation_rx;
-                    self.cancel_tool_batch(tool_calls, "tool execution cancelled by user")
-                        .await?;
-                    return Ok(None);
-                }
-                results = &mut join_fut => break results,
-                event = recv_elicitation(&mut elicitation_rx) => {
-                    if let Some(ev) = event {
-                        self.handle_elicitation_event(ev).await;
-                    } else {
-                        tracing::debug!("elicitation channel closed during tier exec");
-                        elicitation_rx = None;
+        // The block drops unfinished calls, so their drop guards run before the batch is closed.
+        let results = {
+            let mut join_fut = std::pin::pin!(futures::future::join_all(futs));
+            loop {
+                tokio::select! {
+                    // A canceled elicitation can let the tool finish at once; cancel must win.
+                    biased;
+                    () = cancel.cancelled() => break None,
+                    results = &mut join_fut => break Some(results),
+                    event = recv_elicitation(&mut elicitation_rx) => {
+                        if let Some(ev) = event {
+                            self.handle_elicitation_event(ev).await;
+                        } else {
+                            tracing::debug!("elicitation channel closed during tier exec");
+                            elicitation_rx = None;
+                        }
                     }
                 }
             }
         };
         self.services.mcp.elicitation_rx = elicitation_rx;
-        Ok(Some(result))
+        if results.is_none() {
+            self.cancel_tool_batch(tool_calls, "tool execution cancelled by user")
+                .await?;
+        }
+        Ok(results)
     }
 
     #[expect(

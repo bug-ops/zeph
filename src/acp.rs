@@ -214,9 +214,9 @@ pub(crate) struct SharedCore {
 /// Build the resources common to `zeph serve-sessions` and standalone ACP session
 /// construction: provider, embedding provider, skill registry/matcher, and semantic memory.
 ///
-/// Contains no `supervisor.spawn` calls — callers that need supervised background tasks
-/// (overflow cleanup, egress drain, hot-reload watchers) spawn them themselves, after this
-/// returns, using the same `supervisor`.
+/// Its only task is the status-channel log, spawned through `supervisor`. Callers that need
+/// other supervised background tasks (overflow cleanup, egress drain, hot-reload watchers)
+/// spawn them themselves, after this returns, using the same `supervisor`.
 ///
 /// # Errors
 ///
@@ -226,7 +226,10 @@ pub(crate) async fn build_shared_core(
     app: &crate::bootstrap::AppBuilder,
     supervisor: &zeph_common::TaskSupervisor,
 ) -> anyhow::Result<SharedCore> {
-    let (provider, _status_tx, _status_rx) = app.build_provider().await?;
+    let (provider, _status_tx, status_rx) = app.build_provider().await?;
+    supervisor.spawn_oneshot(std::sync::Arc::from("server_status_log"), move || {
+        crate::log_status_events(status_rx, "server")
+    });
     let embedding_provider = app.create_embedding_provider(&provider);
     let budget_tokens = app.auto_budget_tokens(&provider);
     // Safe-mode gate (#6031): shared by ACP and `serve` (both build agents from this
@@ -1680,8 +1683,9 @@ const LOCAL_SHELL_TOOLS: &[&str] = &["bash"];
 /// Layers the IDE-proxied shell over `base`, or removes the local shell when the IDE has none.
 ///
 /// Fail-closed: without the `terminal` capability the local `ShellExecutor` would run commands
-/// with no IDE permission prompt (`LoopbackChannel::confirm` auto-approves), so the shell tool is
-/// withheld from both the tool definitions and dispatch instead of falling back.
+/// with no IDE permission prompt (an ACP session's channel answers every confirmation with yes),
+/// so the shell tool is withheld from both the tool definitions and dispatch instead of falling
+/// back.
 fn compose_ide_shell(
     base: std::sync::Arc<dyn ErasedToolExecutor>,
     shell: Option<zeph_acp::AcpShellExecutor>,
@@ -1953,6 +1957,12 @@ async fn spawn_acp_agent(
         ),
     ));
 
+    // Path rules of the IDE file tools match against the session directory they use.
+    let tool_directory = acp_ctx
+        .as_ref()
+        .and_then(|ctx| ctx.file_executor.as_ref())
+        .map(zeph_acp::AcpFileExecutor::tool_directory);
+
     let (base_composite, cancel_signal, provider_override, parent_tool_use_id): (
         Arc<dyn ErasedToolExecutor>,
         _,
@@ -2013,11 +2023,12 @@ async fn spawn_acp_agent(
     // plus any ACP-provided fs/shell overrides) behind one outermost TrustGateExecutor,
     // matching runner.rs. Previously only the base chain carried a gate, so memory/MCP/
     // skill-loader tools composed outside it bypassed Quarantine/Blocked entirely.
-    let trust_gated = crate::agent_setup::apply_common_tool_gating(
+    let trust_gated = crate::agent_setup::apply_tool_gating_in_directory(
         zeph_tools::DynExecutor(base_composite),
         &permission_policy,
         turn_trust_floor.clone(),
         mcp_ids_handle.clone(),
+        tool_directory,
     );
 
     // #5958: shared trajectory risk slot/signal queue — written by begin_turn(), read by
@@ -2493,12 +2504,17 @@ async fn spawn_acp_agent(
         tracing::error!("failed to load agent history: {e:#}");
     }
 
-    if let Err(e) = Box::pin(agent.run()).await {
+    if let Err(e) = Box::pin(agent.run_with_discard(&session_ctx.discarded)).await {
         tracing::error!("ACP agent loop error: {e:#}");
     }
 
     // The MCP manager and memory are shared by all ACP sessions, so only this agent shuts down.
-    agent.shutdown_session().await;
+    let llm = if session_ctx.discarded.is_cancelled() {
+        zeph_core::ShutdownLlmWork::Skip
+    } else {
+        zeph_core::ShutdownLlmWork::Run
+    };
+    agent.shutdown_session(llm).await;
 }
 
 /// Collect model keys from config when `acp.available_models` is not set.
@@ -3521,7 +3537,7 @@ mod tests {
     /// Regression test for #5575's ACP gap found in review: `spawn_acp_agent` built
     /// the base chain with NO `TrustGateExecutor` at all, so `diagnostics` (and any
     /// other unconfigured, non-MCP/non-readonly tool) reached `LoopbackChannel::confirm`
-    /// — which unconditionally returns `Ok(true)` — instead of ever producing
+    /// — which an ACP session answers with `Ok(true)` — instead of ever producing
     /// `ConfirmationRequired`. Now that `spawn_acp_agent` wraps the chain in
     /// `TrustGateExecutor` (mirroring `runner.rs`), the default `Supervised` autonomy
     /// must require confirmation for `diagnostics` here too.
@@ -3614,6 +3630,53 @@ mod tests {
             context: None,
             tool_call_id: None,
         }
+    }
+
+    /// The IDE `read_file` resolves a relative path against the session directory, so a path
+    /// rule written for that directory has to block it.
+    #[tokio::test]
+    async fn ide_file_tool_rules_match_the_session_directory() {
+        use zeph_config::tools::{PermissionAction, PermissionRule};
+        use zeph_tools::ToolExecutor as _;
+
+        let rules = [
+            ("/work/session/secrets/*", PermissionAction::Deny),
+            ("*", PermissionAction::Allow),
+        ]
+        .map(|(pattern, action)| PermissionRule {
+            pattern: pattern.to_owned(),
+            action,
+        });
+        let policy = zeph_tools::PermissionPolicy::new(std::collections::HashMap::from([(
+            "read_file".to_owned(),
+            rules.to_vec(),
+        )]));
+        let mut call = acp_test_call("read_file");
+        call.params
+            .insert("path".into(), serde_json::json!("secrets/key"));
+        let inner = || zeph_tools::DynExecutor(Arc::new(AcpTaggedMock("read_file")));
+
+        let gated = crate::agent_setup::apply_tool_gating_in_directory(
+            inner(),
+            &policy,
+            zeph_common::TurnTrustFloor::default(),
+            crate::agent_setup::mcp_ids_handle_for(&[]),
+            Some(zeph_tools::ToolDirectory::new(
+                "/work/session",
+                [zeph_tools::ToolName::new("read_file")],
+            )),
+        );
+        let result = gated.execute_tool_call(&call).await;
+        assert_matches!(result, Err(zeph_tools::ToolError::Blocked { .. }));
+
+        let without_directory = crate::agent_setup::apply_common_tool_gating(
+            inner(),
+            &policy,
+            zeph_common::TurnTrustFloor::default(),
+            crate::agent_setup::mcp_ids_handle_for(&[]),
+        );
+        let result = without_directory.execute_tool_call(&call).await;
+        assert_matches!(result, Ok(Some(_)));
     }
 
     /// Regression test for #5611: `spawn_acp_agent` composes `skill_loader -> memory ->
@@ -5501,6 +5564,7 @@ mod tests {
                 conversation_id: None,
                 working_dir: dir.path().to_path_buf(),
                 usage_queue: zeph_core::UsageQueue::default(),
+                discarded: tokio_util::sync::CancellationToken::new(),
             },
         ))
         .await;
@@ -5689,6 +5753,26 @@ mod tests {
         ":memory:".clone_into(&mut config.memory.sqlite_path);
         config.session.enabled = false;
         config
+    }
+
+    /// #7418: the server entry points log the provider's status channel instead of dropping it.
+    #[cfg(feature = "acp")]
+    #[tokio::test]
+    async fn build_shared_core_starts_the_status_log() {
+        let app = crate::bootstrap::AppBuilder::for_test(mock_acp_config());
+        let supervisor =
+            zeph_common::TaskSupervisor::new(tokio_util::sync::CancellationToken::new());
+
+        let _core = Box::pin(build_shared_core(&app, &supervisor))
+            .await
+            .expect("core");
+
+        assert!(
+            supervisor
+                .snapshot()
+                .iter()
+                .any(|task| &*task.name == "server_status_log")
+        );
     }
 
     #[cfg(feature = "acp")]

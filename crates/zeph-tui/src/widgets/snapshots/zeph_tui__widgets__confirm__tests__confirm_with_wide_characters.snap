@@ -1,0 +1,19 @@
+---
+source: crates/zeph-tui/src/widgets/confirm.rs
+expression: "rendered(&prompt, 60, 20)"
+---
+                                                            
+                                                            
+                                                            
+                                                            
+                                                            
+                                                            
+               ╭───────── Confirm ──────────╮               
+               │                            │               
+               │     Allow command: echo    │               
+               │漢 字 テ キ ス ト 漢 字 テ キ ス ト 漢 字 │               
+               │テ キ ス ト 漢 字 テ キ ス ト 漢 字 テ キ │               
+               │      ス ト 漢 字 テ キ ス ト ?     │               
+               │                            │               
+               │        [Y]es / [N]o        │               
+               ╰────────────────────────────╯

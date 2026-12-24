@@ -62,6 +62,7 @@ pub mod session_config;
 mod session_digest;
 pub mod shadow_sentinel;
 mod shutdown;
+pub use shutdown::ShutdownLlmWork;
 pub(crate) mod sidequest;
 mod skill_commands;
 mod skill_management;
@@ -425,12 +426,51 @@ impl<C: Channel> Agent<C> {
     /// # Errors
     ///
     /// Returns an error if the channel, LLM provider, or tool execution encounters a fatal error.
+    pub async fn run(&mut self) -> Result<(), error::AgentError>
+    where
+        C: 'static,
+    {
+        self.run_with_discard(&CancellationToken::new()).await
+    }
+
+    /// [`Self::run`] for a conversation that may be deleted while the agent runs.
+    ///
+    /// When `discard` is cancelled by the time the loop ends, the end-of-session LLM work of the
+    /// loop (autoDream and skill trace extraction) is left out. Cancel it before closing the
+    /// input, and follow with [`Self::shutdown_session`] and [`ShutdownLlmWork::Skip`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::run`].
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// # use tokio_util::sync::CancellationToken;
+    /// # use zeph_core::{Channel, ShutdownLlmWork, agent::Agent};
+    /// # async fn serve<C: Channel + 'static>(
+    /// #     agent: &mut Agent<C>,
+    /// #     deleted: CancellationToken,
+    /// # ) -> Result<(), zeph_core::AgentError> {
+    /// agent.run_with_discard(&deleted).await?;
+    /// let llm = if deleted.is_cancelled() {
+    ///     ShutdownLlmWork::Skip
+    /// } else {
+    ///     ShutdownLlmWork::Run
+    /// };
+    /// agent.shutdown_session(llm).await;
+    /// # Ok(())
+    /// # }
+    /// ```
     #[tracing::instrument(name = "core.agent.run", skip_all, level = "debug", err)]
     #[expect(
         clippy::too_many_lines,
         reason = "run keeps ordered steps together because they share state and control flow"
     )] // run loop is inherently large; each branch is independent
-    pub async fn run(&mut self) -> Result<(), error::AgentError>
+    pub async fn run_with_discard(
+        &mut self,
+        discard: &CancellationToken,
+    ) -> Result<(), error::AgentError>
     where
         C: 'static,
     {
@@ -754,12 +794,14 @@ impl<C: Channel> Agent<C> {
                 .await?;
         }
 
-        // autoDream: run background memory consolidation if conditions are met (#2697).
-        // Runs with a timeout — partial state is acceptable for MVP.
-        self.maybe_autodream().await;
+        if !discard.is_cancelled() {
+            // autoDream: run background memory consolidation if conditions are met (#2697).
+            // Runs with a timeout — partial state is acceptable for MVP.
+            self.maybe_autodream().await;
 
-        // AutoSkill A1: extract skill candidates from the completed session trace (spec 056).
-        self.maybe_extract_skills_from_trace().await;
+            // AutoSkill A1: extract skill candidates from the completed session trace (spec 056).
+            self.maybe_extract_skills_from_trace().await;
+        }
 
         // Flush trace collector on normal exit (C-04: Drop handles error/panic paths). This is
         // the last write of the session's trace.json — nothing runs after it, so unlike the
@@ -830,8 +872,21 @@ impl<C: Channel> Agent<C> {
             .and_then(|slot| slot.write().take());
         if let Some(new_provider) = taken {
             tracing::debug!(provider = new_provider.name(), "ACP model override applied");
-            self.set_provider(new_provider);
+            self.install_provider(new_provider);
         }
+    }
+
+    /// Install a provider swapped in at runtime, by `/provider` or an ACP model switch: bill its
+    /// embed calls and drop the state that belongs to the previous one.
+    fn install_provider(&mut self, provider: AnyProvider) {
+        let embed_usage = self
+            .runtime
+            .metrics
+            .usage_queue
+            .sink(zeph_memory::UsageSource::Background);
+        self.set_provider(provider.with_embed_usage_sink(embed_usage));
+        self.runtime.providers.runtime_overrides = state::RuntimeOverrides::default();
+        self.runtime.providers.cached_prompt_tokens = 0;
     }
 
     /// The single guarded path for reassigning `self.provider` after construction (#5437,

@@ -26,6 +26,8 @@ use crate::confirm::Inbox;
 use crate::streaming::{StreamingBuffer, StreamingSend};
 use tokio::sync::mpsc;
 
+/// Longest message Slack shows without splitting it, which would break a code block.
+const CONFIRM_BLOCK_LEN: usize = 4000;
 const EDIT_THROTTLE: Duration = Duration::from_secs(2);
 
 /// Slack channel adapter implementing edit-in-place streaming.
@@ -255,6 +257,21 @@ impl crate::confirm::ConfirmLoop for SlackChannel {
     async fn confirm_send_prompt(&mut self, text: &str) -> Result<(), ChannelError> {
         self.send(text).await
     }
+
+    async fn confirm_send_literal(&mut self, text: &str) -> Result<(), ChannelError> {
+        let channel_id = self
+            .channel_id
+            .as_deref()
+            .ok_or(ChannelError::NoActiveSession)?;
+        // Slack reads `<...>` even inside a code block, so the control characters are escaped.
+        for block in crate::confirm::code_blocks(text, CONFIRM_BLOCK_LEN) {
+            self.api
+                .post_message(channel_id, &crate::ask_user::escape_slack(&block))
+                .await
+                .map_err(ChannelError::other)?;
+        }
+        Ok(())
+    }
 }
 
 impl Channel for SlackChannel {
@@ -414,6 +431,39 @@ mod tests {
             buffer: StreamingBuffer::new(EDIT_THROTTLE),
             message_ts: None,
         }
+    }
+
+    #[tokio::test]
+    async fn confirmation_prompt_reaches_slack_as_an_escaped_code_block() {
+        use crate::confirm::ConfirmLoop as _;
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"ok": true, "ts": "1.2"})),
+            )
+            .mount(&server)
+            .await;
+        let mut channel = make_channel();
+        channel.api = api::SlackApi::with_base_url(server.uri(), "xoxb-test".into());
+        channel.channel_id = Some("C1".into());
+
+        channel
+            .confirm_send_literal("Allow command: cat <in >out && echo <https://x|y>?")
+            .await
+            .unwrap();
+
+        let requests = server.received_requests().await.unwrap();
+        let body: serde_json::Value = requests[0].body_json().unwrap();
+        assert_eq!(
+            body["text"].as_str(),
+            Some(
+                "```\nAllow command: cat &lt;in &gt;out &amp;&amp; echo &lt;https://x|y&gt;?\n```"
+            )
+        );
     }
 
     #[tokio::test]

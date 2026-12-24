@@ -26,6 +26,7 @@ pub const READONLY_TOOLS: &[&str] = &[
     "fetch",
     "load_skill",
     "invoke_skill",
+    "read_overflow",
 ];
 
 /// Returns `true` if `tool_id` is a native read-only tool.

@@ -898,3 +898,28 @@ async fn cocoon_null_content_reply_is_billed_and_is_an_empty_response() {
     assert_matches!(typed, Err(crate::LlmError::EmptyResponse { .. }));
     assert_eq!(provider.last_response_usage().unwrap().input, 7);
 }
+
+/// #7409: a usage chunk of a stream is recorded.
+#[tokio::test]
+async fn chat_stream_records_the_usage_chunk() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(
+            concat!(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":4,\"completion_tokens\":2}}\n\n",
+                "data: [DONE]\n\n",
+            ),
+            "text/event-stream",
+        ))
+        .mount(&server)
+        .await;
+
+    let provider = make_provider(&server.uri());
+    let stream = provider.chat_stream(&user_message("one")).await.unwrap();
+    let _: Vec<_> = stream.collect().await;
+
+    let usage = provider.last_response_usage().expect("usage recorded");
+    assert_eq!((usage.input, usage.output), (4, 2));
+}

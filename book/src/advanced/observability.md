@@ -148,7 +148,7 @@ Each row records:
 - **tokens_per_sec** — generation throughput (output_tokens / (latency_ms - first-token time) * 1000), filled in only for streamed calls where the first token was timed
 - **message_id** — links to conversation message (NULL for calls not tied to a message, such as planner, aggregator, verifier and background work)
 
-Background work is recorded too and counts against `max_daily_cents`: memory and learning tasks, orchestration (planning, inline tasks, verification), compaction, ACP session titles and resume condensation. A call is priced under the model that served it, and a router also bills each discarded attempt that returned usage. Embedding calls are recorded for OpenAI, OpenAI-compatible, Gonka and Cocoon providers. Standalone CLI commands that run without an agent, such as `zeph knowledge` and `zeph bench`, are not recorded.
+Background work is recorded too and counts against `max_daily_cents`: memory and learning tasks, orchestration (planning, inline tasks, verification), compaction, ACP session titles and resume condensation. A call is priced under the model that served it, and a router also bills each discarded attempt that returned usage. Embedding calls are recorded for OpenAI, OpenAI-compatible, Gemini, Gonka and Cocoon providers. Standalone CLI commands that run without an agent, such as `zeph knowledge` and `zeph bench`, are not recorded.
 
 Usage rows are written inline-awaited alongside cost tracking — no separate toggle or config needed. They honor the same `[cost] enabled` gate: when cost tracking is off, usage records are not written.
 

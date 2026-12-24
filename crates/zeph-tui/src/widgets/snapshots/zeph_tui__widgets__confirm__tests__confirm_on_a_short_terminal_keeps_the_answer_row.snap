@@ -1,0 +1,12 @@
+---
+source: crates/zeph-tui/src/widgets/confirm.rs
+expression: "rendered(&prompt, 60, 8)"
+---
+               ╭───────── Confirm ──────────╮               
+               │  Allow command: echo step; │               
+               │ echo step; echo step; echo │               
+               │ step; echo step; echo step;│               
+               │ echo step; echo step; echo │               
+               │    … [108 of 456 chars]    │               
+               │        [Y]es / [N]o        │               
+               ╰────────────────────────────╯

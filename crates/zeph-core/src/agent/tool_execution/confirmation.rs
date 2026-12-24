@@ -8,11 +8,44 @@
 //! Split out of `tier_loop.rs` — see that module for the orchestration entry point that calls
 //! into these gates.
 
+use std::sync::Arc;
+
 use tokio_util::sync::CancellationToken;
+use zeph_common::sanitize::escape_invisible;
 use zeph_tools::executor::ToolCall;
 
+use super::ToolExecFut;
 use crate::agent::Agent;
 use crate::channel::{Channel, ChannelError};
+
+/// Longest command or tool name a confirmation prompt shows.
+const PROMPT_TEXT_LIMIT: usize = 1000;
+
+/// The question for one call that needs approval.
+///
+/// A tool other than `bash` is always named, so its target cannot read as a shell command.
+/// Both texts come from the model, so hidden characters are escaped and long text is cut with a
+/// visible mark. `background` stands before the command, where a cut cannot remove it.
+fn confirmation_prompt(tool: &str, command: &str, background: bool) -> String {
+    let shown = |text: &str| {
+        let text = escape_invisible(text);
+        let total = text.chars().count();
+        if total <= PROMPT_TEXT_LIMIT {
+            return text;
+        }
+        let head: String = text.chars().take(PROMPT_TEXT_LIMIT).collect();
+        format!("{head}… [{PROMPT_TEXT_LIMIT} of {total} characters shown]")
+    };
+    if command.is_empty() {
+        format!("Allow tool: {}?", shown(tool))
+    } else if tool != "bash" {
+        format!("Allow {}: {}?", shown(tool), shown(command))
+    } else if background {
+        format!("Allow background command: {}?", shown(command))
+    } else {
+        format!("Allow command: {}?", shown(command))
+    }
+}
 
 impl<C: Channel> Agent<C> {
     /// Ask for a `[y/N]` answer, dismissing the prompt when the turn is canceled.
@@ -88,11 +121,13 @@ impl<C: Channel> Agent<C> {
                     tool_results[idx]
                 {
                     let tc = &tool_calls[idx];
-                    let prompt = if command.is_empty() {
-                        format!("Allow tool: {}?", tc.name)
-                    } else {
-                        format!("Allow command: {command}?")
-                    };
+                    let background = tc.name == "bash"
+                        && calls[idx]
+                            .params
+                            .get("background")
+                            .and_then(serde_json::Value::as_bool)
+                            == Some(true);
+                    let prompt = confirmation_prompt(tc.name.as_str(), command, background);
                     let Some(approved) = self.confirm_unless_cancelled(&prompt, cancel).await?
                     else {
                         self.cancel_tool_batch(tool_calls, "tool execution cancelled by user")
@@ -102,9 +137,18 @@ impl<C: Channel> Agent<C> {
                     Some(if approved {
                         // execute_tool_call_confirmed_erased bypasses check_trust; a second
                         // ConfirmationRequired here indicates a misconfigured executor stack.
-                        self.tool_executor
-                            .execute_tool_call_confirmed_erased(&calls[idx])
-                            .await
+                        let executor = Arc::clone(&self.tool_executor);
+                        let call = calls[idx].clone();
+                        let run: ToolExecFut = Box::pin(async move {
+                            executor.execute_tool_call_confirmed_erased(&call).await
+                        });
+                        let Some(mut results) = self
+                            .execute_tier_join(vec![run], cancel, tool_calls)
+                            .await?
+                        else {
+                            return Ok(true);
+                        };
+                        results.pop().unwrap_or(Ok(None))
                     } else {
                         Ok(Some(zeph_tools::ToolOutput::synthetic(
                             tc.name.clone(),
@@ -329,6 +373,230 @@ mod tests {
             assert_eq!(executed.load(Ordering::SeqCst), 0);
             assert!(cancelled_result_persisted(&agent));
         }
+    }
+
+    #[tokio::test]
+    async fn prompt_names_the_tool_and_its_real_target() {
+        use zeph_tools::ToolExecutor as _;
+
+        let gate = zeph_tools::TrustGateExecutor::new(
+            MockToolExecutor::no_tools(),
+            zeph_tools::PermissionPolicy::default(),
+        );
+        gate.set_effective_trust(zeph_tools::SkillTrustLevel::Trusted);
+        let call = ToolCall {
+            tool_id: "write".into(),
+            params: [("path", "/work/a"), ("content", "x"), ("command", "ls")]
+                .map(|(key, value)| (key.to_owned(), serde_json::json!(value)))
+                .into_iter()
+                .collect(),
+            attribution: zeph_tools::CallAttribution::default(),
+            context: None,
+            tool_call_id: None,
+        };
+        let Err(ToolError::ConfirmationRequired { command }) = gate.execute_tool_call(&call).await
+        else {
+            panic!("write needs approval");
+        };
+
+        assert_eq!(
+            super::confirmation_prompt("write", &command, false),
+            "Allow write: /work/a?"
+        );
+        assert_eq!(
+            super::confirmation_prompt("write", "", false),
+            "Allow tool: write?"
+        );
+    }
+
+    #[test]
+    fn long_prompt_text_is_cut_with_a_visible_mark() {
+        let at_limit = "x".repeat(super::PROMPT_TEXT_LIMIT);
+        assert_eq!(
+            super::confirmation_prompt("bash", &at_limit, false),
+            format!("Allow command: {at_limit}?")
+        );
+        assert_eq!(
+            super::confirmation_prompt("bash", &format!("{at_limit}y"), false),
+            format!("Allow command: {at_limit}… [1000 of 1001 characters shown]?")
+        );
+    }
+
+    #[tokio::test]
+    async fn prompt_shows_hidden_characters_and_names_background_runs() {
+        let cases = [
+            (Some(true), "Allow background command: "),
+            (Some(false), "Allow command: "),
+            (None, "Allow command: "),
+        ];
+        for (background, prefix) in cases {
+            let channel = MockChannel::new(vec![]).with_confirmations(vec![false]);
+            let prompts = Arc::clone(&channel.confirmed_prompts);
+            let mut agent = Agent::new(
+                mock_provider(vec![]),
+                channel,
+                create_test_registry(),
+                None,
+                5,
+                MockToolExecutor::no_tools(),
+            );
+            let tool_calls = [ToolUseRequest {
+                id: "id-1".into(),
+                name: "bash".into(),
+                input: serde_json::json!({}),
+            }];
+            let calls = [ToolCall {
+                tool_id: "bash".into(),
+                params: background
+                    .map(|value| ("background".to_owned(), serde_json::json!(value)))
+                    .into_iter()
+                    .collect(),
+                attribution: zeph_tools::CallAttribution::default(),
+                context: None,
+                tool_call_id: None,
+            }];
+            let mut results = [Err(ToolError::ConfirmationRequired {
+                command: "ls\r\u{202e}rm x".to_owned(),
+            })];
+
+            agent
+                .handle_confirmation_phase(
+                    &tool_calls,
+                    &calls,
+                    &mut results,
+                    &CancellationToken::new(),
+                )
+                .await
+                .unwrap();
+
+            assert_eq!(
+                *prompts.lock().unwrap(),
+                [format!(r"{prefix}ls\r\u{{202e}}rm x?")]
+            );
+        }
+    }
+
+    /// Writes an audit record when dropped, as the shell and MCP executors do for a run that
+    /// is abandoned.
+    struct RecordOnDrop(Arc<zeph_tools::AuditLogger>);
+
+    impl Drop for RecordOnDrop {
+        fn drop(&mut self) {
+            self.0.record(&zeph_tools::AuditEntry {
+                timestamp: zeph_tools::chrono_now(),
+                tool: "shell".into(),
+                command: "abandoned run".to_owned(),
+                result: zeph_tools::AuditResult::Cancelled,
+                duration_ms: 0,
+                error_category: None,
+                error_domain: None,
+                error_phase: None,
+                claim_source: None,
+                mcp_server_id: None,
+                injection_flagged: false,
+                embedding_anomalous: false,
+                cross_boundary_mcp_to_acp: false,
+                adversarial_policy_decision: None,
+                exit_code: None,
+                truncated: false,
+                policy_match: None,
+                correlation_id: None,
+                vigil_risk: None,
+                execution_env: None,
+                resolved_cwd: None,
+                scope_at_definition: None,
+                scope_at_dispatch: None,
+                attribution: zeph_tools::CallAttribution::default(),
+                source_kind: None,
+                trust_level: None,
+            });
+        }
+    }
+
+    /// An approved call that never returns.
+    struct HangingExecutor {
+        logger: Arc<zeph_tools::AuditLogger>,
+        started: Arc<tokio::sync::Notify>,
+    }
+
+    impl zeph_tools::ToolExecutor for HangingExecutor {
+        fn execute(
+            &self,
+            _response: &str,
+        ) -> impl Future<Output = Result<Option<zeph_tools::ToolOutput>, ToolError>> + Send
+        {
+            std::future::ready(Ok(None))
+        }
+
+        async fn execute_tool_call(
+            &self,
+            _call: &ToolCall,
+        ) -> Result<Option<zeph_tools::ToolOutput>, ToolError> {
+            let _record = RecordOnDrop(Arc::clone(&self.logger));
+            self.started.notify_one();
+            std::future::pending().await
+        }
+
+        zeph_tools::tool_executor_no_inner_defaults!();
+    }
+
+    #[tokio::test]
+    async fn cancel_during_a_confirmed_call_returns_and_writes_its_audit_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit.jsonl");
+        let config = zeph_tools::AuditConfig {
+            enabled: true,
+            destination: zeph_tools::AuditDestination::File(path.clone()),
+            ..Default::default()
+        };
+        let logger = Arc::new(
+            zeph_tools::AuditLogger::from_config(&config, false)
+                .await
+                .unwrap(),
+        );
+        let started = Arc::new(tokio::sync::Notify::new());
+        let executor = HangingExecutor {
+            logger: Arc::clone(&logger),
+            started: Arc::clone(&started),
+        };
+        let mut agent = Agent::new(
+            mock_provider(vec![]),
+            MockChannel::new(vec![]).with_confirmations(vec![true]),
+            create_test_registry(),
+            None,
+            5,
+            executor,
+        )
+        .with_audit_logger(logger);
+        let cancel = CancellationToken::new();
+        let calls = [ToolCall {
+            tool_id: "shell".into(),
+            params: serde_json::Map::new(),
+            attribution: zeph_tools::CallAttribution::default(),
+            context: None,
+            tool_call_id: None,
+        }];
+        let mut results = [Err(ToolError::ConfirmationRequired {
+            command: "sleep 600".to_owned(),
+        })];
+        let tool_calls = tool_use();
+        let cancel_once_started = async {
+            started.notified().await;
+            cancel.cancel();
+        };
+
+        let (cancelled, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::join!(
+                agent.handle_confirmation_phase(&tool_calls, &calls, &mut results, &cancel),
+                cancel_once_started
+            )
+        })
+        .await
+        .expect("cancel must end a confirmed call");
+
+        assert!(cancelled.unwrap());
+        let written = tokio::fs::read_to_string(&path).await.unwrap();
+        assert!(written.contains("abandoned run"), "{written}");
     }
 
     #[tokio::test]

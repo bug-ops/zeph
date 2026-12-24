@@ -40,8 +40,11 @@
 //! };
 //! let sb = build_sandbox(false)?;
 //! let mut cmd = Command::new("bash");
-//! cmd.arg("-c").arg("echo hello");
-//! sb.wrap(&mut cmd, &policy)?;
+//! cmd.arg("-c").arg("echo hello").stdin(std::process::Stdio::null());
+//! let guard = sb.wrap(&mut cmd, &policy)?;
+//! // Environment, working directory and output pipes are set after `wrap`.
+//! cmd.env_clear().stdout(std::process::Stdio::piped());
+//! # drop(guard);
 //! # Ok(())
 //! # }
 //! ```
@@ -180,6 +183,19 @@ pub enum SandboxError {
     Policy(String),
 }
 
+/// Files one wrapped command reads while it runs.
+///
+/// [`Sandbox::wrap`] returns it, and the caller keeps it until the child has ended. Dropping it
+/// earlier removes those files and may make the command fail to start. Every call has its own
+/// guard, so concurrent runs do not affect each other.
+///
+/// Backends that need no files return [`SandboxGuard::default`].
+#[derive(Debug, Default)]
+#[must_use = "keep the guard until the wrapped child has ended"]
+pub struct SandboxGuard {
+    _hosts_file: Option<tempfile::NamedTempFile>,
+}
+
 /// Operating-system sandbox backend.
 ///
 /// `wrap` is the sole entry point. Implementations rewrite a [`tokio::process::Command`]
@@ -191,6 +207,17 @@ pub enum SandboxError {
 /// - Must not spawn the child themselves — only rewrite `cmd`.
 /// - Must not use `unsafe` code.
 /// - When the profile is [`SandboxProfile::Off`], `wrap` MUST be a no-op.
+/// - The rewritten command must read `/dev/null` as its standard input.
+/// - Concurrent calls must not affect each other; per-call resources go into the returned
+///   [`SandboxGuard`].
+///
+/// # Contract for callers
+///
+/// - Set standard input to null before `wrap` and never after it: a backend may use it to hand
+///   data to the sandbox.
+/// - Set the environment, working directory, standard output, standard error and process group
+///   after `wrap`: a backend may discard what was set on `cmd` before.
+/// - Keep the returned [`SandboxGuard`] until the child has ended.
 pub trait Sandbox: Send + Sync + std::fmt::Debug {
     /// Short identifier for logging and diagnostics (e.g., `"macos-seatbelt"`, `"linux-bwrap"`).
     fn name(&self) -> &'static str;
@@ -201,6 +228,16 @@ pub trait Sandbox: Send + Sync + std::fmt::Debug {
     ///
     /// Returns [`SandboxError::UnsupportedPolicy`] when a required feature is missing.
     fn supports(&self, policy: &SandboxPolicy) -> Result<(), SandboxError>;
+
+    /// Whether the variable `name` may be set on a command wrapped with `policy`.
+    ///
+    /// A backend that starts a launcher outside the sandbox with the command's environment
+    /// refuses the variables that would change what that launcher runs. The caller withholds
+    /// every refused variable from the command.
+    fn admits_env_var(&self, name: &str, policy: &SandboxPolicy) -> bool {
+        let _ = (name, policy);
+        true
+    }
 
     /// Rewrite `cmd` to execute inside the OS sandbox described by `policy`.
     ///
@@ -214,7 +251,7 @@ pub trait Sandbox: Send + Sync + std::fmt::Debug {
         &self,
         cmd: &mut tokio::process::Command,
         policy: &SandboxPolicy,
-    ) -> Result<(), SandboxError>;
+    ) -> Result<SandboxGuard, SandboxError>;
 }
 
 /// Construct the best available [`Sandbox`] backend for the current platform.

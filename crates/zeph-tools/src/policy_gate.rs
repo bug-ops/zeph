@@ -196,9 +196,12 @@ impl<T: ToolExecutor> PolicyGateExecutor<T> {
                     let entry = AuditEntry {
                         command: truncate_params(&call.params),
                         policy_match: Some(trace.clone()),
+                        mcp_server_id: self.mcp_tool_ids.as_ref().and_then(|ids| {
+                            ids.snapshot().server_id(call.tool_id.as_str()).cloned()
+                        }),
                         ..AuditEntry::new(
                             call.tool_id.clone(),
-                            AuditResult::Success,
+                            AuditResult::Allowed,
                             call.attribution.clone(),
                         )
                     };
@@ -269,26 +272,7 @@ impl<T: ToolExecutor> ToolExecutor for PolicyGateExecutor<T> {
 
     async fn execute_tool_call(&self, call: &ToolCall) -> Result<Option<ToolOutput>, ToolError> {
         self.check_policy(call).await?;
-        let result = self.inner.execute_tool_call(call).await;
-        if let Ok(Some(_)) = &result
-            && let Some(audit) = &self.audit
-            && let Some(server_id) = self
-                .mcp_tool_ids
-                .as_ref()
-                .and_then(|ids| ids.snapshot().server_id(call.tool_id.as_str()).cloned())
-        {
-            let entry = AuditEntry {
-                command: truncate_params(&call.params),
-                mcp_server_id: Some(server_id),
-                ..AuditEntry::new(
-                    call.tool_id.clone(),
-                    AuditResult::Success,
-                    call.attribution.clone(),
-                )
-            };
-            audit.log(&entry).await;
-        }
-        result
+        self.inner.execute_tool_call(call).await
     }
 
     // MED-04: policy is also enforced on confirmed calls — user confirmation does not
@@ -430,6 +414,70 @@ mod tests {
 
             tool_call_id: None,
         }
+    }
+
+    #[derive(Debug)]
+    struct FailingExecutor;
+
+    impl ToolExecutor for FailingExecutor {
+        fn execute(
+            &self,
+            _: &str,
+        ) -> impl std::future::Future<Output = Result<Option<ToolOutput>, ToolError>> + Send
+        {
+            std::future::ready(Ok(None))
+        }
+
+        fn execute_tool_call(
+            &self,
+            _: &ToolCall,
+        ) -> impl std::future::Future<Output = Result<Option<ToolOutput>, ToolError>> + Send
+        {
+            std::future::ready(Err(ToolError::Timeout { timeout_secs: 1 }))
+        }
+
+        crate::tool_executor_no_inner_defaults!();
+    }
+
+    #[tokio::test]
+    async fn allowed_call_that_fails_leaves_no_success_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit.log");
+        let config = crate::config::AuditConfig {
+            destination: crate::config::AuditDestination::File(path.clone()),
+            ..Default::default()
+        };
+        let audit = Arc::new(AuditLogger::from_config(&config, false).await.unwrap());
+        let policy = PolicyConfig {
+            enabled: true,
+            default_effect: DefaultEffect::Allow,
+            rules: vec![],
+            policy_file: None,
+            policy_provider: ProviderName::default(),
+        };
+        let (writer, handle) = crate::McpToolIdsHandle::with_writer();
+        let mut ids = crate::McpToolIds::default();
+        ids.insert("srv_lookup".into(), "srv".into());
+        writer.publish(ids);
+        let gate = PolicyGateExecutor::new(
+            FailingExecutor,
+            Arc::new(PolicyEnforcer::compile(&policy).unwrap()),
+            Arc::new(RwLock::new(PolicyContext {
+                trust_level: SkillTrustLevel::Trusted,
+                env: HashMap::new(),
+            })),
+        )
+        .with_audit(audit)
+        .with_mcp_tool_ids(handle);
+
+        gate.execute_tool_call(&make_call("srv_lookup"))
+            .await
+            .unwrap_err();
+
+        let log = std::fs::read_to_string(&path).unwrap();
+        let entry: serde_json::Value = serde_json::from_str(log.trim()).unwrap();
+        assert_eq!(entry["result"]["type"], "allowed");
+        assert_eq!(entry["mcp_server_id"], "srv");
     }
 
     #[derive(Debug)]

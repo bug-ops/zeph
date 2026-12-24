@@ -26,7 +26,7 @@ Persistence and Resume](session-persistence.md) — a session created here can b
 | `POST /sessions` | Create a session |
 | `GET /sessions` | List live session ids |
 | `GET /sessions/:id` | Durable metadata + live status (works even for a session whose actor has ended — it's still resumable) |
-| `DELETE /sessions/:id` | End a live session |
+| `DELETE /sessions/:id` | Interrupt and end a session: cancels its turn and drops its queued prompts |
 | `POST /sessions/:id/prompt` | Submit a prompt (fire-and-forget; `202 Accepted` once queued) |
 | `GET /sessions/:id/events` | Server-Sent Events stream of the session's output (tokens, tool calls, tool results, turn completion) |
 | `POST /sessions/:id/answer` | Answer a pending `ask_user` question announced as an `ask_user` event on the stream (`204`; `409` if no matching question; `422` for an invalid selection). With no stream client connected, a question is declined at once |
@@ -52,11 +52,25 @@ to catch up from.
 
 ## Idle Eviction
 
-A background task (`serve.evict`) periodically scans for sessions with no attached output
-subscribers whose activity has gone stale past `session_idle_ttl_secs`, and ends them —
+A background task (`serve.evict`) periodically scans for sessions that are between turns, have no
+attached output subscribers and have been unused for `session_idle_ttl_secs`, and ends them —
 freeing the OS thread and in-memory state. The session itself isn't deleted: its durable log
 remains on disk and it can be resumed again later (via this API, `/conv resume`, or `zeph
 sessions resume`), which spins up a fresh `SessionActor` and replays the log.
+
+While an ended session is still persisting its state, `prompt` and `events` wait for it (up to 20
+seconds) before reactivating it, and answer `503` if it has not finished by then.
+
+## Tool Confirmations
+
+Nobody can be asked to confirm a tool call over the REST API, so by default every call that needs confirmation is declined. With the default `supervised` autonomy level and no `[tools.permissions]`, that covers file writes and edits, memory tools, web search, and most other tools that change something. Opt in with `[security] unattended_confirmation = "approve"`, or allow single tools with permission rules. See [Confirmations in Serve and Daemon Mode](../reference/security.md#confirmations-in-serve-and-daemon-mode) for the full list and examples. Sessions on the `--acp` listener are not affected.
+
+## Stopping the Server
+
+On SIGTERM or Ctrl-C the server cancels the running turns, drops queued prompts and waits for
+every session to persist its state and usage records. Attached event streams end with their
+session, and so do the event streams of the ACP listener under `--acp`. A stop can take about 20 seconds, so set the stop timeout of a container or service
+manager accordingly.
 
 ## Authentication
 

@@ -7,10 +7,10 @@ use zeph_llm::mock::MockProvider;
 use zeph_llm::provider::{Message, MessageMetadata, Role};
 use zeph_memory::semantic::SemanticMemory;
 
-use crate::agent::Agent;
 use crate::agent::agent_tests::{
     MockChannel, MockToolExecutor, create_test_registry, mock_provider,
 };
+use crate::agent::{Agent, ShutdownLlmWork};
 
 #[tokio::test]
 async fn shutdown_summary_disabled_skips_llm() {
@@ -796,4 +796,116 @@ async fn shutdown_summary_and_session_digest_calls_are_billed() {
         (spend - expected.as_f64()).abs() < 1e-9,
         "{spend} vs {expected}"
     );
+}
+
+/// #7415: a deleted conversation is neither summarized nor digested.
+#[tokio::test]
+async fn shutdown_session_skip_makes_no_llm_call() {
+    let (mock, recorded) = MockProvider::default().with_recording();
+    let memory = SemanticMemory::new(
+        ":memory:",
+        "http://127.0.0.1:1",
+        None,
+        AnyProvider::Mock(MockProvider::default()),
+        "test-model",
+    )
+    .await
+    .unwrap();
+    let cid = memory.sqlite().create_conversation().await.unwrap();
+    let mut agent = Agent::new(
+        AnyProvider::Mock(mock),
+        MockChannel::new(vec![]),
+        create_test_registry(),
+        None,
+        5,
+        MockToolExecutor::no_tools(),
+    )
+    .with_memory(std::sync::Arc::new(memory), cid, 100, 5, 1000)
+    .with_shutdown_summary_config(true, 4, 20, 10);
+    agent.services.memory.compaction.digest_config.enabled = true;
+    for i in 0..5 {
+        agent.msg.messages.push(Message {
+            role: Role::User,
+            content: format!("user message {i}"),
+            parts: vec![],
+            metadata: MessageMetadata::default(),
+        });
+    }
+
+    agent.shutdown_session(ShutdownLlmWork::Skip).await;
+    assert_eq!(recorded.lock().unwrap().len(), 0);
+
+    agent.shutdown_session(ShutdownLlmWork::Run).await;
+    assert_ne!(
+        recorded.lock().unwrap().len(),
+        0,
+        "the setup reaches the LLM"
+    );
+}
+
+/// #7415: `run` starts its end-of-session work before the shutdown, so it needs the token.
+#[tokio::test]
+async fn a_discarded_run_leaves_out_autodream() {
+    let mut agent = Agent::new(
+        mock_provider(vec![]),
+        MockChannel::new(vec![]),
+        create_test_registry(),
+        None,
+        5,
+        MockToolExecutor::no_tools(),
+    );
+    agent.services.memory.subsystems.autodream_config.enabled = true;
+    let discard = tokio_util::sync::CancellationToken::new();
+    discard.cancel();
+    let sessions = |agent: &Agent<MockChannel>| {
+        agent
+            .services
+            .memory
+            .subsystems
+            .autodream
+            .sessions_since_consolidation
+    };
+
+    Box::pin(agent.run_with_discard(&discard)).await.unwrap();
+    assert_eq!(sessions(&agent), 0);
+
+    Box::pin(agent.run()).await.unwrap();
+    assert_eq!(sessions(&agent), 1);
+}
+
+/// #7405: an entry queued by a caller that cannot await, such as a drop guard, reaches the file
+/// at shutdown.
+#[tokio::test]
+async fn shutdown_writes_queued_audit_entries() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("audit.jsonl");
+    let config = zeph_tools::AuditConfig {
+        enabled: true,
+        destination: zeph_tools::AuditDestination::File(path.clone()),
+        ..Default::default()
+    };
+    let logger = std::sync::Arc::new(
+        zeph_tools::AuditLogger::from_config(&config, false)
+            .await
+            .unwrap(),
+    );
+    let mut agent = Agent::new(
+        mock_provider(vec![]),
+        MockChannel::new(vec![]),
+        create_test_registry(),
+        None,
+        5,
+        MockToolExecutor::no_tools(),
+    )
+    .with_audit_logger(std::sync::Arc::clone(&logger));
+    logger.record(&zeph_tools::AuditEntry::new(
+        zeph_tools::ToolName::new("bash"),
+        zeph_tools::AuditResult::Cancelled,
+        zeph_tools::CallAttribution::default(),
+    ));
+
+    Box::pin(agent.shutdown()).await;
+
+    let content = std::fs::read_to_string(&path).unwrap();
+    assert!(content.contains("bash"), "{content}");
 }

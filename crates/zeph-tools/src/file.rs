@@ -197,15 +197,7 @@ impl FileExecutor {
     }
 
     fn validate_path(&self, path: &Path) -> Result<PathBuf, ToolError> {
-        let path = expand_tilde(path.to_path_buf());
-        let resolved = if path.is_absolute() {
-            path
-        } else {
-            std::env::current_dir()
-                .unwrap_or_else(|_| PathBuf::from("."))
-                .join(path)
-        };
-        let normalized = normalize_path(&resolved);
+        let normalized = absolute_path(path);
         // Ancestor-resolved rather than a plain `canonicalize()` (via
         // `zeph_common::security::validate_path_within`) because the target may not exist
         // yet (writing a new file) — only the shared containment check is reused (#6032 SEC-2).
@@ -778,6 +770,19 @@ impl ToolExecutor for FileExecutor {
     }
 
     crate::tool_executor_no_inner_defaults!();
+}
+
+/// The absolute, lexically normalized form of `path`, as the file tools open it.
+///
+/// Permission rules match this form too, so it must stay the one `validate_path` uses.
+pub(crate) fn absolute_path(path: &Path) -> PathBuf {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    join_normalized(&cwd, &expand_tilde(path.to_path_buf()))
+}
+
+/// `path` joined to `base` when it is relative, then lexically normalized. `~` stays as written.
+pub(crate) fn join_normalized(base: &Path, path: &Path) -> PathBuf {
+    normalize_path(&base.join(path))
 }
 
 /// Lexically normalize a path by collapsing `.` and `..` components without

@@ -22,6 +22,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
@@ -47,7 +48,7 @@ use crate::executor::{
 };
 use crate::filter::{OutputFilterRegistry, sanitize_output};
 use crate::permissions::{PermissionAction, PermissionPolicy};
-use crate::sandbox::{Sandbox, SandboxPolicy};
+use crate::sandbox::{Sandbox, SandboxGuard, SandboxPolicy};
 
 pub mod background;
 pub use background::BackgroundRunSnapshot;
@@ -953,104 +954,14 @@ impl ShellExecutor {
         skip_confirm: bool,
         resolved: &ResolvedContext,
     ) -> Result<BlockResult, ToolError> {
-        self.check_permissions(block, skip_confirm).await?;
-        self.validate_sandbox_with_cwd(block, &resolved.cwd)?;
-
-        let (snapshot, snapshot_warning, snap_paths) = self.capture_snapshot_for(block)?;
-
-        if let Some(ref tx) = self.tool_event_tx {
-            let sandbox_profile = self
-                .sandbox_policy
-                .as_ref()
-                .map(|p| format!("{:?}", p.profile));
-            // Non-terminal streaming event: use try_send (drop on full).
-            let _ = tx.try_send(ToolEvent::Started {
-                tool_name: ToolName::new("bash"),
-                command: block.to_owned(),
-                sandbox_profile,
-                resolved_cwd: Some(resolved.cwd.display().to_string()),
-                execution_env: resolved.name.clone(),
-            });
-        }
-
-        let start = Instant::now();
-        let sandbox_pair = self
-            .sandbox
-            .as_ref()
-            .zip(self.sandbox_policy.as_ref())
-            .map(|(sb, pol)| (sb.as_ref(), pol));
-        let BashRun {
-            mut envelope,
-            out,
-            termination,
-        } = execute_bash_with_context(
-            block,
-            self.timeout,
-            self.tool_event_tx.as_ref(),
-            None,
-            self.cancel_token.as_ref(),
-            resolved,
-            sandbox_pair,
-        )
-        .await;
-        let exit_code = envelope.exit_code;
-        if self.is_cancelled_exit(exit_code, termination) {
-            return Err(ToolError::Cancelled);
-        }
-        let duration_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
-
-        if let Some(snap) = snapshot
-            && let Some(surviving) = self
-                .maybe_rollback(snap, block, exit_code, duration_ms)
-                .await
-            && self.checkpoints_enabled
-        {
-            self.record_checkpoint(surviving, block, snap_paths);
-        }
-
-        if let Some(err) = self
-            .classify_and_audit(block, &out, termination, exit_code, duration_ms)
-            .await
-        {
-            self.emit_completed(block, &out, false, None, None).await;
-            return Err(err);
-        }
-
-        let status = ToolStatus::from_exit_code(exit_code);
-        let (filtered, per_block_stats) = self.apply_output_filter(block, &out, exit_code);
-
-        self.emit_completed(
-            block,
-            &out,
-            !status.is_failure(),
-            per_block_stats.clone(),
-            None,
-        )
-        .await;
-
-        // Mark truncated if output was shortened during filtering.
-        envelope.truncated = filtered.len() < out.len();
-
-        self.log_audit_with_context(
-            block,
-            audit_result_for(status, &out),
-            duration_ms,
-            None,
-            Some(exit_code),
-            envelope.truncated,
-            resolved,
-        )
-        .await;
-
-        let output_line = match snapshot_warning {
-            Some(warn) => format!("{warn}\n$ {block}\n{filtered}"),
-            None => format!("$ {block}\n{filtered}"),
-        };
+        let run = self
+            .run_audited(block, skip_confirm, resolved, None)
+            .await?;
         Ok(BlockResult {
-            output_line,
-            filter_stats: per_block_stats,
-            envelope,
-            status,
+            output_line: run.output_line(block),
+            filter_stats: run.filter_stats,
+            envelope: run.envelope,
+            status: run.status,
         })
     }
 
@@ -1067,6 +978,36 @@ impl ShellExecutor {
         resolved: &ResolvedContext,
         tool_call_id: Option<&zeph_common::ToolExecutionId>,
     ) -> Result<Option<ToolOutput>, ToolError> {
+        let run = self
+            .run_audited(command, skip_confirm, resolved, tool_call_id)
+            .await?;
+        Ok(Some(ToolOutput {
+            tool_name: ToolName::new("bash"),
+            summary: run.output_line(command),
+            blocks_executed: 1,
+            filter_stats: run.filter_stats,
+            diff: None,
+            streamed: false,
+            terminal_id: None,
+            locations: None,
+            raw_response: None,
+            claim_source: Some(ClaimSource::Shell),
+            status: run.status,
+            ..Default::default()
+        }))
+    }
+
+    /// Check, run and audit one foreground command.
+    ///
+    /// A started run leaves exactly one final audit entry, also when this future is dropped:
+    /// see [`AbandonedRun`].
+    async fn run_audited(
+        &self,
+        command: &str,
+        skip_confirm: bool,
+        resolved: &ResolvedContext,
+        tool_call_id: Option<&zeph_common::ToolExecutionId>,
+    ) -> Result<CompletedRun, ToolError> {
         self.check_permissions(command, skip_confirm).await?;
         self.validate_sandbox_with_cwd(command, &resolved.cwd)?;
 
@@ -1077,6 +1018,7 @@ impl ShellExecutor {
                 .sandbox_policy
                 .as_ref()
                 .map(|p| format!("{:?}", p.profile));
+            // Non-terminal streaming event: use try_send (drop on full).
             let _ = tx.try_send(ToolEvent::Started {
                 tool_name: ToolName::new("bash"),
                 command: command.to_owned(),
@@ -1092,6 +1034,15 @@ impl ShellExecutor {
             .as_ref()
             .zip(self.sandbox_policy.as_ref())
             .map(|(sb, pol)| (sb.as_ref(), pol));
+        // Declared before the run future, so a drop kills the child before this acts.
+        let mut abandoned = AbandonedRun {
+            executor: self,
+            command,
+            resolved,
+            started: start,
+            snapshot,
+            armed: true,
+        };
         let BashRun {
             mut envelope,
             out,
@@ -1107,42 +1058,50 @@ impl ShellExecutor {
         )
         .await;
         let exit_code = envelope.exit_code;
-        if self.is_cancelled_exit(exit_code, termination) {
-            return Err(ToolError::Cancelled);
-        }
         let duration_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let cancelled = self.is_cancelled_exit(exit_code, termination);
 
-        if let Some(snap) = snapshot
+        if let Some(snap) = abandoned.snapshot.take()
             && let Some(surviving) = self
                 .maybe_rollback(snap, command, exit_code, duration_ms)
                 .await
             && self.checkpoints_enabled
+            && !cancelled
         {
             self.record_checkpoint(surviving, command, snap_paths);
         }
 
-        if let Some(err) = self
-            .classify_and_audit(command, &out, termination, exit_code, duration_ms)
-            .await
-        {
+        if cancelled {
+            // Still armed: dropping it records the `cancelled` entry.
+            drop(abandoned);
+            self.flush_audit().await;
+            return Err(ToolError::Cancelled);
+        }
+
+        if let Some((result, err)) = self.classify_failure(&out, termination, exit_code) {
+            abandoned.disarm();
+            self.log_audit(command, result, duration_ms, None, Some(exit_code), false)
+                .await;
             self.emit_completed(command, &out, false, None, None).await;
             return Err(err);
         }
 
         let status = ToolStatus::from_exit_code(exit_code);
-        let (filtered, per_command_stats) = self.apply_output_filter(command, &out, exit_code);
+        let (filtered, filter_stats) = self.apply_output_filter(command, &out, exit_code);
 
         self.emit_completed(
             command,
             &out,
             !status.is_failure(),
-            per_command_stats.clone(),
+            filter_stats.clone(),
             None,
         )
         .await;
 
+        // Mark truncated if output was shortened during filtering.
         envelope.truncated = filtered.len() < out.len();
 
+        abandoned.disarm();
         self.log_audit_with_context(
             command,
             audit_result_for(status, &out),
@@ -1154,24 +1113,13 @@ impl ShellExecutor {
         )
         .await;
 
-        let output_line = match snapshot_warning {
-            Some(warn) => format!("{warn}\n$ {command}\n{filtered}"),
-            None => format!("$ {command}\n{filtered}"),
-        };
-        Ok(Some(ToolOutput {
-            tool_name: ToolName::new("bash"),
-            summary: output_line,
-            blocks_executed: 1,
-            filter_stats: per_command_stats,
-            diff: None,
-            streamed: false,
-            terminal_id: None,
-            locations: None,
-            raw_response: None,
-            claim_source: Some(ClaimSource::Shell),
+        Ok(CompletedRun {
+            envelope,
+            filtered,
+            filter_stats,
             status,
-            ..Default::default()
-        }))
+            snapshot_warning,
+        })
     }
 
     #[expect(
@@ -1267,6 +1215,29 @@ impl ShellExecutor {
         exit_code: i32,
         duration_ms: u64,
     ) -> Option<TransactionSnapshot> {
+        match self.rollback_and_record(snap, block, exit_code, duration_ms) {
+            RollbackStep::Kept(snap) => Some(snap),
+            RollbackStep::RolledBack(event) => {
+                self.flush_audit().await;
+                if let Some(ref tx) = self.tool_event_tx
+                    && let Some(event) = event
+                {
+                    // Terminal event: must deliver. Use send().await.
+                    let _ = tx.send(event).await;
+                }
+                None
+            }
+        }
+    }
+
+    /// The part of a rollback that needs no `.await`, so a `Drop` implementation can run it.
+    fn rollback_and_record(
+        &self,
+        snap: TransactionSnapshot,
+        block: &str,
+        exit_code: i32,
+        duration_ms: u64,
+    ) -> RollbackStep {
         let should_rollback = self.auto_rollback
             && if self.auto_rollback_exit_codes.is_empty() {
                 exit_code >= 2
@@ -1274,8 +1245,7 @@ impl ShellExecutor {
                 self.auto_rollback_exit_codes.contains(&exit_code)
             };
         if !should_rollback {
-            // Snapshot survives — return to caller for optional checkpoint recording.
-            return Some(snap);
+            return RollbackStep::Kept(snap);
         }
         match snap.rollback() {
             Ok(report) => {
@@ -1284,7 +1254,7 @@ impl ShellExecutor {
                     deleted = report.deleted_count,
                     "transaction rollback completed"
                 );
-                self.log_audit(
+                self.record_audit(
                     block,
                     AuditResult::Rollback {
                         restored: report.restored_count,
@@ -1294,25 +1264,20 @@ impl ShellExecutor {
                     None,
                     Some(exit_code),
                     false,
-                )
-                .await;
-                if let Some(ref tx) = self.tool_event_tx {
-                    // Terminal event: must deliver. Use send().await.
-                    let _ = tx
-                        .send(ToolEvent::Rollback {
-                            tool_name: ToolName::new("bash"),
-                            command: block.to_owned(),
-                            restored_count: report.restored_count,
-                            deleted_count: report.deleted_count,
-                        })
-                        .await;
-                }
+                    None,
+                );
+                RollbackStep::RolledBack(Some(ToolEvent::Rollback {
+                    tool_name: ToolName::new("bash"),
+                    command: block.to_owned(),
+                    restored_count: report.restored_count,
+                    deleted_count: report.deleted_count,
+                }))
             }
             Err(e) => {
                 tracing::error!(err = %e, "transaction rollback failed");
+                RollbackStep::RolledBack(None)
             }
         }
-        None
     }
 
     /// Record a checkpoint for the given command if checkpoints are enabled.
@@ -1349,65 +1314,42 @@ impl ShellExecutor {
                     .is_some_and(CancellationToken::is_cancelled))
     }
 
-    async fn classify_and_audit(
+    /// The audit result and error of a run that did not end normally.
+    fn classify_failure(
         &self,
-        block: &str,
         out: &str,
         termination: BashTermination,
         exit_code: i32,
-        duration_ms: u64,
-    ) -> Option<ToolError> {
+    ) -> Option<(AuditResult, ToolError)> {
         let message = || out.lines().take(3).collect::<Vec<_>>().join("; ");
         match termination {
-            BashTermination::TimedOut => {
-                self.log_audit(
-                    block,
-                    AuditResult::Timeout,
-                    duration_ms,
-                    None,
-                    Some(exit_code),
-                    false,
-                )
-                .await;
-                Some(ToolError::Timeout {
+            BashTermination::TimedOut => Some((
+                AuditResult::Timeout,
+                ToolError::Timeout {
                     timeout_secs: self.timeout.as_secs(),
-                })
-            }
-            BashTermination::Cancelled => Some(ToolError::Cancelled),
-            BashTermination::LaunchFailed => {
-                self.log_audit(
-                    block,
-                    AuditResult::Error {
-                        message: out.to_owned(),
-                    },
-                    duration_ms,
-                    None,
-                    Some(exit_code),
-                    false,
-                )
-                .await;
-                Some(ToolError::Shell {
+                },
+            )),
+            BashTermination::Cancelled => Some((AuditResult::Cancelled, ToolError::Cancelled)),
+            BashTermination::LaunchFailed => Some((
+                AuditResult::Error {
+                    message: out.to_owned(),
+                },
+                ToolError::Shell {
                     exit_code,
                     category: crate::error_taxonomy::ToolErrorCategory::PermanentFailure,
                     message: message(),
-                })
-            }
+                },
+            )),
             BashTermination::Exited => {
                 let category = classify_shell_exit(exit_code, out)?;
-                self.log_audit(
-                    block,
+                Some((
                     AuditResult::Error { message: message() },
-                    duration_ms,
-                    None,
-                    Some(exit_code),
-                    false,
-                )
-                .await;
-                Some(ToolError::Shell {
-                    exit_code,
-                    category,
-                    message: message(),
-                })
+                    ToolError::Shell {
+                        exit_code,
+                        category,
+                        message: message(),
+                    },
+                ))
             }
         }
     }
@@ -1611,7 +1553,7 @@ impl ShellExecutor {
         // Step 1: base env = process env.
         let mut env: HashMap<String, String> = std::env::vars().collect();
 
-        // Step 2: filter env_blocklist (prefix match, consistent with build_bash_command).
+        // Step 2: filter env_blocklist (prefix match).
         env.retain(|k, _| {
             !self
                 .env_blocklist
@@ -1891,6 +1833,40 @@ impl ShellExecutor {
         }
     }
 
+    /// Queue a shell audit entry without waiting.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "These independent inputs are required together at this boundary; a parameter struct would only relocate them."
+    )]
+    fn record_audit(
+        &self,
+        command: &str,
+        result: AuditResult,
+        duration_ms: u64,
+        error: Option<&ToolError>,
+        exit_code: Option<i32>,
+        truncated: bool,
+        resolved: Option<&ResolvedContext>,
+    ) {
+        if let Some(ref logger) = self.audit_logger {
+            logger.record(&Self::build_audit_entry(
+                command,
+                result,
+                duration_ms,
+                error,
+                exit_code,
+                truncated,
+                resolved,
+            ));
+        }
+    }
+
+    async fn flush_audit(&self) {
+        if let Some(ref logger) = self.audit_logger {
+            logger.flush().await;
+        }
+    }
+
     async fn log_audit(
         &self,
         command: &str,
@@ -1900,18 +1876,16 @@ impl ShellExecutor {
         exit_code: Option<i32>,
         truncated: bool,
     ) {
-        if let Some(ref logger) = self.audit_logger {
-            let entry = Self::build_audit_entry(
-                command,
-                result,
-                duration_ms,
-                error,
-                exit_code,
-                truncated,
-                None,
-            );
-            logger.log(&entry).await;
-        }
+        self.record_audit(
+            command,
+            result,
+            duration_ms,
+            error,
+            exit_code,
+            truncated,
+            None,
+        );
+        self.flush_audit().await;
     }
 
     #[expect(
@@ -1928,18 +1902,16 @@ impl ShellExecutor {
         truncated: bool,
         resolved: &ResolvedContext,
     ) {
-        if let Some(ref logger) = self.audit_logger {
-            let entry = Self::build_audit_entry(
-                command,
-                result,
-                duration_ms,
-                error,
-                exit_code,
-                truncated,
-                Some(resolved),
-            );
-            logger.log(&entry).await;
-        }
+        self.record_audit(
+            command,
+            result,
+            duration_ms,
+            error,
+            exit_code,
+            truncated,
+            Some(resolved),
+        );
+        self.flush_audit().await;
     }
 }
 
@@ -1973,49 +1945,8 @@ impl ToolExecutor for ShellExecutor {
         }]
     }
 
-    #[tracing::instrument(name = "tools.shell.execute_tool_call", skip(self, call), level = "info",
-        fields(tool_id = %call.tool_id, env = call.context.as_ref().and_then(|c| c.name()).unwrap_or("")))]
     async fn execute_tool_call(&self, call: &ToolCall) -> Result<Option<ToolOutput>, ToolError> {
-        if call.tool_id != "bash" {
-            return Ok(None);
-        }
-        let params: BashParams = crate::executor::deserialize_params(&call.params)?;
-        if params.command.is_empty() {
-            return Ok(None);
-        }
-        let command = &params.command;
-
-        // Resolve per-turn execution context — done before the background branch so that
-        // background tasks also receive the correct env and CWD (spec §6).
-        let resolved = self.resolve_context(call.context.as_ref())?;
-
-        if params.background {
-            let run_id = self
-                .spawn_background_with_context(command, &resolved)
-                .await?;
-            let run_id_text = run_id.to_string();
-            let id_short = zeph_common::text::truncate_to_bytes_ref(&run_id_text, 8);
-            return Ok(Some(ToolOutput {
-                tool_name: ToolName::new("bash"),
-                summary: format!(
-                    "[background] started run_id={run_id} — command: {command}\n\
-                     The command is running in the background. When it completes, \
-                     results will appear at the start of the next turn (run_id_short={id_short})."
-                ),
-                blocks_executed: 1,
-                filter_stats: None,
-                diff: None,
-                streamed: true,
-                terminal_id: None,
-                locations: None,
-                raw_response: None,
-                claim_source: Some(ClaimSource::Shell),
-                ..Default::default()
-            }));
-        }
-
-        self.execute_block_with_context(command, false, &resolved, call.tool_call_id.as_ref())
-            .await
+        self.execute_call(call, false).await
     }
 
     fn set_skill_env(&self, env: Option<std::collections::HashMap<String, String>>) {
@@ -2074,7 +2005,7 @@ impl ToolExecutor for ShellExecutor {
         &self,
         call: &ToolCall,
     ) -> Result<Option<ToolOutput>, ToolError> {
-        self.execute_tool_call(call).await
+        self.execute_call(call, true).await
     }
 
     fn is_tool_speculatable(&self, _tool_id: &str) -> bool {
@@ -2083,6 +2014,62 @@ impl ToolExecutor for ShellExecutor {
 }
 
 impl ShellExecutor {
+    /// Run a `bash` tool call. `skip_confirm` waives only the confirmation prompt: the
+    /// blocklist, deny rules, path checks, sandbox and risk chain apply either way.
+    #[tracing::instrument(name = "tools.shell.execute_tool_call", skip(self, call), level = "info",
+        fields(tool_id = %call.tool_id, env = call.context.as_ref().and_then(|c| c.name()).unwrap_or("")))]
+    async fn execute_call(
+        &self,
+        call: &ToolCall,
+        skip_confirm: bool,
+    ) -> Result<Option<ToolOutput>, ToolError> {
+        if call.tool_id != "bash" {
+            return Ok(None);
+        }
+        let params: BashParams = crate::executor::deserialize_params(&call.params)?;
+        if params.command.is_empty() {
+            return Ok(None);
+        }
+        let command = &params.command;
+
+        // Resolve per-turn execution context — done before the background branch so that
+        // background tasks also receive the correct env and CWD (spec §6).
+        let resolved = self.resolve_context(call.context.as_ref())?;
+
+        if params.background {
+            let run_id = self
+                .spawn_background_with_context(command, &resolved, skip_confirm)
+                .await?;
+            let run_id_text = run_id.to_string();
+            let id_short = zeph_common::text::truncate_to_bytes_ref(&run_id_text, 8);
+            return Ok(Some(ToolOutput {
+                tool_name: ToolName::new("bash"),
+                summary: format!(
+                    "[background] started run_id={run_id} — command: {command}\n\
+                     The command is running in the background. When it completes, \
+                     results will appear at the start of the next turn (run_id_short={id_short})."
+                ),
+                blocks_executed: 1,
+                filter_stats: None,
+                diff: None,
+                streamed: true,
+                terminal_id: None,
+                locations: None,
+                raw_response: None,
+                claim_source: Some(ClaimSource::Shell),
+                ..Default::default()
+            }));
+        }
+
+        self.execute_block_with_context(
+            command,
+            skip_confirm,
+            &resolved,
+            call.tool_call_id.as_ref(),
+        )
+        .await
+    }
+
     /// Test-only convenience. Production code MUST use the structured tool-call path
     /// (`execute_tool_call` -> `resolve_context` -> `spawn_background_with_context`) so the
     /// `allowed_paths` sandbox clamp in `resolve_context` always applies. Gated `#[cfg(test)]`
@@ -2093,7 +2080,8 @@ impl ShellExecutor {
     #[cfg(all(test, not(target_os = "windows")))]
     async fn spawn_background(&self, command: &str) -> Result<RunId, ToolError> {
         let resolved = self.resolve_context(None)?;
-        self.spawn_background_with_context(command, &resolved).await
+        self.spawn_background_with_context(command, &resolved, false)
+            .await
     }
 
     /// Spawn `command` as a background process using an already-resolved [`ResolvedContext`].
@@ -2117,6 +2105,7 @@ impl ShellExecutor {
         &self,
         command: &str,
         resolved: &ResolvedContext,
+        skip_confirm: bool,
     ) -> Result<RunId, ToolError> {
         use std::sync::atomic::Ordering;
 
@@ -2126,7 +2115,7 @@ impl ShellExecutor {
             });
         }
 
-        self.check_permissions(command, false).await?;
+        self.check_permissions(command, skip_confirm).await?;
         self.validate_sandbox_with_cwd(command, &resolved.cwd)?;
 
         let run_id = RunId::new();
@@ -2157,6 +2146,7 @@ impl ShellExecutor {
         let timeout = self.background_timeout;
         let env = resolved.env.clone();
         let cwd = resolved.cwd.clone();
+        let sandbox = self.sandbox.clone().zip(self.sandbox_policy.clone());
         let command_owned = command.to_owned();
 
         if let Some(ref sup) = self.task_supervisor {
@@ -2172,6 +2162,7 @@ impl ShellExecutor {
                     background_completion_tx,
                     env,
                     cwd,
+                    sandbox,
                 )
             }));
         } else {
@@ -2185,6 +2176,7 @@ impl ShellExecutor {
                 background_completion_tx,
                 env,
                 cwd,
+                sandbox,
             ));
         }
 
@@ -2262,35 +2254,38 @@ async fn run_background_task_with_env(
     background_completion_tx: Option<tokio::sync::mpsc::Sender<BackgroundCompletion>>,
     env: HashMap<String, String>,
     cwd: PathBuf,
+    sandbox: Option<(Arc<dyn Sandbox>, SandboxPolicy)>,
 ) {
-    use std::process::Stdio;
-
     let started_at = std::time::Instant::now();
 
-    let mut cmd = build_bash_command_with_context(&command, &env, &cwd);
-    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-
-    let mut child = match cmd.spawn() {
-        Ok(c) => c,
-        Err(ref e) => {
-            let out = spawn_error_run(e).out;
+    let sandbox_pair = sandbox
+        .as_ref()
+        .map(|(sandbox, policy)| (sandbox.as_ref(), policy));
+    let spawned =
+        build_shell_command(&command, &env, &cwd, sandbox_pair).and_then(SandboxedCommand::spawn);
+    let mut running = match spawned {
+        Ok(running) => running,
+        Err(run) => {
             background_runs.lock().remove(&run_id);
-            emit_completed(tool_event_tx.as_ref(), &command, out.clone(), false, run_id).await;
-            if let Some(ref tx) = background_completion_tx {
-                let _ = tx
-                    .send(BackgroundCompletion {
-                        run_id,
-                        exit_code: 1,
-                        output: out,
-                        success: false,
-                        elapsed_ms: 0,
-                        command,
-                    })
-                    .await;
-            }
+            let completion = BackgroundCompletion {
+                run_id,
+                exit_code: run.envelope.exit_code,
+                output: run.out,
+                success: false,
+                elapsed_ms: 0,
+                command,
+            };
+            report_background_completion(
+                tool_event_tx.as_ref(),
+                background_completion_tx.as_ref(),
+                completion,
+            )
+            .await;
             return;
         }
     };
+    // Borrowed, not moved: the guard kills the group when the supervisor drops this task.
+    let child = &mut running.child;
 
     if let Some(pid) = child.id()
         && let Some(handle) = background_runs.lock().get_mut(&run_id)
@@ -2298,7 +2293,7 @@ async fn run_background_task_with_env(
         handle.child_pid = Some(pid);
     }
 
-    let (mut line_rx, _reader_tasks) = spawn_output_readers(&mut child);
+    let (mut line_rx, _reader_tasks) = spawn_output_readers(child);
 
     let mut combined = String::new();
     let mut stdout_buf = String::new();
@@ -2316,7 +2311,7 @@ async fn run_background_task_with_env(
         &mut combined,
         &mut stdout_buf,
         &mut stderr_buf,
-        &mut child,
+        child,
     )
     .await;
     let BashRun {
@@ -2326,7 +2321,7 @@ async fn run_background_task_with_env(
     } = finish_bash_run(
         outcome,
         timeout_secs,
-        &mut child,
+        child,
         combined,
         stdout_buf,
         stderr_buf,
@@ -2339,33 +2334,47 @@ async fn run_background_task_with_env(
     let truncated = crate::executor::truncate_tool_output_at(&out, 4096);
 
     background_runs.lock().remove(&run_id);
-    emit_completed(
-        tool_event_tx.as_ref(),
-        &command,
-        truncated.clone(),
-        success,
+    let completion = BackgroundCompletion {
         run_id,
+        exit_code,
+        output: truncated,
+        success,
+        elapsed_ms,
+        command,
+    };
+    report_background_completion(
+        tool_event_tx.as_ref(),
+        background_completion_tx.as_ref(),
+        completion,
     )
     .await;
 
-    if let Some(ref tx) = background_completion_tx {
-        let completion = BackgroundCompletion {
-            run_id,
-            exit_code,
-            output: truncated,
-            success,
-            elapsed_ms,
-            command,
-        };
-        if tx.send(completion).await.is_err() {
-            tracing::warn!(
-                run_id = %run_id,
-                "background completion channel closed; agent may have shut down"
-            );
-        }
-    }
-
     tracing::debug!(run_id = %run_id, exit_code, elapsed_ms, "background shell run (with context) completed");
+}
+
+/// Tell the UI and the agent how a background run ended.
+async fn report_background_completion(
+    tool_event_tx: Option<&ToolEventTx>,
+    background_completion_tx: Option<&tokio::sync::mpsc::Sender<BackgroundCompletion>>,
+    completion: BackgroundCompletion,
+) {
+    let run_id = completion.run_id;
+    emit_completed(
+        tool_event_tx,
+        &completion.command,
+        completion.output.clone(),
+        completion.success,
+        run_id,
+    )
+    .await;
+    if let Some(tx) = background_completion_tx
+        && tx.send(completion).await.is_err()
+    {
+        tracing::warn!(
+            run_id = %run_id,
+            "background completion channel closed; agent may have shut down"
+        );
+    }
 }
 
 /// Emit a `ToolEvent::Completed` to `tool_event_tx` if it is set.
@@ -2778,55 +2787,38 @@ fn extract_bash_blocks(text: &str) -> Vec<&str> {
     crate::executor::extract_fenced_blocks(text, "bash")
 }
 
-/// Send SIGTERM to a process, wait [`GRACEFUL_TERM_MS`], then send SIGKILL.
-///
-/// `pkill -KILL -P <pid>` is issued before the final SIGKILL to reap any
-/// child processes that bash may have spawned. Note: `pkill -P` sends SIGKILL
-/// to the *children* of `pid`, not to `pid` itself.
-///
-/// **ESRCH on SIGKILL is safe and expected.** If the process exited voluntarily
-/// during the grace period, the OS returns `ESRCH` ("no such process") for the
-/// SIGKILL call; this is silently swallowed and not treated as an error.
-///
-/// **PID reuse caveat.** If bash exits during the 250 ms window and the OS
-/// recycles its PID before `kill(SIGKILL)` is issued, the SIGKILL could
-/// theoretically reach an unrelated process. In practice the 250 ms window is
-/// too short for PID recycling under normal load, so this is treated as an
-/// acceptable trade-off for MVP.
+/// Signal the process group of a run. Every run is spawned as the leader of its own group.
 #[cfg(unix)]
-async fn send_signal_with_escalation(pid: u32) {
-    use nix::errno::Errno;
-    use nix::sys::signal::{Signal, kill};
-    use nix::unistd::Pid;
-
-    let Ok(pid_i32) = i32::try_from(pid) else {
+fn signal_group(pid: u32, signal: nix::sys::signal::Signal) {
+    let Ok(raw) = i32::try_from(pid) else {
         return;
     };
-    let target = Pid::from_raw(pid_i32);
-
-    if let Err(e) = kill(target, Signal::SIGTERM)
-        && e != Errno::ESRCH
-    {
-        tracing::debug!(pid, err = %e, "SIGTERM failed");
-    }
-    tokio::time::sleep(GRACEFUL_TERM_MS).await;
-    // Kill children of pid (not pid itself); ESRCH if none exist is harmless.
-    let _ = Command::new("pkill")
-        .args(["-KILL", "-P", &pid.to_string()])
-        .status()
-        .await;
-    if let Err(e) = kill(target, Signal::SIGKILL)
-        && e != Errno::ESRCH
-    {
-        tracing::debug!(pid, err = %e, "SIGKILL failed");
+    if let Err(e) = nix::sys::signal::killpg(nix::unistd::Pid::from_raw(raw), signal) {
+        tracing::debug!(pid, %signal, err = %e, "signalling the process group failed");
     }
 }
 
-/// Kill a child process and its descendants.
+/// Send SIGTERM to the process group of `pid`, wait [`GRACEFUL_TERM_MS`], then send SIGKILL.
 ///
-/// On Unix, sends SIGTERM first, waits [`GRACEFUL_TERM_MS`], reaps descendants,
-/// then sends SIGKILL. Always finishes with [`tokio::process::Child::kill`] to
-/// ensure the `Child` reaper sees the dead process.
+/// **ESRCH on SIGKILL is safe and expected.** If the group exited during the grace period, the
+/// OS reports that there is no such group; this is logged at debug level only.
+///
+/// **PID reuse caveat.** A caller that no longer holds the `Child` could, in theory, signal a
+/// new group that reused the id within the 250 ms window.
+#[cfg(unix)]
+async fn send_signal_with_escalation(pid: u32) {
+    use nix::sys::signal::Signal;
+
+    signal_group(pid, Signal::SIGTERM);
+    tokio::time::sleep(GRACEFUL_TERM_MS).await;
+    signal_group(pid, Signal::SIGKILL);
+}
+
+/// Kill a child process and the rest of its process group.
+///
+/// On Unix, sends SIGTERM to the group, waits [`GRACEFUL_TERM_MS`], then sends SIGKILL. Always
+/// finishes with [`tokio::process::Child::kill`] to ensure the `Child` reaper sees the dead
+/// process. A descendant that started a session of its own (`setsid`) is not reached.
 async fn kill_process_tree(child: &mut tokio::process::Child) {
     #[cfg(unix)]
     if let Some(pid) = child.id() {
@@ -2872,63 +2864,76 @@ async fn execute_bash(
     sandbox: Option<(&dyn Sandbox, &SandboxPolicy)>,
     tool_call_id: Option<&zeph_common::ToolExecutionId>,
 ) -> (ShellOutputEnvelope, String) {
-    let cmd = build_bash_command(code, extra_env, env_blocklist);
-    run_bash_command(
-        cmd,
+    let mut env: HashMap<String, String> = std::env::vars()
+        .filter(|(key, _)| {
+            !env_blocklist
+                .iter()
+                .any(|prefix| key.starts_with(prefix.as_str()))
+        })
+        .collect();
+    env.extend(extra_env.into_iter().flat_map(Clone::clone));
+    let resolved = ResolvedContext {
+        cwd: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+        env,
+        name: None,
+        trusted: false,
+    };
+    execute_bash_with_context(
         code,
         timeout,
         event_tx,
-        cancel_token,
         tool_call_id,
+        cancel_token,
+        &resolved,
         sandbox,
     )
     .await
     .into_pair()
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "This helper is used only by the shell test module."
-    )
-)]
-fn build_bash_command(
-    code: &str,
-    extra_env: Option<&std::collections::HashMap<String, String>>,
-    env_blocklist: &[String],
-) -> Command {
-    let mut cmd = Command::new("bash");
-    cmd.arg("-c").arg(code);
-    for (key, _) in std::env::vars() {
-        if env_blocklist
-            .iter()
-            .any(|prefix| key.starts_with(prefix.as_str()))
-        {
-            cmd.env_remove(&key);
-        }
-    }
-    if let Some(env) = extra_env {
-        cmd.envs(env);
-    }
-    cmd
+/// One `bash -c` invocation ready to spawn, with what must outlive the child.
+struct SandboxedCommand {
+    cmd: Command,
+    guard: SandboxGuard,
 }
 
-/// Build a `Command` using a pre-resolved env map and explicit cwd.
+impl SandboxedCommand {
+    fn spawn(mut self) -> Result<KillOnAbandon, BashRun> {
+        match self.cmd.spawn() {
+            Ok(child) => Ok(KillOnAbandon {
+                child,
+                _sandbox: self.guard,
+            }),
+            Err(e) => Err(spawn_error_run(&e)),
+        }
+    }
+}
+
+/// Build the command of one run, foreground or background.
 ///
-/// Clears the process env and applies only `resolved_env` — no blocklist re-apply needed
-/// because the caller (`resolve_context`) has already done that.
-fn build_bash_command_with_context(
+/// The order matters: [`Sandbox::wrap`] may discard what was set before it and owns standard
+/// input, so only program, arguments and a null standard input precede it. The environment is
+/// cleared and replaced with `env`, which `resolve_context` has already filtered.
+fn build_shell_command(
     code: &str,
-    resolved_env: &HashMap<String, String>,
+    env: &HashMap<String, String>,
     cwd: &std::path::Path,
-) -> Command {
+    sandbox: Option<(&dyn Sandbox, &SandboxPolicy)>,
+) -> Result<SandboxedCommand, BashRun> {
     let mut cmd = Command::new("bash");
-    cmd.arg("-c").arg(code);
-    cmd.env_clear();
-    cmd.envs(resolved_env);
-    cmd.current_dir(cwd);
-    cmd
+    cmd.arg("-c").arg(code).stdin(Stdio::null());
+    let guard = apply_sandbox(&mut cmd, sandbox)?;
+    cmd.env_clear()
+        .envs(env.iter().filter(|(name, _)| {
+            sandbox.is_none_or(|(backend, policy)| backend.admits_env_var(name, policy))
+        }))
+        .current_dir(cwd)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    // A group of its own, so the whole tree of the run can be signalled.
+    #[cfg(unix)]
+    cmd.process_group(0);
+    Ok(SandboxedCommand { cmd, guard })
 }
 
 /// Execute `code` using a pre-resolved [`ResolvedContext`].
@@ -2944,66 +2949,51 @@ async fn execute_bash_with_context(
     resolved: &ResolvedContext,
     sandbox: Option<(&dyn Sandbox, &SandboxPolicy)>,
 ) -> BashRun {
-    let cmd = build_bash_command_with_context(code, &resolved.env, &resolved.cwd);
-    run_bash_command(
-        cmd,
-        code,
-        timeout,
-        event_tx,
-        cancel_token,
-        tool_call_id,
-        sandbox,
-    )
-    .await
+    match build_shell_command(code, &resolved.env, &resolved.cwd, sandbox) {
+        Ok(command) => {
+            run_bash_command(command, code, timeout, event_tx, cancel_token, tool_call_id).await
+        }
+        Err(run) => run,
+    }
 }
 
-/// A foreground child that is killed when its run future is dropped before the child is reaped.
-struct KillOnAbandon(tokio::process::Child);
+/// A child whose process group is killed when its run future is dropped before the child is
+/// reaped. It also keeps the sandbox files the child reads.
+struct KillOnAbandon {
+    child: tokio::process::Child,
+    _sandbox: SandboxGuard,
+}
 
 impl Drop for KillOnAbandon {
     fn drop(&mut self) {
         // `id()` is `None` once the child was waited for: a finished command is left alone.
-        let Some(pid) = self.0.id() else {
+        let Some(pid) = self.child.id() else {
             return;
         };
         #[cfg(unix)]
-        if let Ok(raw) = i32::try_from(pid) {
-            use nix::sys::signal::{Signal, kill};
-            // Stop the shell first so it cannot start the next command while its current one
-            // dies, and wait for `pkill`: children are unfindable once the shell is gone.
-            let _ = kill(nix::unistd::Pid::from_raw(raw), Signal::SIGSTOP);
-            let _ = std::process::Command::new("pkill")
-                .args(["-KILL", "-P", &pid.to_string()])
-                .status();
-        }
-        let _ = self.0.start_kill();
+        signal_group(pid, nix::sys::signal::Signal::SIGKILL);
+        #[cfg(not(unix))]
+        let _ = pid;
+        let _ = self.child.start_kill();
     }
 }
 
-/// Sandbox, spawn and stream `cmd` to completion, recording how it terminated.
+/// Spawn and stream `command` to completion, recording how it terminated.
 async fn run_bash_command(
-    mut cmd: Command,
+    command: SandboxedCommand,
     code: &str,
     timeout: Duration,
     event_tx: Option<&ToolEventTx>,
     cancel_token: Option<&CancellationToken>,
     tool_call_id: Option<&zeph_common::ToolExecutionId>,
-    sandbox: Option<(&dyn Sandbox, &SandboxPolicy)>,
 ) -> BashRun {
-    use std::process::Stdio;
-
-    if let Err(run) = apply_sandbox(&mut cmd, sandbox) {
-        return run;
-    }
-
-    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-
-    let mut child = match cmd.spawn() {
-        Ok(c) => KillOnAbandon(c),
-        Err(ref e) => return spawn_error_run(e),
+    let mut running = match command.spawn() {
+        Ok(running) => running,
+        Err(run) => return run,
     };
+    let child = &mut running.child;
 
-    let (mut line_rx, _reader_tasks) = spawn_output_readers(&mut child.0);
+    let (mut line_rx, _reader_tasks) = spawn_output_readers(child);
 
     let mut combined = String::new();
     let mut stdout_buf = String::new();
@@ -3020,13 +3010,13 @@ async fn run_bash_command(
         &mut combined,
         &mut stdout_buf,
         &mut stderr_buf,
-        &mut child.0,
+        child,
     )
     .await;
     finish_bash_run(
         outcome,
         timeout.as_secs(),
-        &mut child.0,
+        child,
         combined,
         stdout_buf,
         stderr_buf,
@@ -3042,6 +3032,86 @@ fn audit_result_for(status: ToolStatus, out: &str) -> AuditResult {
         }
     } else {
         AuditResult::Success
+    }
+}
+
+/// A foreground run that ended normally and was audited.
+struct CompletedRun {
+    envelope: ShellOutputEnvelope,
+    filtered: String,
+    filter_stats: Option<FilterStats>,
+    status: ToolStatus,
+    snapshot_warning: Option<String>,
+}
+
+impl CompletedRun {
+    fn output_line(&self, command: &str) -> String {
+        let filtered = &self.filtered;
+        match &self.snapshot_warning {
+            Some(warn) => format!("{warn}\n$ {command}\n{filtered}"),
+            None => format!("$ {command}\n{filtered}"),
+        }
+    }
+}
+
+/// What became of a transaction snapshot.
+enum RollbackStep {
+    /// No rollback was due; the snapshot can become a checkpoint.
+    Kept(TransactionSnapshot),
+    /// A rollback ran. The event is `None` when it failed.
+    RolledBack(Option<ToolEvent>),
+}
+
+/// Exit code under which the rollback rules treat an abandoned run.
+const CANCELLED_EXIT_CODE: i32 = 130;
+
+/// Records a started foreground run that ends without its final audit entry, because it was
+/// cancelled or its future was dropped.
+///
+/// A rollback from `Drop` does not wait for the killed processes to die, so a last write of
+/// theirs can land after the restore.
+struct AbandonedRun<'a> {
+    executor: &'a ShellExecutor,
+    command: &'a str,
+    resolved: &'a ResolvedContext,
+    started: Instant,
+    snapshot: Option<TransactionSnapshot>,
+    armed: bool,
+}
+
+impl AbandonedRun<'_> {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for AbandonedRun<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let duration_ms = u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        if let Some(snap) = self.snapshot.take()
+            && let RollbackStep::RolledBack(Some(event)) = self.executor.rollback_and_record(
+                snap,
+                self.command,
+                CANCELLED_EXIT_CODE,
+                duration_ms,
+            )
+            && let Some(ref tx) = self.executor.tool_event_tx
+        {
+            // `Drop` cannot wait for room in the channel.
+            let _ = tx.try_send(event);
+        }
+        self.executor.record_audit(
+            self.command,
+            AuditResult::Cancelled,
+            duration_ms,
+            None,
+            None,
+            false,
+            Some(self.resolved),
+        );
     }
 }
 
@@ -3098,16 +3168,14 @@ impl BashRun {
 fn apply_sandbox(
     cmd: &mut Command,
     sandbox: Option<(&dyn Sandbox, &SandboxPolicy)>,
-) -> Result<(), BashRun> {
-    // Apply OS sandbox before setting stdio so the rewritten program is sandboxed.
-    if let Some((sb, policy)) = sandbox
-        && let Err(err) = sb.wrap(cmd, policy)
-    {
-        return Err(BashRun::launch_failed(format!(
-            "[error] sandbox setup failed: {err}"
-        )));
-    }
-    Ok(())
+) -> Result<SandboxGuard, BashRun> {
+    let Some((sandbox, policy)) = sandbox else {
+        return Ok(SandboxGuard::default());
+    };
+    // A setup failure fails the run; it never falls back to an unsandboxed one.
+    sandbox
+        .wrap(cmd, policy)
+        .map_err(|err| BashRun::launch_failed(format!("[error] sandbox setup failed: {err}")))
 }
 
 fn spawn_error_run(e: &std::io::Error) -> BashRun {

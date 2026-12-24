@@ -657,6 +657,10 @@ impl<C: Channel> Agent<C> {
 
         self.services.security.user_provided_urls.write().clear();
         self.services.security.flagged_urls.clear();
+        // Spec 050 FR-CG-009; an untrusted peer must not zero its own risk score (#7414).
+        if self.channel.supports_exit() {
+            self.services.security.reset_trajectory();
+        }
         // Issue #6490 (MemGhost): reset the memory-consent trust tracker, matching begin_turn's
         // reset (agent/mod.rs). Unlike begin_turn, this one IS the authoritative correctness
         // point for the messages just cleared above — `self.msg.messages` is now empty, so
@@ -3663,6 +3667,41 @@ mod tests {
                 .is_none(),
             "without --keep-plan, pending_goal_embedding must be cleared"
         );
+    }
+
+    #[tokio::test]
+    async fn new_resets_trajectory_sentinel_only_on_a_trusted_channel() {
+        for trusted in [true, false] {
+            let channel = if trusted {
+                MockChannel::new(vec![])
+            } else {
+                MockChannel::new(vec![]).without_exit_support()
+            };
+            let mut agent = Agent::new(
+                mock_provider(vec![]),
+                channel,
+                create_test_registry(),
+                None,
+                5,
+                MockToolExecutor::no_tools(),
+            );
+            agent
+                .services
+                .security
+                .trajectory
+                .record(crate::agent::trajectory::RiskSignal::PolicyDeny);
+            let before = agent.services.security.trajectory.score_now();
+            assert!(before > 0.0);
+
+            agent.reset_conversation(false, true).await.unwrap();
+
+            let after = agent.services.security.trajectory.score_now();
+            if trusted {
+                assert!(after.abs() < f32::EPSILON, "score after /new: {after}");
+            } else {
+                assert!(after > 0.0, "an untrusted peer must keep its score");
+            }
+        }
     }
 
     fn memcot_accumulator() -> crate::agent::memcot::SemanticStateAccumulator {

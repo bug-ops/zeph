@@ -158,7 +158,7 @@ impl ServedUsage {
 
     /// Like [`Self::of`] for a stream still being consumed.
     ///
-    /// Backends that publish usage when the stream ends (Claude) are read through a handle
+    /// Backends that publish usage while the stream is consumed are read through a handle
     /// sharing their tracker; the others keep the snapshot taken at stream open.
     pub(super) fn of_stream(provider: &AnyProvider, latency_ms: u64) -> Self {
         Self {

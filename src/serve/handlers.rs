@@ -15,8 +15,8 @@ use tokio_stream::StreamExt;
 use tokio_stream::wrappers::BroadcastStream;
 use zeph_common::SessionId;
 use zeph_core::serve::{
-    AnswerError, AskUserReply, QuestionId, SessionActor, SessionActorHandle, SessionCommand,
-    SessionOutput,
+    AnswerError, AskUserReply, CloseMode, QuestionId, ReactivateError, SessionActor,
+    SessionActorHandle, SessionCommand, SessionOutput,
 };
 
 use super::AppState;
@@ -82,6 +82,14 @@ async fn reactivate_session(
 
     tracing::info!(session_id = %session_id.as_str(), "serve-sessions: session reactivated");
     Some(handle)
+}
+
+/// HTTP status for a session that could not be looked up or reactivated.
+fn reactivate_status(error: ReactivateError) -> StatusCode {
+    match error {
+        ReactivateError::NotFound => StatusCode::NOT_FOUND,
+        ReactivateError::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
+    }
 }
 
 /// Response body for `GET /health`.
@@ -233,11 +241,10 @@ pub(super) async fn get_session_handler(
     }
 }
 
-/// Handler for `DELETE /sessions/:id` (spec §9.4): ends one live session gracefully by cancelling
-/// its own [`zeph_core::serve::SessionActorHandle::cancel`] token — the same mechanism
-/// `serve.evict` uses for idle eviction, just caller-initiated instead of TTL-triggered.
+/// Handler for `DELETE /sessions/:id` (spec §9.4): interrupts one session, cancelling its turn
+/// and dropping its queued prompts.
 ///
-/// Returns `404` if the session is not currently live (already ended, or never existed), or `400`
+/// Returns `404` if the session is neither live nor draining, or `400`
 /// if `id` is empty or contains a path separator, `..`, or a NUL byte (see
 /// [`get_session_handler`] for why this handler validates via [`SessionId::try_new`]).
 #[tracing::instrument(name = "serve.handlers.delete_session", skip_all, level = "info", fields(session_id = %id))]
@@ -248,13 +255,11 @@ pub(super) async fn delete_session_handler(
     let Ok(session_id) = SessionId::try_new(id) else {
         return StatusCode::BAD_REQUEST;
     };
-    match state.registry.remove(&session_id) {
-        Some(handle) => {
-            handle.cancel.cancel();
-            tracing::info!(session_id = %session_id.as_str(), "serve-sessions: session deleted");
-            StatusCode::NO_CONTENT
-        }
-        None => StatusCode::NOT_FOUND,
+    if state.registry.close(&session_id, CloseMode::Interrupt) {
+        tracing::info!(session_id = %session_id.as_str(), "serve-sessions: session deleted");
+        StatusCode::NO_CONTENT
+    } else {
+        StatusCode::NOT_FOUND
     }
 }
 
@@ -283,9 +288,9 @@ pub(super) struct PromptRequest {
 ///
 /// Returns `202 Accepted` once queued, `400` if `id` is empty or contains a path separator, `..`,
 /// or a NUL byte (see [`get_session_handler`]), `404` if the session is neither live nor durably
-/// known (or reactivation failed — see [`reactivate_session`], D-12), or `410 Gone` if the
-/// session's mailbox has already closed (actor exiting/exited between the registry lookup and the
-/// send).
+/// known (or reactivation failed — see [`reactivate_session`], D-12), `503` while a previous actor
+/// of the session is still draining or the server is stopping, or `410 Gone` if the session's
+/// mailbox has already closed (actor exiting/exited between the registry lookup and the send).
 #[tracing::instrument(name = "serve.handlers.prompt_session", skip_all, level = "info", fields(session_id = %id))]
 pub(super) async fn prompt_session_handler(
     State(state): State<AppState>,
@@ -295,14 +300,15 @@ pub(super) async fn prompt_session_handler(
     let Ok(session_id) = SessionId::try_new(id) else {
         return StatusCode::BAD_REQUEST;
     };
-    let Some(handle) = Box::pin(
+    let handle = match Box::pin(
         state
             .registry
             .get_or_reactivate(&session_id, || reactivate_session(&state, &session_id)),
     )
     .await
-    else {
-        return StatusCode::NOT_FOUND;
+    {
+        Ok(handle) => handle,
+        Err(e) => return reactivate_status(e),
     };
     let trimmed = body.text.trim();
     let text = if zeph_commands::is_recognized_command(trimmed) {
@@ -348,23 +354,22 @@ pub(super) async fn prompt_session_handler(
 /// banner rather than actual LLM output; it always precedes the first `TurnComplete`.
 ///
 /// Returns `400` if `id` is empty or contains a path separator, `..`, or a NUL byte (see
-/// [`get_session_handler`]), or `404` if the session is neither live nor durably known (or
-/// reactivation failed — see [`reactivate_session`], D-12).
+/// [`get_session_handler`]), `404` if the session is neither live nor durably known (or
+/// reactivation failed — see [`reactivate_session`], D-12), or `503` while a previous actor of the
+/// session is still draining or the server is stopping.
 #[tracing::instrument(name = "serve.handlers.events_session", skip_all, level = "info", fields(session_id = %id))]
 pub(super) async fn events_session_handler(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, StatusCode> {
     let session_id = SessionId::try_new(id).map_err(|_| StatusCode::BAD_REQUEST)?;
-    let Some(handle) = Box::pin(
+    let handle = Box::pin(
         state
             .registry
             .get_or_reactivate(&session_id, || reactivate_session(&state, &session_id)),
     )
     .await
-    else {
-        return Err(StatusCode::NOT_FOUND);
-    };
+    .map_err(reactivate_status)?;
 
     // #6425/#6426 (spec-068 §13.5, AC-24): subscribe() MUST happen before send() — a
     // broadcast::Receiver only observes messages sent after its own creation, so sending first
@@ -384,10 +389,15 @@ pub(super) async fn events_session_handler(
     let replay = handle.ask_user.pending_event().map(SessionOutput::AskUser);
     // A lagged subscriber may have lost the `ask_user` event while the agent waits on it, so a
     // lag re-emits the still-pending question (clients dedupe by `question_id`).
-    let responder = std::sync::Arc::clone(&handle.ask_user);
+    // Weak: the responder holds a `tx_out` sender, which would keep the stream open past the
+    // session and block the server stop.
+    let responder = std::sync::Arc::downgrade(&handle.ask_user);
     let live = BroadcastStream::new(rx).filter_map(move |item| match item {
         Ok(output) => Some(output),
-        Err(_lagged) => responder.pending_event().map(SessionOutput::AskUser),
+        Err(_lagged) => responder
+            .upgrade()
+            .and_then(|responder| responder.pending_event())
+            .map(SessionOutput::AskUser),
     });
     let stream = tokio_stream::iter(replay)
         .chain(live)
@@ -740,6 +750,9 @@ mod tests {
                 tx_out,
                 last_active: std::time::Instant::now(),
                 cancel: tokio_util::sync::CancellationToken::new(),
+                interrupt: tokio_util::sync::CancellationToken::new(),
+                done: tokio_util::sync::CancellationToken::new(),
+                idle: std::sync::Arc::default(),
                 resume_banner_sent: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 pending_resume_banner: banner.map(std::sync::Arc::from),
                 ask_user: std::sync::Arc::new(zeph_core::serve::ServeAskUserResponder::new(
@@ -1402,5 +1415,30 @@ mod tests {
         ))
         .await;
         assert_eq!(result.err(), Some(StatusCode::BAD_REQUEST));
+    }
+
+    /// #7416: `DELETE` interrupts a session that is already draining too.
+    #[tokio::test]
+    async fn delete_reaches_a_draining_session_until_its_actor_is_gone() {
+        let state = make_state().await;
+        let _mailbox = insert_live_session(&state, "draining");
+        let handle = state.registry.get(&SessionId::new("draining")).unwrap();
+        assert!(
+            state
+                .registry
+                .close(&SessionId::new("draining"), CloseMode::Graceful)
+        );
+        let delete = || {
+            Box::pin(delete_session_handler(
+                State(state.clone()),
+                Path("draining".to_owned()),
+            ))
+        };
+
+        assert_eq!(delete().await, StatusCode::NO_CONTENT);
+        assert!(handle.interrupt.is_cancelled());
+
+        handle.done.cancel();
+        assert_eq!(delete().await, StatusCode::NOT_FOUND);
     }
 }

@@ -123,6 +123,13 @@ pub(crate) struct EmbeddingUsage {
     prompt_tokens: u64,
 }
 
+impl EmbeddingUsage {
+    /// Usage of an endpoint that reports the count under another name.
+    pub(crate) fn new(prompt_tokens: u64) -> Self {
+        Self { prompt_tokens }
+    }
+}
+
 /// Reports the billed embedding requests of one provider to a [`UsageSink`], apart from the
 /// chat usage slot, which the next chat request owns.
 #[derive(Clone)]

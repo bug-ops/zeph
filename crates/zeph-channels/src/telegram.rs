@@ -1444,6 +1444,18 @@ impl crate::confirm::ConfirmLoop for TelegramChannel {
     async fn confirm_send_prompt(&mut self, text: &str) -> Result<(), ChannelError> {
         self.send(text).await
     }
+
+    /// Sends without a parse mode: the Markdown conversion drops parts such as inline HTML.
+    async fn confirm_send_literal(&mut self, text: &str) -> Result<(), ChannelError> {
+        let chat_id = self.chat_id.ok_or(ChannelError::NoActiveSession)?;
+        for chunk in crate::markdown::utf8_chunks(text, MAX_MESSAGE_LEN) {
+            let req = self.bot.send_message(chat_id, chunk);
+            crate::common::teloxide_retry::send_teloxide_with_retry("telegram", &req)
+                .await
+                .map_err(ChannelError::telegram)?;
+        }
+        Ok(())
+    }
 }
 
 impl Channel for TelegramChannel {
@@ -1792,6 +1804,11 @@ impl Channel for TelegramChannel {
     /// [`CONFIRM_TIMEOUT`]: crate::CONFIRM_TIMEOUT
     #[tracing::instrument(name = "channels.telegram.confirm", skip_all)]
     async fn confirm(&mut self, prompt: &str) -> Result<bool, ChannelError> {
+        // A guest reply is buffered rather than sent, so nobody can see the question.
+        if self.guest_query_id.is_some() {
+            tracing::warn!("confirmation declined: a guest context cannot show the question");
+            return Ok(false);
+        }
         crate::confirm::ConfirmLoop::run_confirm(self, prompt).await
     }
 
@@ -2786,6 +2803,43 @@ mod tests {
         assert_eq!(channel.ask_user_support(), AskUserSupport::Interactive);
         channel.guest_query_id = Some("q1".into());
         assert_eq!(channel.ask_user_support(), AskUserSupport::Unavailable);
+    }
+
+    #[tokio::test]
+    async fn confirmation_prompt_reaches_telegram_unchanged() {
+        let server = MockServer::start().await;
+        let (mut channel, tx) = make_mocked_channel(&server, TelegramAllowlist::default()).await;
+        tx.send(IncomingMessage {
+            chat_id: ChatId(1),
+            text: "no".into(),
+            attachments: Vec::new(),
+            guest_query_id: None,
+            is_from_bot: false,
+        })
+        .await
+        .unwrap();
+        let prompt = "Allow command: ls <!-- $(touch x) --> '<b t=\"y\">' **a** [l](u) out?";
+        assert!(!crate::markdown::markdown_to_telegram(prompt).contains("touch"));
+
+        assert!(!channel.confirm(prompt).await.unwrap());
+
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 1);
+        let body: serde_json::Value = requests[0].body_json().unwrap();
+        assert!(body.get("parse_mode").is_none(), "{body}");
+        let sent = body["text"].as_str().unwrap();
+        assert_eq!(sent.lines().next(), Some(prompt), "{body}");
+    }
+
+    #[tokio::test]
+    async fn confirm_in_guest_context_declines_at_once() {
+        let server = MockServer::start().await;
+        let (mut channel, _tx) = make_mocked_channel(&server, TelegramAllowlist::default()).await;
+        channel.guest_query_id = Some("q1".into());
+
+        assert!(!channel.confirm("Allow command: ls?").await.unwrap());
+        assert!(channel.buffer.is_empty());
+        assert!(server.received_requests().await.unwrap().is_empty());
     }
 
     #[test]

@@ -93,6 +93,41 @@ impl<T> Inbox<T> {
     }
 }
 
+/// Wraps `text` in code blocks of at most `max_bytes`, where Discord and Slack parse no markup.
+///
+/// Text holding a fence of its own gets a zero-width space after every backtick, which leaves
+/// what is shown unchanged and keeps the block closed only at its end.
+#[cfg(any(feature = "discord", feature = "slack"))]
+pub(crate) fn code_blocks(text: &str, max_bytes: usize) -> Vec<String> {
+    const FENCE_BYTES: usize = "```\n\n```".len();
+    let text = if text.contains("```") {
+        std::borrow::Cow::Owned(text.replace('`', "`\u{200b}"))
+    } else {
+        std::borrow::Cow::Borrowed(text)
+    };
+    crate::markdown::utf8_chunks(&text, max_bytes - FENCE_BYTES)
+        .into_iter()
+        .map(|chunk| format!("```\n{chunk}\n```"))
+        .collect()
+}
+
+/// Wait for the next in-scope reply, deferring everything else.
+async fn await_reply<L: ConfirmLoop + ?Sized>(adapter: &mut L) -> ReplyOutcome {
+    let label = adapter.confirm_label();
+    loop {
+        let Some(incoming) = adapter.confirm_receiver().recv().await else {
+            tracing::warn!("{label} reply channel closed");
+            return ReplyOutcome::Closed;
+        };
+        if !adapter.confirm_accepts(&incoming) {
+            tracing::debug!(channel = label, "reply: deferring out-of-scope message");
+            adapter.confirm_defer(incoming);
+            continue;
+        }
+        return ReplyOutcome::Text(adapter.confirm_reply_text(&incoming).to_owned());
+    }
+}
+
 /// Shared send-prompt-and-await-reply confirmation loop for channel adapters.
 ///
 /// Implementors must provide:
@@ -104,8 +139,10 @@ impl<T> Inbox<T> {
 ///   scope to answer this confirmation.
 /// - [`confirm_reply_text`](ConfirmLoop::confirm_reply_text) — the reply text to
 ///   compare against `"yes"`.
-/// - [`confirm_send_prompt`](ConfirmLoop::confirm_send_prompt) — send the
-///   formatted prompt out on the channel.
+/// - [`confirm_send_prompt`](ConfirmLoop::confirm_send_prompt) — send a question
+///   out on the channel.
+/// - [`confirm_send_literal`](ConfirmLoop::confirm_send_literal) — send a
+///   confirmation prompt with no markup parsed.
 ///
 /// The default method [`run_confirm`](ConfirmLoop::run_confirm) encodes the shared
 /// deadline loop: it sends the prompt with a timeout suffix, waits up to
@@ -148,6 +185,11 @@ pub trait ConfirmLoop {
     /// Send the already-formatted prompt out on the channel.
     async fn confirm_send_prompt(&mut self, text: &str) -> Result<(), ChannelError>;
 
+    /// Send `text` so that the reader sees every character of it: the service must parse no
+    /// markup that hides or rewrites a part. Confirmation prompts go through this, since they
+    /// quote the command to approve.
+    async fn confirm_send_literal(&mut self, text: &str) -> Result<(), ChannelError>;
+
     /// Send `prompt` once and wait for the next in-scope reply, with no deadline of its own.
     ///
     /// The caller owns the timeout; dropping the future abandons the wait. Out-of-scope
@@ -158,25 +200,11 @@ pub trait ConfirmLoop {
     ///
     /// Returns `Err` if sending the prompt message fails.
     async fn run_reply(&mut self, prompt: &str) -> Result<ReplyOutcome, ChannelError> {
-        let label = self.confirm_label();
         self.confirm_send_prompt(prompt).await?;
-        loop {
-            let Some(incoming) = self.confirm_receiver().recv().await else {
-                tracing::warn!("{label} reply channel closed");
-                return Ok(ReplyOutcome::Closed);
-            };
-            if !self.confirm_accepts(&incoming) {
-                tracing::debug!(channel = label, "reply: deferring out-of-scope message");
-                self.confirm_defer(incoming);
-                continue;
-            }
-            return Ok(ReplyOutcome::Text(
-                self.confirm_reply_text(&incoming).to_owned(),
-            ));
-        }
+        Ok(await_reply(self).await)
     }
 
-    /// Send `prompt` with a timeout suffix appended, then wait for a matching
+    /// Send `prompt` with a timeout suffix appended, as literal text, then wait for a matching
     /// `"yes"` reply.
     ///
     /// Returns `Ok(false)` on timeout or channel close, never `Err` for those
@@ -194,7 +222,11 @@ pub trait ConfirmLoop {
             "{prompt}\nReply 'yes' to confirm (timeout: {}s).",
             crate::CONFIRM_TIMEOUT.as_secs()
         );
-        match tokio::time::timeout(crate::CONFIRM_TIMEOUT, self.run_reply(&prompt)).await {
+        let exchange = async {
+            self.confirm_send_literal(&prompt).await?;
+            Ok::<_, ChannelError>(await_reply(self).await)
+        };
+        match tokio::time::timeout(crate::CONFIRM_TIMEOUT, exchange).await {
             Ok(Ok(ReplyOutcome::Text(text))) => Ok(text.trim().eq_ignore_ascii_case("yes")),
             Ok(Ok(ReplyOutcome::Closed)) => Ok(false),
             Ok(Err(e)) => Err(e),
@@ -267,6 +299,10 @@ mod tests {
             self.sent.push(text.to_string());
             Ok(())
         }
+
+        async fn confirm_send_literal(&mut self, text: &str) -> Result<(), ChannelError> {
+            self.confirm_send_prompt(text).await
+        }
     }
 
     fn msg(text: &str) -> MockIncoming {
@@ -287,6 +323,24 @@ mod tests {
             mock.sent,
             vec!["Proceed?\nReply 'yes' to confirm (timeout: 30s).".to_string()]
         );
+    }
+
+    #[cfg(any(feature = "discord", feature = "slack"))]
+    #[test]
+    fn code_blocks_cannot_be_closed_by_their_content() {
+        assert_eq!(code_blocks("ls `pwd`", 100), ["```\nls `pwd`\n```"]);
+
+        for text in ["a ``` b", "````", "`````x"] {
+            let blocks = code_blocks(text, 100);
+            let inner = &blocks[0]["```\n".len()..blocks[0].len() - "\n```".len()];
+            assert!(!inner.contains("```"), "{inner:?}");
+            assert_eq!(inner.replace('\u{200b}', ""), text);
+        }
+
+        let long = "x".repeat(100);
+        let blocks = code_blocks(&long, 50);
+        assert!(blocks.len() > 1);
+        assert!(blocks.iter().all(|block| block.len() <= 50));
     }
 
     #[tokio::test]

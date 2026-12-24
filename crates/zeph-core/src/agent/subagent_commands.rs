@@ -15,6 +15,7 @@ use zeph_sanitizer::pii::PiiFilter;
 use zeph_sanitizer::secret_mask::SecretMaskRegistry;
 use zeph_sanitizer::secret_shape::scrub_secret_shapes;
 
+use tokio_util::sync::CancellationToken;
 use zeph_config::ThinkingEffort;
 use zeph_llm::any::ReasoningEffort;
 use zeph_llm::provider::LlmProvider as _;
@@ -145,6 +146,9 @@ impl<C: Channel> Agent<C> {
     /// manager entry) so callers can notify view layers (e.g. the TUI transcript pane) about
     /// the terminal state without needing to re-resolve the agent definition afterwards
     /// (#6570). A cancelled agent whose task is still unwinding is left for a later poll.
+    ///
+    /// Every collect error yields a `Failed` entry (`Canceled` for a cancelled run). A foreground
+    /// run whose failure or cancel was already shown is removed without an entry.
     #[tracing::instrument(name = "core.agent.poll_subagents", skip_all, level = "debug")]
     pub async fn poll_subagents(
         &mut self,
@@ -169,18 +173,31 @@ impl<C: Channel> Agent<C> {
 
         let mut results = vec![];
         for (task_id, state) in finished {
+            if self
+                .services
+                .orchestration
+                .reported_subagent_runs
+                .remove(&task_id)
+            {
+                if let Err(e) = mgr.collect(&task_id).await {
+                    tracing::debug!(task_id, error = %e, "reaped a reported sub-agent");
+                }
+                continue;
+            }
             let name = mgr.agents_def(&task_id).map_or_else(
                 || zeph_common::text::truncate_to_bytes_ref(&task_id, 8).to_owned(),
                 |d| d.name.clone(),
             );
             match mgr.collect(&task_id).await {
                 Ok(result) => results.push((task_id, name, result, state)),
-                // Without a notice a background run stopped by the daily limit just vanishes.
-                Err(e @ zeph_subagent::SubAgentError::DailyBudget(_)) => {
-                    results.push((task_id, name, e.to_string(), state));
-                }
+                // Without a notice a failed background run just vanishes (#7407).
                 Err(e) => {
                     tracing::warn!(task_id, error = %e, "failed to collect sub-agent result");
+                    let state = match state {
+                        zeph_subagent::SubAgentState::Canceled => state,
+                        _ => zeph_subagent::SubAgentState::Failed,
+                    };
+                    results.push((task_id, name, e.to_string(), state));
                 }
             }
         }
@@ -380,18 +397,37 @@ impl<C: Channel> Agent<C> {
     /// Poll a sub-agent until it reaches a terminal state, bridging secret requests to the
     /// channel. Returns a human-readable status string and success flag suitable for
     /// sending to the user and emitting lifecycle events.
+    ///
+    /// Cancelling the lifecycle token (Ctrl+C) cancels the sub-agent and ends the wait.
+    /// A failed or cancelled run is marked as reported; a completed one is not, because the
+    /// background poll delivers its full result.
     async fn poll_subagent_until_done(
         &mut self,
         task_id: &str,
         label: &str,
     ) -> Option<(String, bool)> {
         use zeph_subagent::SubAgentState;
+        let cancel = self.runtime.lifecycle.cancel_token.clone();
         let result = loop {
-            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-
-            self.bridge_subagent_secret_request().await;
-
-            self.relay_subagent_questions(task_id).await;
+            let slept = cancel
+                .run_until_cancelled(tokio::time::sleep(std::time::Duration::from_millis(500)))
+                .await;
+            if slept.is_some() {
+                // Denies the pending request itself when cancelled, so it is not raced.
+                self.bridge_subagent_secret_request().await;
+                cancel
+                    .run_until_cancelled(self.relay_subagent_questions(task_id))
+                    .await;
+            }
+            if cancel.is_cancelled() {
+                // A dropped question would leave its "waiting" status behind.
+                self.channel.clear_status_best_effort().await;
+                let mgr = self.services.orchestration.subagent_manager.as_mut()?;
+                if let Err(e) = mgr.cancel(task_id) {
+                    tracing::warn!(task_id, error = %e, "failed to cancel sub-agent");
+                }
+                break (format!("{label} was cancelled."), false);
+            }
 
             let mgr = self.services.orchestration.subagent_manager.as_ref()?;
             let statuses = mgr.statuses();
@@ -444,6 +480,12 @@ impl<C: Channel> Agent<C> {
                 }
             }
         };
+        if !result.1 {
+            self.services
+                .orchestration
+                .reported_subagent_runs
+                .insert(task_id.to_owned());
+        }
         Some(result)
     }
     /// Resolve a unique full `task_id` from a prefix. Returns `None` if the manager is absent,
@@ -873,6 +915,8 @@ impl<C: Channel> Agent<C> {
         let tool_executor = Arc::clone(&self.tool_executor);
         let skills = self.filtered_skills_for(name).await;
         let cfg = self.services.orchestration.subagent_config.clone();
+        // No turn may have wired Ctrl+C yet (first command of a session, #7422).
+        self.wire_cancel_bridge(&CancellationToken::new());
         let mut spawn_ctx = self.build_spawn_context(&cfg);
         spawn_ctx.skill_scope = skills.scope;
         if let Some(ask) = self.subagent_ask_user_offer() {
@@ -988,6 +1032,7 @@ impl<C: Channel> Agent<C> {
         // `pre_execution_verifiers` off `spawn_context` (see `manager/spawn.rs::resume`). The
         // allowlist carries the parent's permission-policy and channel allowlists (#7035) and
         // the verifiers carry a grounding-URL snapshot taken now, at resume time.
+        self.wire_cancel_bridge(&CancellationToken::new());
         let mut spawn_ctx = self.build_spawn_context(&cfg);
         spawn_ctx.skill_scope = skills.scope;
         if let Some(ask) = self.subagent_ask_user_offer() {
@@ -3457,6 +3502,151 @@ mod tests {
         let status = agent.handle_agent_status().unwrap();
         assert!(!status.contains(AWS_KEY), "{status}");
         assert!(status.contains("[REDACTED]"), "{status}");
+    }
+
+    // ── #7422 / #7407: cancelled and failed runs ─────────────────────────────
+
+    fn agent_with_helper(provider: zeph_llm::any::AnyProvider) -> Agent<MockChannel> {
+        let mut agent = Agent::new(
+            provider,
+            MockChannel::new(vec![]),
+            create_test_registry(),
+            None,
+            5,
+            MockToolExecutor::no_tools(),
+        );
+        let mut mgr = zeph_subagent::SubAgentManager::new(4);
+        mgr.definitions_mut().push(subagent_def("helper"));
+        agent.services.orchestration.subagent_manager = Some(mgr);
+        agent
+    }
+
+    #[tokio::test]
+    async fn foreground_spawn_as_first_command_is_cancelled_by_ctrl_c() {
+        let slow = zeph_llm::mock::MockProvider::default().with_delay(60_000);
+        let mut agent = agent_with_helper(zeph_llm::any::AnyProvider::Mock(slow));
+        let signal = agent.cancel_signal();
+
+        let overrides = SpawnOverrides::default();
+        let run = Box::pin(agent.handle_agent_spawn_foreground("helper", "do work", &overrides));
+        let interrupt = async {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            signal.notify_waiters();
+        };
+        let (reply, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::join!(run, interrupt)
+        })
+        .await
+        .expect("ctrl+c must end the foreground run");
+
+        assert_eq!(reply.as_deref(), Some("Sub-agent 'helper' was cancelled."));
+        let statuses = agent
+            .services
+            .orchestration
+            .subagent_manager
+            .as_ref()
+            .unwrap()
+            .statuses();
+        assert!(
+            statuses
+                .iter()
+                .all(|(_, s)| s.state == zeph_subagent::SubAgentState::Canceled),
+            "the sub-agent itself must be cancelled, not only the wait"
+        );
+        let notices = completion_notices_after_reap(&mut agent).await;
+        assert!(notices.is_empty(), "{notices:?}");
+    }
+
+    /// Poll until every sub-agent is reaped, then return the completion notices sent.
+    async fn completion_notices_after_reap(agent: &mut Agent<MockChannel>) -> Vec<String> {
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                agent.notify_completed_subagents().await.unwrap();
+                let mgr = agent.services.orchestration.subagent_manager.as_ref();
+                if mgr.unwrap().statuses().is_empty() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("every sub-agent must become collectable");
+        agent
+            .channel
+            .sent_messages()
+            .into_iter()
+            .filter(|m| m.starts_with("[sub-agent "))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn failed_foreground_run_is_not_announced_again() {
+        let mut agent = agent_with_helper(zeph_llm::any::AnyProvider::Mock(
+            zeph_llm::mock::MockProvider::failing(),
+        ));
+        let reply = Box::pin(agent.handle_agent_spawn_foreground(
+            "helper",
+            "do work",
+            &SpawnOverrides::default(),
+        ))
+        .await
+        .unwrap();
+
+        assert!(reply.contains("failed"), "{reply}");
+        let notices = completion_notices_after_reap(&mut agent).await;
+        assert!(notices.is_empty(), "{notices:?}");
+        assert!(
+            agent
+                .services
+                .orchestration
+                .reported_subagent_runs
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn completed_foreground_run_delivers_its_full_result_once() {
+        let full = "long result ".repeat(30);
+        let mut agent = agent_with_helper(mock_provider(vec!["thinking".into(), full.clone()]));
+        let reply = Box::pin(agent.handle_agent_spawn_foreground(
+            "helper",
+            "do work",
+            &SpawnOverrides::default(),
+        ))
+        .await
+        .unwrap();
+
+        assert!(!reply.contains(&full), "the reply carries only a snippet");
+        let notices = completion_notices_after_reap(&mut agent).await;
+        assert_eq!(notices.len(), 1, "{notices:?}");
+        assert!(notices[0].contains(&full), "{notices:?}");
+    }
+
+    #[tokio::test]
+    async fn failed_background_run_is_announced_exactly_once() {
+        let mut agent = agent_with_helper(zeph_llm::any::AnyProvider::Mock(
+            zeph_llm::mock::MockProvider::failing(),
+        ));
+        agent
+            .handle_agent_background("helper", "do work", &SpawnOverrides::default())
+            .await
+            .unwrap();
+
+        for _ in 0..50 {
+            agent.notify_completed_subagents().await.unwrap();
+            if !agent.channel.sent_messages().is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        agent.notify_completed_subagents().await.unwrap();
+
+        let sent = agent.channel.sent_messages();
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert!(sent[0].contains("failed"), "{sent:?}");
+        let calls = agent.channel.notify_background_completed_calls();
+        assert_eq!(calls.len(), 1);
+        assert!(!calls[0].2, "a failed run is not a success");
     }
 
     // ── filtered_skills_for token-budget cap (#6421) ─────────────────────────

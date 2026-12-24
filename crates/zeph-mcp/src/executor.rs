@@ -193,30 +193,32 @@ impl McpToolExecutor {
         media
     }
 
-    /// Log the outcome of one dispatched call. Arguments are left out: they can hold secrets.
-    async fn audit_call(
+    /// Await `dispatch` and log its outcome as one audit entry. Arguments are left out: they can
+    /// hold secrets.
+    ///
+    /// When the returned future is dropped before the server answers, the call is recorded as
+    /// cancelled instead: the server may already have acted.
+    async fn dispatch_audited(
         &self,
         tool: &McpTool,
         call: &ToolCall,
-        outcome: &Result<rmcp::model::CallToolResult, McpError>,
-        elapsed: std::time::Duration,
-    ) {
-        let Some(ref logger) = self.audit_logger else {
-            return;
+        dispatch: impl Future<Output = Result<rmcp::model::CallToolResult, McpError>>,
+    ) -> Result<rmcp::model::CallToolResult, McpError> {
+        let mut pending = PendingCall {
+            logger: self.audit_logger.as_deref(),
+            tool,
+            call,
+            started: std::time::Instant::now(),
+            armed: true,
         };
-        logger
-            .log(&zeph_tools::AuditEntry {
-                command: tool.qualified_name(),
-                duration_ms: u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
-                claim_source: Some(zeph_tools::ClaimSource::Mcp),
-                mcp_server_id: Some(tool.server_id.clone()),
-                ..zeph_tools::AuditEntry::new(
-                    tool.name.clone().into(),
-                    call_audit_result(outcome),
-                    call.attribution.clone(),
-                )
-            })
-            .await;
+        let outcome = dispatch.await;
+        pending.armed = false;
+        if let Some(logger) = pending.logger {
+            logger
+                .log(&pending.entry(call_audit_result(&outcome)))
+                .await;
+        }
+        outcome
     }
 
     /// Log an accepted MCP media validation via the tool audit path (spec-072 AC-14).
@@ -308,13 +310,10 @@ impl ToolExecutor for McpToolExecutor {
         };
 
         let args = serde_json::Value::Object(call.params.clone());
-        let started = std::time::Instant::now();
-        let outcome = self
+        let dispatch = self
             .manager
-            .call_tool(tool.server_id.as_str(), &tool.name, args)
-            .await;
-        self.audit_call(&tool, call, &outcome, started.elapsed())
-            .await;
+            .call_tool(tool.server_id.as_str(), &tool.name, args);
+        let outcome = self.dispatch_audited(&tool, call, dispatch).await;
         let result =
             outcome.map_err(|e| ToolError::Execution(std::io::Error::other(e.to_string())))?;
 
@@ -402,6 +401,41 @@ impl ToolExecutor for McpToolExecutor {
     }
 
     zeph_tools::tool_executor_no_inner_defaults!();
+}
+
+/// A dispatched call that has no audit entry yet.
+struct PendingCall<'a> {
+    logger: Option<&'a zeph_tools::AuditLogger>,
+    tool: &'a McpTool,
+    call: &'a ToolCall,
+    started: std::time::Instant,
+    armed: bool,
+}
+
+impl PendingCall<'_> {
+    fn entry(&self, result: zeph_tools::AuditResult) -> zeph_tools::AuditEntry {
+        zeph_tools::AuditEntry {
+            command: self.tool.qualified_name(),
+            duration_ms: u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            claim_source: Some(zeph_tools::ClaimSource::Mcp),
+            mcp_server_id: Some(self.tool.server_id.clone()),
+            ..zeph_tools::AuditEntry::new(
+                self.tool.name.clone().into(),
+                result,
+                self.call.attribution.clone(),
+            )
+        }
+    }
+}
+
+impl Drop for PendingCall<'_> {
+    fn drop(&mut self) {
+        if self.armed
+            && let Some(logger) = self.logger
+        {
+            logger.record(&self.entry(zeph_tools::AuditResult::Cancelled));
+        }
+    }
 }
 
 #[derive(serde::Deserialize)]
@@ -692,6 +726,47 @@ mod tests {
             tool_output(&tool, "fine".into(), Vec::new(), &ok).status,
             ToolStatus::Success
         );
+    }
+
+    /// #7405: a call dropped while the server is working leaves one `cancelled` entry.
+    #[tokio::test]
+    async fn abandoned_call_writes_one_cancelled_audit_entry() {
+        let path = std::env::temp_dir().join(format!(
+            "zeph-mcp-audit-cancel-{}.jsonl",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let logger = Arc::new(
+            zeph_tools::AuditLogger::from_config(
+                &zeph_tools::AuditConfig {
+                    destination: zeph_tools::AuditDestination::File(path.clone()),
+                    ..Default::default()
+                },
+                false,
+            )
+            .await
+            .unwrap(),
+        );
+        let executor = make_executor().with_audit(Arc::clone(&logger));
+        let tool = colliding_tool("srv", "lookup");
+        let call = ToolCall {
+            params: serde_json::Map::from_iter([("token".to_owned(), "s3cret".into())]),
+            ..ToolCall::default()
+        };
+
+        let dispatch = executor.dispatch_audited(&tool, &call, std::future::pending());
+        tokio::time::timeout(std::time::Duration::from_millis(20), dispatch)
+            .await
+            .unwrap_err();
+        logger.flush().await;
+
+        let log = std::fs::read_to_string(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let entry: serde_json::Value = serde_json::from_str(log.trim()).unwrap();
+        assert_eq!(entry["tool"], "lookup");
+        assert_eq!(entry["mcp_server_id"], "srv");
+        assert_eq!(entry["result"]["type"], "cancelled");
+        assert!(!log.contains("s3cret"), "{log}");
     }
 
     /// #7399: a dispatched call writes one audit entry naming the server, without arguments.

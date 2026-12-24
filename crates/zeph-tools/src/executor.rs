@@ -430,7 +430,8 @@ pub enum SyntheticKind {
     GateRefused,
     /// A `PreToolUse` hook blocked the call.
     HookBlocked,
-    /// The call was rate limited.
+    /// The call was rate limited and never ran. Counts as a failure for the UI and anomaly
+    /// tracking, but says nothing about the active skill and does not skip dependants.
     RateLimited,
     /// The utility policy skipped or stopped the call.
     UtilitySkipped,
@@ -490,12 +491,17 @@ impl ToolStatus {
         std::num::NonZeroI32::new(exit_code).map_or(Self::Success, Self::NonZeroExit)
     }
 
-    /// Whether this outcome counts as a failure for audit, UI, skill and anomaly consumers.
+    /// Whether this outcome counts as a failure for audit, UI and anomaly consumers.
+    ///
+    /// Skill learning treats it the same way, except for a
+    /// [`SyntheticKind::RateLimited`] result, which it records neither way.
     #[must_use]
     pub const fn is_failure(self) -> bool {
         matches!(
             self,
-            Self::NonZeroExit(_) | Self::Failed | Self::Synthetic(SyntheticKind::GateRefused)
+            Self::NonZeroExit(_)
+                | Self::Failed
+                | Self::Synthetic(SyntheticKind::GateRefused | SyntheticKind::RateLimited)
         )
     }
 

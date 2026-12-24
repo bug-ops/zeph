@@ -16,22 +16,6 @@ use zeph_core::agent::Agent;
 use zeph_core::config::Config;
 use zeph_llm::LlmProvider as _;
 
-/// Forwards the status channel to the log: the daemon has no UI, so an unread channel would
-/// hide status updates and one-shot notices such as an OAuth authorization URL.
-async fn log_status_events(mut rx: zeph_llm::status::StatusReceiver) {
-    use zeph_llm::status::{StatusEvent, StatusUpdate};
-
-    while let Some(event) = rx.next_event().await {
-        match event {
-            StatusEvent::Notice(notice) => tracing::info!(%notice, "daemon notice"),
-            StatusEvent::Update(StatusUpdate::Set(status)) => {
-                tracing::debug!(%status, "daemon status");
-            }
-            StatusEvent::Update(StatusUpdate::Clear) => {}
-        }
-    }
-}
-
 /// Build the [`zeph_a2a::types::AgentCard`] for the daemon's A2A server.
 ///
 /// Derives capability flags from runtime-available signals so the served
@@ -514,6 +498,16 @@ where
     .await
 }
 
+/// The loopback channel the daemon's agent runs on: nobody watches it, so confirmations are
+/// answered by `[security] unattended_confirmation`.
+fn daemon_channel(config: &Config) -> (zeph_core::LoopbackChannel, zeph_core::LoopbackHandle) {
+    let (channel, handle) = zeph_core::LoopbackChannel::pair(64);
+    (
+        channel.with_unattended_confirmation(config.security.unattended_confirmation),
+        handle,
+    )
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "run_daemon keeps ordered steps together because they share state and control flow"
@@ -677,7 +671,7 @@ pub(crate) async fn run_daemon(
     }
 
     task_supervisor.spawn_oneshot(std::sync::Arc::from("daemon_status_log"), move || {
-        log_status_events(status_rx)
+        crate::log_status_events(status_rx, "daemon")
     });
 
     let daemon_runtime_ctx = zeph_core::RuntimeContext {
@@ -1118,7 +1112,7 @@ pub(crate) async fn run_daemon(
     // `provider_pool` too (previously left empty, breaking `resolve_background_provider`).
     let provider_config_snapshot = agent_setup::build_provider_config_snapshot(config);
 
-    let (loopback_channel, loopback_handle) = zeph_core::LoopbackChannel::pair(64);
+    let (loopback_channel, loopback_handle) = daemon_channel(config);
 
     // Pre-resolve RL embed dim before embedding_provider is moved into the agent builder.
     let rl_embed_dim_resolved = if config.skills.rl_routing_enabled {
@@ -1492,7 +1486,7 @@ mod tests {
         tx.set("Connecting to MCP server").unwrap();
         drop(tx);
 
-        log_status_events(rx).await;
+        crate::log_status_events(rx, "daemon").await;
 
         assert!(logs_contain("Open https://auth.example/authorize"));
         assert!(logs_contain("Connecting to MCP server"));
@@ -1617,6 +1611,50 @@ mod tests {
                 .any(|t| &*t.name == "agent.lifecycle.cancel_bridge"),
             "agent background tasks must be registered on the daemon supervisor"
         );
+    }
+
+    /// Nobody watches the daemon's loopback channel: a call that needs confirmation runs only with
+    /// `[security] unattended_confirmation = "approve"`.
+    #[tokio::test]
+    async fn daemon_channel_answers_confirmations_by_configured_policy() {
+        use zeph_config::UnattendedConfirmation::{Approve, Decline};
+
+        for unattended in [Decline, Approve] {
+            let dir = tempfile::tempdir().unwrap();
+            let marker = dir.path().join("marker");
+            let command = format!("touch {}", marker.display());
+            let mut config = Config::default();
+            config.security.unattended_confirmation = unattended;
+            let shell_config = zeph_tools::ShellConfig {
+                allowed_paths: vec![dir.path().display().to_string()],
+                ..Default::default()
+            };
+            let shell = zeph_tools::ShellExecutor::new(&shell_config).with_permissions(
+                zeph_tools::PermissionPolicy::from_legacy(&[], &["touch".to_owned()]),
+            );
+            let (channel, handle) = daemon_channel(&config);
+            let agent = Agent::new(
+                crate::agent_setup::mock_tool_turn(&[(
+                    "bash",
+                    serde_json::json!({ "command": command }),
+                )]),
+                channel,
+                zeph_skills::registry::SkillRegistry::empty(),
+                None,
+                5,
+                shell,
+            );
+
+            let statuses =
+                Box::pin(crate::agent_setup::tool_statuses_after_turn(agent, handle)).await;
+
+            let expected = match unattended {
+                Decline => zeph_tools::ToolStatus::Synthetic(zeph_tools::SyntheticKind::Declined),
+                Approve => zeph_tools::ToolStatus::Success,
+            };
+            assert_eq!(statuses, [expected], "{unattended:?}");
+            assert_eq!(marker.exists(), unattended == Approve, "{unattended:?}");
+        }
     }
 
     /// #5819 regression: `build_daemon_agent` must call `Agent::with_skill_matching_config` so
@@ -2173,7 +2211,7 @@ mod tests {
     /// Regression test for #5575's daemon gap found in review: `run_daemon` built the
     /// base chain with NO `TrustGateExecutor` at all, so `diagnostics` (and any other
     /// unconfigured, non-MCP/non-readonly tool) reached `LoopbackChannel::confirm` —
-    /// which unconditionally returns `Ok(true)` — instead of ever producing
+    /// which then returned `Ok(true)` unconditionally — instead of ever producing
     /// `ConfirmationRequired`. Now that `run_daemon` wraps the chain in
     /// `TrustGateExecutor` (mirroring `runner.rs`), the default `Supervised` autonomy
     /// must require confirmation for `diagnostics` here too.

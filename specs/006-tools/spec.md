@@ -83,6 +83,19 @@ CompositeExecutor [
 - Working directory is sandboxed to project root (configurable)
 - `ShellExecutor` holds a `ShellPolicyHandle` (`Arc<ArcSwap<ShellPolicy>>`) rather than a static blocked-commands list. On plugin overlay reload, `handle.rebuild()` swaps the policy atomically — no restart. See [[027-runtime-layer/spec#Hot-Reload Behavior]] for the reload contract.
 - `find_blocked_command()` return type is `Option<String>` (owned) — not `Option<&str>`
+- A confirmed `bash` call waives only the confirmation prompt, in the foreground and in the background. The blocklist, permission deny rules, path checks, sandbox and risk chain apply to it as to any call (#7421)
+
+### One command construction for foreground and background
+
+Both paths build the command in this order: program, arguments and null standard input; `Sandbox::wrap`; `env_clear` and the resolved environment (already filtered by `env_blocklist`, then by `Sandbox::admits_env_var`); the resolved working directory; output pipes; a new process group (Unix). `wrap` may discard anything set before it and owns standard input, so the order is fixed.
+
+- A sandbox setup error ends the run as a launch failure. It never falls back to an unsandboxed run
+- `Sandbox::wrap` returns a `SandboxGuard` that owns the files of that one command; the run keeps it until the child has ended. A backend keeps no per-command state of its own, so concurrent runs cannot affect each other
+- Linux: the seccomp filter returns `EPERM` for each of its 16 listed syscalls (`ptrace`, `bpf`, `perf_event_open`, `mount`, `keyctl` and others), so debuggers and profilers do not work inside the sandbox
+- Linux: the seccomp filter is the standard input of the spawned process. A `/bin/sh` launcher moves it to descriptor 3, opens `/dev/null` as standard input, runs `bwrap --seccomp 3` and passes its exit status on. Every value is a positional argument; nothing is interpolated into the script. A `dash` launcher drops inherited variables whose names are not valid shell identifiers
+- Linux: the launcher stays the parent of `bwrap` and never `exec`s it. `--die-with-parent` follows the thread that started the parent, and a runtime thread may exit while the command still runs
+- Linux: `bwrap` runs with `--new-session` and `--die-with-parent`. The command has no controlling terminal, and every process of the sandbox ends with `bwrap`. A sandboxed run that is stopped therefore gets no `SIGTERM` and no grace period
+- Linux: the launcher and `bwrap` run outside the sandbox with the command's environment, so `LinuxSandbox` refuses `LD_*`, `GLIBC_TUNABLES`, `GCONV_PATH`, `LOCPATH`, `SHELLOPTS` and `BASHOPTS`. Sandboxed commands do not receive them, whether they come from the process environment, a skill, an execution environment or the call context
 
 ## Structured Shell Output Envelope
 
@@ -119,14 +132,15 @@ pub struct ShellOutputEnvelope {
 | `Failed` | Tool ran but could not complete its job (context-management tool errors in `focus.rs`) | yes | yes |
 | `Synthetic(GateRefused)` | Pre-dispatch gate refused (prerequisite, quota, verifier, dispatch gate, repeat, task allowlist) | yes | yes |
 | `Synthetic(HookBlocked)` | `PreToolUse` hook blocked the call (`[blocked]`) | no | no |
-| `Synthetic(RateLimited)` | Rate limited (`[rate-limited]`) | no | no |
+| `Synthetic(RateLimited)` | Rate limited (`[rate-limited]`) | **yes** | **no** |
 | `Synthetic(UtilitySkipped)` | Utility policy skipped or stopped the call (`[skipped]`/`[stopped]`) | no | no |
+| `Synthetic(Declined)` | The user declined the confirmation prompt | no | no |
 
-`SyntheticKind { GateRefused, HookBlocked, RateLimited, UtilitySkipped }`. `ToolOutput::synthetic(tool, summary, kind)` builds harness-authored placeholders (`claim_source: None`); `ToolStatus::from_exit_code(i32)` maps `0 -> Success`. `ToolStatus::Synthetic(_)` is the single "never ran" marker; `ClaimSource::Synthetic` is removed (see `[[001-system-invariants/spec]]`). Synthetic outputs never enter the result cache and never unlock dependants.
+`SyntheticKind { GateRefused, HookBlocked, RateLimited, UtilitySkipped, Declined }`. `ToolOutput::synthetic(tool, summary, kind)` builds harness-authored placeholders (`claim_source: None`); `ToolStatus::from_exit_code(i32)` maps `0 -> Success`. `ToolStatus::Synthetic(_)` is the single "never ran" marker; `ClaimSource::Synthetic` is removed (see `[[001-system-invariants/spec]]`). Synthetic outputs never enter the result cache and never unlock dependants.
 
 **Two predicates, deliberately different** (user decision L5): a plain non-zero exit is a failure but never aborts dependants.
 
-- `is_failure()` drives: audit `Error`, the TUI/ACP `success` flag on `ToolEvent::Completed`, skill `tool_failure` outcome (`FailureKind::ExitNonzero` for `NonZeroExit`, `Unknown` for `Failed`/`GateRefused`), anomaly detector `Error`, ERL/ARISE gating, Wilson re-ranking input (`[[015-self-learning/spec]]`, `[[005-skills/spec]]`) and the inline-loop wire `is_error`.
+- `is_failure()` drives: audit `Error`, the TUI/ACP `success` flag on `ToolEvent::Completed`, skill `tool_failure` outcome (`FailureKind::ExitNonzero` for `NonZeroExit`, `Unknown` for `Failed`/`GateRefused`; a `RateLimited` result never ran and records neither success nor failure of the active skill, #7431), anomaly detector `Error`, ERL/ARISE gating, Wilson re-ranking input (`[[015-self-learning/spec]]`, `[[005-skills/spec]]`) and the inline-loop wire `is_error`.
 - `aborts_dependants()` drives: tier-loop `failed_ids` (dependant calls are skipped) and the inline-loop `ToolCallSummary.ok` (`!(Err || aborts_dependants() || HookBlocked)`), hence whether a `RunInline` DAG task ends `Failed` (`[[009-orchestration/spec]]`).
 - Wire `is_error` differs between loops for the same non-zero exit (R9, intentional, do not "fix" in #6993): the tier-loop `ToolResult.is_error` is `true` for `Err(_)` and `Ok(Failed)` only (#7264), so `false` for `NonZeroExit` and `Synthetic(_)`; the inline-loop wire `is_error` follows `is_failure()` (`true` for a non-zero exit), while `ok` stays `true` for it in both loops. The sub-agent loop (#7194) uses the same rule as the tier loop (`[[044-subagent-lifecycle/spec]]`).
 - Agent-answered built-ins (`BuiltinReply`): a disabled `request_compaction`, an inactive or rejected `skill_state_patch` reply carry `ToolStatus::Failed`; a recorded patch is `Success` (#7005).
@@ -136,7 +150,7 @@ pub struct ShellOutputEnvelope {
 
 ### Shell termination
 
-`ShellExecutor` returns a private `BashRun { envelope, out, termination: BashTermination }` with `BashTermination { Exited, TimedOut, Cancelled, LaunchFailed }`; `classify_and_audit` matches on it, never on text.
+`ShellExecutor` returns a private `BashRun { envelope, out, termination: BashTermination }` with `BashTermination { Exited, TimedOut, Cancelled, LaunchFailed }`; `classify_failure` matches on it, never on text.
 
 - `TimedOut` -> `Err(ToolError::Timeout)` + audit `Timeout`; `Cancelled` -> `Err(ToolError::Cancelled)`.
 - `LaunchFailed` (spawn failure, sandbox setup error) -> `Err(ToolError::Shell { category: PermanentFailure })` chosen without text matching, audit `Error`. A launch failure is always an `Err`, including ones whose text lacks "permission denied"/"no such file" (previously `Ok`).
@@ -144,6 +158,18 @@ pub struct ShellOutputEnvelope {
 - `Exited` classified as `Err(ToolError::Shell)` (exit 126/127 and text-refined non-zero exits) writes exactly one audit `Error` entry, like `LaunchFailed` (#7006); every `Err` outcome of the shell executor is audited.
 - Audit `Success` iff exit 0. `ToolEvent::Completed.success = !status.is_failure()`.
 - Background runs report the real process exit code (previously collapsed to 0/1); `success` = exited with 0.
+
+#### Process groups and abandoned runs (#7428, #7405)
+
+Every run is the leader of its own process group. Timeout and cancel signal the group (`SIGTERM`, 250 ms, `SIGKILL`); a run in the Linux sandbox ends at once, without the grace period. Dropping the run future, or stopping the task that owns a background run, sends `SIGKILL` to the group while the child is not yet reaped; a process left behind by a finished run is not touched. Background runs therefore end with Zeph.
+
+A started foreground run that is cancelled or dropped is rolled back under the same predicate as a failed one (exit code 130) and leaves one `rollback` entry, if a rollback ran, and one `cancelled` entry. A rollback from a dropped future runs right after `SIGKILL` without waiting for the processes to die, so a last write can land after the restore.
+
+Limits of the group model:
+
+- A command that prompts on `/dev/tty` (ssh, gpg, git credentials) is stopped by the terminal and ends at the timeout
+- A terminal `SIGINT`/`SIGHUP` no longer reaches commands directly, so one can outlive a hard exit that runs no destructors
+- A descendant that starts a session of its own (`setsid`) escapes
 
 ---
 
@@ -190,7 +216,23 @@ allow_read = []    # if non-empty, only matching paths are allowed (after deny c
 
 - Both absolute (`/usr/...`) and relative (`src/...`) paths must be detected
 - URL-shaped tokens (`http://...`) must not be treated as paths even if they contain `/`
-- Extracted paths feed the `claim_source` field in adversarial policy gate audit entries
+- Extracted paths feed the shell path check and the transaction snapshot scope
+
+## Permission Rule Input
+
+`TrustGateExecutor` matches `[tools.permissions]` rules against the parameters the tool reads, chosen by tool id: `command` for `bash` (plus `command` joined with a non-empty `args`), `path` for file tools, `source` and `destination` for `move_path` and `copy_path`, `url`, `query` or `symbol` for web and search tools. A tool without a row of its own, MCP included, is matched against every one of `command`, `file_path`, `path`, `query`, `url`, `uri`, `source`, `destination` that is present.
+
+File system paths are matched as the tool opens them: tilde expanded, joined to the current directory, `.` and `..` collapsed, both absolute and, below that directory, relative. A tool with a directory of its own (`TrustGateExecutor::with_tool_directory`) is matched against that directory without tilde expansion: in ACP sessions these are the tools `AcpFileExecutor` advertises, against the session directory. `~` is never expanded in a pattern. A recursive `delete_path`, or moving or copying a parent directory, reaches files under a denied path.
+
+### Key Invariants
+
+- A parameter the tool does not read never satisfies a rule and never describes the call
+- Several values are checked separately and the strictest result wins: deny, then ask, then allow
+- NEVER resolve symbolic links for rule matching; the file sandbox checks the resolved path
+- A confirmation or denial shows the values as the model sent them; `bash` shows `command` only
+- A prompt for any tool other than `bash` names the tool
+
+---
 
 ## Tool Audit
 
@@ -203,9 +245,11 @@ Every tool call is logged to `audit.jsonl`:
 - Audit log is append-only — never truncated mid-session
 - Sensitive values in tool calls are redacted before logging
 - `exit_code: Option<i32>` — present for shell tool calls; `null` for non-shell tools
-- `result` is `error` iff the call's status `is_failure()` (shell: exit code non-zero) or it failed to launch; exit 0 with stderr output is `success`
+- A shell entry is `error` iff the call's status `is_failure()` (exit code non-zero) or it failed to launch; exit 0 with stderr output is `success`
+- `allowed`: a pre-execution check (policy gate, adversarial gate, the MCP-to-ACP boundary marker) let the call or its result through. It says nothing about how the call ended; only the executor records an outcome. `FileExecutor` writes no audit entry, so the outcome of a file tool call such as `write` or `edit` is not recorded and the gate entry is all there is. The policy gate entry of an MCP call carries `mcp_server_id` (#7423)
+- `cancelled`: the caller abandoned a started shell or MCP call; it may have had effects. An MCP entry names the tool, server and duration, never the arguments (#7405)
+- `AuditLogger::record` queues an entry without I/O, for `Drop` implementations; `flush` writes everything queued before it, in order, on a blocking thread. `log` is both. A cancelled tool batch and the session shutdown flush. Entries still queued at a hard kill are lost
 - `truncated: bool` — set to `true` when `ShellOutputEnvelope.truncated` is true
-- `claim_source` from `AdversarialPolicyGateExecutor` is propagated into `AuditEntry` — identifies the content source of adversarially-evaluated calls
 
 ## Adversarial Policy Load States (#7365)
 
@@ -337,8 +381,14 @@ dispatched.
 - Composite chain order is deterministic and must not change without explicit config
 - `ToolError::kind()` must be checked by callers: `Transient` → retry, `Permanent` → abort turn
 - Audit log is written before result is returned to agent
+- NEVER run a command without the configured sandbox because the sandbox could not be set up
+- NEVER let user confirmation skip anything but the confirmation prompt
+- A confirmation prompt shows control characters, bidirectional and zero-width characters as escape sequences (`escape_invisible`). A command or tool name over 1000 characters is cut with a mark that states the shown and total length, and a background `bash` call is named as such before the command
+- A surface with limited room keeps the answer visible and marks a cut question
+- A channel whose service interprets markup sends the prompt as literal text (spec 007)
+- NEVER record a gate decision as `success`
 - NEVER classify a tool result as success or failure by searching the output text; read `ToolOutput.status` / `Err(ToolError)`. Exit 0 is never an `Err`; a launch failure is always `Err(Shell { PermanentFailure })`
-- `is_failure()` and `aborts_dependants()` differ exactly on `NonZeroExit`; a non-zero exit never skips dependants and never fails a `RunInline` task (pinned by tests)
+- `is_failure()` and `aborts_dependants()` differ exactly on `NonZeroExit` and `Synthetic(RateLimited)`; neither skips dependants or fails a `RunInline` task (pinned by tests)
 
 ---
 
@@ -492,6 +542,7 @@ ttl_secs = 300  # 0 = never expire
 - Non-cacheable tools are defined in a `LazyLock<HashSet>` — the set must be updated when new write-path tools are added
 - `clear()` resets counters — always call on `/clear` to avoid stale hits in new sessions
 - NEVER cache MCP tools — they are third-party and may have unknown side effects
+- No cached result is served while the trajectory risk level is `Critical`; the call goes to the gate (#7427)
 - NEVER share `ToolResultCache` across async tasks — it is intentionally not `Send + Sync`
 
 ---
@@ -782,7 +833,6 @@ exempt_tools = ["memory_save", "memory_search", "read_overflow", "load_skill", "
 - Response parsing is strict: only `ALLOW` / `DENY` tokens are accepted
 - `fail_open = false` is the secure default — unknown LLM response → deny
 - Audit log records `adversarial_policy_decision` field for every evaluated call
-- `claim_source` is propagated from `AdversarialPolicyGateExecutor` into `AuditEntry` — identifies the content origin of each evaluated call; relative path tokens (e.g. `src/main.rs`) are detected by `extract_paths()`
 - `/status` shows gate state (provider, policy count, `fail_open`) when `enabled = true`
 - NEVER retry `PermanentFailure` or `ToolNotFound` — infinite retry loops are a liveness hazard
 

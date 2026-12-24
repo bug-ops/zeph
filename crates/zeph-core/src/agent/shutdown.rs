@@ -18,6 +18,28 @@ use crate::channel::Channel;
 use zeph_llm::provider::{LlmProvider, Message, MessageMetadata, Role};
 use zeph_memory::UsageSource;
 
+/// Whether [`Agent::shutdown_session`] may still spend LLM calls on the conversation.
+///
+/// State is persisted and queued usage is drained either way.
+///
+/// # Examples
+///
+/// ```
+/// use zeph_core::ShutdownLlmWork;
+///
+/// let deleted = true;
+/// let llm = if deleted { ShutdownLlmWork::Skip } else { ShutdownLlmWork::Run };
+/// assert_eq!(llm, ShutdownLlmWork::Skip);
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShutdownLlmWork {
+    /// Await the pending trace extraction, then store the session summary and digest.
+    Run,
+    /// Abort the pending trace extraction and store no summary or digest, for a conversation that
+    /// is being deleted.
+    Skip,
+}
+
 /// What a shutdown tears down besides the agent's own state.
 #[derive(Debug, Clone, Copy)]
 enum ShutdownScope {
@@ -308,13 +330,16 @@ impl<C: Channel> Agent<C> {
     /// remaining LLM work (trace extraction, session summary and digest). State that needs no LLM
     /// call is persisted either way.
     pub async fn shutdown(&mut self) {
-        self.shutdown_scoped(ShutdownScope::Process).await;
+        self.shutdown_scoped(ShutdownScope::Process, ShutdownLlmWork::Run)
+            .await;
     }
 
     /// [`Self::shutdown`] for one agent of a multi-session server: persists the same state but
     /// leaves the MCP manager and graph extraction, which other sessions share, running.
-    pub async fn shutdown_session(&mut self) {
-        self.shutdown_scoped(ShutdownScope::Session).await;
+    ///
+    /// `llm` says whether the conversation is worth further LLM calls; see [`ShutdownLlmWork`].
+    pub async fn shutdown_session(&mut self, llm: ShutdownLlmWork) {
+        self.shutdown_scoped(ShutdownScope::Session, llm).await;
     }
 
     /// Drop a cancel permit left by an earlier `notify_one`, so that it cannot cancel work nobody
@@ -334,7 +359,7 @@ impl<C: Channel> Agent<C> {
         clippy::too_many_lines,
         reason = "shutdown keeps ordered steps together because they share state and control flow"
     )]
-    async fn shutdown_scoped(&mut self, scope: ShutdownScope) {
+    async fn shutdown_scoped(&mut self, scope: ShutdownScope, llm: ShutdownLlmWork) {
         let cancel_signal = Arc::clone(&self.runtime.lifecycle.cancel_signal);
         self.drop_stale_cancel_permit();
         // Created before the first status reaches the screen, so no later Ctrl+C is lost.
@@ -477,18 +502,26 @@ impl<C: Channel> Agent<C> {
 
         let trace_extraction = self.services.learning_engine.trace_extraction_handle.take();
         let trace_abort = trace_extraction.as_ref().map(BlockingHandle::abort_handle);
-        tokio::select! {
-            biased;
-            () = interrupted => {
-                tracing::info!("shutdown interrupted, skipping the remaining LLM work");
+        match llm {
+            ShutdownLlmWork::Run => tokio::select! {
+                biased;
+                () = interrupted => {
+                    tracing::info!("shutdown interrupted, skipping the remaining LLM work");
+                    if let Some(abort) = trace_abort {
+                        abort.abort();
+                    }
+                    self.channel.clear_status_best_effort().await;
+                }
+                () = self.finish_shutdown_llm_work(trace_extraction) => {}
+            },
+            ShutdownLlmWork::Skip => {
                 if let Some(abort) = trace_abort {
                     abort.abort();
                 }
-                self.channel.clear_status_best_effort().await;
             }
-            () = self.finish_shutdown_llm_work(trace_extraction) => {}
         }
         self.drain_call_usage().await;
+        self.flush_audit_log().await;
 
         tracing::info!("agent shutdown complete");
     }
@@ -520,6 +553,17 @@ impl<C: Channel> Agent<C> {
 
         self.maybe_store_shutdown_summary().await;
         self.maybe_store_session_digest().await;
+    }
+
+    /// Write the audit entries still queued, such as those of calls cancelled by the shutdown.
+    async fn flush_audit_log(&self) {
+        if let Some(ref logger) = self.tool_orchestrator.audit_logger
+            && tokio::time::timeout(std::time::Duration::from_secs(2), logger.flush())
+                .await
+                .is_err()
+        {
+            tracing::warn!("audit log flush timed out on shutdown");
+        }
     }
 
     /// Flush buffered durable journal entries, finalize the P1 agent-turn execution, then abort
@@ -584,6 +628,7 @@ impl<C: Channel> Agent<C> {
 
 #[cfg(test)]
 mod tests {
+    use super::ShutdownLlmWork;
     use crate::agent::agent_tests::*;
 
     /// An agent whose model answers after the cancel bridge of the turn has been polled, with a
@@ -755,7 +800,7 @@ mod tests {
 
         let mut agent = agent_with_conversation();
         agent.services.mcp.manager = Some(std::sync::Arc::clone(&manager));
-        agent.shutdown_session().await;
+        agent.shutdown_session(ShutdownLlmWork::Run).await;
         assert!(!shutting_down(&manager.add_server(&entry).await));
 
         agent.shutdown().await;

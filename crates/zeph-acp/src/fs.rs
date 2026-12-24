@@ -124,6 +124,19 @@ impl AcpFileExecutor {
         )
     }
 
+    /// The session directory and the tools that resolve relative paths against it, so that the
+    /// trust gate matches path rules against the files these tools open.
+    #[must_use]
+    pub fn tool_directory(&self) -> zeph_tools::ToolDirectory {
+        use zeph_tools::ToolExecutor as _;
+
+        let ids = self.tool_definitions().into_iter();
+        zeph_tools::ToolDirectory::new(
+            &self.cwd,
+            ids.map(|def| zeph_tools::ToolName::new(def.id.as_ref())),
+        )
+    }
+
     /// Resolve a potentially relative path to an absolute path
     fn resolve_path(cwd: &Path, path: &Path) -> PathBuf {
         if path.is_absolute() {
@@ -697,5 +710,37 @@ async fn run_fs_handler(
                 reply.send(result).ok();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tool_directory_lists_only_the_tools_the_ide_serves() {
+        let executor = |can_read, can_write| AcpFileExecutor {
+            session_id: acp::v1::schema::SessionId::new("s"),
+            request_tx: mpsc::channel(1).0,
+            can_read,
+            can_write,
+            cwd: PathBuf::from("/work/session"),
+            permission_gate: Some(AcpPermissionGate::detached()),
+        };
+        let expected = |ids: &[&str]| {
+            zeph_tools::ToolDirectory::new(
+                "/work/session",
+                ids.iter().map(|id| zeph_tools::ToolName::new(*id)),
+            )
+        };
+
+        assert_eq!(
+            executor(true, false).tool_directory(),
+            expected(&["read_file", "list_directory", "find_path"])
+        );
+        assert_eq!(
+            executor(false, true).tool_directory(),
+            expected(&["write_file"])
+        );
     }
 }

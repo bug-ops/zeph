@@ -195,6 +195,15 @@ pub struct AcpPermissionGate {
 }
 
 impl AcpPermissionGate {
+    /// A gate with no IDE behind it, for tests of code that only needs one to exist.
+    #[cfg(test)]
+    pub(crate) fn detached() -> Self {
+        Self {
+            request_tx: mpsc::channel(1).0,
+            cache: Arc::default(),
+        }
+    }
+
     /// Create the gate and the `LocalSet`-side handler future.
     ///
     /// Spawn the returned future inside a `LocalSet` that owns `conn`.

@@ -79,7 +79,9 @@ pub use memory::{
     migrate_memory_type_aware_compose_config, migrate_qdrant_api_key, migrate_qdrant_timeout_secs,
 };
 pub use plugins::migrate_plugins_reputation_config;
-pub use security::{migrate_security_provider_refs, migrate_trajectory_tool_pairs};
+pub use security::{
+    migrate_security_provider_refs, migrate_trajectory_tool_pairs, migrate_unattended_confirmation,
+};
 pub use serve::migrate_serve_config;
 pub use session::{
     migrate_acp_auth_clients_config, migrate_acp_ide_mcp_config, migrate_acp_subagents_config,
@@ -587,6 +589,25 @@ fn insert_after_section(raw: &str, section_name: &str, text: &str) -> String {
     out
 }
 
+/// Insert the newline-terminated `text` directly below the `[section]` header line, using that
+/// line's ending.
+///
+/// Returns `None` when the section has no header line of its own, so a caller cannot report a
+/// change that did not happen.
+fn insert_below_header(raw: &str, section: &str, text: &str) -> Option<String> {
+    let (before, from_header) = raw.split_at_checked(section_span(raw, section)?.start)?;
+    let header = from_header.split_inclusive('\n').next()?;
+    let body = from_header.strip_prefix(header)?;
+    let eol = if header.ends_with("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    let missing_eol = if header.ends_with('\n') { "" } else { eol };
+    let text = text.replace('\n', eol);
+    Some(format!("{before}{header}{missing_eol}{text}{body}"))
+}
+
 /// Format a reference item as a commented TOML line: `# key = value`.
 fn format_commented_item(key: &str, item: &Item) -> String {
     if let Some(val) = item.as_value() {
@@ -862,8 +883,9 @@ use steps::{
     MigrateTelegramExpandableBlockquoteConfig, MigrateTelemetryConfig,
     MigrateToolsCompressionConfig, MigrateTraceMetadata, MigrateTrajectoryToolPairs,
     MigrateTuiDelights, MigrateTuiMouse, MigrateTuiPanelSizing, MigrateTuiThemeConfig,
-    MigrateTuiThemeDefaults, MigrateUtilityHighGainTools, MigrateVigilConfig,
-    MigrateWorktreeConfig, MigrateWorktreeGitTimeout, MigrateWorktreeQuotaFields,
+    MigrateTuiThemeDefaults, MigrateUnattendedConfirmation, MigrateUtilityHighGainTools,
+    MigrateVigilConfig, MigrateWorktreeConfig, MigrateWorktreeGitTimeout,
+    MigrateWorktreeQuotaFields,
 };
 
 /// Ordered registry of all sequential migration steps.
@@ -1134,6 +1156,8 @@ pub static MIGRATIONS: std::sync::LazyLock<Vec<Box<dyn Migration + Send + Sync>>
             Box::new(MigratePlannerMaxTokensDefault),
             // Step 125 — advertise [[security.trajectory.tool_pairs]] (#7390)
             Box::new(MigrateTrajectoryToolPairs),
+            // Step 126 — advertise [security] unattended_confirmation
+            Box::new(MigrateUnattendedConfirmation),
         ]
     });
 

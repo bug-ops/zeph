@@ -2063,3 +2063,111 @@ async fn tools_enabled_baseline_sends_tool_definitions_to_llm() {
         calls[0].iter().map(|t| &t.name).collect::<Vec<_>>()
     );
 }
+
+/// #7427: at Critical trajectory risk a cached result must not stand in for the policy gate.
+#[tokio::test]
+async fn critical_trajectory_risk_skips_the_tool_result_cache() {
+    use crate::agent::agent_tests::*;
+    use zeph_llm::provider::ToolUseRequest;
+
+    for (level, expected_calls) in [
+        (zeph_tools::RiskLevel::Calm, 1),
+        (zeph_tools::RiskLevel::Critical, 2),
+    ] {
+        let executor = MockToolExecutor::with_output("lookup", "ok");
+        let executed = std::sync::Arc::clone(&executor.call_count);
+        let mut agent = crate::agent::Agent::new(
+            mock_provider(vec![]),
+            MockChannel::new(vec![]),
+            create_test_registry(),
+            None,
+            5,
+            executor,
+        );
+        let call = |id: &str| {
+            [ToolUseRequest {
+                id: id.into(),
+                name: "lookup".into(),
+                input: serde_json::json!({ "key": "same" }),
+            }]
+        };
+
+        agent
+            .handle_native_tool_calls(None, &call("id-1"))
+            .await
+            .unwrap();
+        *agent.services.security.trajectory_risk_slot.write() = level;
+        agent
+            .handle_native_tool_calls(None, &call("id-2"))
+            .await
+            .unwrap();
+
+        assert_eq!(
+            executed.load(std::sync::atomic::Ordering::SeqCst),
+            expected_calls,
+            "risk level {level:?}"
+        );
+    }
+}
+
+/// #7413: a turn cancelled while the semantic lookup waits for its embedding gets no cached reply.
+#[tokio::test]
+async fn cancel_during_semantic_cache_embed_sends_no_cached_reply() {
+    use crate::agent::agent_tests::*;
+    use std::sync::Arc;
+    use std::time::Duration;
+    use zeph_llm::any::AnyProvider;
+    use zeph_llm::mock::MockProvider;
+    use zeph_llm::provider::{Message, MessageMetadata, Role};
+    use zeph_memory::{ResponseCache, store::SqliteStore};
+
+    let embedding = vec![1.0, 0.0, 0.0, 0.0];
+    let provider = AnyProvider::Mock(
+        MockProvider::default()
+            .with_embedding(embedding.clone())
+            .with_embed_delay(5_000),
+    );
+    let mut agent = crate::agent::Agent::new(
+        provider,
+        MockChannel::new(vec![]),
+        create_test_registry(),
+        None,
+        5,
+        MockToolExecutor::no_tools(),
+    );
+    agent.runtime.config.semantic_cache_enabled = true;
+
+    let store = SqliteStore::new(":memory:").await.unwrap();
+    let cache = Arc::new(ResponseCache::new(store.pool().clone(), 3600));
+    cache
+        .put_with_embedding(
+            "another-key",
+            "cached reply",
+            &agent.runtime.config.model_name,
+            &embedding,
+            &agent.services.skill.embedding_model,
+        )
+        .await
+        .unwrap();
+    agent.services.session.response_cache = Some(cache);
+    agent.msg.messages.push(Message {
+        role: Role::User,
+        content: "similar question".into(),
+        parts: vec![],
+        metadata: MessageMetadata::default(),
+    });
+
+    let cancel = agent.runtime.lifecycle.cancel_token.clone();
+    let (result, ()) = tokio::join!(agent.check_response_cache(), async {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        cancel.cancel();
+    });
+
+    assert!(matches!(
+        result.unwrap(),
+        super::super::CacheCheckResult::Miss {
+            query_embedding: None
+        }
+    ));
+    assert_eq!(agent.channel.sent_messages(), Vec::<String>::new());
+}
