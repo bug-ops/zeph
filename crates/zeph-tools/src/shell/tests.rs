@@ -2471,7 +2471,11 @@ fn affected_paths_with_scope() {
     let matcher = Glob::new("*.rs").unwrap().compile_matcher();
     let scope = vec![matcher];
 
-    let paths = affected_paths("cat ./main.rs > /tmp/backup.txt", &scope);
+    let paths = affected_paths(
+        "cat ./main.rs > /tmp/backup.txt",
+        std::path::Path::new("."),
+        &scope,
+    );
     // ./main.rs matches *.rs, /tmp/backup.txt does not
     assert!(
         paths
@@ -2492,7 +2496,7 @@ fn affected_paths_no_scope() {
     use super::transaction::affected_paths;
 
     // Use a redirect so extract_redirection_targets captures the target path.
-    let paths = affected_paths("echo hello > /tmp/out.txt", &[]);
+    let paths = affected_paths("echo hello > /tmp/out.txt", std::path::Path::new("."), &[]);
     assert!(
         paths
             .iter()
@@ -4358,9 +4362,11 @@ async fn failing_sandbox_never_runs_a_background_command() {
         fail: true,
         ..Default::default()
     });
+    let log_path = root.join("audit.jsonl");
     let (tx, mut completions) = tokio::sync::mpsc::channel(1);
     let executor = ShellExecutor::new(&config)
         .with_sandbox(sandbox, SandboxPolicy::default())
+        .with_audit(file_logger(&log_path).await)
         .with_background_completion_tx(tx);
 
     executor
@@ -4379,6 +4385,7 @@ async fn failing_sandbox_never_runs_a_background_command() {
     assert!(!completion.success);
     assert!(completion.output.contains("sandbox setup failed"));
     assert!(!marker.exists());
+    assert_eq!(audit_result_types(&log_path), ["allowed", "error"]);
 }
 
 #[cfg(unix)]
@@ -4677,4 +4684,365 @@ async fn exit_code_is_kept_after_the_output_closed() {
     let output = executor.execute_tool_call(&call).await.unwrap().unwrap();
 
     assert_eq!(output.status, ToolStatus::from_exit_code(3));
+}
+
+#[cfg(unix)]
+async fn file_logger(log_path: &std::path::Path) -> Arc<AuditLogger> {
+    let config = crate::config::AuditConfig {
+        destination: crate::config::AuditDestination::File(log_path.to_path_buf()),
+        ..Default::default()
+    };
+    Arc::new(AuditLogger::from_config(&config, false).await.unwrap())
+}
+
+/// The `result.type` of every audit entry written so far.
+#[cfg(unix)]
+fn audit_result_types(log_path: &std::path::Path) -> Vec<String> {
+    std::fs::read_to_string(log_path)
+        .unwrap()
+        .lines()
+        .map(|line| {
+            let entry: serde_json::Value = serde_json::from_str(line).unwrap();
+            entry["result"]["type"].as_str().unwrap().to_owned()
+        })
+        .collect()
+}
+
+/// Regression for #7461: the snapshot must cover the files of the execution cwd.
+#[cfg(unix)]
+#[tokio::test]
+async fn snapshot_resolves_relative_paths_against_the_execution_cwd() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let file = root.join("f.txt");
+    std::fs::write(&file, b"original").unwrap();
+    let config = ShellConfig {
+        transactional: true,
+        auto_rollback: true,
+        checkpoints_enabled: true,
+        allowed_paths: vec![root.to_str().unwrap().to_owned()],
+        ..default_config()
+    };
+    let executor = ShellExecutor::new(&config);
+
+    let failing = run_call("echo CHANGED > f.txt ; exit 2", false, Some(&root));
+    executor.execute_tool_call(&failing).await.unwrap();
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "original");
+
+    let succeeding = run_call("echo CHANGED > f.txt", false, Some(&root));
+    executor.execute_tool_call(&succeeding).await.unwrap();
+    executor.checkpoint_undo(1);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "original");
+}
+
+/// Regression for #7459: every background run is audited at spawn and once at its end.
+#[cfg(unix)]
+#[tokio::test]
+async fn background_run_is_audited_once_with_its_outcome() {
+    let dir = tempfile::tempdir().unwrap();
+    for (command, expected) in [
+        ("true", "success"),
+        ("exit 3", "error"),
+        ("sleep 60", "timeout"),
+    ] {
+        let log_path = dir.path().join(format!("{expected}.jsonl"));
+        let config = ShellConfig {
+            background_timeout_secs: 1,
+            ..default_config()
+        };
+        let (tx, mut completions) = tokio::sync::mpsc::channel(1);
+        let executor = ShellExecutor::new(&config)
+            .with_audit(file_logger(&log_path).await)
+            .with_background_completion_tx(tx);
+
+        executor
+            .execute_tool_call(&run_call(command, true, None))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(10), completions.recv())
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(
+            audit_result_types(&log_path),
+            ["allowed", expected],
+            "{command}"
+        );
+    }
+}
+
+/// Regression for #7459: a run cancelled by shutdown or dropped with its task is audited.
+#[cfg(unix)]
+#[tokio::test]
+async fn stopped_background_run_is_audited_once_as_cancelled() {
+    #[derive(Debug, Clone, Copy)]
+    enum Stop {
+        Executor,
+        Supervisor,
+    }
+    let dir = tempfile::tempdir().unwrap();
+    for stop in [Stop::Executor, Stop::Supervisor] {
+        let log_path = dir.path().join(format!("{stop:?}.jsonl"));
+        let logger = file_logger(&log_path).await;
+        let supervisor = TaskSupervisor::new(CancellationToken::new());
+        let executor = ShellExecutor::new(&default_config())
+            .with_audit(Arc::clone(&logger))
+            .with_task_supervisor(supervisor.clone());
+
+        executor
+            .execute_tool_call(&run_call("sleep 60", true, None))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        match stop {
+            Stop::Executor => executor.shutdown().await,
+            Stop::Supervisor => supervisor.shutdown_all(Duration::from_millis(200)).await,
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        logger.flush().await;
+
+        assert_eq!(
+            audit_result_types(&log_path),
+            ["allowed", "cancelled"],
+            "{stop:?}"
+        );
+    }
+}
+
+/// Regression for #7459: a refused background spawn is audited.
+#[cfg(unix)]
+#[tokio::test]
+async fn refused_background_spawn_is_audited_as_blocked() {
+    let dir = tempfile::tempdir().unwrap();
+    let log_path = dir.path().join("audit.jsonl");
+    let config = ShellConfig {
+        max_background_runs: 0,
+        ..default_config()
+    };
+    let executor = ShellExecutor::new(&config).with_audit(file_logger(&log_path).await);
+
+    let call = run_call("true", true, None);
+    assert_matches!(
+        executor.execute_tool_call(&call).await,
+        Err(ToolError::Blocked { .. })
+    );
+    executor.shutdown().await;
+    assert_matches!(
+        executor.execute_tool_call(&call).await,
+        Err(ToolError::Blocked { .. })
+    );
+
+    assert_eq!(audit_result_types(&log_path), ["blocked", "blocked"]);
+    let log = std::fs::read_to_string(&log_path).unwrap();
+    assert!(log.contains("max_background_runs"), "{log}");
+    assert!(log.contains("shutting down"), "{log}");
+}
+
+/// Background runs are audit-only: no snapshot, rollback or checkpoint (#7459).
+#[cfg(unix)]
+#[tokio::test]
+async fn background_run_is_not_rolled_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let file = root.join("f.txt");
+    std::fs::write(&file, b"original").unwrap();
+    let config = ShellConfig {
+        transactional: true,
+        auto_rollback: true,
+        checkpoints_enabled: true,
+        allowed_paths: vec![root.to_str().unwrap().to_owned()],
+        ..default_config()
+    };
+    let log_path = root.join("audit.jsonl");
+    let (tx, mut completions) = tokio::sync::mpsc::channel(1);
+    let executor = ShellExecutor::new(&config)
+        .with_audit(file_logger(&log_path).await)
+        .with_background_completion_tx(tx);
+
+    executor
+        .execute_tool_call(&run_call(
+            "echo CHANGED > f.txt ; exit 2",
+            true,
+            Some(&root),
+        ))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), completions.recv())
+        .await
+        .unwrap()
+        .unwrap();
+
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "CHANGED\n");
+    assert_eq!(audit_result_types(&log_path), ["allowed", "error"]);
+    assert_eq!(executor.checkpoint_list().entries.len(), 0);
+}
+
+#[test]
+fn redirection_targets_end_at_operators_and_lose_quotes() {
+    use super::transaction::extract_redirection_targets;
+    for (command, expected) in [
+        ("echo x > f.txt; exit 2", vec!["f.txt"]),
+        ("echo x >f.txt&& true", vec!["f.txt"]),
+        ("echo x>f.txt|cat", vec!["f.txt"]),
+        ("(echo x > f.txt)", vec!["f.txt"]),
+        ("echo x > \"my file\"", vec!["my file"]),
+        ("echo x > 'a;b'.txt", vec!["a;b.txt"]),
+        (r"echo x > my\ file", vec!["my file"]),
+        ("echo x >| f.txt 2>&1", vec!["f.txt"]),
+        ("echo x >& f.txt >&2", vec!["f.txt"]),
+        ("sh -c 'echo x > f.txt'", vec!["f.txt"]),
+        ("echo don't\necho y > g.txt", vec!["g.txt"]),
+        (r"echo a \> b", vec![]),
+    ] {
+        assert_eq!(extract_redirection_targets(command), expected, "{command}");
+    }
+}
+
+#[cfg(unix)]
+fn transactional_config(root: &std::path::Path) -> ShellConfig {
+    ShellConfig {
+        transactional: true,
+        auto_rollback: true,
+        allowed_paths: vec![root.to_str().unwrap().to_owned()],
+        ..default_config()
+    }
+}
+
+/// Regression for #7468.
+#[cfg(unix)]
+#[tokio::test]
+async fn glued_and_quoted_redirection_targets_are_restored() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let file = root.join("f.txt");
+    std::fs::write(&file, b"original").unwrap();
+    let executor = ShellExecutor::new(&transactional_config(&root));
+
+    for command in ["echo x > f.txt; exit 2", "echo x > \"f.txt\"; exit 2"] {
+        let call = run_call(command, false, Some(&root));
+        executor.execute_tool_call(&call).await.unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "original",
+            "{command}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn rollback_replaces_the_target_entry() {
+    use super::transaction::TransactionSnapshot;
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("f.txt");
+    let other = dir.path().join("other.txt");
+    let fresh = dir.path().join("fresh.txt");
+    std::fs::write(&file, b"original").unwrap();
+    std::fs::write(&other, b"other").unwrap();
+    let snapshot = TransactionSnapshot::capture(&[file.clone(), fresh.clone()], 0).unwrap();
+
+    std::fs::remove_file(&file).unwrap();
+    std::os::unix::fs::symlink(&other, &file).unwrap();
+    std::os::unix::fs::symlink(dir.path().join("absent"), &fresh).unwrap();
+    snapshot.rollback().unwrap();
+
+    assert!(file.symlink_metadata().unwrap().is_file());
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "original");
+    assert_eq!(std::fs::read_to_string(&other).unwrap(), "other");
+    assert!(fresh.symlink_metadata().is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn rollback_skips_entries_whose_parent_resolves_elsewhere() {
+    use super::transaction::TransactionSnapshot;
+    let dir = tempfile::tempdir().unwrap();
+    let parent = dir.path().join("work");
+    let elsewhere = dir.path().join("elsewhere");
+    std::fs::create_dir_all(&parent).unwrap();
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    std::fs::write(parent.join("f.txt"), b"original").unwrap();
+    std::fs::write(elsewhere.join("f.txt"), b"keep").unwrap();
+    std::fs::write(elsewhere.join("fresh.txt"), b"keep").unwrap();
+    let snapshot =
+        TransactionSnapshot::capture(&[parent.join("f.txt"), parent.join("fresh.txt")], 0).unwrap();
+
+    std::fs::rename(&parent, dir.path().join("moved")).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, &parent).unwrap();
+    snapshot.rollback().unwrap_err();
+
+    for name in ["f.txt", "fresh.txt"] {
+        assert_eq!(
+            std::fs::read_to_string(elsewhere.join(name)).unwrap(),
+            "keep",
+            "{name}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn rollback_recreates_a_removed_parent_and_keeps_permissions() {
+    use super::transaction::TransactionSnapshot;
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let parent = dir.path().join("work");
+    let file = parent.join("run.sh");
+    std::fs::create_dir_all(&parent).unwrap();
+    std::fs::write(&file, b"original").unwrap();
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o750)).unwrap();
+    let snapshot = TransactionSnapshot::capture(std::slice::from_ref(&file), 0).unwrap();
+
+    std::fs::remove_dir_all(&parent).unwrap();
+    snapshot.rollback().unwrap();
+
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "original");
+    let mode = std::fs::metadata(&file).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o750);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn background_output_over_the_limit_is_audited_as_truncated() {
+    let dir = tempfile::tempdir().unwrap();
+    let log_path = dir.path().join("audit.jsonl");
+    let (tx, mut completions) = tokio::sync::mpsc::channel(1);
+    let executor = ShellExecutor::new(&default_config())
+        .with_audit(file_logger(&log_path).await)
+        .with_background_completion_tx(tx);
+
+    executor
+        .execute_tool_call(&run_call("printf '%04100d' 0", true, None))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), completions.recv())
+        .await
+        .unwrap()
+        .unwrap();
+
+    let log = std::fs::read_to_string(&log_path).unwrap();
+    let last: serde_json::Value = serde_json::from_str(log.lines().last().unwrap()).unwrap();
+    assert_eq!(last["truncated"], true, "{last}");
+}
+
+/// A match inside quoted text that names a directory must not void the whole snapshot.
+#[cfg(unix)]
+#[tokio::test]
+async fn quoted_match_naming_a_directory_does_not_void_the_snapshot() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let file = root.join("index.html");
+    std::fs::write(&file, b"original").unwrap();
+    std::fs::create_dir(root.join("docs")).unwrap();
+    let executor = ShellExecutor::new(&transactional_config(&root));
+
+    let call = run_call(
+        "echo '<p>docs</p>' > index.html; exit 2",
+        false,
+        Some(&root),
+    );
+    executor.execute_tool_call(&call).await.unwrap();
+
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "original");
 }

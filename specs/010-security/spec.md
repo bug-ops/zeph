@@ -178,7 +178,7 @@ follow-up issue filed with the #3077 PR.
 3. **QuarantinedSummarizer**: uses Dual LLM approach — one LLM processes untrusted content, another summarizes into trusted context
 4. **ExfiltrationGuard**: blocks markdown image URLs, suspicious tool URLs, unauthorized memory writes from untrusted content
 
-## Policy Enforcer (feature: `policy-enforcer`)
+## Policy Enforcer (runtime-gated: `[tools.policy] enabled`)
 
 - Configurable allow/deny rules for tool calls
 - Rules evaluated before tool execution

@@ -35,7 +35,7 @@ fn echo_spawner() -> AgentSpawner {
         Box::pin(async move {
             // Consume the user message so `do_prompt` can proceed.
             let _ = channel.recv().await;
-            // Signal end of turn: drain_agent_events exits on Flush.
+            // Signal end of turn: the prompt ends on Flush.
             let _ = channel.flush_chunks().await;
         })
     })
@@ -745,7 +745,7 @@ async fn prompt_round_trip_returns_end_turn() {
         .run_until(async {
             let workdir = temp_workdir();
             let (sw, sr, cw, cr) = duplex_pair();
-            // echo_spawner reads the message and signals Flush so drain_agent_events exits.
+            // echo_spawner reads the message and signals Flush so the prompt ends.
             let server_fut = serve_connection(
                 echo_spawner(),
                 test_config("test-agent"),
@@ -853,11 +853,9 @@ async fn drain_until_stop_collects_text_chunks() {
 /// Regression test for #6673: `/review`'s output must actually reach the client, not be
 /// silently discarded. `close_session_aborts_agent_loop_task`-style unit tests already prove
 /// `/review` is *dispatched* correctly, but that alone doesn't prove the client ever *sees*
-/// the agent's response — before this fix, `handle_review_command` bypassed
-/// `acquire_prompt_channels` entirely, so the agent loop's `AgentMessageChunk` notifications
-/// either leaked into the next unrelated turn (pre-#6666/#6667) or were silently drained and
-/// discarded by the next turn's `acquire_prompt_channels` (post-#6666/#6667) — either way, the
-/// client issuing `/review` never received its own output. This test registers a real
+/// the agent's response — before this fix, `/review` was dispatched outside a prompt turn, so the
+/// agent loop's `AgentMessageChunk` notifications either leaked into the next unrelated turn or
+/// were discarded by it, and the client issuing `/review` never received its own output. This test registers a real
 /// `session/update` notification handler (mirroring the ACP client examples' pattern) so it can
 /// assert on content actually delivered over the wire, not just on `PromptResponse.stop_reason`.
 #[tokio::test(flavor = "current_thread")]
@@ -926,8 +924,8 @@ async fn review_command_output_is_delivered_to_client() {
             *collected.lock().unwrap(),
             "review output",
             "the spawner's chunks must have reached the client as AgentMessageChunk \
-                 notifications — before #6673 this would be empty since /review never called \
-                 acquire_prompt_channels"
+                 notifications — before #6673 this would be empty since /review was not a \
+                 prompt turn"
         );
     }))
     .await;
@@ -1006,7 +1004,7 @@ async fn cancel_before_prompt_is_a_no_op() {
         .await;
 }
 
-/// Regression test for the fixed `drain_agent_events` stale-permit race (review S-C2): a
+/// Regression test for the fixed stale-permit race (review S-C2): a
 /// cancellation that resolves once a prompt has *already finished* — e.g. a `session/cancel`
 /// notification, or a late `$/cancel_request` racing the bridge in `handlers/prompt.rs` —
 /// must not silently cancel the next, unrelated prompt on the same session via a leftover
@@ -1061,8 +1059,7 @@ async fn late_cancel_after_prompt_completion_does_not_affect_next_prompt() {
                     );
 
                     // No prompt is in flight at this point — this notify leaves a permit on the
-                    // shared `cancel_signal` that must be drained before the next prompt's
-                    // `drain_agent_events` loop starts.
+                    // shared `cancel_signal` that the next prompt must drain before it is queued.
                     cx.send_notification(acp::v1::schema::CancelNotification::new(
                         session_id.clone(),
                     ))?;
@@ -1767,10 +1764,6 @@ async fn resume_session_reconstructs_from_store_after_restart() {
 /// nothing there while this test's event still proves the store-backed reconstruction branch
 /// (fresh connection, empty in-memory `sessions` map) can load the session at all.
 #[tokio::test(flavor = "current_thread")]
-#[expect(
-    clippy::large_futures,
-    reason = "The integration test intentionally exercises the ACP session flow as one end-to-end future."
-)]
 async fn load_session_succeeds_from_event_log_with_no_legacy_rows() {
     let local = tokio::task::LocalSet::new();
     local
@@ -1978,10 +1971,6 @@ async fn fork_session_inherits_config_from_in_memory_source() {
 /// snapshot (temperature preset applied to the effective provider) rather than resetting to
 /// the configured default (#5373).
 #[tokio::test(flavor = "current_thread")]
-#[expect(
-    clippy::large_futures,
-    reason = "The integration test intentionally exercises the ACP session flow as one end-to-end future."
-)]
 async fn resume_session_inherits_temperature_preset_after_close() {
     let local = tokio::task::LocalSet::new();
     local
@@ -2257,10 +2246,6 @@ async fn set_session_config_option_temperature_preset_changes() {
 /// one capture slot across every provider it builds, so it observes whatever
 /// `GenerationOverrides` production code applied internally during `new_session`.
 #[tokio::test(flavor = "current_thread")]
-#[expect(
-    clippy::large_futures,
-    reason = "The integration test intentionally exercises the ACP session flow as one end-to-end future."
-)]
 async fn default_temperature_preset_is_primed_at_session_creation() {
     let local = tokio::task::LocalSet::new();
     local
@@ -2425,7 +2410,7 @@ async fn cancel_request_during_prompt_cancels() {
                         let resp = request.block_task().await;
                         // Cooperative cancellation: the handler may still finish with EndTurn if the
                         // watcher loses the race, or return the standard cancellation error, or
-                        // (when the cancel_signal wins inside drain_agent_events) complete with
+                        // (when the cancel_signal wins while the prompt waits for its turn) complete with
                         // StopReason::Cancelled. All three are valid SDK-documented outcomes; the
                         // assertion only rules out a hang or panic.
                         match resp {
@@ -2556,10 +2541,6 @@ async fn list_sessions_isolated_by_owner_across_stdio_connections() {
 /// `session/resume` on a session owned by a different connection must fail — a foreign
 /// `owner_key` is indistinguishable from a nonexistent session id.
 #[tokio::test(flavor = "current_thread")]
-#[expect(
-    clippy::large_futures,
-    reason = "The integration test intentionally exercises the ACP session flow as one end-to-end future."
-)]
 async fn resume_session_cross_owner_fails() {
     let local = tokio::task::LocalSet::new();
     local
@@ -2643,10 +2624,6 @@ async fn resume_session_cross_owner_fails() {
 /// `session/load` on a session owned by a different connection must fail (mirrors
 /// `resume_session_cross_owner_fails` for the `load_session` handler).
 #[tokio::test(flavor = "current_thread")]
-#[expect(
-    clippy::large_futures,
-    reason = "The integration test intentionally exercises the ACP session flow as one end-to-end future."
-)]
 async fn load_session_cross_owner_fails() {
     let local = tokio::task::LocalSet::new();
     local
@@ -2824,10 +2801,6 @@ async fn delete_session_cross_owner_fails() {
 /// `session/fork` sourced from a session owned by a different connection must fail.
 #[cfg(feature = "unstable-session-fork")]
 #[tokio::test(flavor = "current_thread")]
-#[expect(
-    clippy::large_futures,
-    reason = "The integration test intentionally exercises the ACP session flow as one end-to-end future."
-)]
 async fn fork_session_cross_owner_fails() {
     let local = tokio::task::LocalSet::new();
     local

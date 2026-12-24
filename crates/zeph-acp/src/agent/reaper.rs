@@ -19,6 +19,10 @@ use super::ZephAcpAgentState;
 /// the title call, the agent loop, the interrupt grace and the abort.
 const CONNECTION_DRAIN_TIMEOUT: Duration = Duration::from_secs(20);
 
+/// Longest a closing connection then waits for the terminal requests of the cancelled commands:
+/// a kill, the wait for the exit and a release, each bounded by 5 s.
+const TERMINAL_DRAIN_TIMEOUT: Duration = Duration::from_secs(15);
+
 impl ZephAcpAgentState {
     /// Spawn a background task that periodically evicts idle sessions.
     ///
@@ -65,7 +69,7 @@ impl ZephAcpAgentState {
                                 .filter(|(_, e)| {
                                     let idle_ms = now_ms
                                         .saturating_sub(e.last_active_ms.load(Ordering::Relaxed));
-                                    e.output_rx.lock().is_some() && idle_ms > idle_timeout_ms
+                                    e.current_prompt.lock().is_none() && idle_ms > idle_timeout_ms
                                 })
                                 .map(|(id, _)| id.clone())
                                 .collect();
@@ -134,6 +138,14 @@ impl ZephAcpAgentState {
                 "session drains did not finish before the connection teardown, aborting them"
             );
         }
+        // A handler ends once its session is gone and its requests are answered.
+        self.terminal_handlers.close();
+        if tokio::time::timeout(TERMINAL_DRAIN_TIMEOUT, self.terminal_handlers.wait())
+            .await
+            .is_err()
+        {
+            tracing::warn!("terminal requests did not finish before the connection teardown");
+        }
         // The per-connection runtime drops right after, so queued releases are waited for.
         self.ide_mcp.flush_releases().await;
         self.shutdown();
@@ -147,7 +159,7 @@ impl ZephAcpAgentState {
     /// Evict the oldest idle session when the session limit is reached, draining it in the
     /// background. A draining session no longer counts toward the limit.
     ///
-    /// Idle is defined as: `output_rx` is `Some` (no prompt in flight).
+    /// Idle is defined as: no prompt in flight.
     pub(crate) fn evict_oldest_idle_session_if_full(&self) -> acp::Result<()> {
         let drain = self.session_drain();
         let closing = {
@@ -157,7 +169,7 @@ impl ZephAcpAgentState {
             }
             let oldest = sessions
                 .iter()
-                .filter(|(_, e)| e.output_rx.lock().is_some())
+                .filter(|(_, e)| e.current_prompt.lock().is_none())
                 .min_by_key(|(_, e)| e.last_active_ms.load(Ordering::Relaxed))
                 .map(|(id, _)| id.clone());
             oldest.and_then(|id| drain.take(&mut sessions, &id))

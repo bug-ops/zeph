@@ -192,7 +192,8 @@ impl CocoonProvider {
             reasoning_effort: None,
             context_window: None,
             completion_tokens_param: None,
-            vision: None,
+            // It builds this provider's request bodies, so it must agree with `supports_vision`.
+            vision: Some(false),
         });
         Self {
             inner,

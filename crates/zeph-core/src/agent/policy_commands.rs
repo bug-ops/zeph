@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Andrei G <bug-ops>
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! `/policy` command handler (requires `policy-enforcer` feature).
+//! `/policy` command handler: status and dry-run checks of the runtime-gated policy enforcer.
 
 use std::collections::HashMap;
 use std::future::Future;

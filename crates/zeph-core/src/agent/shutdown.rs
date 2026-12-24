@@ -648,6 +648,8 @@ mod tests {
         agent
     }
 
+    /// Callers pause the clock, so the bound expires only once the runtime is idle, not under
+    /// host load (#7447).
     async fn run_until_idle(agent: &mut crate::agent::Agent<MockChannel>) -> Vec<String> {
         let sent = std::sync::Arc::clone(&agent.channel.sent);
         let _ = tokio::time::timeout(std::time::Duration::from_secs(3), agent.run()).await;
@@ -659,7 +661,7 @@ mod tests {
     }
 
     /// #7432: the permit of an earlier cancel must not cancel a scheduled task.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn scheduled_turn_runs_despite_a_leftover_cancel_permit() {
         let mut agent =
             agent_with_stored_cancel_permit(MockChannel::new(vec![]).blocking_when_empty());
@@ -673,7 +675,7 @@ mod tests {
     }
 
     /// #7432: the same for a `/loop` tick.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn loop_turn_runs_despite_a_leftover_cancel_permit() {
         let mut agent =
             agent_with_stored_cancel_permit(MockChannel::new(vec![]).blocking_when_empty());
@@ -690,7 +692,7 @@ mod tests {
     }
 
     /// #7432: the same for an autonomous goal turn.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn autonomous_turn_runs_despite_a_leftover_cancel_permit() {
         let mut agent =
             agent_with_stored_cancel_permit(MockChannel::new(vec![]).blocking_when_empty());
@@ -705,7 +707,7 @@ mod tests {
     }
 
     /// A cancel that arrives before the turn of a user message registered its waiter still counts.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn stored_cancel_permit_still_cancels_a_user_turn() {
         let mut agent = agent_with_stored_cancel_permit(
             MockChannel::new(vec!["hello".to_owned()]).blocking_when_empty(),

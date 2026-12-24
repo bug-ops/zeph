@@ -137,11 +137,13 @@ agent_name = "zeph"
 agent_version = "0.12.5"
 max_sessions = 4
 session_idle_timeout_secs = 1800
-terminal_timeout_secs = 120
 # permission_file = "~/.config/zeph/acp-permissions.toml"
 # available_models = ["quality:claude-sonnet-5-6", "local:qwen3:8b"]
 # transport = "stdio"             # "stdio", "http", or "both"
 # http_bind = "127.0.0.1:8080"
+
+[acp.timeouts]
+terminal_secs = 120
 ```
 
 | Field | Default | Description |
@@ -151,9 +153,8 @@ terminal_timeout_secs = 120
 | `agent_version` | package version | Agent version advertised to the IDE |
 | `max_sessions` | `4` | Maximum concurrent sessions |
 | `session_idle_timeout_secs` | `1800` | Idle sessions are reaped after this timeout (seconds) |
-| `terminal_timeout_secs` | `120` | Terminal command execution timeout; `kill_terminal` is sent on expiry |
+| `timeouts.terminal_secs` | `120` | Wall-clock timeout for IDE-proxied shell commands; `kill_terminal` is sent on expiry, and `0` times out at once |
 | `permission_file` | none | Path to persisted tool permission decisions |
-| `terminal_timeout_secs` | `120` | Wall-clock timeout for IDE-proxied shell commands; `0` disables the timeout |
 | `available_models` | `[]` | Models advertised to the IDE for runtime switching (format: `{[[llm.providers]] name}:{model}`; see [Model switching](#model-switching)) |
 | `transport` | `"stdio"` | Transport mode: `"stdio"`, `"http"`, or `"both"` |
 | `http_bind` | `"127.0.0.1:8080"` | Bind address for the HTTP transport |
@@ -175,26 +176,26 @@ Zeph follows the ACP protocol specification for tool call notifications. Each to
 
 Both updates share the same UUID so the IDE can correlate them. Tools that finish successfully use `Completed`; tools that return an error (non-zero exit code, exception, or explicit failure) use `Failed`.
 
-> **Note:** Prior to #1003 tool output content was not forwarded from the agent loop to the ACP channel. Prior to #1013 the IDE terminal was released before `ToolCallUpdate` was sent, preventing IDEs from displaying shell output. Both issues are resolved: `ToolCallUpdate` carries the complete tool output text, and the terminal remains alive until after the notification is dispatched.
+> **Note:** Prior to #1003 tool output content was not forwarded from the agent loop to the ACP channel. `ToolCallUpdate` now carries the complete tool output text.
 
 ### Terminal command timeout
 
 Shell commands run via the IDE terminal (`bash` tool) are subject to a configurable wall-clock timeout:
 
 ```toml
-[acp]
-terminal_timeout_secs = 120   # default; set to 0 to wait indefinitely
+[acp.timeouts]
+terminal_secs = 120   # default
 ```
 
 When the timeout expires:
 
 1. `kill_terminal` is called to terminate the running process.
 2. Any partial output collected up to that point is returned as an error result.
-3. The terminal session is released and the agent receives `AcpError::TerminalTimeout`.
+3. The agent gets the result with exit code 124, and the terminal is released.
 
-> **Tip:** Increase `terminal_timeout_secs` for long-running build or test commands that legitimately take more than two minutes.
+> **Tip:** Increase `terminal_secs` for long-running build or test commands that legitimately take more than two minutes.
 
-> **Caution:** Setting `terminal_timeout_secs = 0` disables the timeout entirely. Commands that hang indefinitely will stall the agent turn until cancelled.
+> **Caution:** `terminal_secs = 0` does not disable the timeout: every command then times out at once.
 
 ## MCP server transports
 
@@ -606,11 +607,9 @@ The output text in the `Completed` update goes through the same redaction and ou
 
 ### Terminal tool calls
 
-When a bash tool call is routed through the IDE terminal, Zeph attaches a `ToolCallContent::Terminal` entry to the tool call update. This carries the terminal ID so the IDE can display the output in the correct terminal pane.
+When the IDE advertises the `terminal` capability, a `bash` tool call runs in an IDE terminal. Its final `ToolCallUpdate` carries the output as a text content block, like any other tool. Zeph releases the terminal as soon as it has read the output, or after killing the command when the call is cancelled.
 
-The ACP specification requires the terminal to remain alive until the IDE processes the `ToolCallContent::Terminal` notification. Zeph defers `terminal/release` until after `ToolCallUpdate` is dispatched — the `SessionEntry` retains a handle to the shell executor for exactly this purpose.
-
-The terminal command timeout applies to these calls: if execution exceeds `terminal_timeout_secs` (default: 120 s), Zeph sends `kill_terminal` to the IDE and the tool call resolves with a timeout error.
+The terminal command timeout applies to these calls: if execution exceeds `[acp.timeouts] terminal_secs` (default: 120 s), Zeph sends `kill_terminal` to the IDE and the tool call resolves with exit code `124`.
 
 ## Stop reasons
 
@@ -1243,9 +1242,7 @@ When the process exits (or the timeout fires), a final `ToolCallUpdate` carries 
 }
 ```
 
-Terminal streaming is automatic when the IDE advertises the `terminal` capability. No configuration is required. The existing `terminal_timeout_secs` setting still applies — if a command exceeds the timeout, `kill_terminal` is sent and the exit notification carries exit code `124`.
-
-> **Note:** Streaming is only active when a `stream_tx` channel is provided to `execute_in_terminal`. Commands that do not use the ACP terminal path do not produce streaming notifications.
+Terminal streaming is automatic when the IDE advertises the `terminal` capability. No configuration is required. The existing `[acp.timeouts] terminal_secs` setting still applies — if a command exceeds the timeout, `kill_terminal` is sent and the exit notification carries exit code `124`.
 
 ### File following (ToolCallLocation)
 
@@ -1438,11 +1435,11 @@ Idle sessions are automatically reaped after `session_idle_timeout_secs` (defaul
 
 **Terminal commands hang**
 
-If a terminal command does not complete, Zeph sends `kill_terminal` after `terminal_timeout_secs` (default: 120 s). Reduce this value in `config.toml` if you need faster timeout behavior:
+If a terminal command does not complete, Zeph sends `kill_terminal` after `[acp.timeouts] terminal_secs` (default: 120 s). Reduce this value in `config.toml` if you need faster timeout behavior:
 
 ```toml
-[acp]
-terminal_timeout_secs = 30
+[acp.timeouts]
+terminal_secs = 30
 ```
 
 ## Session Close Handler
@@ -1461,6 +1458,8 @@ Idle reaping and eviction at `max_sessions` persist a session the same way, in t
 `session/delete` and the deprecated `_session/delete` stop the session's agent, then remove the persisted session. No summary or digest of the deleted conversation is made.
 
 When the connection ends, the open sessions are saved the same way: saving gets at most 20 seconds, and releasing the IDE MCP servers, which starts at once, at most 10 more. A client that reconnects and opens a session that is still being saved waits for it (at most 20 seconds).
+
+Stopping the server with `SIGTERM` or `Ctrl-C` closes its connections the same way before the process exits, and a terminal command still running over stdio is killed and released first. A second signal exits at once without waiting.
 
 `session/cancel` also ends a prompt that is still fetching resource links.
 

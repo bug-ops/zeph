@@ -132,6 +132,8 @@ mod scheduler;
 mod scheduler_executor;
 #[cfg(feature = "session")]
 mod serve;
+#[cfg(any(feature = "acp", feature = "session"))]
+mod shutdown_signal;
 mod startup_checks;
 mod tls_provider;
 mod tracing_init;

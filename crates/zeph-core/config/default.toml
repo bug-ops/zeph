@@ -494,7 +494,7 @@ destination = "stdout"
 # max_questions_per_turn = 3
 
 [tools.policy]
-# Enable declarative policy compiler for tool call authorization (requires policy-enforcer feature)
+# Enable declarative policy compiler for tool call authorization
 enabled = false
 # Fallback effect when no rule matches: "allow" or "deny"
 default_effect = "deny"

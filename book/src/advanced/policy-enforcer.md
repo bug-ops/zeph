@@ -2,7 +2,7 @@
 
 The policy enforcer provides declarative, TOML-based authorization rules that are evaluated before any tool call executes. It is the outermost layer of the tool execution stack, sitting above `TrustGateExecutor`.
 
-> **Feature flag:** `policy-enforcer` (optional, included in `full`). The feature is off by default and adds no overhead when disabled.
+> **Enabling:** the enforcer is always compiled in and needs no Cargo feature. It is off by default and is turned on by `[tools.policy] enabled = true`, or by an enabled [`[tools.authorization]`](#oap-authorization-config) section with at least one rule.
 
 ## Security Model
 

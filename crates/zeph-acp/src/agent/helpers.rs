@@ -267,7 +267,7 @@ fn tool_start_to_updates(data: zeph_core::ToolStartData) -> Vec<SessionUpdate> {
     }
     // For execute-kind tools, register a display-only terminal keyed by tool_call_id.
     // This follows the Zed _meta extension pattern: terminal_info creates the terminal
-    // widget in the ACP thread panel, terminal_output/terminal_exit populate it later.
+    // widget in the ACP thread panel; the final update replaces it with the output as text.
     let mut meta = serde_json::Map::new();
     if kind == ToolKind::Execute {
         meta.insert(
@@ -312,65 +312,7 @@ fn tool_start_to_updates(data: zeph_core::ToolStartData) -> Vec<SessionUpdate> {
     clippy::too_many_arguments,
     reason = "function with many required inputs; a *Params struct would be more verbose without simplifying the call site"
 )]
-fn terminal_tool_updates(
-    tool_call_id: String,
-    display: String,
-    tool_name: &zeph_tools::ToolName,
-    elapsed_ms: Option<u64>,
-    parent_tool_use_id: Option<String>,
-    is_error: bool,
-    status: ToolCallStatus,
-    acp_locations: Vec<ToolCallLocation>,
-) -> Vec<SessionUpdate> {
-    let mut output_meta = serde_json::Map::new();
-    output_meta.insert(
-        "terminal_output".to_owned(),
-        serde_json::json!({ "terminal_id": tool_call_id, "data": display }),
-    );
-    let terminal_intermediate = SessionUpdate::ToolCallUpdate(
-        ToolCallUpdate::new(tool_call_id.clone(), ToolCallUpdateFields::new()).meta(output_meta),
-    );
-    let exit_code = u32::from(is_error);
-    let mut exit_meta = serde_json::Map::new();
-    exit_meta.insert(
-        "terminal_exit".to_owned(),
-        serde_json::json!({ "terminal_id": tool_call_id, "exit_code": exit_code, "signal": null }),
-    );
-    let mut cc = serde_json::Map::new();
-    cc.insert(
-        "toolName".to_owned(),
-        serde_json::Value::String(tool_name.to_string()),
-    );
-    if let Some(ms) = elapsed_ms {
-        cc.insert("elapsedMs".to_owned(), serde_json::Value::Number(ms.into()));
-    }
-    if let Some(parent_id) = parent_tool_use_id {
-        cc.insert(
-            "parentToolUseId".to_owned(),
-            serde_json::Value::String(parent_id),
-        );
-    }
-    exit_meta.insert("claudeCode".to_owned(), serde_json::Value::Object(cc));
-    let mut final_fields = ToolCallUpdateFields::new()
-        .status(status)
-        .content(vec![ToolCallContent::Terminal(Terminal::new(
-            tool_call_id.clone(),
-        ))])
-        .raw_output(serde_json::Value::String(display));
-    if !acp_locations.is_empty() {
-        final_fields = final_fields.locations(acp_locations);
-    }
-    let final_update = SessionUpdate::ToolCallUpdate(
-        ToolCallUpdate::new(tool_call_id, final_fields).meta(exit_meta),
-    );
-    vec![terminal_intermediate, final_update]
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "function with many required inputs; a *Params struct would be more verbose without simplifying the call site"
-)]
-fn non_terminal_tool_updates(
+fn final_tool_update(
     tool_call_id: String,
     display: String,
     diff: Option<zeph_core::DiffData>,
@@ -379,7 +321,7 @@ fn non_terminal_tool_updates(
     parent_tool_use_id: Option<String>,
     status: ToolCallStatus,
     acp_locations: Vec<ToolCallLocation>,
-) -> Vec<SessionUpdate> {
+) -> SessionUpdate {
     let mut content = vec![ToolCallContent::from(ContentBlock::Text(TextContent::new(
         display,
     )))];
@@ -408,8 +350,7 @@ fn non_terminal_tool_updates(
         );
     }
     meta.insert("claudeCode".to_owned(), serde_json::Value::Object(cc));
-    let update = ToolCallUpdate::new(tool_call_id, fields).meta(meta);
-    vec![SessionUpdate::ToolCallUpdate(update)]
+    SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(tool_call_id, fields).meta(meta))
 }
 
 fn tool_output_to_updates(data: zeph_core::ToolOutputData) -> Vec<SessionUpdate> {
@@ -419,7 +360,6 @@ fn tool_output_to_updates(data: zeph_core::ToolOutputData) -> Vec<SessionUpdate>
     let locations = data.locations;
     let tool_call_id = data.tool_call_id.as_str().to_owned();
     let is_error = data.status.is_failure();
-    let terminal_id = data.terminal_id;
     let parent_tool_use_id = data.parent_tool_use_id;
     let raw_response = data.raw_response;
     let started_at = data.started_at;
@@ -459,36 +399,18 @@ fn tool_output_to_updates(data: zeph_core::ToolOutputData) -> Vec<SessionUpdate>
         )
     });
 
-    let final_updates = if terminal_id.is_some() {
-        terminal_tool_updates(
-            tool_call_id,
-            display,
-            &tool_name,
-            elapsed_ms,
-            parent_tool_use_id,
-            is_error,
-            status,
-            acp_locations,
-        )
-    } else {
-        non_terminal_tool_updates(
-            tool_call_id,
-            display,
-            diff,
-            &tool_name,
-            elapsed_ms,
-            parent_tool_use_id,
-            status,
-            acp_locations,
-        )
-    };
+    let final_update = final_tool_update(
+        tool_call_id,
+        display,
+        diff,
+        &tool_name,
+        elapsed_ms,
+        parent_tool_use_id,
+        status,
+        acp_locations,
+    );
 
-    let mut result = Vec::with_capacity(final_updates.len() + 1);
-    if let Some(ru) = response_update {
-        result.push(ru);
-    }
-    result.extend(final_updates);
-    result
+    response_update.into_iter().chain([final_update]).collect()
 }
 
 pub(super) fn loopback_event_to_updates(event: LoopbackEvent) -> Vec<SessionUpdate> {
@@ -592,6 +514,32 @@ mod tool_status_tests {
                 SessionUpdate::ToolCallUpdate(update) => update.fields.status,
                 _ => None,
             })
+    }
+
+    /// The client's terminal is released by then and was never embedded, so the output is the
+    /// content of the call.
+    #[test]
+    fn final_update_of_an_ide_terminal_call_carries_the_output_as_text() {
+        let mut data = output(ToolStatus::from_exit_code(7));
+        data.display = "[exit 7]\nboom".into();
+        data.terminal_id = Some("term-1".into());
+
+        let updates = tool_output_to_updates(data);
+
+        let [SessionUpdate::ToolCallUpdate(update)] = updates.as_slice() else {
+            panic!("expected one update, got {updates:?}");
+        };
+        assert_eq!(update.fields.status, Some(ToolCallStatus::Failed));
+        let content = update.fields.content.as_deref().unwrap_or_default();
+        let [ToolCallContent::Content(block)] = content else {
+            panic!("expected text content, got {content:?}");
+        };
+        let ContentBlock::Text(text) = &block.content else {
+            panic!("expected a text block, got {block:?}");
+        };
+        assert_eq!(text.text, "[exit 7]\nboom");
+        let meta = update.meta.as_ref().expect("meta");
+        assert!(!meta.contains_key("terminal_exit"), "no made-up exit code");
     }
 
     #[test]

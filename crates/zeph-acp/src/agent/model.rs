@@ -16,11 +16,11 @@ use zeph_core::PendingModelSwitch;
 use zeph_llm::any::AnyProvider;
 use zeph_llm::provider::{GenerationOverrides, LlmProvider as _};
 
-use super::{ZephAcpAgentState, warm_model_caches};
+use super::{SessionEntry, ZephAcpAgentState, warm_model_caches};
 
 /// Name `provider`, built for `model_key`, by that key. Keys are `"{provider}:{model}"`; a
 /// factory with other keys is named after its provider.
-pub(crate) fn pending_switch(model_key: &str, provider: AnyProvider) -> PendingModelSwitch {
+fn pending_switch(model_key: &str, provider: AnyProvider) -> PendingModelSwitch {
     let (provider_name, model) = model_key.split_once(':').map_or_else(
         || (provider.name().to_owned(), model_key.to_owned()),
         |(name, model)| (name.to_owned(), model.to_owned()),
@@ -53,6 +53,19 @@ impl ZephAcpAgentState {
             ..Default::default()
         });
         Ok(pending_switch(model_key, provider))
+    }
+
+    /// Switch `entry` to `model_key`, keeping the session's sampling temperature preset.
+    pub(crate) fn switch_session_model(
+        &self,
+        entry: &SessionEntry,
+        model_key: &str,
+    ) -> acp::Result<()> {
+        let preset = *entry.temperature_preset.lock();
+        let switch = self.model_switch(model_key, preset)?;
+        *entry.provider_override.write() = Some(switch);
+        model_key.clone_into(&mut *entry.current_model.lock());
+        Ok(())
     }
 
     /// Prime a freshly created session's `provider_override` with `temperature_preset`, so

@@ -6,6 +6,8 @@ use std::path::PathBuf;
 
 #[cfg(feature = "acp")]
 use parking_lot::RwLock;
+#[cfg(feature = "acp")]
+use tokio_util::sync::CancellationToken;
 
 #[cfg(feature = "acp")]
 use crate::agent_setup;
@@ -2758,28 +2760,37 @@ pub(crate) async fn run_acp_server(
     cli_message_ids: Option<bool>,
     safe_mode: bool,
     no_mcp_media: bool,
+    shutdown: CancellationToken,
 ) -> anyhow::Result<()> {
     use std::sync::Arc;
 
-    let app = AppBuilder::new(
-        config_path,
-        vault_backend,
-        vault_key,
-        vault_path,
-        safe_mode,
-        no_mcp_media,
-    )
-    .await?;
-    let (mut deps, _keepalive) = Box::pin(build_acp_deps(
-        &app,
-        None,
-        None,
-        crate::agent_setup::OAuthStartup::Connect,
-    ))
-    .await?;
-    let available_models = std::sync::Arc::clone(&deps.acp_available_models);
-    let provider = deps.provider.clone();
-    zeph_acp::warm_model_caches(provider, available_models).await;
+    let startup = async {
+        let app = AppBuilder::new(
+            config_path,
+            vault_backend,
+            vault_key,
+            vault_path,
+            safe_mode,
+            no_mcp_media,
+        )
+        .await?;
+        let (deps, keepalive) = Box::pin(build_acp_deps(
+            &app,
+            None,
+            None,
+            crate::agent_setup::OAuthStartup::Connect,
+        ))
+        .await?;
+        let available_models = std::sync::Arc::clone(&deps.acp_available_models);
+        let provider = deps.provider.clone();
+        zeph_acp::warm_model_caches(provider, available_models).await;
+        anyhow::Ok((app, deps, keepalive))
+    };
+    // No session exists yet, so a shutdown during startup has nothing to save.
+    let Some(started) = shutdown.run_until_cancelled(Box::pin(startup)).await else {
+        return Ok(());
+    };
+    let (_app, mut deps, _keepalive) = started?;
 
     // Apply CLI overrides to config-derived values.
     let effective_additional_dirs = if cli_additional_dirs.is_empty() {
@@ -2794,29 +2805,8 @@ pub(crate) async fn run_acp_server(
             })
             .collect::<anyhow::Result<Vec<_>>>()?
     };
-    let effective_auth_methods = if cli_auth_methods.is_empty() {
-        let methods = deps.acp_auth_methods.clone();
-        anyhow::ensure!(
-            !methods.is_empty(),
-            "acp.auth_methods must not be empty; set at least one method (e.g. \"agent\")"
-        );
-        methods
-    } else {
-        let methods: Vec<_> = cli_auth_methods
-            .iter()
-            .map(|m| match m.as_str() {
-                "agent" => Ok(zeph_core::config::AcpAuthMethod::Agent),
-                other => Err(anyhow::anyhow!(
-                    "unknown --acp-auth-method {other:?}; accepted values: agent"
-                )),
-            })
-            .collect::<anyhow::Result<Vec<_>>>()?;
-        anyhow::ensure!(
-            !methods.is_empty(),
-            "--acp-auth-method list must not be empty after parsing"
-        );
-        methods
-    };
+    let effective_auth_methods =
+        resolve_auth_methods(&cli_auth_methods, deps.acp_auth_methods.clone())?;
     let effective_message_ids = cli_message_ids.unwrap_or(deps.acp_message_ids_enabled);
 
     let mcp_manager_for_acp = Arc::clone(&deps.mcp_manager);
@@ -2841,6 +2831,7 @@ pub(crate) async fn run_acp_server(
             .session_persistence_config
             .enabled
             .then(|| std::path::PathBuf::from(&deps.session_persistence_config.data_dir)),
+        shutdown,
         ready_notification: Some(zeph_acp::transport::ReadyNotification {
             version: deps.acp_agent_version.clone(),
             pid: std::process::id(),
@@ -2866,6 +2857,33 @@ pub(crate) async fn run_acp_server(
     Ok(())
 }
 
+/// The auth methods to advertise: those of `--acp-auth-method`, else the configured ones.
+///
+/// # Errors
+///
+/// Returns an error for an unknown method name or an empty result.
+#[cfg(feature = "acp")]
+fn resolve_auth_methods(
+    cli: &[String],
+    configured: Vec<zeph_core::config::AcpAuthMethod>,
+) -> anyhow::Result<Vec<zeph_core::config::AcpAuthMethod>> {
+    if cli.is_empty() {
+        anyhow::ensure!(
+            !configured.is_empty(),
+            "acp.auth_methods must not be empty; set at least one method (e.g. \"agent\")"
+        );
+        return Ok(configured);
+    }
+    cli.iter()
+        .map(|m| match m.as_str() {
+            "agent" => Ok(zeph_core::config::AcpAuthMethod::Agent),
+            other => Err(anyhow::anyhow!(
+                "unknown --acp-auth-method {other:?}; accepted values: agent"
+            )),
+        })
+        .collect()
+}
+
 /// Run the ACP server over HTTP+SSE and WebSocket.
 ///
 /// # Errors
@@ -2887,6 +2905,7 @@ pub(crate) async fn run_acp_http_server(
     safe_mode: bool,
     no_mcp_media: bool,
     oauth_startup: crate::agent_setup::OAuthStartup,
+    shutdown: CancellationToken,
 ) -> anyhow::Result<()> {
     use std::sync::Arc;
     use tokio::sync::RwLock;
@@ -2898,8 +2917,11 @@ pub(crate) async fn run_acp_http_server(
         vault_path,
         safe_mode,
         no_mcp_media,
-    )
-    .await?;
+    );
+    let Some(app) = shutdown.run_until_cancelled(Box::pin(app)).await else {
+        return Ok(());
+    };
+    let app = app?;
     log_acp_runtime_paths(app.config(), app.config_path());
     let bind_addr = bind_override.map_or_else(|| app.config().acp.http_bind.clone(), str::to_owned);
 
@@ -2958,6 +2980,7 @@ pub(crate) async fn run_acp_http_server(
             .session
             .enabled
             .then(|| std::path::PathBuf::from(&app.config().session.data_dir)),
+        shutdown: shutdown.clone(),
         ready_notification: None,
         additional_directories: app.config().acp.additional_directories.clone(),
         auth_methods: app.config().acp.auth_methods.clone(),
@@ -2979,7 +3002,8 @@ pub(crate) async fn run_acp_http_server(
             Box::pin(spawn_acp_agent(shared, channel, acp_ctx, session_ctx)).await;
         })
     });
-    let mut state = zeph_acp::AcpHttpState::new(spawner, server_config);
+    let mut state =
+        zeph_acp::AcpHttpState::new(spawner, server_config).with_shutdown(shutdown.clone());
     match zeph_memory::store::SqliteStore::new(crate::db_url::resolve_db_url(app.config())).await {
         Ok(store) => state = state.with_store(store),
         Err(e) => tracing::warn!(error = %e, "failed to open SQLite for HTTP session endpoints"),
@@ -2989,31 +3013,48 @@ pub(crate) async fn run_acp_http_server(
 
     let listener = tokio::net::TcpListener::bind(&bind_addr).await?;
     tracing::info!("ACP HTTP server listening on {bind_addr}");
-    let server_task = tokio::spawn(async move { ::axum::serve(listener, router).await }); // EXEMPT(#5144): awaited at end of fn; joinable lifecycle needed
+    let stop = shutdown.clone().cancelled_owned();
+    let mut server_task = tokio::spawn(async move {
+        ::axum::serve(listener, router)
+            .with_graceful_shutdown(stop)
+            .await
+    }); // EXEMPT(#5144): awaited at end of fn; joinable lifecycle needed
 
-    let (deps, _keepalive) = match Box::pin(build_acp_deps(
-        &app,
-        None,
-        Some(mcp_manager_for_acp),
-        oauth_startup,
-    ))
-    .await
+    let build = build_acp_deps(&app, None, Some(mcp_manager_for_acp), oauth_startup);
+    let _keepalive = match shutdown
+        .run_until_cancelled(Box::pin(build))
+        .await
+        .transpose()
     {
-        Ok(result) => result,
+        Ok(Some((deps, keepalive))) => {
+            let available_models = std::sync::Arc::clone(&deps.acp_available_models);
+            let provider = deps.provider.clone();
+            zeph_acp::warm_model_caches(provider, available_models).await;
+            *shared_deps.write().await = Some(Arc::new(deps));
+            state.mark_ready();
+            state.start_reaper();
+            tracing::info!("ACP server ready");
+            Some(keepalive)
+        }
+        // Stopped before the dependencies were built.
+        Ok(None) => None,
         Err(err) => {
             server_task.abort();
             return Err(err);
         }
     };
-
-    let available_models = std::sync::Arc::clone(&deps.acp_available_models);
-    let provider = deps.provider.clone();
-    zeph_acp::warm_model_caches(provider, available_models).await;
-    *shared_deps.write().await = Some(Arc::new(deps));
-    state.mark_ready();
-    state.start_reaper();
-    tracing::info!("ACP server ready");
-    server_task.await??;
+    let served = tokio::select! {
+        served = &mut server_task => Some(served),
+        () = crate::shutdown_signal::drain_deadline(&shutdown) => {
+            server_task.abort();
+            None
+        }
+    };
+    // Also after a server error: the open sessions are saved before the process exits.
+    state.shutdown_connections().await;
+    if let Some(served) = served {
+        served??;
+    }
 
     Ok(())
 }
@@ -3087,6 +3128,7 @@ pub(crate) fn acp_http_server_config(deps: &mut SharedAgentDeps) -> zeph_acp::Ac
             .session_persistence_config
             .enabled
             .then(|| std::path::PathBuf::from(&deps.session_persistence_config.data_dir)),
+        shutdown: CancellationToken::new(),
         ready_notification: None,
         additional_directories: deps.acp_additional_directories.clone(),
         auth_methods: deps.acp_auth_methods.clone(),

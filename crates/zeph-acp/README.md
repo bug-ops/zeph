@@ -45,7 +45,7 @@ zeph-acp = { version = "0.25", features = ["acp-http"] }
 | `agent` | `AcpContext` — IDE-proxied capabilities (file executor, shell executor, permission gate, cancel signal) wired into the agent loop per session; `SessionContext` — per-session identity carrying `session_id`, `conversation_id`, and `working_dir` so each ACP session maps to exactly one Zeph conversation in SQLite; `AgentSpawner` factory type; `ZephAcpAgent` ACP protocol handler with multi-session isolation (each session gets its own `ConversationId`), LRU eviction, idle reaper, SQLite persistence, rich content support (images, embedded resources, tool locations), runtime model switching via `ProviderFactory`, and MCP server management via `ext_method` |
 | `transport` | `serve_stdio` / `serve_connection` (stdio), HTTP+SSE handlers (`post_handler`, `get_handler`), WebSocket handler (`ws_upgrade_handler`), duplex bridge, axum router; `AcpServerConfig` |
 | `fs` | `AcpFileExecutor` — file system executor backed by IDE-proxied ACP file operations |
-| `terminal` | `AcpShellExecutor` — shell executor backed by IDE-proxied ACP terminal; configurable command timeout with `kill_terminal` on expiry; deferred `terminal/release` ensures terminal remains alive until IDE receives `ToolCallContent::Terminal` |
+| `terminal` | `AcpShellExecutor` — shell executor backed by IDE-proxied ACP terminal; configurable command timeout with `kill_terminal` on expiry; the terminal is released as soon as its output is read |
 | `permission` | `AcpPermissionGate` — forwards tool permission requests to the IDE for user approval; persists "always allow/deny" decisions to TOML file |
 | `mcp_bridge` | `acp_mcp_servers_to_entries` — converts ACP-advertised MCP servers (Stdio, Http, Sse) into `McpServerEntry` configs |
 | `error` | `AcpError` typed error enum (includes `ResourceLink` variant for resolution failures) |
@@ -129,10 +129,10 @@ A cancelled turn and a turn stopped by the repeated-call (doom loop) detector se
 
 Each tool call is identified by a UUID generated per invocation. The UUID is threaded through `LoopbackEvent::ToolStart` / `LoopbackEvent::ToolOutput` so the update correctly references the original announcement. The structured parallel tool-call path emits this full two-step sequence unconditionally — output content always appears inside a tool call block in the IDE.
 
-**Terminal release ordering** — when a shell tool call embeds a terminal via `ToolCallContent::Terminal`, the ACP spec requires the terminal to remain alive until the IDE has processed the `tool_call_update` notification. `ZephAcpAgent` defers `terminal/release` until after all notifications for that event are dispatched. The deferred release is triggered from the `prompt()` event loop via `AcpShellExecutor::release_terminal()`, which is retained in `SessionEntry` for exactly this purpose.
+**Terminal release** — the terminal handler releases every terminal once it has the output, or after killing an abandoned command. The final `tool_call_update` carries the output as text and embeds no client terminal.
 
 **Note:**
-> Prior to #1003 the fenced-block path did not generate a UUID or emit `ToolStart`. Prior to #1013 the terminal was released inside `execute_in_terminal` before `tool_call_update` was sent, preventing IDEs from displaying terminal output. Both issues are now resolved.
+> Prior to #1003 the fenced-block path did not generate a UUID or emit `ToolStart`.
 
 ## Subagent IDE visibility
 
@@ -159,15 +159,15 @@ Every `session_update` emitted by a sub-agent carries `_meta.claudeCode.parentTo
 
 ### Terminal command timeout
 
-`AcpShellExecutor` enforces a configurable wall-clock timeout on every IDE-proxied shell command (default: 120 seconds, controlled via `acp.terminal_timeout_secs`). When the timeout expires:
+`AcpShellExecutor` enforces a configurable wall-clock timeout on every IDE-proxied shell command (default: 120 seconds, controlled via `acp.timeouts.terminal_secs`). When the timeout expires:
 
 1. `kill_terminal` is called to terminate the running process.
 2. Partial output collected so far is returned as an error result.
-3. The terminal is released and `AcpError::TerminalTimeout` is propagated to the agent loop.
+3. The agent gets the result with exit code 124, and the terminal is released.
 
 ```toml
-[acp]
-terminal_timeout_secs = 120   # set to 0 to disable (wait indefinitely)
+[acp.timeouts]
+terminal_secs = 120   # default; 0 times out at once
 ```
 
 ## Protocol methods
@@ -322,7 +322,7 @@ Requires a shared `McpManager` reference set via `AcpServerConfig::mcp_manager`.
 | `acp.max_sessions` | usize | `16` | `ZEPH_ACP_MAX_SESSIONS` |
 | `acp.session_idle_timeout_secs` | u64 | `1800` | `ZEPH_ACP_SESSION_IDLE_TIMEOUT_SECS` |
 | `acp.permission_file` | PathBuf | `~/.config/zeph/acp-permissions.toml` | `ZEPH_ACP_PERMISSION_FILE` |
-| `acp.terminal_timeout_secs` | u64 | `120` | `ZEPH_ACP_TERMINAL_TIMEOUT_SECS` |
+| `acp.timeouts.terminal_secs` | u64 | `120` | — |
 | `acp.available_models` | `Vec<String>` | `[]` | — |
 
 `available_models` items are `{[[llm.providers]] name}:{model}`. A new session starts on the first one. When the list is empty, Zeph lists one key per provider entry, default entry first.

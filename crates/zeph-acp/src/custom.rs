@@ -248,7 +248,7 @@ async fn handle_session_list(
         let mut tuples = Vec::with_capacity(sessions.len());
         for (id, entry) in sessions.iter() {
             let sid = id.to_string();
-            let busy = entry.output_rx.lock().is_none();
+            let busy = entry.current_prompt.lock().is_some();
             let created_at = entry.created_at.format("%Y-%m-%dT%H:%M:%SZ").to_string();
             tuples.push((sid, created_at, busy));
         }
@@ -311,7 +311,7 @@ async fn handle_session_get(
     let (in_memory, created_at, busy) = {
         let sessions = agent.sessions.lock();
         if let Some(entry) = sessions.get(&acp::v1::schema::SessionId::new(sid)) {
-            let busy = entry.output_rx.lock().is_none();
+            let busy = entry.current_prompt.lock().is_some();
             let created_at = entry.created_at.format("%Y-%m-%dT%H:%M:%SZ").to_string();
             (true, created_at, busy)
         } else {

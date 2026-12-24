@@ -48,6 +48,8 @@ use tokio::sync::{Mutex, broadcast};
 #[cfg(feature = "acp-http")]
 use tokio_util::sync::CancellationToken;
 #[cfg(feature = "acp-http")]
+use tokio_util::task::{TaskTracker, task_tracker::TaskTrackerToken};
+#[cfg(feature = "acp-http")]
 use zeph_common::task_supervisor::{RestartPolicy, TaskDescriptor, TaskSupervisor};
 
 #[cfg(feature = "acp-http")]
@@ -164,12 +166,16 @@ pub struct HealthStatus {
 /// One of the `max_sessions` agent connections, freed on drop. A spawned agent thread holds it
 /// until it ends, because after a disconnect the agent is still saving its sessions.
 #[cfg(feature = "acp-http")]
-pub(crate) struct AgentSlot(Arc<AtomicUsize>);
+pub(crate) struct AgentSlot {
+    taken: Arc<AtomicUsize>,
+    /// Keeps [`AcpHttpState::shutdown_connections`] waiting.
+    _running: TaskTrackerToken,
+}
 
 #[cfg(feature = "acp-http")]
 impl Drop for AgentSlot {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::AcqRel);
+        self.taken.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -214,6 +220,8 @@ pub struct AcpHttpState {
     task_supervisor: Arc<TaskSupervisor>,
     /// Ends every open event stream when cancelled.
     streams_closed: CancellationToken,
+    /// The agent connections that have not ended.
+    running: TaskTracker,
 }
 
 #[cfg(feature = "acp-http")]
@@ -238,6 +246,7 @@ impl AcpHttpState {
             ready: Arc::new(AtomicBool::new(false)),
             task_supervisor,
             streams_closed: CancellationToken::new(),
+            running: TaskTracker::new(),
         }
     }
 
@@ -295,7 +304,29 @@ impl AcpHttpState {
                 (taken < max).then_some(taken + 1)
             })
             .ok()
-            .map(|_| AgentSlot(Arc::clone(&self.agents)))
+            .map(|_| AgentSlot {
+                taken: Arc::clone(&self.agents),
+                _running: self.running.token(),
+            })
+    }
+
+    /// Shut every agent connection down and wait until their sessions are saved.
+    ///
+    /// Cancels [`AcpServerConfig::shutdown`], so a connection opened afterwards ends at once.
+    /// Call it once the server no longer accepts requests: a process that exits without it loses
+    /// the history and summaries of the open sessions.
+    ///
+    /// # Examples
+    ///
+    /// ```rust,no_run
+    /// # async fn stop(state: zeph_acp::AcpHttpState) {
+    /// state.shutdown_connections().await;
+    /// # }
+    /// ```
+    pub async fn shutdown_connections(&self) {
+        self.server_config.shutdown.cancel();
+        self.running.close();
+        self.running.wait().await;
     }
 
     /// Remove a connection from the session map immediately (e.g. on WebSocket disconnect).

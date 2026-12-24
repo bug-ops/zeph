@@ -1045,6 +1045,8 @@ pub struct ShellConfig {
     #[serde(default = "ShellConfig::default_env_blocklist")]
     pub env_blocklist: Vec<String>,
     /// Enable transactional mode: snapshot files before write commands. Default: `false`.
+    ///
+    /// Foreground runs only; background runs are never snapshotted.
     #[serde(default)]
     pub transactional: bool,
     /// Glob patterns for paths eligible for snapshotting.
@@ -1052,6 +1054,8 @@ pub struct ShellConfig {
     pub transaction_scope: Vec<String>,
     /// Automatically rollback on a timeout or when the exit code is >= 2 (or listed in
     /// `auto_rollback_exit_codes`, when set). Default: `false`.
+    ///
+    /// Foreground runs only; background runs are never snapshotted.
     #[serde(default)]
     pub auto_rollback: bool,
     /// Exit codes that trigger auto-rollback.
@@ -1086,6 +1090,8 @@ pub struct ShellConfig {
     /// When `true`, file snapshots are captured before each write command and stored
     /// in an in-memory stack for the duration of the session. Checkpoints are lost
     /// when the agent process exits.
+    ///
+    /// Foreground runs only; background runs are never snapshotted.
     #[serde(default)]
     pub checkpoints_enabled: bool,
     /// Maximum number of checkpoints retained in the undo stack. Default: `20`.

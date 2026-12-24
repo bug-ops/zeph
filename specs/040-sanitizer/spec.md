@@ -203,6 +203,23 @@ This respects user privacy while allowing legitimate use of their own data.
 
 Optional: Set `[content_isolation] auto_redact_pii = true` to automatically redact.
 
+### 5.2 UUID Exemption for Numeric Detectors (#7462)
+
+All-digit UUID groups look like card numbers (`89929753-1063-4147-8d73-…`), and redacting them
+breaks identifiers the model must send back, such as the overflow id for `read_overflow`. The
+phone, SSN and credit card detectors therefore search a copy of the text in which every UUID is
+masked with non-digit characters of the same length; spans apply to the original text.
+
+Invariants:
+
+- Only canonical RFC 9562 UUIDs (version 1-8, variant `10xx`) that are not glued to another ASCII
+  alphanumeric are exempt. Other 8-4-4-4-12 shapes are scanned as ordinary text.
+- A phone, SSN or card number that shares no characters with a UUID MUST still be detected,
+  including when a space, hyphen or punctuation is all that separates the two.
+- The exemption applies to detection (`detect_spans`), redaction (`scrub`) and `has_pii` alike.
+- Email, name and custom patterns are NOT exempt.
+- NEVER exempt a UUID by discarding matches that merely overlap it.
+
 ---
 
 ## 6. ML Classifiers (Layer 3–4, Feature-Gated)

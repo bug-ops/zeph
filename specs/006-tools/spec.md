@@ -159,6 +159,12 @@ pub struct ShellOutputEnvelope {
 - Audit `Success` iff exit 0. `ToolEvent::Completed.success = !status.is_failure()`.
 - Background runs report the real process exit code (previously collapsed to 0/1); `success` = exited with 0.
 
+#### Background runs are audit-only (#7459)
+
+An admitted background run leaves an `allowed` entry at spawn and exactly one final entry, written before its completion is reported: `success` (exit 0), `error` (non-zero exit or launch failure), `timeout`, or `cancelled` (executor shutdown, or the owning task stopped by its supervisor). A spawn refused because the executor is shutting down or `max_background_runs` is reached leaves a `blocked` entry. The `cancelled` entry of a task stopped from outside is queued without a flush, so it is lost if nothing flushes the logger before the process exits.
+
+A background run takes **no snapshot**: `transactional`, `auto_rollback`, `auto_rollback_exit_codes`, `snapshot_required`, `max_snapshot_bytes`, `transaction_scope` and `checkpoints_enabled` apply to foreground runs only. A failed, timed-out or cancelled background run keeps its file changes, and checkpoint undo does not cover it. This is deliberate: a restore after a long run would overwrite edits made in the meantime. NEVER add rollback to background runs without an explicit architectural decision.
+
 #### Process groups and abandoned runs (#7428, #7405)
 
 The shell timeout and the cancel token bound the whole run, the wait for the exit status included: a command that closes its output streams and keeps running ends at the timeout like any other, in the foreground and in the background (#7441).
@@ -248,7 +254,7 @@ Every tool call is logged to `audit.jsonl`:
 - Sensitive values in tool calls are redacted before logging
 - `exit_code: Option<i32>` — present for shell tool calls; `null` for non-shell tools
 - A shell entry is `error` iff the call's status `is_failure()` (exit code non-zero) or it failed to launch; exit 0 with stderr output is `success`
-- `allowed`: a pre-execution check (policy gate, adversarial gate, the MCP-to-ACP boundary marker) let the call or its result through. It says nothing about how the call ended; only the executor records an outcome. `FileExecutor` writes no audit entry, so the outcome of a file tool call such as `write` or `edit` is not recorded and the gate entry is all there is. The policy gate entry of an MCP call carries `mcp_server_id` (#7423)
+- `allowed`: a pre-execution check (policy gate, adversarial gate, the MCP-to-ACP boundary marker, the admission of a background shell run) let the call or its result through. It says nothing about how the call ended; only the executor records an outcome. `FileExecutor` writes no audit entry, so the outcome of a file tool call such as `write` or `edit` is not recorded and the gate entry is all there is. The policy gate entry of an MCP call carries `mcp_server_id` (#7423)
 - `cancelled`: the caller abandoned a started shell or MCP call; it may have had effects. An MCP entry names the tool, server and duration, never the arguments (#7405)
 - `AuditLogger::record` queues an entry without I/O, for `Drop` implementations; `flush` writes everything queued before it, in order, on a blocking thread. `log` is both. A cancelled tool batch and the session shutdown flush. Entries still queued at a hard kill are lost
 - `truncated: bool` — set to `true` when `ShellOutputEnvelope.truncated` is true
@@ -686,7 +692,7 @@ parameter_reformat_provider = ""  # provider name for parameter reformat path
 ## Transactional ShellExecutor
 
 
-Opt-in snapshot+rollback for shell commands. Before executing a write command, `ShellExecutor` captures a file-level snapshot; with `auto_rollback = true` the snapshot is restored when the command fails.
+Opt-in snapshot+rollback for foreground shell commands (background runs are [audit-only](#background-runs-are-audit-only-7459)). Before executing a write command, `ShellExecutor` captures a file-level snapshot; with `auto_rollback = true` the snapshot is restored when the command fails.
 
 ### Config
 
@@ -707,6 +713,12 @@ With `auto_rollback = true` a snapshot is restored when:
 - the command times out, whatever `auto_rollback_exit_codes` says: a timeout ends with exit code 1, below the default threshold (#7440)
 - the exit code is listed in `auto_rollback_exit_codes`, or is 2 and above when the list is empty (a cancelled or dropped run counts as exit code 130)
 
+### Snapshot Paths
+
+Relative paths are resolved against the working directory of the run's execution context, not that of the Zeph process (#7461). `transaction_scope` globs and the `..` check apply to the path as written; the `allowed_paths` filter applies to the resolved path. A `cd` inside the command is not followed.
+
+A redirection target ends at whitespace or a shell operator and loses its quotes; quoted text is scanned for redirections too (#7468).
+
 ### Write Detection
 
 Write commands are detected via `WRITE_INDICATORS` heuristic (keywords like `rm`, `mv`, `cp`, `dd`, `truncate`, `tee`) plus redirection target extraction (`>`, `>>`). False negatives are acceptable; false positives only cause unnecessary snapshots.
@@ -720,7 +732,12 @@ Write commands are detected via `WRITE_INDICATORS` heuristic (keywords like `rm`
 ### Key Invariants
 
 - Snapshot storage uses `tempfile::TempDir` — automatically cleaned on success or process exit
-- Rollback MUST restore originals atomically (rename); partial restore is a hard error
+- Rollback MUST restore originals atomically (rename): the target entry is replaced, never written into, so it is a new file afterwards
+- An entry whose parent directory resolves elsewhere than at capture MUST NOT be restored or deleted; checkpoint undo and redo follow the same rules
+- Only regular files are captured
+- A backup MUST be used only while its path still leads to the file written at capture
+- Limit: a writable file in a directory that is not writable is not restored, because the replacement has to create a file in that directory
+- Partial restore is a hard error
 - User-requested commands bypass the gate unconditionally — opt-in only
 - `max_snapshot_bytes = 0` means unlimited; any other value is a hard cap
 

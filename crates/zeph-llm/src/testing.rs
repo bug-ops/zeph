@@ -103,6 +103,36 @@ pub fn turn_context_message() -> crate::provider::Message {
     )
 }
 
+/// A user message with the text `look` and a three-byte PNG attached.
+#[must_use]
+pub fn image_message() -> crate::provider::Message {
+    use crate::provider::{ImageData, Message, MessagePart, Role};
+
+    Message::from_parts(
+        Role::User,
+        vec![
+            MessagePart::Text {
+                text: "look".to_owned(),
+            },
+            MessagePart::Image(Box::new(ImageData {
+                data: vec![1, 2, 3],
+                mime_type: "image/png".to_owned(),
+            })),
+        ],
+    )
+}
+
+/// A tool without parameters, for requests that only need the tool path to be taken.
+#[must_use]
+pub fn noop_tool() -> crate::provider::ToolDefinition {
+    crate::provider::ToolDefinition {
+        name: "noop".into(),
+        description: "no-op".into(),
+        parameters: serde_json::json!({"type": "object", "properties": {}}),
+        output_schema: None,
+    }
+}
+
 // ---------------------------------------------------------------------------
 // OpenAI-compatible response shapes
 // ---------------------------------------------------------------------------

@@ -21,7 +21,7 @@ use tokio::sync::mpsc;
 /// Build the expanded `/review [path]` prompt text, validating `arg` first.
 ///
 /// Pure and side-effect-free — used by `do_prompt` (`turn.rs`) to expand `/review` into a real
-/// prompt that flows through the normal `acquire_prompt_channels`/drain turn machinery (#6673),
+/// prompt that flows through the normal claim/drain turn machinery (#6673),
 /// rather than being dispatched fire-and-forget the way the other ACP-native slash commands are.
 pub(crate) fn build_review_prompt(arg: &str) -> acp::Result<String> {
     // Validate arg to prevent prompt injection: allow only safe path characters.
@@ -127,19 +127,16 @@ impl ZephAcpAgentState {
         if arg == "refresh" {
             return Ok(self.model_refresh_as_string(session_id).await);
         }
-        let Some(ref factory) = self.provider_factory else {
+        // Checked first: with no factory there is no model list to resolve `arg` against.
+        if self.provider_factory.is_none() {
             return Err(acp::Error::internal_error().data("model switching not configured"));
-        };
+        }
         let resolved = self.resolve_model_fuzzy(arg)?;
-        let Some(provider) = factory(&resolved) else {
-            return Err(acp::Error::invalid_request().data("unknown model"));
-        };
         let sessions = self.sessions.lock();
         let entry = sessions
             .get(session_id)
             .ok_or_else(|| acp::Error::internal_error().data("session not found"))?;
-        *entry.provider_override.write() = Some(super::model::pending_switch(&resolved, provider));
-        resolved.clone_into(&mut *entry.current_model.lock());
+        self.switch_session_model(entry, &resolved)?;
         Ok(format!("Switched to model: {resolved}"))
     }
 
@@ -201,7 +198,6 @@ mod slash_command_wiring_tests {
             io,
             "test-model".to_owned(),
             std::path::PathBuf::from("."),
-            None,
             provider_override,
             SessionConfigSeed {
                 thinking_enabled: false,
@@ -232,6 +228,36 @@ mod slash_command_wiring_tests {
         });
 
         (agent, session_id, captured_rx)
+    }
+
+    /// #7464: switching the model by slash command keeps the session's temperature preset, as
+    /// the `model` config option does.
+    #[tokio::test]
+    async fn model_command_keeps_the_temperature_preset() {
+        let applied = Arc::new(std::sync::Mutex::new(None));
+        let capture = Arc::clone(&applied);
+        let factory: ProviderFactory = Arc::new(move |_key| {
+            Some(zeph_llm::any::AnyProvider::Mock(
+                zeph_llm::mock::MockProvider::default()
+                    .with_overrides_capture(Arc::clone(&capture)),
+            ))
+        });
+        let (agent, session_id, _captured_rx) =
+            make_agent_with_captured_session(Some(factory), vec!["mock:one".to_owned()]);
+        let preset = zeph_config::AcpTemperaturePreset::Creative;
+        *agent.sessions.lock()[&session_id].temperature_preset.lock() = preset;
+
+        agent
+            .handle_model_command(&session_id, "one")
+            .await
+            .expect("the model resolves");
+
+        let temperature = applied
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|overrides| overrides.temperature);
+        assert_eq!(temperature, Some(preset.temperature()));
     }
 
     /// #5986: before this PR, ACP's `/help` returned a hand-rolled 5-command literal
@@ -403,7 +429,6 @@ mod owner_key_threading_tests {
             io,
             "test-model".to_owned(),
             std::path::PathBuf::from("."),
-            None,
             provider_override,
             SessionConfigSeed {
                 thinking_enabled: false,
@@ -414,6 +439,7 @@ mod owner_key_threading_tests {
             notify_rx,
         );
         agent.sessions.lock().insert(session_id.clone(), entry);
+        agent.start_output_router(&session_id);
         (agent, session_id, channel)
     }
 

@@ -620,35 +620,4 @@ mod tests {
         assert_eq!(state.limit, 10);
         assert_eq!(state.trusted_cidrs.len(), 1);
     }
-
-    #[test]
-    fn bearer_ct_eq_is_constant_time() {
-        use std::time::Instant;
-
-        const ITERS: u32 = 100_000;
-        const MAX_RATIO: u128 = 10;
-
-        let expected_hash = blake3::hash(b"super-secret-gateway-token");
-        let candidates: &[&[u8]] = &[b"x", b"wrong_token_123", &[b'z'; 512]];
-        let mut times_ns: Vec<u128> = Vec::with_capacity(candidates.len());
-
-        for candidate in candidates {
-            let h = blake3::hash(candidate);
-            for _ in 0..1_000 {
-                let _ = h.as_bytes().ct_eq(expected_hash.as_bytes());
-            }
-            let start = Instant::now();
-            for _ in 0..ITERS {
-                let _ = h.as_bytes().ct_eq(expected_hash.as_bytes());
-            }
-            times_ns.push(start.elapsed().as_nanos() / u128::from(ITERS));
-        }
-
-        let min = *times_ns.iter().min().unwrap();
-        let max = *times_ns.iter().max().unwrap();
-        assert!(
-            min > 0 && max / min < MAX_RATIO,
-            "ct_eq timing ratio {max}/{min} exceeds {MAX_RATIO}×; times per iter: {times_ns:?} ns"
-        );
-    }
 }

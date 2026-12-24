@@ -28,6 +28,8 @@ use crate::bootstrap::{AppBuilder, create_mcp_registry};
 use crate::url_scheme::prompt::confirm_prompt;
 use crate::url_scheme::validate::validate_deep_link_cwd;
 use parking_lot::RwLock;
+#[cfg(feature = "acp")]
+use tokio_util::sync::CancellationToken;
 use zeph_channels::AnyChannel;
 use zeph_common::deep_link::parse_deep_link;
 use zeph_common::{RestartPolicy, SessionId, TaskDescriptor, TaskSupervisor};
@@ -367,6 +369,27 @@ fn cli_requested_any_acp_mode(cli: &Cli) -> bool {
     false
 }
 
+/// Whether this invocation runs an ACP server, which shuts its sessions down on SIGTERM itself.
+#[cfg(feature = "acp")]
+fn acp_owns_sigterm(cli: &Cli, config: &Config) -> bool {
+    // The invocations that reach the autostart; every other subcommand or flag returns before it.
+    let returns_early = cli.init || cli.migrate_config || cli.acp_manifest;
+    #[cfg(all(feature = "tui", feature = "a2a"))]
+    let returns_early = returns_early || cli.connect.is_some();
+    let reaches_autostart = !returns_early
+        && matches!(
+            cli.command,
+            None | Some(
+                Command::UrlOpen { .. }
+                    | Command::Sessions {
+                        command: SessionsCommand::Resume { print: false, .. },
+                    }
+            )
+        );
+    cli_requested_any_acp_mode(cli)
+        || (reaches_autostart && configured_acp_autostart_transport(config, cli).is_some())
+}
+
 #[cfg(feature = "acp")]
 fn configured_acp_autostart_transport(config: &Config, cli: &Cli) -> Option<AcpTransport> {
     if !config.acp.enabled || cli_requested_any_acp_mode(cli) {
@@ -400,7 +423,11 @@ fn configured_acp_autostart_transport(config: &Config, cli: &Cli) -> Option<AcpT
     clippy::too_many_lines,
     reason = "run_configured_acp_autostart keeps ordered steps together because they share state and control flow"
 )]
-async fn run_configured_acp_autostart(cli: &Cli, transport: AcpTransport) -> anyhow::Result<()> {
+async fn run_configured_acp_autostart(
+    cli: &Cli,
+    transport: AcpTransport,
+    shutdown: CancellationToken,
+) -> anyhow::Result<()> {
     let config_path = cli.config.clone();
     let vault_backend = cli.vault.clone();
     let vault_key = cli.vault_key.clone();
@@ -420,6 +447,7 @@ async fn run_configured_acp_autostart(cli: &Cli, transport: AcpTransport) -> any
                 None,
                 safe_mode,
                 no_mcp_media,
+                shutdown,
             ))
             .await
         }
@@ -435,35 +463,51 @@ async fn run_configured_acp_autostart(cli: &Cli, transport: AcpTransport) -> any
                 safe_mode,
                 no_mcp_media,
                 crate::agent_setup::OAuthStartup::Connect,
+                shutdown,
             ))
             .await
         }
         #[cfg(feature = "acp-http")]
         AcpTransport::Both => {
-            tokio::select! {
-                result = run_acp_server(
-                    config_path.as_deref(),
-                    vault_backend.as_deref(),
-                    vault_key.as_deref(),
-                    vault_path.as_deref(),
-                    Vec::new(),
-                    Vec::new(),
-                    None,
-                    safe_mode,
-                    no_mcp_media,
-                ) => result,
-                result = run_acp_http_server(
-                    config_path.as_deref(),
-                    vault_backend.as_deref(),
-                    vault_key.as_deref(),
-                    vault_path.as_deref(),
-                    None,
-                    None,
-                    safe_mode,
-                    no_mcp_media,
-                    crate::agent_setup::OAuthStartup::LeaveToSibling,
-                ) => result,
-            }
+            // Either server ending stops the other, and both are awaited so that both save their
+            // sessions.
+            let (stdio, http) = tokio::join!(
+                async {
+                    let result = Box::pin(run_acp_server(
+                        config_path.as_deref(),
+                        vault_backend.as_deref(),
+                        vault_key.as_deref(),
+                        vault_path.as_deref(),
+                        Vec::new(),
+                        Vec::new(),
+                        None,
+                        safe_mode,
+                        no_mcp_media,
+                        shutdown.clone(),
+                    ))
+                    .await;
+                    shutdown.cancel();
+                    result
+                },
+                async {
+                    let result = Box::pin(run_acp_http_server(
+                        config_path.as_deref(),
+                        vault_backend.as_deref(),
+                        vault_key.as_deref(),
+                        vault_path.as_deref(),
+                        None,
+                        None,
+                        safe_mode,
+                        no_mcp_media,
+                        crate::agent_setup::OAuthStartup::LeaveToSibling,
+                        shutdown.clone(),
+                    ))
+                    .await;
+                    shutdown.cancel();
+                    result
+                },
+            );
+            stdio.and(http)
         }
         #[cfg(not(feature = "acp-http"))]
         AcpTransport::Http | AcpTransport::Both => {
@@ -481,6 +525,7 @@ async fn run_configured_acp_autostart(cli: &Cli, transport: AcpTransport) -> any
                 None,
                 safe_mode,
                 no_mcp_media,
+                shutdown,
             ))
             .await
         }
@@ -501,6 +546,7 @@ async fn run_configured_acp_autostart(cli: &Cli, transport: AcpTransport) -> any
                 None,
                 safe_mode,
                 no_mcp_media,
+                shutdown,
             ))
             .await
         }
@@ -890,7 +936,12 @@ async fn run_session(
         #[cfg(not(all(unix, feature = "scheduler")))]
         let owns_scheduler_serve = false;
 
-        runtime_ctx.daemon_mode || owns_serve_sessions || owns_scheduler_serve
+        #[cfg(feature = "acp")]
+        let owns_acp = acp_owns_sigterm(&cli, &base_config);
+        #[cfg(not(feature = "acp"))]
+        let owns_acp = false;
+
+        runtime_ctx.daemon_mode || owns_serve_sessions || owns_scheduler_serve || owns_acp
     };
 
     let tracing_guards = init_tracing(
@@ -1055,7 +1106,8 @@ async fn run_session(
             acp,
             max_sessions,
         }) => {
-            return crate::serve::handle_serve_sessions_command(
+            let stopping = tokio_util::sync::CancellationToken::new();
+            let serve = crate::serve::handle_serve_sessions_command(
                 crate::serve::ServeSessionsArgs {
                     http_addr,
                     acp,
@@ -1066,8 +1118,14 @@ async fn run_session(
                     safe_mode: crate::execution_mode::resolve_safe_mode_flag(cli.safe_mode),
                 },
                 cli.config.as_deref(),
-            )
-            .await;
+                stopping.clone(),
+            );
+            return tokio::select! {
+                result = serve => result,
+                () = crate::shutdown_signal::signal_after(&stopping) => {
+                    crate::tracing_init::exit_with_flush(tracing_guards, 1)
+                }
+            };
         }
         Some(Command::Agents {
             command: agents_cmd,
@@ -1316,34 +1374,42 @@ async fn run_session(
         } else {
             None
         };
-        return Box::pin(run_acp_server(
-            cli.config.as_deref(),
-            cli.vault.as_deref(),
-            cli.vault_key.as_deref(),
-            cli.vault_path.as_deref(),
-            cli.acp_additional_dir,
-            cli.acp_auth_method,
-            cli_message_ids,
-            crate::execution_mode::resolve_safe_mode_flag(cli.safe_mode),
-            cli.no_mcp_media,
-        ))
+        let outcome = crate::shutdown_signal::run_until_signal(|shutdown| {
+            Box::pin(run_acp_server(
+                cli.config.as_deref(),
+                cli.vault.as_deref(),
+                cli.vault_key.as_deref(),
+                cli.vault_path.as_deref(),
+                cli.acp_additional_dir,
+                cli.acp_auth_method,
+                cli_message_ids,
+                crate::execution_mode::resolve_safe_mode_flag(cli.safe_mode),
+                cli.no_mcp_media,
+                shutdown,
+            ))
+        })
         .await;
+        return outcome.unwrap_or_else(|| crate::tracing_init::exit_with_flush(tracing_guards, 1));
     }
 
     #[cfg(feature = "acp-http")]
     if cli.acp_http {
-        return Box::pin(run_acp_http_server(
-            cli.config.as_deref(),
-            cli.vault.as_deref(),
-            cli.vault_key.as_deref(),
-            cli.vault_path.as_deref(),
-            cli.acp_http_bind.as_deref(),
-            cli.acp_auth_token,
-            crate::execution_mode::resolve_safe_mode_flag(cli.safe_mode),
-            cli.no_mcp_media,
-            crate::agent_setup::OAuthStartup::Connect,
-        ))
+        let outcome = crate::shutdown_signal::run_until_signal(|shutdown| {
+            Box::pin(run_acp_http_server(
+                cli.config.as_deref(),
+                cli.vault.as_deref(),
+                cli.vault_key.as_deref(),
+                cli.vault_path.as_deref(),
+                cli.acp_http_bind.as_deref(),
+                cli.acp_auth_token,
+                crate::execution_mode::resolve_safe_mode_flag(cli.safe_mode),
+                cli.no_mcp_media,
+                crate::agent_setup::OAuthStartup::Connect,
+                shutdown,
+            ))
+        })
         .await;
+        return outcome.unwrap_or_else(|| crate::tracing_init::exit_with_flush(tracing_guards, 1));
     }
 
     #[cfg(all(feature = "tui", feature = "a2a"))]
@@ -1385,7 +1451,11 @@ async fn run_session(
 
     #[cfg(feature = "acp")]
     if let Some(transport) = configured_acp_autostart_transport(app.config(), &cli) {
-        return Box::pin(run_configured_acp_autostart(&cli, transport)).await;
+        let outcome = crate::shutdown_signal::run_until_signal(|shutdown| {
+            Box::pin(run_configured_acp_autostart(&cli, transport, shutdown))
+        })
+        .await;
+        return outcome.unwrap_or_else(|| crate::tracing_init::exit_with_flush(tracing_guards, 1));
     }
 
     #[cfg(not(feature = "acp"))]
@@ -2828,6 +2898,7 @@ async fn run_session(
         agent
     };
 
+    let exit_audit_logger = tool_setup.audit_logger.clone();
     let agent = if let Some(logger) = tool_setup.audit_logger {
         agent.with_audit_logger(logger)
     } else {
@@ -4246,6 +4317,14 @@ async fn run_session(
     supervisor
         .shutdown_all(std::time::Duration::from_secs(10))
         .await;
+    // The background runs stopped just now have queued their `cancelled` entries (#7459).
+    if let Some(logger) = exit_audit_logger
+        && tokio::time::timeout(std::time::Duration::from_secs(2), logger.flush())
+            .await
+            .is_err()
+    {
+        tracing::warn!("audit log flush timed out on exit");
+    }
     Ok(result?)
 }
 
@@ -5562,6 +5641,55 @@ mod tests {
     fn cli_requested_any_acp_mode_is_true_for_acp_http_flag() {
         let cli = Cli::parse_from(["zeph", "--acp-http"]);
         assert!(cli_requested_any_acp_mode(&cli));
+    }
+
+    /// #7453: the SIGTERM flush task exits the process, so it must not run beside an ACP server.
+    #[cfg(feature = "acp")]
+    #[test]
+    fn every_acp_server_mode_owns_sigterm() {
+        let mut autostart = Config::default();
+        autostart.acp.enabled = true;
+        let plain = Cli::parse_from(["zeph"]);
+
+        assert!(acp_owns_sigterm(
+            &Cli::parse_from(["zeph", "--acp"]),
+            &Config::default()
+        ));
+        assert!(acp_owns_sigterm(&plain, &autostart));
+        assert!(!acp_owns_sigterm(&plain, &Config::default()));
+        assert!(!acp_owns_sigterm(
+            &Cli::parse_from(["zeph", "search", "query"]),
+            &autostart
+        ));
+        for flag in ["--init", "--migrate-config", "--acp-manifest"] {
+            let cli = Cli::parse_from(["zeph", flag]);
+            assert!(!acp_owns_sigterm(&cli, &autostart), "{flag}");
+        }
+    }
+
+    /// The remote TUI returns before the autostart and needs the SIGTERM task to restore the
+    /// terminal.
+    #[cfg(all(feature = "acp", feature = "tui", feature = "a2a"))]
+    #[test]
+    fn remote_tui_does_not_own_sigterm() {
+        let mut autostart = Config::default();
+        autostart.acp.enabled = true;
+        for args in [
+            &["zeph", "--connect", "http://127.0.0.1:1"][..],
+            &["zeph", "--tui", "--connect", "http://127.0.0.1:1"][..],
+        ] {
+            let cli = Cli::parse_from(args);
+            assert!(!acp_owns_sigterm(&cli, &autostart), "{args:?}");
+            autostart.acp.transport = AcpTransport::Both;
+            assert!(!acp_owns_sigterm(&cli, &autostart), "{args:?}");
+        }
+    }
+
+    #[cfg(feature = "acp-http")]
+    #[test]
+    fn acp_http_flag_owns_sigterm() {
+        let cli = Cli::parse_from(["zeph", "--acp-http"]);
+        assert!(acp_owns_sigterm(&cli, &Config::default()));
     }
 
     #[cfg(feature = "acp")]

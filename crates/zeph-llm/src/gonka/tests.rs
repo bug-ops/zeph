@@ -913,3 +913,48 @@ async fn only_streamed_requests_ask_for_usage() {
         ]
     );
 }
+
+/// #7456: an embedding request is not a chat call and leaves the chat time-to-first-token alone.
+#[tokio::test]
+async fn embed_does_not_record_time_to_first_token() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/embeddings"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(EMBED_RESPONSE, "application/json"))
+        .mount(&server)
+        .await;
+    let provider = make_provider(&server.uri());
+
+    provider.embed("text").await.unwrap();
+    assert_eq!(LlmProvider::last_ttft_ms(&provider), None, "embed");
+
+    provider.embed_batch(&["text"]).await.unwrap();
+    assert_eq!(LlmProvider::last_ttft_ms(&provider), None, "embed_batch");
+}
+
+/// #7465/#7467: the wrapped `OpenAI` body builder sends no image to a gateway without vision.
+#[tokio::test]
+async fn requests_carry_no_image_parts() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(CHAT_RESPONSE, "application/json"))
+        .mount(&server)
+        .await;
+    let provider = make_provider(&server.uri());
+    let messages = [crate::testing::image_message()];
+
+    provider.chat(&messages).await.unwrap();
+    provider
+        .chat_with_tools(&messages, &[crate::testing::noop_tool()])
+        .await
+        .unwrap();
+
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 2);
+    for request in requests {
+        let body = String::from_utf8(request.body).unwrap();
+        assert!(!body.contains("image_url"), "{body}");
+        assert!(body.contains("[image: image/png"), "{body}");
+    }
+}

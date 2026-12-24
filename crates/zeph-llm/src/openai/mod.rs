@@ -28,6 +28,7 @@
 //! api_key_vault = "ZEPH_OPENAI_API_KEY"
 //! ```
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::sync::Arc;
@@ -157,8 +158,8 @@ impl fmt::Debug for OpenAiConfig {
 
 use crate::provider::ResponseUsage;
 use crate::provider::{
-    AgentVisible, ChatExtras, ChatResponse, ChatStream, GenerationOverrides, LlmProvider, Message,
-    MessagePart, Role, ToolDefinition, ToolUseRequest,
+    AgentVisible, ChatExtras, ChatResponse, ChatStream, GenerationOverrides, ImageData,
+    LlmProvider, Message, MessagePart, Role, ToolDefinition, ToolUseRequest,
 };
 use crate::retry::send_with_retry;
 use crate::sse::openai_sse_to_stream;
@@ -639,49 +640,49 @@ impl OpenAiProvider {
         self.usage.record(Some(usage.into()));
     }
 
+    fn image_input(&self) -> ImageInput {
+        if self.supports_vision() {
+            ImageInput::Send
+        } else {
+            ImageInput::Omit
+        }
+    }
+
+    /// The `/chat/completions` body of a request without tools, streamed or not.
+    fn chat_request<'a>(
+        &'a self,
+        messages: &'a [ApiMessage<'a>],
+        reply: ReplyMode,
+    ) -> ChatRequest<'a> {
+        let (temperature, top_p, frequency_penalty, presence_penalty) = self.generation_params();
+        let (stream, logprobs) = match reply {
+            ReplyMode::Whole { logprobs } => (false, logprobs),
+            ReplyMode::Stream => (true, false),
+        };
+        ChatRequest {
+            model: &self.model,
+            messages,
+            completion_tokens: self.completion_tokens(),
+            stream,
+            reasoning_effort: self.reasoning_effort.as_deref(),
+            temperature,
+            top_p,
+            frequency_penalty,
+            presence_penalty,
+            logprobs,
+            stream_options: StreamOptions::for_stream(stream),
+        }
+    }
+
     #[tracing::instrument(name = "llm.openai.send_request", skip_all)]
     async fn send_request_once(
         &self,
         messages: &[Message],
         logprobs: bool,
     ) -> Result<(String, Option<f64>), LlmError> {
-        let reasoning_effort = self.reasoning_effort.as_deref();
-
-        let (temperature, top_p, frequency_penalty, presence_penalty) = self.generation_params();
-
-        let response = if has_image_parts(messages) {
-            let vision_messages = convert_messages_vision(messages);
-            let body = VisionChatRequest {
-                model: &self.model,
-                messages: vision_messages,
-                completion_tokens: self.completion_tokens(),
-                stream: false,
-                reasoning_effort,
-                temperature,
-                top_p,
-                frequency_penalty,
-                presence_penalty,
-                logprobs,
-                stream_options: None,
-            };
-            self.post_chat_completions(&body).await?
-        } else {
-            let api_messages = convert_messages(messages);
-            let body = ChatRequest {
-                model: &self.model,
-                messages: &api_messages,
-                completion_tokens: self.completion_tokens(),
-                stream: false,
-                reasoning_effort,
-                temperature,
-                top_p,
-                frequency_penalty,
-                presence_penalty,
-                logprobs,
-                stream_options: None,
-            };
-            self.post_chat_completions(&body).await?
-        };
+        let api_messages = convert_messages(messages, self.image_input());
+        let body = self.chat_request(&api_messages, ReplyMode::Whole { logprobs });
+        let response = self.post_chat_completions(&body).await?;
 
         let text = crate::http::check_response(response, "openai").await?;
 
@@ -730,24 +731,8 @@ impl OpenAiProvider {
         &self,
         messages: &[Message],
     ) -> Result<reqwest::Response, LlmError> {
-        let api_messages = convert_messages(messages);
-        let reasoning_effort = self.reasoning_effort.as_deref();
-
-        let (temperature, top_p, frequency_penalty, presence_penalty) = self.generation_params();
-
-        let body = ChatRequest {
-            model: &self.model,
-            messages: &api_messages,
-            completion_tokens: self.completion_tokens(),
-            stream: true,
-            reasoning_effort,
-            temperature,
-            top_p,
-            frequency_penalty,
-            presence_penalty,
-            logprobs: false,
-            stream_options: StreamOptions::for_stream(true),
-        };
+        let api_messages = convert_messages(messages, self.image_input());
+        let body = self.chat_request(&api_messages, ReplyMode::Stream);
 
         let response = self.post_chat_completions(&body).await?;
 
@@ -1015,7 +1000,7 @@ impl LlmProvider for OpenAiProvider {
         let (temperature, top_p, frequency_penalty, presence_penalty) = self.generation_params();
 
         if !tools.is_empty() {
-            let api_messages = convert_messages_structured(messages);
+            let api_messages = convert_messages_structured(messages, self.image_input());
             let descriptions: Vec<String> = tools
                 .iter()
                 .map(|t| {
@@ -1057,40 +1042,13 @@ impl LlmProvider for OpenAiProvider {
                 .unwrap_or_else(|e| serde_json::json!({ "serialization_error": e.to_string() }));
         }
 
-        if has_image_parts(messages) {
-            let vision_messages = convert_messages_vision(messages);
-            let body = VisionChatRequest {
-                model: &self.model,
-                messages: vision_messages,
-                completion_tokens: self.completion_tokens(),
-                stream,
-                reasoning_effort,
-                temperature,
-                top_p,
-                frequency_penalty,
-                presence_penalty,
-                logprobs: false,
-                stream_options: StreamOptions::for_stream(stream),
-            };
-            return serde_json::to_value(&body)
-                .unwrap_or_else(|e| serde_json::json!({ "serialization_error": e.to_string() }));
-        }
-
-        let api_messages = convert_messages(messages);
-        let body = ChatRequest {
-            model: &self.model,
-            messages: &api_messages,
-            completion_tokens: self.completion_tokens(),
-            stream,
-            reasoning_effort,
-            temperature,
-            top_p,
-            frequency_penalty,
-            presence_penalty,
-            logprobs: false,
-            stream_options: StreamOptions::for_stream(stream),
+        let api_messages = convert_messages(messages, self.image_input());
+        let reply = if stream {
+            ReplyMode::Stream
+        } else {
+            ReplyMode::Whole { logprobs: false }
         };
-        serde_json::to_value(&body)
+        serde_json::to_value(self.chat_request(&api_messages, reply))
             .unwrap_or_else(|e| serde_json::json!({ "serialization_error": e.to_string() }))
     }
 
@@ -1103,27 +1061,8 @@ impl LlmProvider for OpenAiProvider {
         T: serde::de::DeserializeOwned + schemars::JsonSchema + Send + 'static,
         Self: Sized,
     {
-        let (raw_schema, _) = crate::provider::cached_schema::<T>()?;
-        let mut schema_value = raw_schema;
-        inline_refs_openai(&mut schema_value, 8);
-        normalize_for_openai_strict(&mut schema_value, 16);
-        let type_name = crate::provider::short_type_name::<T>();
-
-        let api_messages = convert_messages(messages);
-        let body = TypedChatRequest {
-            model: &self.model,
-            messages: &api_messages,
-            completion_tokens: self.completion_tokens(),
-            response_format: ResponseFormat {
-                r#type: "json_schema",
-                json_schema: JsonSchemaFormat {
-                    name: type_name,
-                    schema: schema_value,
-                    strict: true,
-                },
-            },
-        };
-
+        let api_messages = convert_messages(messages, self.image_input());
+        let body = self.typed_chat_request::<T>(&api_messages)?;
         let response = self.post_chat_completions(&body).await?;
 
         let text = crate::http::check_response(response, "openai").await?;
@@ -1218,7 +1157,7 @@ impl OpenAiProvider {
         tools: &[ToolDefinition],
         want_logprobs: bool,
     ) -> Result<(ChatResponse, Option<f64>), LlmError> {
-        let api_messages = convert_messages_structured(messages);
+        let api_messages = convert_messages_structured(messages, self.image_input());
         let reasoning_effort = self.reasoning_effort.as_deref();
 
         let descriptions: Vec<String> = tools
@@ -1394,6 +1333,32 @@ impl OpenAiProvider {
         Ok((ChatResponse::text(content), entropy))
     }
 
+    /// The `/chat/completions` body asking for a reply that matches the JSON Schema of `T`.
+    fn typed_chat_request<'a, T>(
+        &'a self,
+        messages: &'a [ApiMessage<'a>],
+    ) -> Result<TypedChatRequest<'a>, LlmError>
+    where
+        T: schemars::JsonSchema + 'static,
+    {
+        let (mut schema, _) = crate::provider::cached_schema::<T>()?;
+        inline_refs_openai(&mut schema, 8);
+        normalize_for_openai_strict(&mut schema, 16);
+        Ok(TypedChatRequest {
+            model: &self.model,
+            messages,
+            completion_tokens: self.completion_tokens(),
+            response_format: ResponseFormat {
+                r#type: "json_schema",
+                json_schema: JsonSchemaFormat {
+                    name: crate::provider::short_type_name::<T>(),
+                    schema,
+                    strict: true,
+                },
+            },
+        })
+    }
+
     /// Build a serialized `TypedChatRequest` body for `chat_typed`.
     ///
     /// Extracts and normalises the JSON Schema for `T`, wraps it in
@@ -1407,27 +1372,8 @@ impl OpenAiProvider {
     where
         T: serde::de::DeserializeOwned + schemars::JsonSchema + Send + 'static,
     {
-        let (raw_schema, _) = crate::provider::cached_schema::<T>()?;
-        let mut schema_value = raw_schema;
-        inline_refs_openai(&mut schema_value, 8);
-        normalize_for_openai_strict(&mut schema_value, 16);
-        let type_name = crate::provider::short_type_name::<T>();
-
-        let api_messages = convert_messages(messages);
-        let body = TypedChatRequest {
-            model: &self.model,
-            messages: &api_messages,
-            completion_tokens: self.completion_tokens(),
-            response_format: ResponseFormat {
-                r#type: "json_schema",
-                json_schema: JsonSchemaFormat {
-                    name: type_name,
-                    schema: schema_value,
-                    strict: true,
-                },
-            },
-        };
-
+        let api_messages = convert_messages(messages, self.image_input());
+        let body = self.typed_chat_request::<T>(&api_messages)?;
         serde_json::to_vec(&body).map_err(|e| LlmError::StructuredParse(e.to_string()))
     }
 }
@@ -1444,92 +1390,72 @@ struct ImageUrlDetail {
     url: String,
 }
 
-#[derive(Serialize)]
-struct VisionApiMessage {
-    role: String,
-    content: Vec<OpenAiContentPart>,
+/// Message content: a plain string, or a list of parts when the message carries images.
+#[derive(Debug, Serialize)]
+#[serde(untagged)]
+enum ApiContent<'a> {
+    Text(Cow<'a, str>),
+    Parts(Vec<OpenAiContentPart>),
 }
 
-#[derive(Serialize)]
-struct VisionChatRequest<'a> {
-    model: &'a str,
-    messages: Vec<VisionApiMessage>,
-    #[serde(flatten)]
-    completion_tokens: CompletionTokens,
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    stream: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    reasoning_effort: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    temperature: Option<f64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    top_p: Option<f64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    frequency_penalty: Option<f64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    presence_penalty: Option<f64>,
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    logprobs: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    stream_options: Option<StreamOptions>,
+impl ApiContent<'_> {
+    fn into_owned(self) -> ApiContent<'static> {
+        match self {
+            Self::Text(text) => ApiContent::Text(text.into_owned().into()),
+            Self::Parts(parts) => ApiContent::Parts(parts),
+        }
+    }
 }
 
-fn has_image_parts<'a>(messages: impl Into<AgentVisible<'a>>) -> bool {
-    messages
-        .into()
-        .iter()
-        .any(|m| m.parts.iter().any(|p| matches!(p, MessagePart::Image(_))))
+/// Whether the request builders send image parts or leave the text placeholder in their place.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ImageInput {
+    Send,
+    Omit,
 }
 
-fn convert_messages_vision<'a>(messages: impl Into<AgentVisible<'a>>) -> Vec<VisionApiMessage> {
-    messages
-        .into()
-        .iter()
-        .map(|msg| {
-            let role = match msg.role {
-                Role::System => "system",
-                Role::User => "user",
-                Role::Assistant => "assistant",
-            };
-            let has_images = msg.parts.iter().any(|p| matches!(p, MessagePart::Image(_)));
-            if has_images {
-                let mut parts = Vec::new();
-                let text_str = msg.plain_text_with_turn_context();
-                if !text_str.is_empty() {
-                    parts.push(OpenAiContentPart::Text { text: text_str });
-                }
-                for part in &msg.parts {
-                    if let Some(img) = part.as_image() {
-                        let b64 = STANDARD.encode(&img.data);
-                        parts.push(OpenAiContentPart::ImageUrl {
-                            image_url: ImageUrlDetail {
-                                url: format!("data:{};base64,{b64}", img.mime_type),
-                            },
-                        });
-                    }
-                }
-                if parts.is_empty() {
-                    parts.push(OpenAiContentPart::Text {
-                        text: msg.to_request_text().into_owned(),
-                    });
-                }
-                VisionApiMessage {
-                    role: role.to_owned(),
-                    content: parts,
-                }
-            } else {
-                VisionApiMessage {
-                    role: role.to_owned(),
-                    content: vec![OpenAiContentPart::Text {
-                        text: msg.to_request_text().into_owned(),
-                    }],
-                }
-            }
-        })
-        .collect()
+/// How the reply of a request without tools is delivered; only a whole reply carries logprobs.
+#[derive(Debug, Clone, Copy)]
+enum ReplyMode {
+    Whole { logprobs: bool },
+    Stream,
 }
 
-fn convert_messages<'a>(messages: impl Into<AgentVisible<'a>>) -> Vec<ApiMessage<'a>> {
+fn image_part(image: &ImageData) -> OpenAiContentPart {
+    let b64 = STANDARD.encode(&image.data);
+    OpenAiContentPart::ImageUrl {
+        image_url: ImageUrlDetail {
+            url: format!("data:{};base64,{b64}", image.mime_type),
+        },
+    }
+}
+
+/// The content of one message that is sent as a single API message.
+fn message_content(msg: &Message, images: ImageInput) -> ApiContent<'_> {
+    let image_parts: Vec<OpenAiContentPart> = match images {
+        ImageInput::Send => msg
+            .parts
+            .iter()
+            .filter_map(MessagePart::as_image)
+            .map(image_part)
+            .collect(),
+        ImageInput::Omit => Vec::new(),
+    };
+    if image_parts.is_empty() {
+        return ApiContent::Text(msg.to_request_text());
+    }
+    // The images travel as parts, so their placeholders are left out of the text.
+    let text = Message::from_parts(msg.role, MessagePart::strip_images(&msg.parts))
+        .to_request_text()
+        .into_owned();
+    let text_part = (!text.is_empty()).then_some(OpenAiContentPart::Text { text });
+    ApiContent::Parts(text_part.into_iter().chain(image_parts).collect())
+}
+
+fn convert_messages<'a>(
+    messages: impl Into<AgentVisible<'a>>,
+    images: ImageInput,
+) -> Vec<ApiMessage<'a>> {
     messages
         .into()
         .iter()
@@ -1541,7 +1467,7 @@ fn convert_messages<'a>(messages: impl Into<AgentVisible<'a>>) -> Vec<ApiMessage
             };
             ApiMessage {
                 role,
-                content: msg.to_request_text(),
+                content: message_content(msg, images),
             }
         })
         .collect()
@@ -1588,7 +1514,7 @@ impl StreamOptions {
 #[derive(Serialize)]
 struct ApiMessage<'a> {
     role: &'a str,
-    content: std::borrow::Cow<'a, str>,
+    content: ApiContent<'a>,
 }
 
 #[derive(Deserialize)]
@@ -1720,7 +1646,7 @@ struct ToolChatRequest<'a> {
 struct StructuredApiMessage {
     role: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    content: Option<String>,
+    content: Option<ApiContent<'static>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     tool_calls: Option<Vec<OpenAiToolCallOut>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1845,7 +1771,7 @@ fn convert_assistant_tool_message(
         content: if text_content.is_empty() {
             None
         } else {
-            Some(text_content)
+            Some(ApiContent::Text(text_content.into()))
         },
         tool_calls: if tool_calls.is_empty() {
             None
@@ -1856,17 +1782,32 @@ fn convert_assistant_tool_message(
     }
 }
 
+fn user_message(content: ApiContent<'static>) -> StructuredApiMessage {
+    StructuredApiMessage {
+        role: "user".to_owned(),
+        content: Some(content),
+        tool_calls: None,
+        tool_call_id: None,
+    }
+}
+
 /// Convert a user message's parts into zero or more `StructuredApiMessage` entries pushed onto
 /// `result`: each `ToolResult` becomes a `role: "tool"` message unless its id is in
 /// `orphaned_tool_result`, in which case it is downgraded to a plain `role: "user"` text message
 /// (issue #6781 — mirrors the Claude request builder's `push_tool_result_block`) instead of a
-/// `tool_call_id` the API can never resolve. Non-tool text parts pass through as `"user"`
-/// messages, matching the pre-#6781 behaviour.
+/// `tool_call_id` the API can never resolve.
+///
+/// Everything else becomes `user` messages placed after all `tool` messages, because `OpenAI`
+/// requires those to follow the assistant tool call directly: first one message holding every
+/// image that is sent, then one message per text part or omitted-image placeholder.
 fn push_user_tool_messages(
     result: &mut Vec<StructuredApiMessage>,
     msg: &Message,
     orphaned_tool_result: &HashSet<&str>,
+    images: ImageInput,
 ) {
+    let mut image_parts = Vec::new();
+    let mut texts = Vec::new();
     for part in &msg.parts {
         match part {
             MessagePart::ToolResult {
@@ -1878,12 +1819,7 @@ fn push_user_tool_messages(
                     tool_use_id = %tool_use_id,
                     "downgrading orphaned tool_result to text in OpenAI request"
                 );
-                result.push(StructuredApiMessage {
-                    role: "user".to_owned(),
-                    content: Some(downgraded_tool_result_text(tool_use_id.as_str(), content)),
-                    tool_calls: None,
-                    tool_call_id: None,
-                });
+                texts.push(downgraded_tool_result_text(tool_use_id.as_str(), content));
             }
             MessagePart::ToolResult {
                 tool_use_id,
@@ -1892,37 +1828,38 @@ fn push_user_tool_messages(
             } => {
                 result.push(StructuredApiMessage {
                     role: "tool".to_owned(),
-                    content: Some(content.clone()),
+                    content: Some(ApiContent::Text(content.clone().into())),
                     tool_calls: None,
                     tool_call_id: Some(tool_use_id.clone()),
                 });
             }
-            // A runtime note is a `user` message after the `tool` messages: OpenAI-family
-            // endpoints require tool messages to directly follow the assistant tool call.
-            MessagePart::RuntimeNote { text } => {
-                result.push(StructuredApiMessage {
-                    role: "user".to_owned(),
-                    content: Some(text.clone()),
-                    tool_calls: None,
-                    tool_call_id: None,
-                });
-            }
+            MessagePart::RuntimeNote { text } => texts.push(text.clone()),
+            MessagePart::Image(image) => match images {
+                ImageInput::Send => image_parts.push(image_part(image)),
+                ImageInput::Omit => {
+                    texts.push(Message::flatten_parts(std::slice::from_ref(part)));
+                }
+            },
             other => {
                 if let Some(text) = other.as_plain_text().filter(|t| !t.is_empty()) {
-                    result.push(StructuredApiMessage {
-                        role: "user".to_owned(),
-                        content: Some(text.to_owned()),
-                        tool_calls: None,
-                        tool_call_id: None,
-                    });
+                    texts.push(text.to_owned());
                 }
             }
         }
     }
+    if !image_parts.is_empty() {
+        result.push(user_message(ApiContent::Parts(image_parts)));
+    }
+    result.extend(
+        texts
+            .into_iter()
+            .map(|text| user_message(ApiContent::Text(text.into()))),
+    );
 }
 
 fn convert_messages_structured<'a>(
     messages: impl Into<AgentVisible<'a>>,
+    images: ImageInput,
 ) -> Vec<StructuredApiMessage> {
     let visible: AgentVisible<'a> = messages.into();
     let mut result = Vec::new();
@@ -1952,6 +1889,7 @@ fn convert_messages_structured<'a>(
                     &mut result,
                     msg,
                     &unmatched_tool_result_ids(msg, visible.prev_non_system(i)),
+                    images,
                 );
             }
         } else {
@@ -1962,7 +1900,7 @@ fn convert_messages_structured<'a>(
             };
             result.push(StructuredApiMessage {
                 role: role.to_owned(),
-                content: Some(msg.to_request_text().into_owned()),
+                content: Some(message_content(msg, images).into_owned()),
                 tool_calls: None,
                 tool_call_id: None,
             });
