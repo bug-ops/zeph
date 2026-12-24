@@ -8,11 +8,16 @@
 //! [`super`].
 
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 use agent_client_protocol as acp;
 use zeph_common::task_supervisor::{RestartPolicy, TaskDescriptor};
 
 use super::ZephAcpAgentState;
+
+/// Longest a closing connection waits for its session drains. One drain is bounded by 17 s:
+/// the title call, the agent loop, the interrupt grace and the abort.
+const CONNECTION_DRAIN_TIMEOUT: Duration = Duration::from_secs(20);
 
 impl ZephAcpAgentState {
     /// Spawn a background task that periodically evicts idle sessions.
@@ -70,12 +75,68 @@ impl ZephAcpAgentState {
                                 .collect()
                         };
                         for closing in expired {
-                            drain.spawn(closing);
+                            drop(drain.spawn(closing));
                         }
                     }
                 }
             },
         });
+    }
+
+    /// Close every session of a connection that has ended (#7450).
+    ///
+    /// Each live session is drained like a closed one, so that its agent persists its state and
+    /// records its usage. The drains run concurrently with those already under way, under one
+    /// time bound, after which [`Self::shutdown`] aborts whatever is left. No usage summary is
+    /// sent: the client is gone.
+    ///
+    /// The IDE MCP servers of all these sessions are released at once rather than after the
+    /// drains, so that a client that reconnects can attach them again.
+    ///
+    /// Call it inside the `LocalSet` that ran the connection, before the runtime is dropped.
+    ///
+    /// # Examples
+    ///
+    /// ```rust,no_run
+    /// use zeph_acp::{AgentSpawner, agent::ZephAcpAgentState};
+    ///
+    /// async fn run(spawner: AgentSpawner) {
+    ///     let state = ZephAcpAgentState::new(spawner, 4, 1800, None);
+    ///     tokio::task::LocalSet::new()
+    ///         .run_until(async {
+    ///             // Serve the connection here, until the client disconnects.
+    ///             state.close_connection().await;
+    ///         })
+    ///         .await;
+    /// }
+    /// ```
+    #[tracing::instrument(skip_all, name = "acp.connection.close")]
+    pub async fn close_connection(&self) {
+        self.connection_closed.cancel();
+        let drain = self.session_drain();
+        let closing: Vec<_> = {
+            let mut sessions = self.sessions.lock();
+            let ids: Vec<_> = sessions.keys().cloned().collect();
+            ids.iter()
+                .filter_map(|id| drain.take(&mut sessions, id))
+                .collect()
+        };
+        for session in closing {
+            drop(drain.spawn(session));
+        }
+        self.drains.close();
+        if tokio::time::timeout(CONNECTION_DRAIN_TIMEOUT, self.drains.wait())
+            .await
+            .is_err()
+        {
+            tracing::warn!(
+                unfinished = self.drains.len(),
+                "session drains did not finish before the connection teardown, aborting them"
+            );
+        }
+        // The per-connection runtime drops right after, so queued releases are waited for.
+        self.ide_mcp.flush_releases().await;
+        self.shutdown();
     }
 
     /// Cancel the idle reaper task, and with it the drains still running.
@@ -105,7 +166,7 @@ impl ZephAcpAgentState {
             return Err(acp::Error::internal_error().data("session limit reached"));
         };
         tracing::debug!("evicted idle ACP session (LRU)");
-        drain.spawn(closing);
+        drop(drain.spawn(closing));
         Ok(())
     }
 }

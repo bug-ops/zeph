@@ -161,6 +161,8 @@ pub struct ShellOutputEnvelope {
 
 #### Process groups and abandoned runs (#7428, #7405)
 
+The shell timeout and the cancel token bound the whole run, the wait for the exit status included: a command that closes its output streams and keeps running ends at the timeout like any other, in the foreground and in the background (#7441).
+
 Every run is the leader of its own process group. Timeout and cancel signal the group (`SIGTERM`, 250 ms, `SIGKILL`); a run in the Linux sandbox ends at once, without the grace period. Dropping the run future, or stopping the task that owns a background run, sends `SIGKILL` to the group while the child is not yet reaped; a process left behind by a finished run is not touched. Background runs therefore end with Zeph.
 
 A started foreground run that is cancelled or dropped is rolled back under the same predicate as a failed one (exit code 130) and leaves one `rollback` entry, if a rollback ran, and one `cancelled` entry. A rollback from a dropped future runs right after `SIGKILL` without waiting for the processes to die, so a last write can land after the restore.
@@ -684,7 +686,7 @@ parameter_reformat_provider = ""  # provider name for parameter reformat path
 ## Transactional ShellExecutor
 
 
-Opt-in snapshot+rollback for shell commands. Before executing a write command, `ShellExecutor` captures a file-level snapshot; on configured exit codes the snapshot is restored.
+Opt-in snapshot+rollback for shell commands. Before executing a write command, `ShellExecutor` captures a file-level snapshot; with `auto_rollback = true` the snapshot is restored when the command fails.
 
 ### Config
 
@@ -693,10 +695,17 @@ Opt-in snapshot+rollback for shell commands. Before executing a write command, `
 transactional = false
 transaction_scope = ["**"]          # glob-filtered paths to snapshot
 auto_rollback = false
-auto_rollback_exit_codes = [1, 2]
+auto_rollback_exit_codes = [1, 2]   # empty = exit codes 2 and above
 snapshot_required = false           # fail-closed if snapshot fails
 max_snapshot_bytes = 0              # 0 = unlimited; returns SnapshotFailed when exceeded
 ```
+
+### Rollback Triggers
+
+With `auto_rollback = true` a snapshot is restored when:
+
+- the command times out, whatever `auto_rollback_exit_codes` says: a timeout ends with exit code 1, below the default threshold (#7440)
+- the exit code is listed in `auto_rollback_exit_codes`, or is 2 and above when the list is empty (a cancelled or dropped run counts as exit code 130)
 
 ### Write Detection
 

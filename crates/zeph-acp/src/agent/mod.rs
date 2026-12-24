@@ -24,9 +24,10 @@ use agent_client_protocol as acp;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
 use zeph_common::task_supervisor::TaskSupervisor;
 use zeph_core::channel::{LoopbackChannel, RevocableMessage};
-use zeph_core::{ContentSanitizer, LoopbackEvent, StopHint};
+use zeph_core::{ContentSanitizer, LoopbackEvent, PendingModelSwitch, StopHint};
 use zeph_llm::any::AnyProvider;
 use zeph_llm::provider::LlmProvider as _;
 use zeph_mcp::McpManager;
@@ -112,8 +113,8 @@ pub struct AcpContext {
     pub cancel_signal: std::sync::Arc<tokio::sync::Notify>,
     /// Shared slot for runtime model switching via `set_session_config_option`.
     ///
-    /// When `Some`, the agent should swap its provider before the next turn.
-    pub provider_override: Arc<RwLock<Option<AnyProvider>>>,
+    /// When `Some`, the agent should apply the switch before the next turn.
+    pub provider_override: Arc<RwLock<Option<PendingModelSwitch>>>,
     /// Tool call ID of the parent agent's tool call that spawned this subagent session.
     ///
     /// `None` for top-level (non-subagent) sessions.
@@ -316,10 +317,16 @@ pub(crate) struct SessionConfigSeed {
 /// one and skip clobbering the reloaded session's `output_rx`.
 static SESSION_ENTRY_GENERATION: AtomicU64 = AtomicU64::new(0);
 
+/// Tokens of the prompts of a session whose requests are not answered yet.
+pub(crate) type OpenPrompts = Arc<Mutex<Vec<CancellationToken>>>;
+
 pub(crate) struct SessionEntry {
     pub(crate) input_tx: mpsc::Sender<RevocableMessage>,
-    /// Token of the prompt in flight; `session/cancel` cancels it (#7433).
+    /// Token of the prompt in flight, which `$/cancel_request` compares against (#7433).
     pub(crate) current_prompt: Mutex<Option<CancellationToken>>,
+    /// Every unanswered prompt, the one in flight included; `session/cancel` and the end of the
+    /// session cancel them all (#7448).
+    pub(crate) open_prompts: OpenPrompts,
     /// Receiver is owned solely by the `prompt()` handler.
     /// `Mutex` instead of `RefCell` so `SessionEntry` is `Send`.
     pub(crate) output_rx: Mutex<Option<mpsc::Receiver<LoopbackEvent>>>,
@@ -337,7 +344,7 @@ pub(crate) struct SessionEntry {
     /// Wrapped in `Mutex` so it can be `take()`-n exactly once.
     pub(crate) notify_rx: Mutex<Option<NotifyReceiver>>,
     /// Shared provider override slot; written by `set_session_config_option`, read by agent loop.
-    provider_override: Arc<RwLock<Option<AnyProvider>>>,
+    provider_override: Arc<RwLock<Option<PendingModelSwitch>>>,
     /// Currently selected model identifier (display / tracking only).
     current_model: Mutex<String>,
     /// Current session mode (ask / architect / code).
@@ -433,6 +440,13 @@ impl SessionEntry {
             .unwrap_or_else(std::time::Instant::now)
     }
 
+    /// Cancel the running prompt, a queued one and those still fetching their content.
+    fn cancel_prompts(&self) {
+        for prompt in self.open_prompts.lock().iter() {
+            prompt.cancel();
+        }
+    }
+
     fn touch(&self) {
         let ms = u64::try_from(
             std::time::SystemTime::now()
@@ -457,6 +471,10 @@ pub struct ZephAcpAgentState {
     pub(crate) sessions: SessionMap,
     /// Ids of closed sessions whose agent loop is still draining; they cannot be reused yet.
     pub(crate) closing: session::ClosingSet,
+    /// Counts the session drains under way, so that a closing connection can wait for them.
+    drains: TaskTracker,
+    /// Cancelled when the connection ends; drains then give their IDE MCP servers up at once.
+    connection_closed: CancellationToken,
     pub(crate) agent_name: String,
     agent_version: String,
     max_sessions: usize,
@@ -560,7 +578,7 @@ impl ZephAcpAgentState {
         session_id: &acp::v1::schema::SessionId,
         cx: &acp::v1::ConnectionTo<acp::Client>,
         cancel_signal: Arc<tokio::sync::Notify>,
-        provider_override: Arc<RwLock<Option<AnyProvider>>>,
+        provider_override: Arc<RwLock<Option<PendingModelSwitch>>>,
         cwd: PathBuf,
         notify_tx: NotifySender,
         #[cfg(feature = "unstable-elicitation")] elicitation_tx: Option<
@@ -859,10 +877,9 @@ impl ZephAcpAgentState {
     ) -> acp::Result<()> {
         tracing::debug!(session_id = %args.session_id, "ACP cancel");
         if let Some(entry) = self.sessions.lock().get(&args.session_id) {
-            // Before the interrupt, so that a prompt queued behind the running turn never starts.
-            if let Some(prompt) = entry.current_prompt.lock().as_ref() {
-                prompt.cancel();
-            }
+            // Before the interrupt, so that a prompt queued behind the running turn never starts
+            // and one still fetching its content is never queued.
+            entry.cancel_prompts();
             // A prompt in flight holds the output receiver.
             if entry.output_rx.lock().is_none() {
                 cancel_turn(&entry.cancel_signal);
@@ -1366,7 +1383,6 @@ mod notify_timeout_tests {
     use std::sync::Arc;
 
     use parking_lot::RwLock;
-    use zeph_llm::any::AnyProvider;
 
     use super::*;
 
@@ -1386,7 +1402,7 @@ mod notify_timeout_tests {
         let session_id = acp::v1::schema::SessionId::new("timeout-test".to_owned());
 
         let (_, io) = session::session_channel(4);
-        let provider_override = Arc::new(RwLock::new(None::<AnyProvider>));
+        let provider_override = Arc::new(RwLock::new(None::<PendingModelSwitch>));
         let (notify_tx, notify_rx) = mpsc::channel(256);
         let entry = ZephAcpAgent::make_session_entry(
             io,

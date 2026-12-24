@@ -1908,6 +1908,15 @@ async fn recv_elicitation(
     }
 }
 
+/// Why the native tool loop stopped without a final answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LoopExit {
+    /// Shutdown, or the user cancelled the turn.
+    Interrupted,
+    DoomLoop,
+    IterationsExhausted,
+}
+
 fn ready_fut(idx: usize, out: zeph_tools::ToolOutput) -> (usize, ToolExecFut) {
     (idx, Box::pin(std::future::ready(Ok(Some(out)))))
 }
@@ -2075,32 +2084,43 @@ impl<C: Channel> Agent<C> {
             CacheCheckResult::Miss { query_embedding } => query_embedding,
         };
 
-        for iteration in 0..self.tool_orchestrator.max_iterations {
-            if *self.runtime.lifecycle.shutdown.borrow() {
-                tracing::info!("native tool loop interrupted by shutdown");
-                break;
+        let exit = 'iterations: {
+            for iteration in 0..self.tool_orchestrator.max_iterations {
+                if *self.runtime.lifecycle.shutdown.borrow() {
+                    tracing::info!("native tool loop interrupted by shutdown");
+                    break 'iterations LoopExit::Interrupted;
+                }
+                if self.runtime.lifecycle.cancel_token.is_cancelled() {
+                    tracing::info!("native tool loop cancelled by user");
+                    break 'iterations LoopExit::Interrupted;
+                }
+                // None = continue loop, Some(()) = return Ok, Err = propagate
+                if self
+                    .process_single_native_turn(&turn_defs, iteration, query_embedding.clone())
+                    .await?
+                    .is_some()
+                {
+                    return Ok(());
+                }
+                if self.check_doom_loop(iteration).await? {
+                    break 'iterations LoopExit::DoomLoop;
+                }
             }
-            if self.runtime.lifecycle.cancel_token.is_cancelled() {
-                tracing::info!("native tool loop cancelled by user");
-                break;
-            }
-            // None = continue loop, Some(()) = return Ok, Err = propagate
-            if self
-                .process_single_native_turn(&turn_defs, iteration, query_embedding.clone())
-                .await?
-                .is_some()
+            // A cancel or shutdown during the last iteration is not an exhausted limit.
+            if *self.runtime.lifecycle.shutdown.borrow()
+                || self.runtime.lifecycle.cancel_token.is_cancelled()
             {
-                return Ok(());
+                LoopExit::Interrupted
+            } else {
+                LoopExit::IterationsExhausted
             }
-            if self.check_doom_loop(iteration).await? {
-                break;
-            }
-        }
+        };
 
-        // max_iterations exhaustion, doom-loop, cancel and shutdown all leave the loop here:
-        // deliver hints and LSP notes that no further dispatch will pick up.
+        // Every exit delivers hints and LSP notes that no further dispatch will pick up.
         self.flush_runtime_note();
-        let _ = self.channel.send_stop_hint(StopHint::MaxTurnRequests).await;
+        if exit == LoopExit::IterationsExhausted {
+            let _ = self.channel.send_stop_hint(StopHint::MaxTurnRequests).await;
+        }
         self.channel.flush_chunks().await?;
         Ok(())
     }
@@ -3795,5 +3815,114 @@ mod tests {
 
         assert!(spend > 0.0);
         assert!((rows - spend).abs() < 1e-9, "rows={rows} spend={spend}");
+    }
+
+    /// When the user cancels the turn, relative to the native tool loop.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum CancelAt {
+        Never,
+        BeforeTheLoop,
+        DuringATool,
+    }
+
+    /// Cancels the turn from inside a tool call, when given its token.
+    #[derive(Default)]
+    struct CancellingExecutor(
+        std::sync::Arc<std::sync::OnceLock<tokio_util::sync::CancellationToken>>,
+    );
+
+    impl zeph_tools::executor::ToolExecutor for CancellingExecutor {
+        /// Calls to a tool that is not offered are rejected before they reach the executor.
+        fn tool_definitions(&self) -> Vec<zeph_tools::registry::ToolDef> {
+            vec![zeph_tools::registry::ToolDef {
+                id: "shell".into(),
+                description: "run".into(),
+                schema: schemars::Schema::default(),
+                invocation: zeph_tools::registry::InvocationHint::ToolCall,
+                output_schema: None,
+                server_id: None,
+            }]
+        }
+
+        fn execute(
+            &self,
+            _response: &str,
+        ) -> impl std::future::Future<
+            Output = Result<Option<zeph_tools::ToolOutput>, zeph_tools::ToolError>,
+        > + Send {
+            std::future::ready(Ok(None))
+        }
+
+        fn execute_tool_call(
+            &self,
+            _call: &ToolCall,
+        ) -> impl std::future::Future<
+            Output = Result<Option<zeph_tools::ToolOutput>, zeph_tools::ToolError>,
+        > + Send {
+            if let Some(token) = self.0.get() {
+                token.cancel();
+            }
+            std::future::ready(Ok(None))
+        }
+        zeph_tools::tool_executor_no_inner_defaults!();
+    }
+
+    /// Run the native tool loop over `replies` and return the stop hints it sent.
+    async fn stop_hints_of(
+        replies: Vec<zeph_llm::provider::ChatResponse>,
+        max_iterations: usize,
+        cancel_at: CancelAt,
+    ) -> Vec<crate::channel::StopHint> {
+        use crate::channel::LoopbackEvent;
+        let (provider, _) = zeph_llm::mock::MockProvider::default().with_tool_use(replies);
+        let (channel, mut handle) = crate::channel::LoopbackChannel::pair(64);
+        let executor = CancellingExecutor::default();
+        let tool_token = std::sync::Arc::clone(&executor.0);
+        let mut agent = Agent::new(
+            zeph_llm::any::AnyProvider::Mock(provider),
+            channel,
+            zeph_skills::registry::SkillRegistry::empty(),
+            None,
+            5,
+            executor,
+        );
+        agent.tool_orchestrator.max_iterations = max_iterations;
+        let token = agent.runtime.lifecycle.cancel_token.clone();
+        match cancel_at {
+            CancelAt::Never => {}
+            CancelAt::BeforeTheLoop => token.cancel(),
+            CancelAt::DuringATool => tool_token.set(token).expect("set once"),
+        }
+        agent.process_response_native_tools().await.unwrap();
+        std::iter::from_fn(|| handle.output_rx.try_recv().ok())
+            .filter_map(|event| match event {
+                LoopbackEvent::Stop(hint) => Some(hint),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn repeated_shell_call(times: usize) -> Vec<zeph_llm::provider::ChatResponse> {
+        std::iter::repeat_with(|| {
+            thinking_then(zeph_llm::provider::AssistantBlock::Text("run".into()))
+        })
+        .take(times)
+        .collect()
+    }
+
+    /// #7442: only an exhausted iteration limit reports the turn-limit stop reason.
+    #[tokio::test]
+    async fn only_an_exhausted_limit_reports_max_turn_requests() {
+        let exhausted = Box::pin(stop_hints_of(repeated_shell_call(1), 1, CancelAt::Never)).await;
+        assert_eq!(exhausted, [crate::channel::StopHint::MaxTurnRequests]);
+
+        let doom_loop = Box::pin(stop_hints_of(repeated_shell_call(10), 10, CancelAt::Never)).await;
+        assert_eq!(doom_loop, []);
+
+        // Cancelled before an iteration, and during the last one, after which none checks.
+        for cancel_at in [CancelAt::BeforeTheLoop, CancelAt::DuringATool] {
+            let cancelled = Box::pin(stop_hints_of(repeated_shell_call(1), 1, cancel_at)).await;
+            assert_eq!(cancelled, []);
+        }
     }
 }

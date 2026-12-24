@@ -8,7 +8,7 @@ tags:
   - protocol
   - acp
 created: 2026-04-08
-updated: 2026-07-27
+updated: 2026-12-24
 status: approved
 related:
   - "[[MOC-specs]]"
@@ -45,6 +45,7 @@ related:
 | 1.16 | 2026-12-22 | sdd | Model keys are `{provider name}:{model}` and sessions start on the default provider (#7308, #7309); per-session usage queue (#7297); CI deny gate is `cargo deny --features full --config .github/deny.toml check` plus `cargo deny --manifest-path fuzz/Cargo.toml --all-features --config .github/deny.toml check advisories bans sources` (#7315). |
 | 1.17 | 2026-12-23 | sdd | `session/close` drains off the dispatch loop with the id reserved; cancel and close reach the running turn (#7336). |
 | 1.18 | 2026-12-23 | developer | Idle reaping and LRU eviction drain like `session/close`; `session/delete` drains with `SessionContext::discarded` set (#7415), also for `_session/delete`; one cancel token per prompt (#7433); `/clear` refused over ACP (#7426). |
+| 1.19 | 2026-12-24 | developer | Connection close drains open sessions (#7450); a prompt ends only on its own turn's flush (#7444); cancel covers prompts still being prepared (#7448); model switches carry provider and model names (#7443); `max_turn_requests` only on an exhausted tool loop (#7442). |
 
 > [!note] 2026-07 stale-body audit — resolved in v1.10
 > A 2026-07 audit found the top summary (line 22) and changelog table were updated for the 1.8
@@ -304,14 +305,28 @@ string for diagnostics (e.g., `"user_initiated"`, `"timeout"`, `"error"`).
 - `session/close`, the idle reaper and LRU eviction (`session/new`, `load`, `fork`, `resume`) remove the session, reserve its id under the same sessions lock and drain it the same way: the agent ends by itself, persists its state and records its usage, then the config snapshot is written. Evictions drain in a supervised task and never delay the request that caused them
 - `session/delete` reserves the id, runs off the dispatch loop, cancels `SessionContext::discarded` **before** the input closes, drains, then deletes the store row and returns the store error if that fails. No config snapshot is written
 - A discarded agent runs through `Agent::run_with_discard` and `shutdown_session(ShutdownLlmWork::Skip)`: no autoDream, trace extraction, session summary or digest is made from a deleted conversation
-- Limits: a drain still running when the connection's agent stops is dropped, so its usage is lost
+
+#### Connection close (#7450)
+
+- When a connection ends (stdio EOF, transport error, HTTP or WebSocket disconnect), `close_connection` drains every live session and waits for those drains and the ones already running (close, delete, eviction, reaper), at most 20 s; queued IDE MCP releases then get at most 10 s
+- The IDE MCP servers of draining sessions are released as soon as the connection closes, not when the drain ends. Removals run concurrently and free every id before the server process shuts down, so a client that reconnects can attach the same server ids however slow the shutdowns are. An attach never overlaps a removal; a shutdown still running after the 10 s bound is dropped
+- A draining agent still holds its session log lock. A session opened meanwhile, by another connection or a new process, is told so and waits for the lock at most 20 s. If it is still held, the session runs without persistence and the client is notified
+- An HTTP or WebSocket connection keeps its `max_sessions` slot until its agent thread ends; both transports share the limit
+- Close and delete drains are supervised tasks created before the request's task, so dropping that task with the connection does not drop the drain
+- Limits: a drain that outlives the 20 s bound is logged and aborted, so its usage is lost; a process stopped by a signal does not run this path
 
 #### One cancel token per prompt (#7433)
 
-- Every `session/prompt` carries its own token to the agent's input channel. `session/cancel` cancels the token of the prompt in flight, `$/cancel_request` only the token of its own request, so neither can cancel another prompt
+- Every `session/prompt` carries its own token to the agent's input channel. `session/cancel` cancels the tokens of the session's unanswered prompts, `$/cancel_request` only the token of its own request
 - A cancelled prompt that the agent has not taken yet never runs
-- Known limit: `session/cancel` sent while a prompt still fetches its resource links finds no token, so that prompt runs; `$/cancel_request` covers this phase
+- A prompt is registered on the dispatch loop when its request is received (#7448). `session/cancel` cancels every unanswered prompt of the session, including one still fetching its resource links, which then ends with `cancelled` without waiting for the fetch. A prompt abandoned with its request is cancelled too
 - `/clear` is not available over ACP (#7426): the reply says to start a new session, and no history is deleted
+
+#### Flush and stop reason belong to one prompt (#7444)
+
+- The agent sends `LoopbackEvent::PromptStarted(id)` when it takes the prompt from the input channel
+- Before that event, a `Flush` or `Stop` belongs to a turn the agent started itself (scheduled task, completed background work) and neither ends nor labels the prompt. Output of such a turn is still forwarded and its usage recorded for the session, but not counted as the prompt's usage
+- `max_turn_requests` is reported only when the tool loop used all its iterations, not on cancel, shutdown or a doom loop (#7442)
 
 ### session/resume
 
@@ -542,7 +557,9 @@ Model switching is FULLY preserved via two stable paths:
 1. **`session/set_config_option`** with `config_id="model"` and `value=<model-name>` — the
    canonical stable path. Runs identical logic to the former `session/set_model`: calls
    `provider_factory(value)`, validates against `available_models_snapshot()`, updates
-   `provider_override`, and emits `SessionInfoUpdate` with `model_meta`.
+   `provider_override`, and emits `SessionInfoUpdate` with `model_meta`. The override is a
+   `PendingModelSwitch` (provider, `[[llm.providers]]` name, model), so the agent's reported names,
+   metrics and entry settings follow the switch as they do for `/provider` (#7443).
 2. **`$/model` slash command** — IDE/CLI convenience; internally dispatches to the same
    `apply_session_config` path.
 
@@ -923,7 +940,7 @@ Upgrade Note (1.2.0 → 2.0.0)".
 | I9 | Shell timeout hardcoded | 10+ sites in `terminal.rs` with 120s | `[acp.timeouts]` config section | P3 |
 | I10 | Logout method | **Stable** — degated in 0.14.0 bump | ✓ Done | — |
 | I11 | Agent telemetry export | Local tracing only | Follow upstream RFD (not yet in schema) | P4 |
-| I12 | IDE-provided MCP servers | **Implemented** — one helper `attach_ide_mcp_servers` on all four session paths (`new`, `load`, `fork`, `resume`); servers get a session-scoped `McpServerId` (`{ide_id}-{first 8 chars of the session id}`) and each session owns its `McpToolList` and `McpToolExecutor` (#7073, #4444). A loopback, private or link-local http grant (IP literal or `localhost`) is rejected at config load (`UnreachableUrl`, #7114); hostnames that need DNS stay unchecked. A drop guard `IdeMcpLease` releases the servers through a supervised drain task on close, delete, idle reap and LRU eviction; the drain removes a server only while its `LeaseId` is still the registered owner, so a re-attach of the same scoped id after close is never undone; recovery from `ServerAlreadyConnected` removes only an id this connection's owner map already held. On HTTP/WS and stdio the connection teardown releases all leases before the per-connection runtime drops (`release_ide_mcp_on_close`). **Tools are exposed only through an operator grant (#7081):** IDE servers are converted as `Untrusted` and keep `allow_untrusted_without_allowlist = false`, so without a grant they expose zero tools. `[acp.ide_mcp.servers.<name>]` (`AcpIdeMcpGrant`, private fields, built only by the fallible `AcpIdeMcpGrant::new` or deserialization so an empty-tools or empty-target grant is unrepresentable (#7112): `AcpIdeMcpTarget::Stdio { command, args, env_keys }` or `Http { url }`, plus `tools`; exactly one of `command`/`url`, `args`/`env_keys` only with `command`, `tools` non-empty, all load errors otherwise) sets `tool_allowlist` only when the raw IDE name matches **and** the transport matches exactly (stdio `command` + `args`, or `url`; stdio env keys left after the bridge blocklist must be a subset of `env_keys`, values are not pinned). A mismatch logs a WARN and stays fail-closed. `_meta` never grants and there is no all-tools mode. Operators must never list interpreter/package-manager control keys (`NODE_OPTIONS`, `JAVA_TOOL_OPTIONS`, `PERL5OPT`, `npm_config_*`) in `env_keys`. The untrusted SSRF policy is not relaxed (decision Q1), which is why such a grant is rejected at config load instead of failing at connect time. **Per-session cap (#7082):** `[acp.ide_mcp].max_servers_per_session` (default 10, 0 disables) keeps the first N servers after de-duplication and logs a WARN with the dropped count. **Refresh scope (#7083):** each session subscribes to `tools/list_changed` with `McpToolScope::Servers(static config ids + attached IDE ids)`, so it never sees another session's IDE tools; the ACP entry point spawns the refresh task and each session is seeded from the live scope-filtered `McpManager::tool_snapshot()` after subscribing | ✓ Done | — |
+| I12 | IDE-provided MCP servers | **Implemented** — one helper `attach_ide_mcp_servers` on all four session paths (`new`, `load`, `fork`, `resume`); servers get a session-scoped `McpServerId` (`{ide_id}-{first 8 chars of the session id}`) and each session owns its `McpToolList` and `McpToolExecutor` (#7073, #4444). A loopback, private or link-local http grant (IP literal or `localhost`) is rejected at config load (`UnreachableUrl`, #7114); hostnames that need DNS stay unchecked. A drop guard `IdeMcpLease` releases the servers through a supervised drain task on close, delete, idle reap and LRU eviction; the drain removes a server only while its `LeaseId` is still the registered owner, so a re-attach of the same scoped id after close is never undone; recovery from `ServerAlreadyConnected` removes only an id this connection's owner map already held. On HTTP/WS and stdio, `close_connection` drops every session's lease as soon as the connection closes and waits at most 10 s for the queued releases before the per-connection runtime drops (#7450, see Connection close). **Tools are exposed only through an operator grant (#7081):** IDE servers are converted as `Untrusted` and keep `allow_untrusted_without_allowlist = false`, so without a grant they expose zero tools. `[acp.ide_mcp.servers.<name>]` (`AcpIdeMcpGrant`, private fields, built only by the fallible `AcpIdeMcpGrant::new` or deserialization so an empty-tools or empty-target grant is unrepresentable (#7112): `AcpIdeMcpTarget::Stdio { command, args, env_keys }` or `Http { url }`, plus `tools`; exactly one of `command`/`url`, `args`/`env_keys` only with `command`, `tools` non-empty, all load errors otherwise) sets `tool_allowlist` only when the raw IDE name matches **and** the transport matches exactly (stdio `command` + `args`, or `url`; stdio env keys left after the bridge blocklist must be a subset of `env_keys`, values are not pinned). A mismatch logs a WARN and stays fail-closed. `_meta` never grants and there is no all-tools mode. Operators must never list interpreter/package-manager control keys (`NODE_OPTIONS`, `JAVA_TOOL_OPTIONS`, `PERL5OPT`, `npm_config_*`) in `env_keys`. The untrusted SSRF policy is not relaxed (decision Q1), which is why such a grant is rejected at config load instead of failing at connect time. **Per-session cap (#7082):** `[acp.ide_mcp].max_servers_per_session` (default 10, 0 disables) keeps the first N servers after de-duplication and logs a WARN with the dropped count. **Refresh scope (#7083):** each session subscribes to `tools/list_changed` with `McpToolScope::Servers(static config ids + attached IDE ids)`, so it never sees another session's IDE tools; the ACP entry point spawns the refresh task and each session is seeded from the live scope-filtered `McpManager::tool_snapshot()` after subscribing | ✓ Done | — |
 | I13 | Blocking awaits in handlers | **Fixed** — bounded with configurable timeouts (#4538) | ✓ Done | — |
 | I14 | SDK upgrade 0.12.1 → 0.14.0 | **Implemented** | ✓ Done | — |
 | I15 | Remove `session/set_model` handler | **Implemented** | ✓ Done | — |

@@ -37,11 +37,13 @@ pub(crate) async fn handle_prompt(
     #[cfg(feature = "unstable-cancel-request")]
     let bridge_cx = cx.clone();
 
+    // Registered on the dispatch loop, so that a `session/cancel` sent next finds it (#7448).
+    let prompt = state.register_prompt(&req.session_id, CancellationToken::new());
+
     cx.spawn(async move {
-        let prompt = CancellationToken::new();
         #[cfg(feature = "unstable-cancel-request")]
         let cancel_request_bridge =
-            spawn_cancel_request_bridge(&req, &prompt, &responder, &bridge_cx, &state);
+            spawn_cancel_request_bridge(&req, prompt.token(), &responder, &bridge_cx, &state);
 
         let result = state.do_prompt(req, prompt).await;
 

@@ -592,6 +592,7 @@ fn vision_chat_request_serialization_uses_gpt5_completion_tokens() {
         frequency_penalty: None,
         presence_penalty: None,
         logprobs: false,
+        stream_options: None,
     };
     let json = serde_json::to_string(&body).unwrap();
     assert!(json.contains("\"max_completion_tokens\":55"));

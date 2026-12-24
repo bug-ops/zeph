@@ -674,11 +674,42 @@ pub struct ProviderConfigSnapshot {
     pub cocoon_access_hash: Option<String>,
 }
 
+/// A model switch requested from outside the agent loop, through the slot passed to
+/// [`Agent::with_provider_override`](crate::agent::Agent::with_provider_override).
+///
+/// It names the `[[llm.providers]]` entry and the model `provider` was built from, so that the
+/// reported provider and model, the metrics and the entry's settings follow the switch as they
+/// do for `/provider` (#7443).
+///
+/// # Examples
+///
+/// ```
+/// use zeph_core::PendingModelSwitch;
+/// use zeph_llm::any::AnyProvider;
+/// use zeph_llm::mock::MockProvider;
+///
+/// let switch = PendingModelSwitch {
+///     provider: AnyProvider::Mock(MockProvider::default()),
+///     provider_name: "quality".to_owned(),
+///     model: "gpt-5.4".to_owned(),
+/// };
+/// assert_eq!(switch.provider_name, "quality");
+/// ```
+#[derive(Debug, Clone)]
+pub struct PendingModelSwitch {
+    /// The provider that serves the following turns.
+    pub provider: AnyProvider,
+    /// Name of the `[[llm.providers]]` entry `provider` was built from.
+    pub provider_name: String,
+    /// Model `provider` was built with.
+    pub model: String,
+}
+
 /// Groups provider-related state: alternate providers, runtime switching, and compaction flags.
 pub(crate) struct ProviderState {
     pub(crate) summary_provider: Option<AnyProvider>,
     /// Shared slot for runtime model switching; set by external caller (e.g. ACP).
-    pub(crate) provider_override: Option<Arc<RwLock<Option<AnyProvider>>>>,
+    pub(crate) provider_override: Option<Arc<RwLock<Option<PendingModelSwitch>>>>,
     pub(crate) judge_provider: Option<AnyProvider>,
     /// Dedicated provider for compaction probe LLM calls. Falls back to `summary_provider`
     /// (or primary) when `None`.

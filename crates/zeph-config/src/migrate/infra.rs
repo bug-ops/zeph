@@ -89,7 +89,7 @@ pub fn migrate_shell_transactional(toml_src: &str) -> Result<MigrationResult, Mi
     let comment = "\n# Transactional shell: snapshot files before write commands, rollback on failure.\n\
          # transactional = false\n\
          # transaction_scope = []          # glob patterns; empty = all extracted paths\n\
-         # auto_rollback = false           # rollback when exit code >= 2\n\
+         # auto_rollback = false           # rollback on timeout or exit code >= 2\n\
          # auto_rollback_exit_codes = []   # explicit exit codes; overrides >= 2 heuristic\n\
          # snapshot_required = false       # abort if snapshot fails (default: warn and proceed)\n";
     let raw = doc.to_string();

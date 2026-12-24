@@ -127,12 +127,13 @@ pub use agent::SkillConfigParams;
 pub use agent::error::AgentError;
 pub use agent::session_config::{AgentSessionConfig, CONTEXT_BUDGET_RESERVE_RATIO};
 pub use agent::state::AdversarialPolicyInfo;
+pub use agent::state::PendingModelSwitch;
 pub use agent::state::ProviderConfigSnapshot;
 pub use agent::state::ShellOverlaySnapshot;
 pub use channel::{
     Attachment, AttachmentKind, Channel, ChannelError, ChannelMessage, LoopbackChannel,
-    LoopbackEvent, LoopbackHandle, RevocableMessage, StopHint, ToolOutputData, ToolOutputEvent,
-    ToolStartData, ToolStartEvent,
+    LoopbackEvent, LoopbackHandle, PromptId, RevocableMessage, StopHint, ToolOutputData,
+    ToolOutputEvent, ToolStartData, ToolStartEvent,
 };
 pub use config::{Config, ConfigError};
 pub use interaction_config::InteractionConfig;

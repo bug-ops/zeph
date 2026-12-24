@@ -18,12 +18,14 @@ use parking_lot::{Mutex, RwLock};
 use agent_client_protocol as acp;
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
+use tokio_util::task::task_tracker::TaskTrackerToken;
 use tracing::Instrument as _;
-use zeph_common::task_supervisor::TaskSupervisor;
+use zeph_common::task_supervisor::{BlockingHandle, TaskSupervisor};
 use zeph_config::UnattendedConfirmation;
+use zeph_core::PendingModelSwitch;
 use zeph_core::channel::{LoopbackChannel, LoopbackEvent, RevocableMessage};
 use zeph_core::text::truncate_to_chars;
-use zeph_llm::any::AnyProvider;
 use zeph_llm::provider::LlmProvider as _;
 use zeph_memory::ConversationId;
 
@@ -50,9 +52,9 @@ fn reject_prompt_for_live_session(
 #[cfg(test)]
 use super::{AgentSpawner, ZephAcpAgent};
 use super::{
-    DEFAULT_MODE_ID, NotifyReceiver, NotifySender, SESSION_ENTRY_GENERATION, SessionConfigSeed,
-    SessionContext, SessionEntry, SessionMap, ZephAcpAgentState, build_config_options,
-    build_mode_state, cancel_turn, model_meta, session_event_to_updates,
+    DEFAULT_MODE_ID, NotifyReceiver, NotifySender, OpenPrompts, SESSION_ENTRY_GENERATION,
+    SessionConfigSeed, SessionContext, SessionEntry, SessionMap, ZephAcpAgentState,
+    build_config_options, build_mode_state, cancel_turn, model_meta, session_event_to_updates,
 };
 
 const LOOPBACK_CHANNEL_CAPACITY: usize = 64;
@@ -120,6 +122,8 @@ pub(crate) type ClosingSet =
 struct CloseReservation {
     closing: ClosingSet,
     session_id: acp::v1::schema::SessionId,
+    /// Keeps a closing connection waiting until this session's drain has ended.
+    _drain: TaskTrackerToken,
 }
 
 impl Drop for CloseReservation {
@@ -171,6 +175,8 @@ pub(crate) struct SessionDrain {
     closing: ClosingSet,
     store: Option<zeph_memory::store::SqliteStore>,
     supervisor: TaskSupervisor,
+    drains: TaskTracker,
+    connection_closed: CancellationToken,
 }
 
 impl SessionDrain {
@@ -181,6 +187,7 @@ impl SessionDrain {
         CloseReservation {
             closing: Arc::clone(&self.closing),
             session_id: session_id.clone(),
+            _drain: self.drains.token(),
         }
     }
 
@@ -198,17 +205,35 @@ impl SessionDrain {
     }
 
     /// Drain `closing` in a supervised task. A drain still running when the connection's agent
-    /// shuts down is dropped, which aborts its agent loop.
-    pub(crate) fn spawn(&self, closing: ClosingSession) {
+    /// shuts down is dropped, which aborts its agent loop; a closing connection waits for it
+    /// first.
+    pub(crate) fn spawn(&self, closing: ClosingSession) -> BlockingHandle<()> {
         let store = self.store.clone();
+        let connection_closed = self.connection_closed.clone();
         let name = Arc::from(format!(
             "acp.session.drain.{}",
             closing.reservation.session_id
         ));
-        drop(
-            self.supervisor
-                .spawn_oneshot(name, move || drain_session(closing, store)),
-        );
+        self.supervisor.spawn_oneshot(name, move || {
+            drain_session(closing, store, connection_closed)
+        })
+    }
+
+    /// Stop the agent of a deleted session and remove its persisted row in a supervised task.
+    fn spawn_delete(
+        &self,
+        deleting: DeletingSession,
+        owner_key: String,
+    ) -> BlockingHandle<acp::Result<bool>> {
+        let store = self.store.clone();
+        let connection_closed = self.connection_closed.clone();
+        let name = Arc::from(format!(
+            "acp.session.delete.{}",
+            deleting.reservation.session_id
+        ));
+        self.supervisor.spawn_oneshot(name, move || {
+            delete_session(deleting, store, owner_key, connection_closed)
+        })
     }
 
     /// The live sessions.
@@ -222,10 +247,11 @@ impl SessionDrain {
 async fn drain_session(
     mut closing: ClosingSession,
     store: Option<zeph_memory::store::SqliteStore>,
+    connection_closed: CancellationToken,
 ) {
     // #6674: the agent-loop task must be finished before anything else happens with the
     // removed entry, so it can never keep emitting events under this `SessionId`.
-    close_agent_loop(&mut closing.entry).await;
+    close_agent_loop(&mut closing.entry, &connection_closed).await;
     // Snapshot the session's config fields (#5373) so a later `session/resume` or
     // `session/fork` of this session can inherit them instead of resetting to configured
     // defaults.
@@ -247,17 +273,65 @@ async fn drain_session(
     }
 }
 
+/// Stop the agent of a deleted session, then delete its persisted row. Returns whether there
+/// was a live session or a persisted row to delete.
+#[tracing::instrument(skip_all, name = "acp.handler.delete_session", fields(session_id = %deleting.reservation.session_id))]
+async fn delete_session(
+    mut deleting: DeletingSession,
+    store: Option<zeph_memory::store::SqliteStore>,
+    owner_key: String,
+    connection_closed: CancellationToken,
+) -> acp::Result<bool> {
+    tracing::debug!("ACP session deleted");
+    // No usage summary is sent and no config snapshot is written: the session is gone.
+    if let Some(entry) = deleting.entry.as_mut() {
+        // Before the input closes, so that the agent sees it when its loop ends.
+        entry.discarded.cancel();
+        close_agent_loop(entry, &connection_closed).await;
+    }
+    // Persisted-store deletion failure is surfaced as an error rather than swallowed:
+    // `delete_acp_session_for_owner` deletes by id, so a retry is safe, and a silent
+    // failure would report success while the persisted row survives.
+    let session_id = &deleting.reservation.session_id;
+    let had_row = match store {
+        Some(store) => store
+            .delete_acp_session_for_owner(&session_id.to_string(), &owner_key)
+            .await
+            .map_err(|e| {
+                tracing::warn!(error = %e, %session_id, "failed to delete persisted ACP session");
+                // Static message only (matches do_load_session/do_fork_session) — the raw
+                // MemoryError Display could leak DB URL/SQL error text to the client.
+                acp::Error::internal_error().data("session deletion not persisted")
+            })?,
+        None => false,
+    };
+    Ok(deleting.entry.is_some() || had_row)
+}
+
+/// Stop a removed session's agent and give up its IDE MCP servers once it has stopped, or at
+/// once when the connection closes: a client that reconnects attaches the same server ids
+/// while this agent is still saving (#7450).
+async fn close_agent_loop(entry: &mut SessionEntry, connection_closed: &CancellationToken) {
+    let lease = entry.ide_mcp_lease.take();
+    let mut stopped = std::pin::pin!(stop_agent_loop(entry));
+    tokio::select! {
+        () = connection_closed.cancelled() => {
+            drop(lease);
+            stopped.await;
+        }
+        () = &mut stopped => drop(lease),
+    }
+}
+
 /// Let a removed session's agent finish (#7336): cancel the turn, wait for the title call it
 /// is billed for and end the input so `run()` returns and the shutdown drain runs. A loop
 /// that overstays is told to skip the remaining LLM work, then aborted.
 ///
 /// This takes seconds, so it runs off the dispatch loop; the reservation of the id keeps it
 /// from being reused meanwhile (#6674).
-async fn close_agent_loop(entry: &mut SessionEntry) {
+async fn stop_agent_loop(entry: &mut SessionEntry) {
     // A prompt still queued in the input would otherwise run during the drain.
-    if let Some(prompt) = entry.current_prompt.get_mut().take() {
-        prompt.cancel();
-    }
+    entry.cancel_prompts();
     cancel_turn(&entry.cancel_signal);
     // Nobody reads the output any more: a full channel must not stall the turn or the shutdown.
     drop(entry.output_rx.lock().take());
@@ -384,6 +458,8 @@ impl ZephAcpAgentState {
             closing: Arc::clone(&self.closing),
             store: self.store.clone(),
             supervisor: self.task_supervisor.clone(),
+            drains: self.drains.clone(),
+            connection_closed: self.connection_closed.clone(),
         }
     }
 
@@ -461,7 +537,8 @@ impl ZephAcpAgentState {
 
         let (channel, io) = session_channel(LOOPBACK_CHANNEL_CAPACITY);
         let cancel_signal = Arc::clone(&io.cancel_signal);
-        let provider_override: Arc<RwLock<Option<AnyProvider>>> = Arc::new(RwLock::new(None));
+        let provider_override: Arc<RwLock<Option<PendingModelSwitch>>> =
+            Arc::new(RwLock::new(None));
         let provider_override_for_ctx = Arc::clone(&provider_override);
         // Bounded: prevents a misbehaving IDE from buffering notifications without limit.
         // 256 slots cover any realistic burst between drainer loop iterations. Created here
@@ -583,8 +660,19 @@ impl ZephAcpAgentState {
     }
 
     /// Drain the agent loop of a session taken by [`Self::begin_close_session`].
-    pub(crate) async fn finish_close_session(&self, closing: ClosingSession) {
-        drain_session(closing, self.store.clone()).await;
+    ///
+    /// The drain is spawned before this returns and runs even if the returned future is
+    /// dropped, so a connection that closes right after the request does not lose it.
+    pub(crate) fn finish_close_session(
+        &self,
+        closing: ClosingSession,
+    ) -> impl Future<Output = ()> + use<> {
+        let drain = self.session_drain().spawn(closing);
+        async move {
+            if let Err(e) = drain.join().await {
+                tracing::debug!(error = %e, "session drain did not finish");
+            }
+        }
     }
 
     #[cfg(test)]
@@ -620,35 +708,21 @@ impl ZephAcpAgentState {
     /// persisted row. The agent persists its state and drains its usage, without the LLM work
     /// that would summarize the deleted conversation. Returns whether there was a live session
     /// or a persisted row to delete.
-    #[tracing::instrument(skip_all, name = "acp.handler.delete_session", fields(session_id = %deleting.reservation.session_id))]
-    pub(crate) async fn finish_delete_session(
+    ///
+    /// Like [`Self::finish_close_session`], the work is spawned before this returns.
+    pub(crate) fn finish_delete_session(
         &self,
-        mut deleting: DeletingSession,
-    ) -> acp::Result<bool> {
-        tracing::debug!("ACP session deleted");
-        // No usage summary is sent and no config snapshot is written: the session is gone.
-        if let Some(entry) = deleting.entry.as_mut() {
-            // Before the input closes, so that the agent sees it when its loop ends.
-            entry.discarded.cancel();
-            close_agent_loop(entry).await;
+        deleting: DeletingSession,
+    ) -> impl Future<Output = acp::Result<bool>> + use<> {
+        let delete = self
+            .session_drain()
+            .spawn_delete(deleting, self.owner_key.clone());
+        async move {
+            delete.join().await.unwrap_or_else(|e| {
+                tracing::warn!(error = %e, "session delete did not finish");
+                Err(acp::Error::internal_error().data("session deletion did not finish"))
+            })
         }
-        // Persisted-store deletion failure is surfaced as an error rather than swallowed:
-        // `delete_acp_session_for_owner` deletes by id, so a retry is safe, and a silent
-        // failure would report success while the persisted row survives.
-        let session_id = &deleting.reservation.session_id;
-        let had_row = match self.store {
-            Some(ref store) => store
-                .delete_acp_session_for_owner(&session_id.to_string(), &self.owner_key)
-                .await
-                .map_err(|e| {
-                    tracing::warn!(error = %e, %session_id, "failed to delete persisted ACP session");
-                    // Static message only (matches do_load_session/do_fork_session) — the raw
-                    // MemoryError Display could leak DB URL/SQL error text to the client.
-                    acp::Error::internal_error().data("session deletion not persisted")
-                })?,
-            None => false,
-        };
-        Ok(deleting.entry.is_some() || had_row)
     }
 
     #[tracing::instrument(skip_all, name = "acp.handler.load_session", fields(session_id = %args.session_id))]
@@ -702,7 +776,8 @@ impl ZephAcpAgentState {
 
         let (channel, io) = session_channel(LOOPBACK_CHANNEL_CAPACITY);
         let cancel_signal = Arc::clone(&io.cancel_signal);
-        let provider_override: Arc<RwLock<Option<AnyProvider>>> = Arc::new(RwLock::new(None));
+        let provider_override: Arc<RwLock<Option<PendingModelSwitch>>> =
+            Arc::new(RwLock::new(None));
         let provider_override_for_ctx = Arc::clone(&provider_override);
         let (notify_tx, notify_rx) = mpsc::channel(256);
         #[cfg(feature = "unstable-elicitation")]
@@ -965,7 +1040,8 @@ impl ZephAcpAgentState {
 
         let (channel, io) = session_channel(LOOPBACK_CHANNEL_CAPACITY);
         let cancel_signal = Arc::clone(&io.cancel_signal);
-        let provider_override: Arc<RwLock<Option<AnyProvider>>> = Arc::new(RwLock::new(None));
+        let provider_override: Arc<RwLock<Option<PendingModelSwitch>>> =
+            Arc::new(RwLock::new(None));
         let provider_override_for_ctx = Arc::clone(&provider_override);
         let (notify_tx, notify_rx) = mpsc::channel(256);
         #[cfg(feature = "unstable-elicitation")]
@@ -1096,7 +1172,8 @@ impl ZephAcpAgentState {
 
         let (channel, io) = session_channel(LOOPBACK_CHANNEL_CAPACITY);
         let cancel_signal = Arc::clone(&io.cancel_signal);
-        let provider_override: Arc<RwLock<Option<AnyProvider>>> = Arc::new(RwLock::new(None));
+        let provider_override: Arc<RwLock<Option<PendingModelSwitch>>> =
+            Arc::new(RwLock::new(None));
         let provider_override_for_ctx = Arc::clone(&provider_override);
         let (notify_tx, notify_rx) = mpsc::channel(256);
         #[cfg(feature = "unstable-elicitation")]
@@ -1322,8 +1399,8 @@ impl ZephAcpAgentState {
                     return Err(acp::Error::invalid_request().data("model not in allowed list"));
                 }
                 let temperature_preset = *entry.temperature_preset.lock();
-                let new_provider = self.provider_with_temperature(value, temperature_preset)?;
-                *entry.provider_override.write() = Some(new_provider);
+                let switch = self.model_switch(value, temperature_preset)?;
+                *entry.provider_override.write() = Some(switch);
                 value.clone_into(&mut *entry.current_model.lock());
                 tracing::debug!(session_id = %session_id, model = %value, "ACP model switched");
             }
@@ -1343,8 +1420,8 @@ impl ZephAcpAgentState {
                 if model_key.is_empty() {
                     return Err(acp::Error::internal_error().data("model switching not configured"));
                 }
-                let new_provider = self.provider_with_temperature(&model_key, preset)?;
-                *entry.provider_override.write() = Some(new_provider);
+                let switch = self.model_switch(&model_key, preset)?;
+                *entry.provider_override.write() = Some(switch);
                 *entry.temperature_preset.lock() = preset;
                 tracing::debug!(session_id = %session_id, temperature = %preset.as_str(), "ACP temperature preset changed");
             }
@@ -1572,7 +1649,7 @@ impl ZephAcpAgentState {
         initial_model: String,
         cwd: PathBuf,
         shell_executor: Option<AcpShellExecutor>,
-        provider_override: Arc<RwLock<Option<AnyProvider>>>,
+        provider_override: Arc<RwLock<Option<PendingModelSwitch>>>,
         config: SessionConfigSeed,
         notify_tx: NotifySender,
         notify_rx: NotifyReceiver,
@@ -1587,6 +1664,7 @@ impl ZephAcpAgentState {
         SessionEntry {
             input_tx: io.input_tx,
             current_prompt: Mutex::new(None),
+            open_prompts: OpenPrompts::default(),
             output_rx: Mutex::new(Some(io.output_rx)),
             generation: SESSION_ENTRY_GENERATION.fetch_add(1, Ordering::Relaxed),
             cancel_signal: io.cancel_signal,
@@ -1695,7 +1773,6 @@ mod inherited_session_config_tests {
     use std::sync::Arc;
 
     use parking_lot::RwLock;
-    use zeph_llm::any::AnyProvider;
 
     use super::*;
 
@@ -1723,7 +1800,7 @@ mod inherited_session_config_tests {
 
         let session_id = acp::v1::schema::SessionId::new("source-session".to_owned());
         let (_, io) = session_channel(4);
-        let provider_override = Arc::new(RwLock::new(None::<AnyProvider>));
+        let provider_override = Arc::new(RwLock::new(None::<PendingModelSwitch>));
         let (notify_tx, notify_rx) = mpsc::channel(256);
         let entry = ZephAcpAgent::make_session_entry(
             io,
@@ -1774,7 +1851,7 @@ mod inherited_session_config_tests {
             "claude:opus".to_owned(),
             std::path::PathBuf::from("."),
             None,
-            Arc::new(RwLock::new(None::<AnyProvider>)),
+            Arc::new(RwLock::new(None::<PendingModelSwitch>)),
             SessionConfigSeed {
                 thinking_enabled: false,
                 auto_approve_level: "auto-edit".to_owned(),

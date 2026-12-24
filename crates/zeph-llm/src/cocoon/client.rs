@@ -231,8 +231,9 @@ impl CocoonClient {
     /// The full request lifecycle (connect + send + body read) is bounded by the
     /// `reqwest::Client` timeout configured at construction time.
     ///
-    /// `usage`, when `Some`, receives a TTFB sample per attempt (issue #6549) — pass the
-    /// calling provider's own [`crate::usage::UsageTracker`] so `last_ttft_ms()` surfaces it.
+    /// `usage`, when `Some`, receives a TTFB sample per attempt (issue #6549) and loses the
+    /// previous response's usage. Pass the calling provider's own
+    /// [`crate::usage::UsageTracker`] for chat requests and `None` for any other request.
     ///
     /// # Errors
     ///

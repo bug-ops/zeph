@@ -421,12 +421,7 @@ impl LlmProvider for CocoonProvider {
             let started = Instant::now();
             let response = self
                 .client
-                .post(
-                    "/v1/embeddings",
-                    &body_bytes,
-                    self.status_tx.as_ref(),
-                    Some(&self.usage),
-                )
+                .post("/v1/embeddings", &body_bytes, self.status_tx.as_ref(), None)
                 .await?;
             let status = response.status();
             let body_text = crate::http::read_body(response).await?;
@@ -483,12 +478,7 @@ impl LlmProvider for CocoonProvider {
             let started = Instant::now();
             let response = self
                 .client
-                .post(
-                    "/v1/embeddings",
-                    &body_bytes,
-                    self.status_tx.as_ref(),
-                    Some(&self.usage),
-                )
+                .post("/v1/embeddings", &body_bytes, self.status_tx.as_ref(), None)
                 .await?;
             let status = response.status();
             let body_text = crate::http::read_body(response).await?;

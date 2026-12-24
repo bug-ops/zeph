@@ -13,7 +13,7 @@ use crate::custom;
 /// Handle an ACP `session/delete` request.
 ///
 /// The session leaves the live set before this returns; stopping its agent takes seconds, so that
-/// part and the store delete run in a connection task and the response follows them.
+/// part and the store delete run in a supervised task and the response follows them.
 pub(crate) async fn handle_delete_session(
     req: acp::v1::schema::DeleteSessionRequest,
     responder: acp::v1::Responder<acp::v1::schema::DeleteSessionResponse>,
@@ -21,8 +21,9 @@ pub(crate) async fn handle_delete_session(
     state: Arc<ZephAcpAgentState>,
 ) -> acp::Result<()> {
     let deleting = state.begin_delete_session(&req)?;
+    let delete = state.finish_delete_session(deleting);
     cx.spawn(async move {
-        let deleted = state.finish_delete_session(deleting).await;
+        let deleted = delete.await;
         answer(
             responder,
             deleted.map(|_| acp::v1::schema::DeleteSessionResponse::default()),
@@ -37,7 +38,7 @@ pub(crate) fn handle_ext_session_delete(
     params: serde_json::Value,
     responder: acp::v1::Responder<serde_json::Value>,
     cx: &acp::v1::ConnectionTo<acp::Client>,
-    state: Arc<ZephAcpAgentState>,
+    state: &ZephAcpAgentState,
 ) -> acp::Result<()> {
     tracing::warn!("_session/delete is deprecated, use session/delete instead");
     let begun = custom::parse_session_delete(params).and_then(|session_id| {
@@ -47,9 +48,10 @@ pub(crate) fn handle_ext_session_delete(
         Ok(deleting) => deleting,
         Err(e) => return responder.respond_with_error(e),
     };
+    let delete = state.finish_delete_session(deleting);
     cx.spawn(async move {
         // A store failure is logged by the delete itself and answered as "not deleted".
-        let deleted = state.finish_delete_session(deleting).await.unwrap_or(false);
+        let deleted = delete.await.unwrap_or(false);
         answer(
             responder,
             Ok(serde_json::json!(custom::SessionDeleteResponse { deleted })),

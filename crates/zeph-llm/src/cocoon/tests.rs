@@ -11,7 +11,9 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 use crate::cocoon::client::CocoonClient;
 use crate::cocoon::provider::CocoonProvider;
 use crate::cocoon::stt::CocoonSttProvider;
-use crate::provider::{LlmProvider, Message, MessageMetadata, Role, StreamChunk};
+use crate::provider::{
+    ImageData, LlmProvider, Message, MessageMetadata, MessagePart, Role, StreamChunk,
+};
 use crate::stt::SpeechToText as _;
 use crate::testing::redirecting_servers;
 use std::assert_matches;
@@ -922,4 +924,58 @@ async fn chat_stream_records_the_usage_chunk() {
 
     let usage = provider.last_response_usage().expect("usage recorded");
     assert_eq!((usage.input, usage.output), (4, 2));
+}
+
+async fn mount_route(server: &MockServer, route: &str, body: &str) {
+    Mock::given(method("POST"))
+        .and(path(route))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(body, "application/json"))
+        .mount(server)
+        .await;
+}
+
+/// #7439: an embedding is not a chat call and keeps the chat usage.
+#[tokio::test]
+async fn embed_requests_keep_chat_usage() {
+    let server = MockServer::start().await;
+    mount_route(&server, "/v1/chat/completions", CHAT_RESPONSE).await;
+    mount_route(&server, "/v1/embeddings", EMBED_RESPONSE).await;
+
+    let provider = make_provider(&server.uri());
+    provider.chat(&user_message("one")).await.unwrap();
+    let before = provider.last_response_usage();
+    assert!(before.is_some());
+
+    provider.embed("text").await.unwrap();
+    assert_eq!(provider.last_response_usage(), before, "embed");
+
+    provider.embed_batch(&["text"]).await.unwrap();
+    assert_eq!(provider.last_response_usage(), before, "embed_batch");
+}
+
+/// #7436: a stream reports usage only when the request asks for it.
+#[tokio::test]
+async fn only_streamed_requests_ask_for_usage() {
+    let server = MockServer::start().await;
+    mount_route(&server, "/v1/chat/completions", CHAT_RESPONSE).await;
+    let provider = make_provider(&server.uri());
+    let mut with_image = user_message("look");
+    with_image[0].parts = vec![MessagePart::Image(Box::new(ImageData {
+        data: vec![0x89, 0x50],
+        mime_type: "image/png".to_owned(),
+    }))];
+
+    provider.chat(&user_message("one")).await.unwrap();
+    let _text = provider.chat_stream(&user_message("two")).await.unwrap();
+    let _image = provider.chat_stream(&with_image).await.unwrap();
+
+    let options: Vec<serde_json::Value> = server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| r.body_json::<serde_json::Value>().unwrap()["stream_options"].clone())
+        .collect();
+    let asked = serde_json::json!({ "include_usage": true });
+    assert_eq!(options, [serde_json::Value::Null, asked.clone(), asked]);
 }

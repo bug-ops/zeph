@@ -662,6 +662,7 @@ impl OpenAiProvider {
                 frequency_penalty,
                 presence_penalty,
                 logprobs,
+                stream_options: None,
             };
             self.post_chat_completions(&body).await?
         } else {
@@ -745,9 +746,7 @@ impl OpenAiProvider {
             frequency_penalty,
             presence_penalty,
             logprobs: false,
-            stream_options: Some(StreamOptions {
-                include_usage: true,
-            }),
+            stream_options: StreamOptions::for_stream(true),
         };
 
         let response = self.post_chat_completions(&body).await?;
@@ -1071,6 +1070,7 @@ impl LlmProvider for OpenAiProvider {
                 frequency_penalty,
                 presence_penalty,
                 logprobs: false,
+                stream_options: StreamOptions::for_stream(stream),
             };
             return serde_json::to_value(&body)
                 .unwrap_or_else(|e| serde_json::json!({ "serialization_error": e.to_string() }));
@@ -1088,8 +1088,7 @@ impl LlmProvider for OpenAiProvider {
             frequency_penalty,
             presence_penalty,
             logprobs: false,
-            // Gonka and Cocoon send this value as their request body and do not ask for usage.
-            stream_options: None,
+            stream_options: StreamOptions::for_stream(stream),
         };
         serde_json::to_value(&body)
             .unwrap_or_else(|e| serde_json::json!({ "serialization_error": e.to_string() }))
@@ -1471,6 +1470,8 @@ struct VisionChatRequest<'a> {
     presence_penalty: Option<f64>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     logprobs: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stream_options: Option<StreamOptions>,
 }
 
 fn has_image_parts<'a>(messages: impl Into<AgentVisible<'a>>) -> bool {
@@ -1573,6 +1574,15 @@ struct ChatRequest<'a> {
 #[derive(Serialize)]
 struct StreamOptions {
     include_usage: bool,
+}
+
+impl StreamOptions {
+    /// OpenAI-compatible servers report the usage of a stream only when asked.
+    fn for_stream(stream: bool) -> Option<Self> {
+        stream.then_some(Self {
+            include_usage: true,
+        })
+    }
 }
 
 #[derive(Serialize)]

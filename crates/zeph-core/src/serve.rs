@@ -456,6 +456,7 @@ impl SessionActor {
                         permit.send(RevocableMessage {
                             message: prompt_message(text),
                             cancel: stop.interrupt.clone(),
+                            id: None,
                         });
                     }
                 }

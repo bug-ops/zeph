@@ -112,8 +112,10 @@ The agent loop emits `StopHint` values that `ZephAcpAgent` maps to protocol-leve
 |----------------|----------|----------------|
 | Normal completion | _(none)_ | `EndTurn` |
 | LLM response truncated by token limit | `MaxTokens` | `MaxTokens` |
-| Turn count >= `max_turns` | `MaxTurnRequests` | `MaxTurnRequests` |
+| Tool loop used all `[agent] max_tool_iterations` | `MaxTurnRequests` | `MaxTurnRequests` |
 | IDE cancel request | _(cancel signal)_ | `Cancelled` |
+
+A cancelled turn and a turn stopped by the repeated-call (doom loop) detector send no `StopHint`.
 
 **Note:**
 > `StopHint` is defined in `zeph-core::channel` and carried via `LoopbackEvent::Stop`. The ACP layer consumes it in `prompt()` to produce the final `StopReason`.
@@ -274,7 +276,7 @@ ACP prompts can carry multi-modal content blocks beyond plain text:
 
 ## Model switching
 
-The IDE can switch the active LLM model at runtime via `session/configure` with `config_id = "model"`. `ZephAcpAgent` uses a `ProviderFactory` closure that resolves a `"{entry name}:{model}"` key (the name of a `[[llm.providers]]` entry, not its type) to an `AnyProvider`, and an `available_models` allowlist that populates the IDE dropdown. The resolved provider is stored in a shared `Arc<RwLock<Option<AnyProvider>>>` (`provider_override`) that the agent loop checks on each turn.
+The IDE can switch the active LLM model at runtime via `session/configure` with `config_id = "model"`. `ZephAcpAgent` uses a `ProviderFactory` closure that resolves a `"{entry name}:{model}"` key (the name of a `[[llm.providers]]` entry, not its type) to an `AnyProvider`, and an `available_models` allowlist that populates the IDE dropdown. The switch is stored in a shared `Arc<RwLock<Option<PendingModelSwitch>>>` (`provider_override`) that the agent loop applies before the next turn, moving the reported provider and model names and the metrics with the provider.
 
 ## ConfigOptionUpdate notifications
 

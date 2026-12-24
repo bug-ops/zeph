@@ -521,7 +521,7 @@ impl GeminiProvider {
             MAX_RETRIES,
             self.client.request_timeout(),
             self.status_tx.as_ref(),
-            Some(&self.usage),
+            None,
             || {
                 let req = self
                     .client
@@ -1290,18 +1290,28 @@ struct GeminiCandidate {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[expect(
+    clippy::struct_field_names,
+    reason = "the field names mirror the Gemini wire names"
+)]
 pub(crate) struct UsageMetadata {
     #[serde(default)]
     prompt_token_count: u64,
     #[serde(default)]
     candidates_token_count: u64,
+    /// Thinking tokens, billed at the output rate but not part of `candidatesTokenCount`.
+    #[serde(default)]
+    thoughts_token_count: u64,
 }
 
 impl From<&UsageMetadata> for ResponseUsage {
     fn from(meta: &UsageMetadata) -> Self {
         Self {
             input: meta.prompt_token_count,
-            output: meta.candidates_token_count,
+            output: meta
+                .candidates_token_count
+                .saturating_add(meta.thoughts_token_count),
+            reasoning: (meta.thoughts_token_count > 0).then_some(meta.thoughts_token_count),
             ..Self::default()
         }
     }
@@ -1490,7 +1500,7 @@ impl LlmProvider for GeminiProvider {
             MAX_RETRIES,
             self.client.request_timeout(),
             self.status_tx.as_ref(),
-            Some(&self.usage),
+            None,
             || {
                 let req = self
                     .client

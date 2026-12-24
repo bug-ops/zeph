@@ -322,7 +322,7 @@ pub(super) fn step_security(state: &mut WizardState) -> anyhow::Result<()> {
     if state.shell_transactional {
         state.shell_auto_rollback = Confirm::new()
             .with_prompt(
-                "Auto-rollback on shell failure? (restores files when exit code >= 2; set auto_rollback_exit_codes in config.toml for exact codes)",
+                "Auto-rollback on shell failure? (restores files on timeout or exit code >= 2; set auto_rollback_exit_codes in config.toml for exact codes)",
             )
             .default(false)
             .interact()?;

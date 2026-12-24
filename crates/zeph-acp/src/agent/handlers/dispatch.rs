@@ -19,7 +19,7 @@ pub(crate) async fn handle_dispatch(
 ) -> acp::Result<acp::Handled<acp::v1::Dispatch>> {
     match message {
         acp::v1::Dispatch::Request(raw, responder) if raw.method() == SESSION_DELETE_METHOD => {
-            handle_ext_session_delete(raw.params().clone(), responder, &cx, state)?;
+            handle_ext_session_delete(raw.params().clone(), responder, &cx, &state)?;
             Ok(acp::Handled::Yes)
         }
         acp::v1::Dispatch::Request(ref raw, ref _responder) => {

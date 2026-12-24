@@ -39,7 +39,7 @@ use tokio::sync::mpsc;
 use std::sync::atomic::AtomicU64;
 
 #[cfg(feature = "acp-http")]
-use crate::transport::http::{AcpHttpState, ConnectionHandle, spawn_agent_connection};
+use crate::transport::http::{AcpHttpState, AgentSlot, ConnectionHandle, spawn_agent_connection};
 
 #[cfg(feature = "acp-http")]
 const WS_MAX_MESSAGE_SIZE: usize = 1_048_576; // 1 MiB
@@ -56,8 +56,8 @@ const WS_PONG_TIMEOUT: Duration = Duration::from_secs(90);
 /// Each accepted connection spawns a dedicated ACP bridge thread and is registered
 /// in the shared session map for lifecycle tracking.
 ///
-/// Uses an `AtomicUsize` slot reservation before the upgrade handshake to avoid
-/// TOCTOU between the capacity check and the `DashMap` insertion.
+/// The slot is reserved before the upgrade handshake, which avoids TOCTOU between the capacity
+/// check and the connection, and is held until the agent thread ends.
 #[cfg(feature = "acp-http")]
 pub async fn ws_upgrade_handler(
     ws: WebSocketUpgrade,
@@ -67,12 +67,12 @@ pub async fn ws_upgrade_handler(
     if !state.ready.load(Ordering::Acquire) {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
-    if !state.try_reserve_ws_slot() {
+    let Some(slot) = state.try_reserve_agent_slot() else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
-    }
+    };
     let owner_key = super::http::derive_owner_key(token_identity.as_ref().map(|e| &e.0));
     ws.max_message_size(WS_MAX_MESSAGE_SIZE)
-        .on_upgrade(move |socket| handle_ws(socket, state, owner_key))
+        .on_upgrade(move |socket| handle_ws(socket, state, owner_key, slot))
         .into_response()
 }
 
@@ -110,7 +110,7 @@ fn register_ws_session(state: &AcpHttpState, session_id: &str) {
     clippy::too_many_lines,
     reason = "This function keeps one cohesive protocol flow together; splitting it would obscure the control flow."
 )]
-async fn handle_ws(socket: WebSocket, state: AcpHttpState, owner_key: String) {
+async fn handle_ws(socket: WebSocket, state: AcpHttpState, owner_key: String, slot: AgentSlot) {
     let session_id = uuid::Uuid::new_v4().to_string();
     register_ws_session(&state, &session_id);
 
@@ -118,11 +118,11 @@ async fn handle_ws(socket: WebSocket, state: AcpHttpState, owner_key: String) {
         state.spawner.clone(),
         (*state.server_config).clone(),
         owner_key,
+        slot,
     ) {
         Ok(streams) => streams,
         Err(e) => {
             tracing::error!("failed to spawn ACP agent thread: {e}");
-            state.release_ws_slot();
             state.remove_connection(&session_id);
             return;
         }
@@ -237,5 +237,4 @@ async fn handle_ws(socket: WebSocket, state: AcpHttpState, owner_key: String) {
 
     // Ensure cleanup on any exit path.
     state.remove_connection(&session_id);
-    state.release_ws_slot();
 }

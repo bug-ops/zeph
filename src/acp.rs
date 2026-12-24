@@ -1439,8 +1439,56 @@ async fn notify_lock_degraded(
     }
 }
 
-/// Open a session's durable JSONL event log, degrading (and notifying the client) instead of
-/// failing the session when another process already holds the session's write lock.
+/// Longest a session open waits for another writer of its log to let go. The usual holder is
+/// the agent of a client that just disconnected and is still saving, in this process or in the
+/// one it replaced; a closing connection bounds that by 20 s (#7450).
+#[cfg(feature = "acp")]
+const SESSION_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
+#[cfg(feature = "acp")]
+const SESSION_LOCK_RETRY: std::time::Duration = std::time::Duration::from_millis(200);
+#[cfg(feature = "acp")]
+const SESSION_LOCK_WAITING_MESSAGE: &str = "Waiting for another writer to release this session.";
+
+/// The bounded wait for a session log lock held by another writer.
+#[cfg(feature = "acp")]
+struct SessionLockWait<'a> {
+    deadline: tokio::time::Instant,
+    status_notifier: Option<&'a zeph_acp::SessionStatusNotifier>,
+    announced: bool,
+}
+
+#[cfg(feature = "acp")]
+impl<'a> SessionLockWait<'a> {
+    fn new(
+        bound: std::time::Duration,
+        status_notifier: Option<&'a zeph_acp::SessionStatusNotifier>,
+    ) -> Self {
+        Self {
+            deadline: tokio::time::Instant::now() + bound,
+            status_notifier,
+            announced: false,
+        }
+    }
+
+    /// Pause before the next attempt, telling the client on the first one. `false` once the
+    /// bound is spent.
+    async fn pause(&mut self) -> bool {
+        if tokio::time::Instant::now() >= self.deadline {
+            return false;
+        }
+        if !std::mem::replace(&mut self.announced, true) {
+            tracing::info!("session log is locked by another writer, waiting for it");
+            if let Some(notifier) = self.status_notifier {
+                notifier.notify_status_nowait(SESSION_LOCK_WAITING_MESSAGE);
+            }
+        }
+        tokio::time::sleep(SESSION_LOCK_RETRY).await;
+        true
+    }
+}
+
+/// Open a session's durable JSONL event log, waiting up to `lock_wait` while another writer
+/// holds its lock, then degrading (and notifying the client) instead of failing the session.
 ///
 /// Extracted from `spawn_acp_agent`'s no-`conversation_id` hydration branch — the only
 /// `AlreadyLocked` trigger that doesn't require a full `SharedAgentDeps`/`Agent` to reach — so
@@ -1451,8 +1499,16 @@ async fn open_session_log_or_notify_locked(
     session_path: &std::path::Path,
     status_notifier: Option<&zeph_acp::SessionStatusNotifier>,
     channel: &mut zeph_core::channel::LoopbackChannel,
+    lock_wait: std::time::Duration,
 ) -> Option<std::sync::Arc<zeph_session::SessionEventLog>> {
-    match zeph_session::SessionEventLog::open_exclusive(session_path).await {
+    let mut wait = SessionLockWait::new(lock_wait, status_notifier);
+    let opened = loop {
+        match zeph_session::SessionEventLog::open_exclusive(session_path).await {
+            Err(zeph_session::SessionError::AlreadyLocked { .. }) if wait.pause().await => {}
+            opened => break opened,
+        }
+    };
+    match opened {
         Ok(log) => Some(std::sync::Arc::new(log)),
         Err(zeph_session::SessionError::AlreadyLocked { path, pid, .. }) => {
             tracing::error!(
@@ -2181,23 +2237,32 @@ async fn spawn_acp_agent(
         // (see `SharedAgentDeps`'s doc comment for why they're built once at deps-construction
         // time, not here).
         let log = if let Some(cid) = session_ctx.conversation_id {
-            match zeph_agent_persistence::hydrate_and_condense(
-                &session_path,
-                &store,
-                sid.as_str(),
-                cid,
-                &memory,
-                None,
-                &d.resume_condenser.with_usage_sink(
-                    session_ctx
-                        .usage_queue
-                        .sink(zeph_memory::UsageSource::Compaction),
-                ),
-                d.resume_token_counter.as_ref(),
-                d.session_config.budget_tokens,
-            )
-            .await
-            {
+            let mut wait = SessionLockWait::new(SESSION_LOCK_WAIT, status_notifier.as_ref());
+            let hydrated = loop {
+                match zeph_agent_persistence::hydrate_and_condense(
+                    &session_path,
+                    &store,
+                    sid.as_str(),
+                    cid,
+                    &memory,
+                    None,
+                    &d.resume_condenser.with_usage_sink(
+                        session_ctx
+                            .usage_queue
+                            .sink(zeph_memory::UsageSource::Compaction),
+                    ),
+                    d.resume_token_counter.as_ref(),
+                    d.session_config.budget_tokens,
+                )
+                .await
+                {
+                    Err(zeph_agent_persistence::PersistenceError::Session(
+                        zeph_session::SessionError::AlreadyLocked { .. },
+                    )) if wait.pause().await => {}
+                    hydrated => break hydrated,
+                }
+            };
+            match hydrated {
                 Ok(hydrated) => {
                     preloaded_messages = hydrated.messages;
                     Some(hydrated.log)
@@ -2225,8 +2290,13 @@ async fn spawn_acp_agent(
                 }
             }
         } else {
-            open_session_log_or_notify_locked(&session_path, status_notifier.as_ref(), &mut channel)
-                .await
+            open_session_log_or_notify_locked(
+                &session_path,
+                status_notifier.as_ref(),
+                &mut channel,
+                SESSION_LOCK_WAIT,
+            )
+            .await
         };
 
         if let Some(log) = log {
@@ -6008,6 +6078,43 @@ mod tests {
         }
     }
 
+    /// #7450: a client that reconnects while its previous agent is still saving waits for the
+    /// log lock instead of running without persistence.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial(zeph_bin_history_integrity)]
+    async fn session_log_open_waits_for_the_previous_writer() {
+        let tmp = TempDir::new().unwrap();
+        let session_path = tmp.path().join("draining-session");
+        let held = zeph_session::SessionEventLog::open_exclusive(&session_path)
+            .await
+            .expect("first open_exclusive must succeed and hold the lock");
+        let (mut channel, _handle) = zeph_core::channel::LoopbackChannel::pair(8);
+        let (notify_tx, mut notify_rx) = tokio::sync::mpsc::channel(8);
+        let status_notifier = zeph_acp::SessionStatusNotifier::new(
+            notify_tx,
+            agent_client_protocol::v1::schema::SessionId::new("draining-test".to_owned()),
+        );
+
+        let (log, ()) = tokio::join!(
+            open_session_log_or_notify_locked(
+                &session_path,
+                Some(&status_notifier),
+                &mut channel,
+                SESSION_LOCK_WAIT,
+            ),
+            async {
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                drop(held);
+            }
+        );
+
+        assert!(log.is_some(), "the log must be opened once it is free");
+        let (notification, _ack) = notify_rx.try_recv().expect("the client is told to wait");
+        assert!(format!("{:?}", notification.update).contains(SESSION_LOCK_WAITING_MESSAGE));
+        assert!(notify_rx.try_recv().is_err(), "no degradation notice");
+    }
+
     /// Regression test for #5519 review S2: drives the real trigger path — genuine file-lock
     /// contention (not a mocked error) through `open_session_log_or_notify_locked`, the same
     /// helper `spawn_acp_agent`'s no-`conversation_id` hydration branch calls — and asserts the
@@ -6047,6 +6154,7 @@ mod tests {
             &session_path,
             status_notifier.as_ref(),
             &mut channel,
+            std::time::Duration::ZERO,
         )
         .await;
         assert!(

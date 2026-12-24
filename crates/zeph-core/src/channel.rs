@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use tokio_util::sync::CancellationToken;
 use zeph_common::money::Cents;
@@ -869,6 +869,34 @@ pub enum LoopbackEvent {
     ///
     /// Emitted immediately before `Flush`. When absent, the stop reason is `EndTurn`.
     Stop(StopHint),
+    /// The agent took the revocable message with this id: the events that follow belong to it,
+    /// the earlier ones to turns it did not start.
+    ///
+    /// Sent only for a [`RevocableMessage`] with an [`id`](RevocableMessage::id). A receiver that
+    /// waits for the answer to that message ignores every [`Flush`](Self::Flush) and
+    /// [`Stop`](Self::Stop) before this event.
+    PromptStarted(PromptId),
+}
+
+/// Identity of one queued prompt, echoed by [`LoopbackEvent::PromptStarted`].
+///
+/// # Examples
+///
+/// ```
+/// use zeph_core::channel::PromptId;
+///
+/// assert_ne!(PromptId::unique(), PromptId::unique());
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PromptId(u64);
+
+impl PromptId {
+    /// An id no other call in this process returns.
+    #[must_use]
+    pub fn unique() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        Self(NEXT.fetch_add(1, Ordering::Relaxed))
+    }
 }
 
 #[non_exhaustive]
@@ -948,6 +976,7 @@ pub trait AskUserResponder: Send + Sync {
 ///         owner_key: None,
 ///     },
 ///     cancel: cancel.clone(),
+///     id: None,
 /// };
 /// cancel.cancel();
 /// assert!(queued.cancel.is_cancelled());
@@ -958,6 +987,9 @@ pub struct RevocableMessage {
     pub message: ChannelMessage,
     /// Cancelling this token before the agent dequeues the message withdraws it.
     pub cancel: CancellationToken,
+    /// Announced with [`LoopbackEvent::PromptStarted`] when the agent takes the message, for a
+    /// sender that must tell this message's turn from others.
+    pub id: Option<PromptId>,
 }
 
 enum LoopbackInput {
@@ -972,6 +1004,9 @@ pub struct LoopbackChannel {
     // (the plan scheduler's, unreachable here because `/plan` needs a trusted channel) would
     // queue a message without its token and report a running turn as idle.
     input: LoopbackInput,
+    /// A message taken from a revocable input but not yet returned, kept here so that dropping
+    /// a `recv` future loses nothing.
+    pending_input: Option<RevocableMessage>,
     idle: Option<Arc<AtomicBool>>,
     output_tx: tokio::sync::mpsc::Sender<LoopbackEvent>,
     ask_user_responder: Option<std::sync::Arc<dyn AskUserResponder>>,
@@ -991,6 +1026,7 @@ impl LoopbackChannel {
         (
             Self {
                 input: LoopbackInput::Plain(input_rx),
+                pending_input: None,
                 output_tx,
                 ask_user_responder: None,
                 idle: None,
@@ -1131,12 +1167,31 @@ impl Channel for LoopbackChannel {
         match &mut self.input {
             LoopbackInput::Plain(rx) => Ok(rx.recv().await),
             LoopbackInput::Revocable(rx) => loop {
-                match rx.recv().await {
-                    Some(queued) if queued.cancel.is_cancelled() => {
-                        tracing::debug!("loopback: dropping a withdrawn message");
-                    }
-                    queued => return Ok(queued.map(|q| q.message)),
+                if self.pending_input.is_none() {
+                    self.pending_input = rx.recv().await;
                 }
+                let Some(queued) = self.pending_input.as_ref() else {
+                    return Ok(None);
+                };
+                // Room for the announcement is reserved while the message stays stashed. A
+                // closed output drops the announcement, not the message.
+                let permit = if queued.id.is_some() && !queued.cancel.is_cancelled() {
+                    self.output_tx.reserve().await.ok()
+                } else {
+                    None
+                };
+                let Some(queued) = self.pending_input.take() else {
+                    continue;
+                };
+                // Checked after the wait, during which the message may have been withdrawn.
+                if queued.cancel.is_cancelled() {
+                    tracing::debug!("loopback: dropping a withdrawn message");
+                    continue;
+                }
+                if let (Some(permit), Some(id)) = (permit, queued.id) {
+                    permit.send(LoopbackEvent::PromptStarted(id));
+                }
+                return Ok(Some(queued.message));
             },
         }
     }
@@ -1326,6 +1381,7 @@ impl<C: Channel> zeph_commands::ChannelSink for ChannelSinkAdapter<'_, C> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures::FutureExt as _;
     use std::assert_matches;
 
     #[test]
@@ -2027,7 +2083,12 @@ mod tests {
                 is_from_bot: false,
                 owner_key: None,
             };
-            tx.send(RevocableMessage { message, cancel }).await.unwrap();
+            let queued = RevocableMessage {
+                message,
+                cancel,
+                id: None,
+            };
+            tx.send(queued).await.unwrap();
         }
         // Withdrawn while queued, which is what `session/cancel` does.
         withdrawn.cancel();
@@ -2036,5 +2097,83 @@ mod tests {
         let first = channel.recv().await.unwrap().expect("the kept message");
         assert_eq!(first.text, "kept");
         assert!(channel.recv().await.unwrap().is_none());
+    }
+
+    fn prompt_message(text: &str) -> RevocableMessage {
+        RevocableMessage {
+            message: ChannelMessage {
+                text: text.to_owned(),
+                attachments: Vec::new(),
+                is_guest_context: false,
+                is_from_bot: false,
+                owner_key: None,
+            },
+            cancel: CancellationToken::new(),
+            id: Some(PromptId::unique()),
+        }
+    }
+
+    /// #7444: the announcement waits for room in the output, and a `recv` future dropped during
+    /// that wait must not lose the message.
+    #[tokio::test]
+    async fn dropped_recv_keeps_the_message_until_it_can_announce_it() {
+        let (channel, mut handle) = LoopbackChannel::pair(1);
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        let mut channel = channel.with_revocable_input(rx);
+        channel.send("earlier output").await.unwrap();
+        let queued = prompt_message("prompt");
+        let id = queued.id.unwrap();
+        tx.send(queued).await.unwrap();
+
+        assert!(
+            channel.recv().now_or_never().is_none(),
+            "no room for the announcement yet"
+        );
+        assert_matches!(
+            handle.output_rx.recv().await,
+            Some(LoopbackEvent::FullMessage(_))
+        );
+
+        let message = channel.recv().await.unwrap().expect("the kept message");
+        assert_eq!(message.text, "prompt");
+        assert_matches!(
+            handle.output_rx.try_recv(),
+            Ok(LoopbackEvent::PromptStarted(started)) if started == id
+        );
+    }
+
+    #[tokio::test]
+    async fn closed_output_still_delivers_the_prompt() {
+        let (channel, handle) = LoopbackChannel::pair(1);
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        let mut channel = channel.with_revocable_input(rx);
+        drop(handle);
+        tx.send(prompt_message("prompt")).await.unwrap();
+
+        let message = channel.recv().await.unwrap().expect("the message");
+        assert_eq!(message.text, "prompt");
+    }
+
+    #[tokio::test]
+    async fn prompt_withdrawn_while_recv_waits_for_room_is_dropped() {
+        let (channel, mut handle) = LoopbackChannel::pair(1);
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        let mut channel = channel.with_revocable_input(rx);
+        channel.send("earlier output").await.unwrap();
+        let queued = prompt_message("prompt");
+        let cancel = queued.cancel.clone();
+        tx.send(queued).await.unwrap();
+
+        let (message, ()) = tokio::join!(channel.recv(), async {
+            cancel.cancel();
+            handle.output_rx.recv().await;
+            drop(tx);
+        });
+
+        assert!(
+            message.unwrap().is_none(),
+            "the withdrawn prompt never runs"
+        );
+        assert!(handle.output_rx.try_recv().is_err(), "nor is it announced");
     }
 }

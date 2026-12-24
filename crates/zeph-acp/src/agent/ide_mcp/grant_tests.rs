@@ -333,13 +333,10 @@ async fn second_connection_attach_of_same_scoped_id_leaves_first_connection_inta
 
     drop(second.lease);
     drop(first_lease);
-    let request = first_conn
-        .release_rx
-        .lock()
-        .await
-        .recv()
-        .await
-        .expect("first lease queues its release");
+    let Some(ReleaseCommand::Release(request)) = first_conn.release_rx.lock().await.recv().await
+    else {
+        panic!("first lease queues its release");
+    };
     first_conn.release(&host, request).await;
     assert!(!host.connected.lock().contains("ide-01234567"));
     assert_eq!(*host.removed.lock(), ["ide-01234567"]);

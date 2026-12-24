@@ -131,14 +131,14 @@ impl ZephAcpAgentState {
             return Err(acp::Error::internal_error().data("model switching not configured"));
         };
         let resolved = self.resolve_model_fuzzy(arg)?;
-        let Some(new_provider) = factory(&resolved) else {
+        let Some(provider) = factory(&resolved) else {
             return Err(acp::Error::invalid_request().data("unknown model"));
         };
         let sessions = self.sessions.lock();
         let entry = sessions
             .get(session_id)
             .ok_or_else(|| acp::Error::internal_error().data("session not found"))?;
-        *entry.provider_override.write() = Some(new_provider);
+        *entry.provider_override.write() = Some(super::model::pending_switch(&resolved, provider));
         resolved.clone_into(&mut *entry.current_model.lock());
         Ok(format!("Switched to model: {resolved}"))
     }
@@ -161,7 +161,7 @@ mod slash_command_wiring_tests {
     use std::sync::Arc;
 
     use parking_lot::RwLock;
-    use zeph_llm::any::AnyProvider;
+    use zeph_core::PendingModelSwitch;
 
     use super::super::session::session_channel;
     use super::*;
@@ -195,7 +195,7 @@ mod slash_command_wiring_tests {
         let (agent, session_id) = make_agent(provider_factory, available_models);
 
         let (_, io) = session_channel(4);
-        let provider_override = Arc::new(RwLock::new(None::<AnyProvider>));
+        let provider_override = Arc::new(RwLock::new(None::<PendingModelSwitch>));
         let (notify_tx, notify_rx) = mpsc::channel(4);
         let entry = ZephAcpAgent::make_session_entry(
             io,
@@ -380,8 +380,8 @@ mod owner_key_threading_tests {
     use std::sync::Arc;
 
     use parking_lot::RwLock;
+    use zeph_core::PendingModelSwitch;
     use zeph_core::channel::{Channel as _, LoopbackChannel};
-    use zeph_llm::any::AnyProvider;
 
     use super::super::session::session_channel;
     use super::*;
@@ -397,7 +397,7 @@ mod owner_key_threading_tests {
         let session_id = acp::v1::schema::SessionId::new("owner-key-test".to_owned());
 
         let (channel, io) = session_channel(4);
-        let provider_override = Arc::new(RwLock::new(None::<AnyProvider>));
+        let provider_override = Arc::new(RwLock::new(None::<PendingModelSwitch>));
         let (notify_tx, notify_rx) = mpsc::channel(4);
         let entry = ZephAcpAgent::make_session_entry(
             io,
@@ -442,7 +442,7 @@ mod owner_key_threading_tests {
         });
 
         agent
-            .do_prompt(review_request, tokio_util::sync::CancellationToken::new())
+            .prompt_now(review_request)
             .await
             .expect("/review must succeed");
 

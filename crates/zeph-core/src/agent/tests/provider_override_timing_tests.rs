@@ -11,10 +11,9 @@
 
 use std::sync::Arc;
 
-use zeph_llm::any::AnyProvider;
-
+use crate::PendingModelSwitch;
 use crate::agent::agent_tests::{
-    MockChannel, MockToolExecutor, create_test_registry, mock_provider,
+    MockChannel, MockToolExecutor, create_test_registry, mock_provider, pending_switch,
 };
 
 fn base_agent() -> crate::agent::Agent<MockChannel> {
@@ -27,13 +26,15 @@ fn base_agent() -> crate::agent::Agent<MockChannel> {
 
 #[tokio::test]
 async fn process_user_message_applies_override_written_just_before_it_is_called() {
-    let slot: Arc<parking_lot::RwLock<Option<AnyProvider>>> =
+    let slot: Arc<parking_lot::RwLock<Option<PendingModelSwitch>>> =
         Arc::new(parking_lot::RwLock::new(None));
     let mut agent = base_agent().with_provider_override(Arc::clone(&slot));
 
     // Simulate a provider_override write that lands after the loop-top `apply_provider_override()`
     // call but before this turn's `process_user_message` dispatch (the exact race in #5548).
-    *slot.write() = Some(mock_provider(vec!["override response".into()]));
+    *slot.write() = Some(pending_switch(mock_provider(vec![
+        "override response".into(),
+    ])));
 
     agent
         .process_user_message("hi".to_string(), vec![])
@@ -54,7 +55,7 @@ async fn process_user_message_applies_override_written_just_before_it_is_called(
 
 #[tokio::test]
 async fn process_user_message_is_noop_override_when_slot_empty() {
-    let slot: Arc<parking_lot::RwLock<Option<AnyProvider>>> =
+    let slot: Arc<parking_lot::RwLock<Option<PendingModelSwitch>>> =
         Arc::new(parking_lot::RwLock::new(None));
     let mut agent = base_agent().with_provider_override(Arc::clone(&slot));
 
@@ -68,4 +69,37 @@ async fn process_user_message_is_noop_override_when_slot_empty() {
         sent.iter().any(|m| m.contains("initial response")),
         "with no pending override, the original provider must still be used; got: {sent:?}"
     );
+}
+
+/// #7443: a model switch moves the reported provider and model with the provider, with or
+/// without a `[[llm.providers]]` entry to take settings from.
+#[tokio::test]
+async fn model_switch_moves_the_provider_and_model_names() {
+    let pool_entry = zeph_config::ProviderEntry {
+        name: Some("switched".to_owned()),
+        provider_type: zeph_config::ProviderKind::Ollama,
+        model: Some("configured-model".to_owned()),
+        server_compaction: true,
+        ..zeph_config::ProviderEntry::default()
+    };
+    for (pool, has_entry) in [(vec![pool_entry], true), (Vec::new(), false)] {
+        let slot: Arc<parking_lot::RwLock<Option<PendingModelSwitch>>> =
+            Arc::new(parking_lot::RwLock::new(None));
+        let (metrics_tx, metrics_rx) =
+            tokio::sync::watch::channel(crate::metrics::MetricsSnapshot::default());
+        let mut agent = base_agent()
+            .with_provider_override(Arc::clone(&slot))
+            .with_metrics(metrics_tx);
+        agent.runtime.providers.provider_pool = pool;
+        *slot.write() = Some(pending_switch(mock_provider(vec![])));
+
+        agent.apply_provider_override().await;
+
+        assert_eq!(agent.runtime.config.active_provider_name, "switched");
+        assert_eq!(agent.runtime.config.model_name, "switched-model");
+        assert_eq!(metrics_rx.borrow().provider_name, "switched");
+        assert_eq!(metrics_rx.borrow().model_name, "switched-model");
+        assert_eq!(agent.runtime.providers.server_compaction_active, has_entry);
+        assert!(slot.read().is_none());
+    }
 }

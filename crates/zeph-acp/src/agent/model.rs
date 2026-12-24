@@ -12,31 +12,47 @@ use std::sync::Arc;
 use parking_lot::RwLock;
 
 use agent_client_protocol as acp;
+use zeph_core::PendingModelSwitch;
 use zeph_llm::any::AnyProvider;
-use zeph_llm::provider::GenerationOverrides;
+use zeph_llm::provider::{GenerationOverrides, LlmProvider as _};
 
 use super::{ZephAcpAgentState, warm_model_caches};
 
+/// Name `provider`, built for `model_key`, by that key. Keys are `"{provider}:{model}"`; a
+/// factory with other keys is named after its provider.
+pub(crate) fn pending_switch(model_key: &str, provider: AnyProvider) -> PendingModelSwitch {
+    let (provider_name, model) = model_key.split_once(':').map_or_else(
+        || (provider.name().to_owned(), model_key.to_owned()),
+        |(name, model)| (name.to_owned(), model.to_owned()),
+    );
+    PendingModelSwitch {
+        provider,
+        provider_name,
+        model,
+    }
+}
+
 impl ZephAcpAgentState {
-    /// Build a provider for `model_key` with `preset`'s sampling temperature applied.
+    /// Build a switch to `model_key` with `preset`'s sampling temperature applied.
     ///
     /// Shared by the `model` and `temperature` `model_config` config options so switching
     /// either one preserves the other's current setting.
-    pub(crate) fn provider_with_temperature(
+    pub(crate) fn model_switch(
         &self,
         model_key: &str,
         preset: zeph_config::AcpTemperaturePreset,
-    ) -> acp::Result<AnyProvider> {
+    ) -> acp::Result<PendingModelSwitch> {
         let Some(ref factory) = self.provider_factory else {
             return Err(acp::Error::internal_error().data("model switching not configured"));
         };
         let Some(provider) = factory(model_key) else {
             return Err(acp::Error::invalid_request().data("unknown model"));
         };
-        Ok(provider.with_generation_overrides(GenerationOverrides {
+        let provider = provider.with_generation_overrides(GenerationOverrides {
             temperature: Some(preset.temperature()),
             ..Default::default()
-        }))
+        });
+        Ok(pending_switch(model_key, provider))
     }
 
     /// Prime a freshly created session's `provider_override` with `temperature_preset`, so
@@ -49,16 +65,15 @@ impl ZephAcpAgentState {
     /// No-op (leaves `provider_override` as `None`, falling back to the spawner's own
     /// provider) when model switching isn't configured (`provider_factory` unset) or
     /// `initial_model` doesn't resolve to a known provider — mirrors
-    /// `provider_with_temperature`'s error cases, which are expected outside model-switching
-    /// setups.
+    /// `model_switch`'s error cases, which are expected outside model-switching setups.
     pub(crate) fn prime_provider_override(
         &self,
-        provider_override: &Arc<RwLock<Option<AnyProvider>>>,
+        provider_override: &Arc<RwLock<Option<PendingModelSwitch>>>,
         initial_model: &str,
         temperature_preset: zeph_config::AcpTemperaturePreset,
     ) {
-        if let Ok(provider) = self.provider_with_temperature(initial_model, temperature_preset) {
-            *provider_override.write() = Some(provider);
+        if let Ok(switch) = self.model_switch(initial_model, temperature_preset) {
+            *provider_override.write() = Some(switch);
         }
     }
 
@@ -123,5 +138,28 @@ impl ZephAcpAgentState {
         };
         let fetched = warm_model_caches(provider, self.available_models.clone()).await;
         format!("Fetched {fetched} models.")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use zeph_llm::mock::MockProvider;
+
+    use super::*;
+
+    #[test]
+    fn switch_is_named_by_the_model_key() {
+        let provider = || AnyProvider::Mock(MockProvider::default());
+        let unnamed = provider().name().to_owned();
+        for (key, name, model) in [
+            ("ollama:qwen3:8b", "ollama", "qwen3:8b"),
+            ("bare-model", unnamed.as_str(), "bare-model"),
+        ] {
+            let switch = pending_switch(key, provider());
+            assert_eq!(
+                (switch.provider_name.as_str(), switch.model.as_str()),
+                (name, model)
+            );
+        }
     }
 }

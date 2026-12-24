@@ -116,8 +116,10 @@ SO THAT I can pinpoint the expensive or slow turn instead of only seeing a daily
 ## Embedding and Streamed Usage, Close Drain (#7327, #7333, #7336, #7367)
 
 - OpenAI, Compatible, Gemini, Gonka and Cocoon embedding calls report usage, also through router, triage, masked and metered wrappers (Gemini: `usageMetadata.promptTokenCount`, #7409); `text-embedding-3-small`, `-3-large` and `-ada-002` are priced by input tokens
-- Streamed OpenAI and Compatible requests send `stream_options.include_usage` and record the trailing usage chunk
+- Streamed OpenAI, Compatible, Gonka and Cocoon requests send `stream_options.include_usage` and record the trailing usage chunk (Gonka and Cocoon: #7436, not verified against a live backend)
 - Streamed Gemini replies record the last `usageMetadata` of the stream (#7409)
+- Gemini output tokens are `candidatesTokenCount` plus `thoughtsTokenCount`, with the thinking tokens also reported as the `reasoning` subset (#7437)
+- Only a chat request touches the chat usage slot: embedding and model-listing requests pass no tracker to the retry helper, so they neither clear the usage nor replace the time-to-first-byte (Gemini, Cocoon; #7439)
 - `tokens_per_sec` needs a measured first token from a streamed call. The first-byte proxy still fills `ttft_ms` but never yields `tokens_per_sec`
 - ACP `session/close` waits up to 5 s for the title call, then ends the agent's input so it drains and bills its usage (`Agent::shutdown_session`, which leaves the MCP manager and graph extraction shared by other sessions running)
 

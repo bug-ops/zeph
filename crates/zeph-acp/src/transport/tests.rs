@@ -1200,3 +1200,248 @@ async fn cancelling_the_shutdown_token_ends_the_open_event_streams() {
     assert!(ended.is_ok(), "an event stream stayed open after the stop");
     drop(state);
 }
+
+// ── Connection teardown (#7450) ───────────────────────────────────────────────
+
+/// Initialize the connection and open one session, returning its id.
+async fn open_one_session<R, W>(lines: &mut tokio::io::Lines<R>, write: &mut W) -> serde_json::Value
+where
+    R: tokio::io::AsyncBufRead + Unpin,
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    use tokio::io::AsyncWriteExt as _;
+
+    let requests = [
+        serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": {"protocolVersion": 1}}),
+        serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "session/new",
+            "params": {"cwd": std::env::temp_dir(), "mcpServers": []}}),
+    ];
+    let mut session_id = serde_json::Value::Null;
+    for request in requests {
+        write
+            .write_all(format!("{request}\n").as_bytes())
+            .await
+            .unwrap();
+        // Each request waits for its answer: `session/new` is refused before the
+        // initialization has completed.
+        loop {
+            let line = lines.next_line().await.unwrap().expect("a response");
+            let message: serde_json::Value = serde_json::from_str(&line).unwrap();
+            if message["id"] == request["id"] {
+                assert!(message["error"].is_null(), "{message}");
+                session_id = message["result"]["sessionId"].clone();
+                break;
+            }
+        }
+    }
+    session_id
+}
+
+/// Run `serve_connection` against a client that opens one session, then does `then` and hangs
+/// up. Returns whether the agent loop ran its code after the input ended.
+async fn serve_one_session_then_hang_up(close_before_hang_up: bool) -> bool {
+    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+    use tokio_util::compat::{TokioAsyncReadCompatExt as _, TokioAsyncWriteCompatExt as _};
+
+    let (ended_tx, ended_rx) = tokio::sync::oneshot::channel::<()>();
+    let (drained_tx, mut drained_rx) = tokio::sync::oneshot::channel::<()>();
+    let signals = Arc::new(parking_lot::Mutex::new(Some((ended_tx, drained_tx))));
+    let spawner: SendAgentSpawner = Arc::new(move |mut channel: LoopbackChannel, _, _| {
+        let signals = signals.lock().take();
+        Box::pin(async move {
+            use zeph_core::channel::Channel as _;
+            while matches!(channel.recv().await, Ok(Some(_))) {}
+            if let Some((ended, drained)) = signals {
+                let _ = ended.send(());
+                // Stands for the shutdown drain, which takes longer than the teardown.
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                let _ = drained.send(());
+            }
+        }) as Pin<Box<dyn std::future::Future<Output = ()> + 'static>>
+    });
+    let config = AcpServerConfig {
+        max_sessions: 4,
+        session_idle_timeout_secs: 1800,
+        ..Default::default()
+    };
+
+    let (client, server) = tokio::io::duplex(64 * 1024);
+    let (server_read, server_write) = tokio::io::split(server);
+    let serve = crate::transport::stdio::serve_connection(
+        spawner,
+        config,
+        server_write.compat_write(),
+        server_read.compat(),
+        crate::transport::OWNER_KEY_LOCAL.to_owned(),
+    );
+    let client = async move {
+        let (read, mut write) = tokio::io::split(client);
+        let mut lines = BufReader::new(read).lines();
+        let session_id = open_one_session(&mut lines, &mut write).await;
+        if close_before_hang_up {
+            let close = serde_json::json!({"jsonrpc": "2.0", "id": 3, "method": "session/close",
+                "params": {"sessionId": session_id}});
+            write
+                .write_all(format!("{close}\n").as_bytes())
+                .await
+                .unwrap();
+            // The drain of the close is under way; hang up before it ends.
+            ended_rx.await.expect("the close must end the input");
+        }
+    };
+
+    let (outcome, ()) = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        tokio::join!(serve, client)
+    })
+    .await
+    .expect("the connection must end");
+    // A notification still in flight when the client hangs up ends the connection with a broken
+    // pipe, which is as much a connection close as EOF.
+    if let Err(e) = outcome {
+        tracing::debug!(error = %e, "connection ended with an error");
+    }
+    drained_rx.try_recv().is_ok()
+}
+
+#[tokio::test]
+async fn connection_close_drains_the_open_sessions() {
+    assert!(serve_one_session_then_hang_up(false).await);
+}
+
+#[tokio::test]
+async fn connection_close_waits_for_a_session_close_in_flight() {
+    assert!(serve_one_session_then_hang_up(true).await);
+}
+
+/// #7448: a `session/cancel` that arrives in the same write as its prompt ends it, so the prompt
+/// is registered before the dispatch loop reads the next message.
+#[tokio::test]
+async fn cancel_sent_right_after_a_prompt_ends_it() {
+    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+    use tokio_util::compat::{TokioAsyncReadCompatExt as _, TokioAsyncWriteCompatExt as _};
+
+    // The agent takes prompts and never answers them.
+    let spawner: SendAgentSpawner = Arc::new(|mut channel: LoopbackChannel, _, _| {
+        Box::pin(async move {
+            use zeph_core::channel::Channel as _;
+            while matches!(channel.recv().await, Ok(Some(_))) {}
+        }) as Pin<Box<dyn std::future::Future<Output = ()> + 'static>>
+    });
+    let (client, server) = tokio::io::duplex(64 * 1024);
+    let (server_read, server_write) = tokio::io::split(server);
+    let serve = crate::transport::stdio::serve_connection(
+        spawner,
+        AcpServerConfig {
+            max_sessions: 4,
+            session_idle_timeout_secs: 1800,
+            ..Default::default()
+        },
+        server_write.compat_write(),
+        server_read.compat(),
+        crate::transport::OWNER_KEY_LOCAL.to_owned(),
+    );
+    let client = async move {
+        let (read, mut write) = tokio::io::split(client);
+        let mut lines = BufReader::new(read).lines();
+        let session_id = open_one_session(&mut lines, &mut write).await;
+        let prompt = serde_json::json!({"jsonrpc": "2.0", "id": 3, "method": "session/prompt",
+            "params": {"sessionId": session_id,
+                "prompt": [{"type": "text", "text": "hello"}]}});
+        let cancel = serde_json::json!({"jsonrpc": "2.0", "method": "session/cancel",
+            "params": {"sessionId": session_id}});
+        write
+            .write_all(format!("{prompt}\n{cancel}\n").as_bytes())
+            .await
+            .unwrap();
+        loop {
+            let line = lines.next_line().await.unwrap().expect("a response");
+            let message: serde_json::Value = serde_json::from_str(&line).unwrap();
+            if message["id"] == 3 {
+                return message["result"]["stopReason"].clone();
+            }
+        }
+    };
+
+    let (_, stop_reason) = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        tokio::join!(serve, client)
+    })
+    .await
+    .expect("the prompt must be answered");
+    assert_eq!(stop_reason, "cancelled");
+}
+
+/// A disconnected connection keeps its `max_sessions` slot until its agent thread ends, so
+/// reconnecting cannot pile up agents that are still saving.
+#[tokio::test]
+async fn a_disconnected_agent_keeps_its_slot_until_it_ends() {
+    use tokio::io::AsyncWriteExt as _;
+
+    let ended = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let spawner: SendAgentSpawner = {
+        let ended = Arc::clone(&ended);
+        Arc::new(move |mut channel: LoopbackChannel, _, _| {
+            let ended = Arc::clone(&ended);
+            Box::pin(async move {
+                use zeph_core::channel::Channel as _;
+                while matches!(channel.recv().await, Ok(Some(_))) {}
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                ended.store(true, std::sync::atomic::Ordering::Release);
+            }) as Pin<Box<dyn std::future::Future<Output = ()> + 'static>>
+        })
+    };
+    let state = AcpHttpState::new(
+        spawner,
+        AcpServerConfig {
+            max_sessions: 1,
+            session_idle_timeout_secs: 1800,
+            ..Default::default()
+        },
+    );
+
+    let (id, handle) = crate::transport::http::create_connection(&state, "owner").unwrap();
+    let mut output = handle.output_tx.subscribe();
+    for (request_id, request) in [
+        serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": {"protocolVersion": 1}}),
+        serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "session/new",
+            "params": {"cwd": std::env::temp_dir(), "mcpServers": []}}),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        handle
+            .writer
+            .lock()
+            .await
+            .write_all(format!("{request}\n").as_bytes())
+            .await
+            .unwrap();
+        loop {
+            let line = output.recv().await.unwrap();
+            let message: serde_json::Value = serde_json::from_str(&line).unwrap();
+            if message["id"] == request_id + 1 {
+                break;
+            }
+        }
+    }
+
+    state.remove_connection(&id);
+    drop(handle);
+    assert!(
+        matches!(
+            crate::transport::http::create_connection(&state, "owner"),
+            Err(StatusCode::SERVICE_UNAVAILABLE)
+        ),
+        "the slot is still taken while the agent saves"
+    );
+
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while crate::transport::http::create_connection(&state, "owner").is_err() {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the slot must be freed when the agent thread ends");
+    assert!(ended.load(std::sync::atomic::Ordering::Acquire));
+}

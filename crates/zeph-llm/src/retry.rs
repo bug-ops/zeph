@@ -131,6 +131,9 @@ fn exhausted(response: reqwest::Response) -> Result<reqwest::Response, LlmError>
 /// attempt's `f().await`); retried attempts overwrite the previous sample so the value left behind
 /// belongs to the attempt whose response was used (issue #6549).
 ///
+/// `usage` is the chat usage slot: a `Some` also drops the previous response's usage, so only a
+/// chat request may pass it (issue #7439).
+///
 /// # Errors
 ///
 /// Returns [`LlmError::RateLimited`] when the last response was `429` and [`LlmError::Unavailable`]
