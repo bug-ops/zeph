@@ -188,7 +188,7 @@ pub struct CommandInfo {
     pub description: &'static str,
     /// Category for grouping in `/help`.
     pub category: SlashCategory,
-    /// Feature gate label, if this command is conditionally compiled.
+    /// Root-package cargo feature the command needs, shown as `[requires: ...]` in `/help`.
     pub feature_gate: Option<&'static str>,
 }
 
@@ -236,7 +236,9 @@ pub trait CommandHandler<Ctx: ?Sized>: Send + Sync {
     /// Category for grouping in `/help`.
     fn category(&self) -> SlashCategory;
 
-    /// Feature gate label, if this command is conditionally compiled.
+    /// Root-package cargo feature the command needs, or `None` when it is always available.
+    ///
+    /// A returned name must be declared in the root `Cargo.toml` `[features]` table.
     fn feature_gate(&self) -> Option<&'static str> {
         None
     }

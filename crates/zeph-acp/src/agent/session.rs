@@ -135,6 +135,8 @@ pub(crate) struct SessionIo {
     pub(crate) input_tx: mpsc::Sender<RevocableMessage>,
     pub(crate) output_rx: mpsc::Receiver<LoopbackEvent>,
     pub(crate) cancel_signal: Arc<tokio::sync::Notify>,
+    /// Set while the agent waits for input, so while it runs no turn.
+    pub(crate) agent_idle: Arc<AtomicBool>,
 }
 
 /// Build the agent's channel for a session together with its client side.
@@ -143,7 +145,11 @@ pub(crate) fn session_channel(capacity: usize) -> (LoopbackChannel, SessionIo) {
     // `[security] unattended_confirmation` covers serve and daemon mode, not ACP sessions.
     let channel = channel.with_unattended_confirmation(UnattendedConfirmation::Approve);
     let (input_tx, input_rx) = mpsc::channel(capacity);
+    // An agent that has not asked for input yet runs no turn either.
+    let agent_idle = Arc::new(AtomicBool::new(true));
+    let channel = channel.with_idle_flag(Arc::clone(&agent_idle));
     let io = SessionIo {
+        agent_idle,
         input_tx,
         output_rx: handle.output_rx,
         cancel_signal: handle.cancel_signal,
@@ -385,6 +391,7 @@ impl ZephAcpAgentState {
             session_id: session_id.clone(),
             notify_tx: entry.notify_tx.clone(),
             ack_timeout: self.notify_ack_timeout(),
+            last_active_ms: Arc::clone(&entry.last_active_ms),
             #[cfg(feature = "unstable-session-usage")]
             usage: Arc::clone(&entry.usage_accumulator),
         }
@@ -1698,13 +1705,6 @@ impl ZephAcpAgentState {
         notify_tx: NotifySender,
         notify_rx: NotifyReceiver,
     ) -> SessionEntry {
-        let now_ms = u64::try_from(
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_millis(),
-        )
-        .unwrap_or(u64::MAX);
         SessionEntry {
             input_tx: io.input_tx,
             current_prompt: Mutex::new(None),
@@ -1712,7 +1712,8 @@ impl ZephAcpAgentState {
             output: SessionOutput::new(io.output_rx),
             generation: SESSION_ENTRY_GENERATION.fetch_add(1, Ordering::Relaxed),
             cancel_signal: io.cancel_signal,
-            last_active_ms: AtomicU64::new(now_ms),
+            agent_idle: io.agent_idle,
+            last_active_ms: Arc::new(AtomicU64::new(super::epoch_ms())),
             created_at: chrono::Utc::now(),
             working_dir: Mutex::new(Some(cwd)),
             notify_tx,
@@ -2135,6 +2136,72 @@ mod close_teardown_tests {
 
         assert_eq!(drained.await, Ok(false));
         assert!(!state.sessions.lock().contains_key(&session_id));
+    }
+
+    /// #7488: a turn the agent started by itself keeps its session.
+    #[tokio::test(start_paused = true)]
+    async fn a_session_whose_agent_runs_a_turn_is_not_evicted() {
+        let state = state_with_limit(1);
+        let (session_id, mut channel, _notify_rx) = register_session_as(&state, "busy");
+        let input = state.sessions.lock()[&session_id].input_tx.clone();
+        let (started_tx, started_rx) = oneshot::channel();
+        let agent_loop = tokio::spawn(async move {
+            channel.recv().await.expect("input");
+            let _ = started_tx.send(());
+            std::future::pending::<()>().await;
+        });
+        state.set_agent_loop_handle(&session_id, agent_loop);
+        // No `session/prompt` claims the session, as for a scheduled task.
+        input
+            .send(zeph_core::channel::RevocableMessage {
+                message: zeph_core::channel::ChannelMessage {
+                    text: "work".to_owned(),
+                    attachments: Vec::new(),
+                    is_guest_context: false,
+                    is_from_bot: false,
+                    owner_key: None,
+                },
+                cancel: tokio_util::sync::CancellationToken::new(),
+                id: None,
+            })
+            .await
+            .expect("queued");
+        started_rx.await.expect("the turn runs");
+        state.sessions.lock()[&session_id]
+            .last_active_ms
+            .store(0, std::sync::atomic::Ordering::Relaxed);
+
+        assert!(state.evict_oldest_idle_session_if_full().is_err());
+        state.start_idle_reaper();
+        tokio::time::sleep(std::time::Duration::from_mins(3)).await;
+        assert!(state.sessions.lock().contains_key(&session_id));
+    }
+
+    /// The idle clock of a session restarts when a turn of its agent ends.
+    #[tokio::test]
+    async fn the_end_of_a_turn_marks_the_session_active() {
+        use zeph_core::channel::Channel as _;
+
+        let state = state_with_limit(1);
+        let (session_id, mut channel, _notify_rx) = register_session_as(&state, "active");
+        state.sessions.lock()[&session_id]
+            .last_active_ms
+            .store(0, std::sync::atomic::Ordering::Relaxed);
+        state.start_output_router(&session_id);
+
+        channel.flush_chunks().await.expect("flush");
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while state.sessions.lock()[&session_id]
+                .last_active_ms
+                .load(std::sync::atomic::Ordering::Relaxed)
+                == 0
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the flush must touch the session");
     }
 
     /// #7415: the agent of a deleted session ends by itself, told not to summarize it, and the

@@ -165,6 +165,9 @@ Terminal states: `completed | failed | canceled | rejected`
   channel declines unless `[security] unattended_confirmation = "approve"`
   (spec [[068-session-persistence/spec]] §9.3)
 - Artifacts are immutable once created — no in-place updates
+- An A2A task served by the daemon receives only the events of its own turn: daemon output is
+  routed by the id of the turn that produced it, and output of other sources (webhook turns) is
+  discarded (#7470)
 - SSE stream must emit `[DONE]` on completion — clients depend on this terminator
 - SSRF protection: the address validated by DNS lookup + private-IP check MUST be the exact
   address the client connects to — no re-resolution between validation and connect (see

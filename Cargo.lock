@@ -11665,6 +11665,7 @@ dependencies = [
  "url",
  "uuid",
  "wiremock",
+ "xattr",
  "zeph-common",
  "zeph-config",
  "zeph-db",

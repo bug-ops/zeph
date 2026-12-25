@@ -723,14 +723,16 @@ impl ShellExecutor {
     /// # Errors
     ///
     /// Returns an error string (surfaced at agent startup) when a registry entry's
-    /// `cwd` path does not exist, cannot be canonicalized, or escapes `allowed_paths`.
+    /// `cwd` path does not exist, cannot be canonicalized, or escapes `allowed_paths`, and
+    /// when `default_env` names no registry entry.
     pub fn with_environments(
         mut self,
-        environments: HashMap<String, ExecutionContext>,
+        mut environments: HashMap<String, ExecutionContext>,
         default_env: Option<String>,
     ) -> Result<Self, String> {
-        // Validate that all registered cwds exist and are under allowed_paths.
-        for (name, ctx) in &environments {
+        // Validate that all registered cwds exist and are under allowed_paths, and store them
+        // resolved, so that a later change of the process cwd does not move them.
+        for (name, ctx) in &mut environments {
             if let Some(cwd) = ctx.cwd() {
                 let canonical = cwd.canonicalize().map_err(|e| {
                     format!(
@@ -748,7 +750,15 @@ impl ShellExecutor {
                         cwd.display()
                     ));
                 }
+                *ctx = std::mem::take(ctx).with_cwd(canonical);
             }
+        }
+        if let Some(name) = &default_env
+            && !environments.contains_key(name)
+        {
+            return Err(format!(
+                "default_env '{name}' names no execution environment"
+            ));
         }
         self.environments = Arc::new(environments);
         self.default_env = default_env;
@@ -885,7 +895,10 @@ impl ShellExecutor {
 
         // Resolve with no call-site context so legacy path gets the same CWD/env
         // treatment as the structured-tool-call path (default_env, skill_env, blocklist).
-        let resolved = self.resolve_context(None)?;
+        let resolved = match self.resolve_context(None) {
+            Ok(resolved) => resolved,
+            Err(e) => return Err(self.refuse(&blocks.join("\n"), None, e.into()).await),
+        };
 
         let mut outputs = Vec::with_capacity(blocks.len());
         let mut cumulative_filter_stats: Option<FilterStats> = None;
@@ -1012,26 +1025,15 @@ impl ShellExecutor {
         resolved: &ResolvedContext,
         tool_call_id: Option<&zeph_common::ToolExecutionId>,
     ) -> Result<CompletedRun, ToolError> {
-        self.check_permissions(command, skip_confirm).await?;
-        self.validate_sandbox_with_cwd(command, &resolved.cwd)?;
+        let admitted = self
+            .check_command(command, skip_confirm, &resolved.cwd)
+            .and_then(|()| Ok(self.capture_snapshot_for(command, &resolved.cwd)?));
+        let (snapshot, snapshot_warning) = match admitted {
+            Ok(admitted) => admitted,
+            Err(refusal) => return Err(self.refuse(command, Some(resolved), refusal).await),
+        };
 
-        let (snapshot, snapshot_warning, snap_paths) =
-            self.capture_snapshot_for(command, &resolved.cwd)?;
-
-        if let Some(ref tx) = self.tool_event_tx {
-            let sandbox_profile = self
-                .sandbox_policy
-                .as_ref()
-                .map(|p| format!("{:?}", p.profile));
-            // Non-terminal streaming event: use try_send (drop on full).
-            let _ = tx.try_send(ToolEvent::Started {
-                tool_name: ToolName::new("bash"),
-                command: command.to_owned(),
-                sandbox_profile,
-                resolved_cwd: Some(resolved.cwd.display().to_string()),
-                execution_env: resolved.name.clone(),
-            });
-        }
+        self.emit_started(command, resolved);
 
         let start = Instant::now();
         let sandbox_pair = self
@@ -1073,7 +1075,7 @@ impl ShellExecutor {
             && self.checkpoints_enabled
             && !cancelled
         {
-            self.record_checkpoint(surviving, command, snap_paths);
+            self.record_checkpoint(surviving, command);
         }
 
         if cancelled {
@@ -1127,35 +1129,77 @@ impl ShellExecutor {
         })
     }
 
-    #[expect(
-        clippy::type_complexity,
-        reason = "This tuple is a private one-use result shape, so a named type would add indirection."
-    )]
+    fn emit_started(&self, command: &str, resolved: &ResolvedContext) {
+        if let Some(ref tx) = self.tool_event_tx {
+            let sandbox_profile = self
+                .sandbox_policy
+                .as_ref()
+                .map(|p| format!("{:?}", p.profile));
+            // Non-terminal streaming event: use try_send (drop on full).
+            let _ = tx.try_send(ToolEvent::Started {
+                tool_name: ToolName::new("bash"),
+                command: command.to_owned(),
+                sandbox_profile,
+                resolved_cwd: Some(resolved.cwd.display().to_string()),
+                execution_env: resolved.name.clone(),
+            });
+        }
+    }
+
     fn capture_snapshot_for(
         &self,
         block: &str,
         cwd: &std::path::Path,
-    ) -> Result<
-        (
-            Option<TransactionSnapshot>,
-            Option<String>,
-            Vec<std::path::PathBuf>,
-        ),
-        ToolError,
-    > {
+    ) -> Result<(Option<TransactionSnapshot>, Option<String>), ToolError> {
         if !(self.transactional || self.checkpoints_enabled) || !is_write_command(block) {
-            return Ok((None, None, Vec::new()));
+            return Ok((None, None));
         }
-        let raw_paths = affected_paths(block, cwd, &self.transaction_scope_matchers);
-        if raw_paths.is_empty() {
-            return Ok((None, None, Vec::new()));
+        let affected = affected_paths(block, cwd, &self.transaction_scope_matchers);
+        let mut named = self.confined(affected.named, cwd);
+        let mut bare = self.confined(affected.bare, cwd);
+        bare.retain(|path| !named.contains(path));
+        if self.snapshot_required {
+            named.append(&mut bare);
         }
-        // Filter out paths that would escape the sandbox before capturing.
-        // `affected_paths()` strips redirect operators (`>`, `>>`, `2>`) and yields bare path
-        // strings; glued redirect tokens (e.g. `>../../etc/foo`) can produce out-of-sandbox
-        // paths that `validate_sandbox_with_cwd` never saw.  Reject any path with traversal
-        // sequences or that falls outside `allowed_paths_canonical`.
-        let paths: Vec<std::path::PathBuf> = raw_paths
+        if named.is_empty() && bare.is_empty() {
+            return Ok((None, None));
+        }
+        match TransactionSnapshot::capture_with_optional(&named, &bare, self.max_snapshot_bytes) {
+            Ok((snap, left_out)) => {
+                tracing::debug!(
+                    files = snap.file_count(),
+                    bytes = snap.total_bytes(),
+                    "transaction snapshot captured"
+                );
+                let warning = (!left_out.is_empty())
+                    .then(|| format!("[warn] not covered by rollback: {}", left_out.join("; ")));
+                Ok(((snap.file_count() > 0).then_some(snap), warning))
+            }
+            Err(e) if self.snapshot_required => Err(ToolError::SnapshotFailed {
+                reason: e.to_string(),
+            }),
+            Err(e) => {
+                tracing::warn!(err = %e, "transaction snapshot failed, proceeding without rollback");
+                Ok((
+                    None,
+                    Some(format!("[warn] snapshot failed: {e}; rollback unavailable")),
+                ))
+            }
+        }
+    }
+
+    /// Resolve `written` against `cwd` and drop what lies outside the sandbox.
+    ///
+    /// `affected_paths()` strips redirect operators (`>`, `>>`, `2>`) and yields bare path
+    /// strings; glued redirect tokens (e.g. `>../../etc/foo`) can produce out-of-sandbox
+    /// paths that `validate_sandbox_with_cwd` never saw.  Reject any path with traversal
+    /// sequences or that falls outside `allowed_paths_canonical`.
+    fn confined(
+        &self,
+        written: Vec<std::path::PathBuf>,
+        cwd: &std::path::Path,
+    ) -> Vec<std::path::PathBuf> {
+        written
             .into_iter()
             .filter_map(|written| {
                 if has_traversal(&written.to_string_lossy()) {
@@ -1183,31 +1227,7 @@ impl ShellExecutor {
                 }
                 Some(path)
             })
-            .collect();
-        if paths.is_empty() {
-            return Ok((None, None, Vec::new()));
-        }
-        match TransactionSnapshot::capture(&paths, self.max_snapshot_bytes) {
-            Ok(snap) => {
-                tracing::debug!(
-                    files = snap.file_count(),
-                    bytes = snap.total_bytes(),
-                    "transaction snapshot captured"
-                );
-                Ok((Some(snap), None, paths))
-            }
-            Err(e) if self.snapshot_required => Err(ToolError::SnapshotFailed {
-                reason: e.to_string(),
-            }),
-            Err(e) => {
-                tracing::warn!(err = %e, "transaction snapshot failed, proceeding without rollback");
-                Ok((
-                    None,
-                    Some(format!("[warn] snapshot failed: {e}; rollback unavailable")),
-                    Vec::new(),
-                ))
-            }
-        }
+            .collect()
     }
 
     /// Perform auto-rollback if conditions are met, consuming the snapshot.
@@ -1258,51 +1278,62 @@ impl ShellExecutor {
         if !should_rollback {
             return RollbackStep::Kept(snap);
         }
-        match snap.rollback() {
+        let (result, event) = match snap.rollback() {
             Ok(report) => {
                 tracing::info!(
                     restored = report.restored_count,
                     deleted = report.deleted_count,
                     "transaction rollback completed"
                 );
-                self.record_audit(
-                    block,
+                (
                     AuditResult::Rollback {
                         restored: report.restored_count,
                         deleted: report.deleted_count,
                     },
-                    duration_ms,
-                    None,
-                    Some(exit_code),
-                    false,
-                    None,
-                );
-                RollbackStep::RolledBack(Some(ToolEvent::Rollback {
-                    tool_name: ToolName::new("bash"),
-                    command: block.to_owned(),
-                    restored_count: report.restored_count,
-                    deleted_count: report.deleted_count,
-                }))
+                    Some(ToolEvent::Rollback {
+                        tool_name: ToolName::new("bash"),
+                        command: block.to_owned(),
+                        restored_count: report.restored_count,
+                        deleted_count: report.deleted_count,
+                    }),
+                )
             }
             Err(e) => {
                 tracing::error!(err = %e, "transaction rollback failed");
-                RollbackStep::RolledBack(None)
+                (
+                    AuditResult::RollbackFailed {
+                        restored: e.report.restored_count,
+                        deleted: e.report.deleted_count,
+                        failed: e.failed_count,
+                        message: e.first.to_string(),
+                    },
+                    None,
+                )
             }
-        }
+        };
+        self.record_audit(
+            block,
+            result,
+            duration_ms,
+            None,
+            Some(exit_code),
+            false,
+            None,
+        );
+        RollbackStep::RolledBack(event)
     }
 
     /// Record a checkpoint for the given command if checkpoints are enabled.
     ///
     /// Called after `maybe_rollback` returns `Some` (snapshot survived). The snapshot
     /// is consumed into the checkpoint stack; the redo stack is cleared per the standard
-    /// undo/redo invariant.
-    fn record_checkpoint(
-        &self,
-        snap: TransactionSnapshot,
-        command: &str,
-        paths: Vec<std::path::PathBuf>,
-    ) {
+    /// undo/redo invariant. A command that changed none of the captured files records nothing.
+    fn record_checkpoint(&self, mut snap: TransactionSnapshot, command: &str) {
         use std::time::{SystemTime, UNIX_EPOCH};
+        let paths = snap.retain_changed();
+        if paths.is_empty() {
+            return;
+        }
         let captured_at_secs = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
@@ -1424,12 +1455,39 @@ impl ShellExecutor {
         }
     }
 
+    /// The checks that precede every command, foreground and background.
+    fn check_command(
+        &self,
+        command: &str,
+        skip_confirm: bool,
+        cwd: &std::path::Path,
+    ) -> Result<(), Refusal> {
+        self.check_permissions(command, skip_confirm)?;
+        self.validate_sandbox_with_cwd(command, cwd)?;
+        Ok(())
+    }
+
+    /// Record why a call ended before any command ran, and return its error.
+    ///
+    /// Every such exit goes through here, so that none is left out of the audit log.
+    async fn refuse(
+        &self,
+        command: &str,
+        resolved: Option<&ResolvedContext>,
+        refusal: Refusal,
+    ) -> ToolError {
+        match refusal {
+            Refusal::Confirm(error) => error,
+            Refusal::Final { error, result } => {
+                self.record_audit(command, result, 0, Some(&error), None, false, resolved);
+                self.flush_audit().await;
+                error
+            }
+        }
+    }
+
     /// Check blocklist, permission policy, and confirmation requirements for `block`.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "This function keeps one cohesive protocol flow together; splitting it would obscure the control flow."
-    )]
-    async fn check_permissions(&self, block: &str, skip_confirm: bool) -> Result<(), ToolError> {
+    fn check_permissions(&self, block: &str, skip_confirm: bool) -> Result<(), Refusal> {
         // Deobfuscate before any policy check to prevent bypass via encoding tricks.
         let normalized = deobfuscate::deobfuscate(block);
         let effective = normalized.as_str();
@@ -1442,39 +1500,22 @@ impl ShellExecutor {
             .find_blocked_command(block)
             .or_else(|| self.find_blocked_command(effective));
         if let Some(blocked) = blocked_cmd {
-            let fix = safe_fix::suggest_fix(effective);
-            let err = if let Some(suggestion) = fix {
-                let reason = format!("{blocked} — suggestion: {}", suggestion.alternative);
-                self.log_audit(
-                    block,
-                    AuditResult::Blocked {
-                        reason: format!("blocked command: {reason}"),
+            return Err(if let Some(suggestion) = safe_fix::suggest_fix(effective) {
+                let reason = format!(
+                    "blocked command: {blocked} — suggestion: {}",
+                    suggestion.alternative
+                );
+                Refusal::blocked(
+                    ToolError::BlockedWithFix {
+                        command: blocked,
+                        suggestion: Some(suggestion),
                     },
-                    0,
-                    None,
-                    None,
-                    false,
+                    reason,
                 )
-                .await;
-                ToolError::BlockedWithFix {
-                    command: blocked,
-                    suggestion: Some(suggestion),
-                }
             } else {
-                self.log_audit(
-                    block,
-                    AuditResult::Blocked {
-                        reason: format!("blocked command: {blocked}"),
-                    },
-                    0,
-                    None,
-                    None,
-                    false,
-                )
-                .await;
-                ToolError::Blocked { command: blocked }
-            };
-            return Err(err);
+                let reason = format!("blocked command: {blocked}");
+                Refusal::blocked(ToolError::Blocked { command: blocked }, reason)
+            });
         }
 
         if let Some(ref policy) = self.permission_policy {
@@ -1489,23 +1530,15 @@ impl ShellExecutor {
                             command: effective.to_owned(),
                         },
                     };
-                    self.log_audit(
-                        block,
-                        AuditResult::Blocked {
-                            reason: "denied by permission policy".to_owned(),
-                        },
-                        0,
-                        None,
-                        None,
-                        false,
-                    )
-                    .await;
-                    return Err(err);
+                    return Err(Refusal::blocked(
+                        err,
+                        "denied by permission policy".to_owned(),
+                    ));
                 }
                 PermissionAction::Ask if !skip_confirm => {
-                    return Err(ToolError::ConfirmationRequired {
+                    return Err(Refusal::Confirm(ToolError::ConfirmationRequired {
                         command: effective.to_owned(),
-                    });
+                    }));
                 }
                 _ => {}
             }
@@ -1516,9 +1549,9 @@ impl ShellExecutor {
                 .find_confirm_command(block)
                 .or_else(|| self.find_confirm_command(effective));
             if let Some(pattern) = confirm_pattern {
-                return Err(ToolError::ConfirmationRequired {
+                return Err(Refusal::Confirm(ToolError::ConfirmationRequired {
                     command: pattern.to_owned(),
-                });
+                }));
             }
         }
 
@@ -1532,12 +1565,16 @@ impl ShellExecutor {
                     score = verdict.cumulative_score,
                     "risk chain threshold exceeded"
                 );
-                return Err(ToolError::Blocked {
-                    command: format!(
-                        "risk chain blocked: {} (score {:.2})",
-                        chain_name, verdict.cumulative_score
-                    ),
-                });
+                let reason = format!(
+                    "risk chain blocked: {} (score {:.2})",
+                    chain_name, verdict.cumulative_score
+                );
+                return Err(Refusal::blocked(
+                    ToolError::Blocked {
+                        command: reason.clone(),
+                    },
+                    reason,
+                ));
             }
         }
 
@@ -1549,7 +1586,7 @@ impl ShellExecutor {
     /// Implements the 6-step merge defined in the per-turn env spec:
     /// 1. Base = inherited process env.
     /// 2. Filter `env_blocklist`.
-    /// 3. Apply `skill_env` overrides.
+    /// 3. Apply `skill_env` overrides, except blocklisted keys.
     /// 4. If `ctx` or `default_env` points to a named registry entry, apply its overrides.
     /// 5. Apply call-site `ctx.env_overrides`.
     /// 6. If context is untrusted, re-apply `env_blocklist` to strip any re-introduced keys.
@@ -1565,16 +1602,11 @@ impl ShellExecutor {
         let mut env: HashMap<String, String> = std::env::vars().collect();
 
         // Step 2: filter env_blocklist (prefix match).
-        env.retain(|k, _| {
-            !self
-                .env_blocklist
-                .iter()
-                .any(|prefix| k.starts_with(prefix.as_str()))
-        });
+        env.retain(|k, _| !self.is_env_blocked(k));
 
-        // Step 3: apply skill_env.
+        // Step 3: apply skill_env. Filtered here: a trusted context skips step 6.
         if let Some(skill) = self.skill_env.read().as_ref() {
-            for (k, v) in skill {
+            for (k, v) in skill.iter().filter(|(k, _)| !self.is_env_blocked(k)) {
                 env.insert(k.clone(), v.clone());
             }
         }
@@ -1631,12 +1663,7 @@ impl ShellExecutor {
 
         // Step 6: re-apply blocklist for untrusted contexts (prefix match).
         if !trusted {
-            env.retain(|k, _| {
-                !self
-                    .env_blocklist
-                    .iter()
-                    .any(|prefix| k.starts_with(prefix.as_str()))
-            });
+            env.retain(|k, _| !self.is_env_blocked(k));
         }
 
         // Resolve final CWD: override (canonicalized) or process CWD.
@@ -1676,6 +1703,12 @@ impl ShellExecutor {
             name: resolved_name,
             trusted,
         })
+    }
+
+    fn is_env_blocked(&self, key: &str) -> bool {
+        self.env_blocklist
+            .iter()
+            .any(|prefix| key.starts_with(prefix.as_str()))
     }
 
     /// Resolve the process cwd for the no-`cwd_override` fallback, clamped into the
@@ -2037,7 +2070,15 @@ impl ShellExecutor {
         if call.tool_id != "bash" {
             return Ok(None);
         }
-        let params: BashParams = crate::executor::deserialize_params(&call.params)?;
+        let params: BashParams = match crate::executor::deserialize_params(&call.params) {
+            Ok(params) => params,
+            Err(e) => {
+                let command = call.params.get("command").and_then(|v| v.as_str());
+                return Err(self
+                    .refuse(command.unwrap_or_default(), None, e.into())
+                    .await);
+            }
+        };
         if params.command.is_empty() {
             return Ok(None);
         }
@@ -2045,7 +2086,10 @@ impl ShellExecutor {
 
         // Resolve per-turn execution context — done before the background branch so that
         // background tasks also receive the correct env and CWD (spec §6).
-        let resolved = self.resolve_context(call.context.as_ref())?;
+        let resolved = match self.resolve_context(call.context.as_ref()) {
+            Ok(resolved) => resolved,
+            Err(e) => return Err(self.refuse(command, None, e.into()).await),
+        };
 
         if params.background {
             let run_id = self
@@ -2121,19 +2165,18 @@ impl ShellExecutor {
         use std::sync::atomic::Ordering;
 
         if self.shutting_down.load(Ordering::Acquire) {
-            self.audit_refused_spawn(
-                command,
+            let refusal = Refusal::blocked(
+                ToolError::Blocked {
+                    command: command.to_owned(),
+                },
                 "background run refused: the executor is shutting down".to_owned(),
-                resolved,
-            )
-            .await;
-            return Err(ToolError::Blocked {
-                command: command.to_owned(),
-            });
+            );
+            return Err(self.refuse(command, Some(resolved), refusal).await);
         }
 
-        self.check_permissions(command, skip_confirm).await?;
-        self.validate_sandbox_with_cwd(command, &resolved.cwd)?;
+        if let Err(refusal) = self.check_command(command, skip_confirm, &resolved.cwd) {
+            return Err(self.refuse(command, Some(resolved), refusal).await);
+        }
 
         let run_id = RunId::new();
         let abort = CancellationToken::new();
@@ -2158,9 +2201,13 @@ impl ShellExecutor {
                 "background run cap reached (max_background_runs={})",
                 self.max_background_runs
             );
-            self.audit_refused_spawn(command, reason.clone(), resolved)
-                .await;
-            return Err(ToolError::Blocked { command: reason });
+            let refusal = Refusal::blocked(
+                ToolError::Blocked {
+                    command: reason.clone(),
+                },
+                reason,
+            );
+            return Err(self.refuse(command, Some(resolved), refusal).await);
         }
 
         let tool_event_tx = self.tool_event_tx.clone();
@@ -2215,20 +2262,6 @@ impl ShellExecutor {
         self.flush_audit().await;
 
         Ok(run_id)
-    }
-
-    /// Audit a background spawn that was turned down.
-    async fn audit_refused_spawn(&self, command: &str, reason: String, resolved: &ResolvedContext) {
-        self.log_audit_with_context(
-            command,
-            AuditResult::Blocked { reason },
-            0,
-            None,
-            None,
-            false,
-            resolved,
-        )
-        .await;
     }
 
     /// Cancel all in-flight background runs.
@@ -3158,6 +3191,43 @@ impl CompletedRun {
         match &self.snapshot_warning {
             Some(warn) => format!("{warn}\n$ {command}\n{filtered}"),
             None => format!("$ {command}\n{filtered}"),
+        }
+    }
+}
+
+/// Why a call ended before any command ran.
+enum Refusal {
+    /// The user is asked first; the call is not over, so nothing is recorded.
+    Confirm(ToolError),
+    /// The call is turned down or failed, and gets one audit entry.
+    Final {
+        error: ToolError,
+        result: AuditResult,
+    },
+}
+
+impl Refusal {
+    fn blocked(error: ToolError, reason: String) -> Self {
+        Self::Final {
+            error,
+            result: AuditResult::Blocked { reason },
+        }
+    }
+}
+
+impl From<ToolError> for Refusal {
+    fn from(error: ToolError) -> Self {
+        match error {
+            ToolError::SandboxViolation { .. } => {
+                let reason = error.to_string();
+                Self::blocked(error, reason)
+            }
+            _ => Self::Final {
+                result: AuditResult::Error {
+                    message: error.to_string(),
+                },
+                error,
+            },
         }
     }
 }

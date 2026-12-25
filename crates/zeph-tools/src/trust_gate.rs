@@ -370,9 +370,15 @@ impl<T: ToolExecutor> TrustGateExecutor<T> {
         // execute arbitrary code via build.rs/proc-macros) falls through to the Ask
         // default below; see #5575.
         // ReadOnly mode is excluded: its allowlist is enforced inside policy.check().
+        //
+        // INVARIANT: the executor of `bash_stdin` MUST ask through its own permission gate on
+        // every call and refuse without one (`AcpShellExecutor`). Asking here as well would hold
+        // the write until the whole batch, the `bash` call it feeds included, has ended (#7486).
         if self.policy.autonomy_level() == AutonomyLevel::Supervised
             && self.policy.rules().get(tool_id).is_none()
-            && (self.is_mcp_tool(tool_id) || crate::permissions::is_readonly_tool(tool_id))
+            && (self.is_mcp_tool(tool_id)
+                || crate::permissions::is_readonly_tool(tool_id)
+                || tool_id == "bash_stdin")
         {
             return Ok(());
         }
@@ -1685,5 +1691,57 @@ mod tests {
         // This is intentional — prevents a renamed MCP wrapper from bypassing the gate.
         assert!(is_quarantine_denied("foo_invoke_skill"));
         assert!(is_quarantine_denied("foo_load_skill"));
+    }
+
+    // --- #7486: `bash_stdin` is asked for by its own executor ---
+
+    fn supervised() -> PermissionPolicy {
+        PermissionPolicy::from_legacy(&[], &[]).with_autonomy(AutonomyLevel::Supervised)
+    }
+
+    async fn bash_stdin_through(
+        policy: PermissionPolicy,
+        trust: SkillTrustLevel,
+    ) -> Result<Option<ToolOutput>, ToolError> {
+        let gate = TrustGateExecutor::new(MockExecutor, policy);
+        gate.set_effective_trust(trust);
+        gate.execute_tool_call(&make_call("bash_stdin")).await
+    }
+
+    #[tokio::test]
+    async fn supervised_bash_stdin_without_a_rule_is_not_asked_here() {
+        let result = bash_stdin_through(supervised(), SkillTrustLevel::Trusted).await;
+        assert_matches!(result, Ok(Some(_)));
+    }
+
+    #[tokio::test]
+    async fn an_explicit_bash_stdin_rule_still_applies() {
+        for (action, asks) in [
+            (PermissionAction::Ask, true),
+            (PermissionAction::Deny, false),
+        ] {
+            let policy = policy_for("bash_stdin", &[("*", action)]);
+            let result = bash_stdin_through(policy, SkillTrustLevel::Trusted).await;
+            if asks {
+                assert_matches!(result, Err(ToolError::ConfirmationRequired { .. }));
+            } else {
+                assert_matches!(result, Err(ToolError::Blocked { .. }));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn bash_stdin_is_denied_like_bash_under_restricted_trust() {
+        for trust in [SkillTrustLevel::Blocked, SkillTrustLevel::Quarantined] {
+            let result = bash_stdin_through(supervised(), trust).await;
+            assert_matches!(result, Err(ToolError::Blocked { .. }), "{trust:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn read_only_mode_denies_bash_stdin() {
+        let policy = PermissionPolicy::default().with_autonomy(AutonomyLevel::ReadOnly);
+        let result = bash_stdin_through(policy, SkillTrustLevel::Trusted).await;
+        assert_matches!(result, Err(ToolError::Blocked { .. }));
     }
 }

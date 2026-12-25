@@ -31,7 +31,7 @@ use futures::future::BoxFuture;
 use futures::stream::{FuturesUnordered, StreamExt as _};
 use schemars::JsonSchema;
 use serde::Deserialize;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 use zeph_tools::{
     ToolCall, ToolError, ToolOutput,
@@ -179,7 +179,9 @@ struct TerminalRequest {
 
 struct StdinWriteRequest {
     session_id: acp::v1::schema::SessionId,
-    terminal_id: acp::v1::schema::TerminalId,
+    /// `None` for the one command that is running: the model learns a terminal id only from the
+    /// result of a command that has ended (#7486).
+    terminal_id: Option<acp::v1::schema::TerminalId>,
     data: Vec<u8>,
     reply: oneshot::Sender<Result<(), AcpError>>,
 }
@@ -284,7 +286,7 @@ impl AcpShellExecutor {
             });
         }
 
-        let terminal_id: acp::v1::schema::TerminalId = params.terminal_id.clone().into();
+        let terminal_id = params.terminal_id.clone().map(Into::into);
         let (reply_tx, reply_rx) = oneshot::channel();
         self.request_tx
             .send(TerminalMessage::WriteStdin(StdinWriteRequest {
@@ -297,11 +299,10 @@ impl AcpShellExecutor {
             .map_err(|_| ToolError::InvalidParams {
                 message: "terminal handler closed".into(),
             })?;
+        // A dropped reply means the command ended before the write was sent.
         reply_rx
             .await
-            .map_err(|_| ToolError::InvalidParams {
-                message: "terminal handler closed".into(),
-            })?
+            .unwrap_or(Err(AcpError::BrokenPipe))
             .map_err(|e| ToolError::InvalidParams {
                 message: e.to_string(),
             })?;
@@ -311,7 +312,10 @@ impl AcpShellExecutor {
             summary: format!(
                 "wrote {} bytes to stdin of {}",
                 params.data.len(),
-                params.terminal_id
+                params
+                    .terminal_id
+                    .as_deref()
+                    .unwrap_or("the running command")
             ),
             blocks_executed: 1,
             filter_stats: None,
@@ -360,7 +364,8 @@ struct BashParams {
 
 #[derive(Deserialize, JsonSchema)]
 struct BashStdinParams {
-    terminal_id: String,
+    #[serde(default)]
+    terminal_id: Option<String>,
     data: String,
 }
 
@@ -385,7 +390,7 @@ impl zeph_tools::ToolExecutor for AcpShellExecutor {
         if self.permission_gate.is_some() {
             defs.push(ToolDef {
                 id: "bash_stdin".into(),
-                description: "Write data to stdin of a running terminal process.\n\nParameters: terminal_id (string, required) - terminal to write to; data (string, required) - stdin data\nReturns: confirmation\nErrors: terminal not found; terminal process exited\nExample: {\"terminal_id\": \"term-1\", \"data\": \"yes\\n\"}".into(),
+                description: "Write data to stdin of a running terminal process. A bash call returns only once its command has ended, so send the input in the same response, after the bash call that reads it.\n\nParameters: data (string, required) - stdin data; terminal_id (string, optional) - terminal to write to, omit it for the command that is running\nReturns: confirmation\nErrors: no single command is running; terminal process exited\nExample: {\"data\": \"yes\\n\"}".into(),
                 schema: schemars::schema_for!(BashStdinParams),
                 invocation: InvocationHint::ToolCall,
                 output_schema: None,
@@ -524,6 +529,12 @@ async fn forward_stdin_via_ext(
         .map_err(|e| AcpError::ClientError(e.to_string()))
 }
 
+/// One stdin write on its way to the client, answered once the client has acknowledged it.
+struct StdinChunk {
+    data: Vec<u8>,
+    reply: oneshot::Sender<Result<(), AcpError>>,
+}
+
 /// Background pump: drains bounded stdin channel at ≤100 msg/sec (MED-02).
 ///
 /// REQ-P23-3: on any error from `ext_method`, cancels the token and exits.
@@ -531,13 +542,13 @@ async fn run_stdin_pump(
     conn: Arc<acp::v1::ConnectionTo<acp::Client>>,
     session_id: acp::v1::schema::SessionId,
     terminal_id: acp::v1::schema::TerminalId,
-    mut data_rx: mpsc::Receiver<Vec<u8>>,
+    mut data_rx: mpsc::Receiver<StdinChunk>,
     cancel: CancellationToken,
 ) {
     let mut interval = tokio::time::interval(STDIN_RATE_INTERVAL);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
-        let data = tokio::select! {
+        let StdinChunk { data, reply } = tokio::select! {
             () = cancel.cancelled() => break,
             msg = data_rx.recv() => match msg {
                 Some(d) => d,
@@ -549,11 +560,78 @@ async fn run_stdin_pump(
             () = cancel.cancelled() => break,
             _ = interval.tick() => {}
         }
-        if let Err(e) = forward_stdin_via_ext(&conn, &session_id, &terminal_id, data).await {
+        let result = tokio::time::timeout(
+            TERMINAL_CONTROL_TIMEOUT,
+            forward_stdin_via_ext(&conn, &session_id, &terminal_id, data),
+        )
+        .await
+        .unwrap_or_else(|_| Err(AcpError::ClientError("stdin write timed out".to_owned())));
+        let failed = result.is_err();
+        if let Err(e) = &result {
             // REQ-P23-3: no panics, log and cancel.
             tracing::warn!(%terminal_id, error = %e, "stdin pump error — cancelling");
             cancel.cancel();
+        }
+        reply.send(result).ok();
+        if failed {
             break;
+        }
+    }
+}
+
+/// What a write to stdin needs to know about the commands of the session.
+#[derive(Default)]
+struct RunningCommands {
+    /// Commands whose terminal the client has not created yet.
+    creating: usize,
+    terminals: Vec<String>,
+    /// Terminals released and not created again; a client may still accept writes to one.
+    released: std::collections::HashSet<String>,
+}
+
+/// The stdin pump of every terminal that has been written to.
+#[derive(Default)]
+struct StdinPumps {
+    pumps: std::collections::HashMap<String, (mpsc::Sender<StdinChunk>, CancellationToken)>,
+}
+
+impl StdinPumps {
+    /// Queue a write to `terminal_id`; the pump answers `reply`.
+    fn write(
+        &mut self,
+        conn: &Arc<acp::v1::ConnectionTo<acp::Client>>,
+        session_id: acp::v1::schema::SessionId,
+        terminal_id: acp::v1::schema::TerminalId,
+        chunk: StdinChunk,
+    ) {
+        let key = terminal_id.to_string();
+        // Lazily start a bounded pump task per terminal. MED-02.
+        let (data_tx, cancel) = self.pumps.entry(key).or_insert_with(|| {
+            let (tx, rx) = mpsc::channel::<StdinChunk>(STDIN_CHANNEL_CAPACITY);
+            let token = CancellationToken::new();
+            // EXEMPT(#5144): per-terminal stdin pump with dedicated CancellationToken
+            // and map-based lifecycle (stdin_pumps); supervisor adds no value here.
+            tokio::spawn(run_stdin_pump(
+                conn.clone(),
+                session_id,
+                terminal_id,
+                rx,
+                token.clone(),
+            ));
+            (tx, token)
+        });
+        if cancel.is_cancelled() {
+            chunk.reply.send(Err(AcpError::BrokenPipe)).ok();
+        } else if let Err(e) = data_tx.try_send(chunk) {
+            // Bounded send: a full channel is back-pressure.
+            e.into_inner().reply.send(Err(AcpError::BrokenPipe)).ok();
+        }
+    }
+
+    /// Cancel the pump of a released terminal. REQ-P23-4.
+    fn release(&mut self, terminal_id: &str) {
+        if let Some((_, token)) = self.pumps.remove(terminal_id) {
+            token.cancel();
         }
     }
 }
@@ -566,13 +644,13 @@ async fn run_terminal_handler(
     conn: Arc<acp::v1::ConnectionTo<acp::Client>>,
     mut rx: mpsc::Receiver<TerminalMessage>,
 ) {
-    // Maps terminal_id -> (bounded stdin sender, CancellationToken). MED-02, REQ-P23-4.
-    let mut stdin_pumps: std::collections::HashMap<
-        String,
-        (mpsc::Sender<Vec<u8>>, CancellationToken),
-    > = std::collections::HashMap::new();
+    let mut stdin = StdinPumps::default();
+    let running = Arc::new(watch::Sender::new(RunningCommands::default()));
     // Each resolves to the id of a terminal that is done with its stdin pump.
     let mut in_flight: FuturesUnordered<BoxFuture<'static, Option<String>>> =
+        FuturesUnordered::new();
+    // Writes that name no terminal, waiting for the commands before them to have one.
+    let mut unaddressed: FuturesUnordered<BoxFuture<'static, StdinWriteRequest>> =
         FuturesUnordered::new();
     let mut open = true;
 
@@ -580,11 +658,28 @@ async fn run_terminal_handler(
         let msg = tokio::select! {
             msg = rx.recv(), if open => msg,
             Some(finished) = in_flight.next() => {
-                // Cancel stdin pump when terminal completes. REQ-P23-4.
-                if let Some(terminal_id) = finished
-                    && let Some((_, token)) = stdin_pumps.remove(&terminal_id)
-                {
-                    token.cancel();
+                if let Some(terminal_id) = finished {
+                    stdin.release(&terminal_id);
+                }
+                continue;
+            }
+            Some(req) = unaddressed.next() => {
+                // A cancelled write would reach the stdin of whatever runs now.
+                if req.reply.is_closed() {
+                    continue;
+                }
+                let target = match running.borrow().terminals.as_slice() {
+                    [only] => Ok(acp::v1::schema::TerminalId::from(only.clone())),
+                    others => Err(AcpError::NoStdinTarget { running: others.len() }),
+                };
+                match target {
+                    Ok(terminal_id) => {
+                        let chunk = StdinChunk { data: req.data, reply: req.reply };
+                        stdin.write(&conn, req.session_id, terminal_id, chunk);
+                    }
+                    Err(e) => {
+                        req.reply.send(Err(e)).ok();
+                    }
                 }
                 continue;
             }
@@ -596,35 +691,29 @@ async fn run_terminal_handler(
         };
         match msg {
             TerminalMessage::Execute(req) => {
-                in_flight.push(Box::pin(run_command(Arc::clone(&conn), req)));
+                running.send_modify(|commands| commands.creating += 1);
+                let running = Arc::clone(&running);
+                in_flight.push(Box::pin(run_command(Arc::clone(&conn), req, running)));
             }
-            TerminalMessage::WriteStdin(req) => {
-                let tid_str = req.terminal_id.to_string();
-
-                // Lazily start a bounded pump task per terminal. MED-02.
-                let (data_tx, cancel) = stdin_pumps.entry(tid_str).or_insert_with(|| {
-                    let (tx, rx) = mpsc::channel::<Vec<u8>>(STDIN_CHANNEL_CAPACITY);
-                    let token = CancellationToken::new();
-                    // EXEMPT(#5144): per-terminal stdin pump with dedicated CancellationToken
-                    // and map-based lifecycle (stdin_pumps); supervisor adds no value here.
-                    tokio::spawn(run_stdin_pump(
-                        conn.clone(),
-                        req.session_id.clone(),
-                        req.terminal_id.clone(),
-                        rx,
-                        token.clone(),
-                    ));
-                    (tx, token)
-                });
-
-                let result = if cancel.is_cancelled() {
-                    Err(AcpError::BrokenPipe)
+            TerminalMessage::WriteStdin(mut req) => {
+                if let Some(terminal_id) = req.terminal_id.take() {
+                    if running.borrow().released.contains(&terminal_id.to_string()) {
+                        req.reply.send(Err(AcpError::BrokenPipe)).ok();
+                        continue;
+                    }
+                    let chunk = StdinChunk {
+                        data: req.data,
+                        reply: req.reply,
+                    };
+                    stdin.write(&conn, req.session_id, terminal_id, chunk);
                 } else {
-                    // Bounded send — returns Err if channel is full (back-pressure).
-                    data_tx.try_send(req.data).map_err(|_| AcpError::BrokenPipe)
-                };
-
-                req.reply.send(result).ok();
+                    let mut running = running.subscribe();
+                    unaddressed.push(Box::pin(async move {
+                        // The sender lives as long as this future is polled.
+                        let _ = running.wait_for(|commands| commands.creating == 0).await;
+                        req
+                    }));
+                }
             }
         }
     }
@@ -638,6 +727,7 @@ async fn run_terminal_handler(
 async fn run_command(
     conn: Arc<acp::v1::ConnectionTo<acp::Client>>,
     req: TerminalRequest,
+    running: Arc<watch::Sender<RunningCommands>>,
 ) -> Option<String> {
     let TerminalRequest {
         session_id,
@@ -650,10 +740,20 @@ async fn run_command(
     } = req;
     // A command abandoned while it was queued is never started.
     if reply.is_closed() {
+        running.send_modify(|commands| commands.creating -= 1);
         return None;
     }
     // Not raced against the caller: the id is needed to kill what the client has started.
-    let terminal_id = match create_terminal(&conn, session_id.clone(), command, args, cwd).await {
+    let created = create_terminal(&conn, session_id.clone(), command, args, cwd).await;
+    running.send_modify(|commands| {
+        commands.creating -= 1;
+        if let Ok(terminal_id) = &created {
+            let id = terminal_id.to_string();
+            commands.released.remove(&id);
+            commands.terminals.push(id);
+        }
+    });
+    let terminal_id = match created {
         Ok(terminal_id) => terminal_id,
         Err(e) => {
             reply.send(Err(e)).ok();
@@ -666,6 +766,12 @@ async fn run_command(
         result = collect_result(&conn, &session_id, &terminal_id, timeout, stream_tx) => Some(result),
     };
     let id = terminal_id.to_string();
+    // Before the caller is answered, so that a write after the result finds no running command,
+    // and before the release, after which the client may give the id to another command.
+    running.send_modify(|commands| {
+        commands.terminals.retain(|running| *running != id);
+        commands.released.insert(id.clone());
+    });
     if let Some(result) = finished {
         reply.send(result).ok();
     } else {
@@ -1084,6 +1190,15 @@ mod tests {
                                 acp::v1::schema::SelectedPermissionOutcome::new(option_id),
                             ),
                         ))
+                    },
+                    acp_proto::on_receive_request!(),
+                )
+                // `terminal/write_stdin`, the only other request a write makes.
+                .on_receive_request(
+                    async move |_req: acp_proto::UntypedMessage,
+                                responder: Responder<serde_json::Value>,
+                                _cx| {
+                        responder.respond(serde_json::json!({}))
                     },
                     acp_proto::on_receive_request!(),
                 )
@@ -1662,11 +1777,17 @@ mod tests {
             )
         }
 
-        /// Record `command` and name its terminal.
+        /// Record `command` and name its terminal. A command starting with `reuse` gets the id
+        /// of the first terminal again, as a client may once that one is released.
         fn create(&self, command: &str) -> acp::v1::schema::CreateTerminalResponse {
             let mut commands = self.commands.lock().unwrap();
-            commands.push(command.to_owned());
             let _ = self.log.send(format!("create {command}"));
+            if command.starts_with("reuse") {
+                commands[0] = command.to_owned();
+                self.killed.lock().unwrap().retain(|id| id != "term-1");
+                return acp::v1::schema::CreateTerminalResponse::new("term-1");
+            }
+            commands.push(command.to_owned());
             acp::v1::schema::CreateTerminalResponse::new(format!("term-{}", commands.len()))
         }
 
@@ -1722,10 +1843,30 @@ mod tests {
             let _ = self.log.send(format!("release {id}"));
         }
 
+        /// Accept a write to a terminal this client has created.
+        fn write_stdin(
+            &self,
+            params: &serde_json::Value,
+            responder: Responder<serde_json::Value>,
+        ) -> Result<(), acp::Error> {
+            let id = params["terminal_id"].as_str().unwrap_or_default();
+            let _ = self.log.send(format!("write_stdin {id}"));
+            if id
+                .trim_start_matches("term-")
+                .parse()
+                .is_ok_and(|n: usize| n <= self.commands.lock().unwrap().len())
+            {
+                responder.respond(serde_json::json!({}))
+            } else {
+                responder.respond_with_error(acp::Error::invalid_params())
+            }
+        }
+
         async fn serve(self: Arc<Self>, transport: impl acp::ConnectTo<acp::Client> + 'static) {
             use acp::v1::schema as s;
 
-            let (create, wait, kill, release) = (self.clone(), self.clone(), self.clone(), self);
+            let (create, wait, kill) = (self.clone(), self.clone(), self.clone());
+            let (release, write) = (self.clone(), self);
             let _ = acp::Client
                 .v1()
                 .on_receive_request(
@@ -1766,6 +1907,26 @@ mod tests {
                                 _cx| {
                         release.release(&req.terminal_id.to_string());
                         responder.respond(s::ReleaseTerminalResponse::new())
+                    },
+                    acp_proto::on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |_req: s::RequestPermissionRequest,
+                                responder: Responder<s::RequestPermissionResponse>,
+                                _cx| {
+                        responder.respond(s::RequestPermissionResponse::new(
+                            s::RequestPermissionOutcome::Selected(
+                                s::SelectedPermissionOutcome::new("allow_once"),
+                            ),
+                        ))
+                    },
+                    acp_proto::on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |req: acp_proto::UntypedMessage,
+                                responder: Responder<serde_json::Value>,
+                                _cx| {
+                        write.write_stdin(&req.params, responder)
                     },
                     acp_proto::on_receive_request!(),
                 )
@@ -1939,6 +2100,179 @@ mod tests {
                 assert_eq!(next_entry(&mut log).await, "kill term-1");
                 let released = tokio::time::timeout(TERMINAL_CONTROL_TIMEOUT * 2, log.recv()).await;
                 assert_eq!(released.unwrap().as_deref(), Some("release term-1"));
+            })
+            .await;
+    }
+
+    // --- #7486: a write reports success only when the client took the data
+
+    /// The model cannot know the terminal of a command that has not returned.
+    #[tokio::test]
+    async fn bash_stdin_without_a_terminal_reaches_the_running_command() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (conn, mut log) = make_terminal_conn().await;
+                let (_tmp, perm_path) = temp_perm_path();
+                let (gate, gate_handler) = AcpPermissionGate::new(conn.clone(), Some(perm_path));
+                tokio::task::spawn_local(gate_handler);
+                let (executor, handler) = AcpShellExecutor::new(
+                    conn,
+                    acp::v1::schema::SessionId::new("s1"),
+                    Some(gate),
+                    60,
+                );
+                tokio::task::spawn_local(handler);
+                let mut write = bash_stdin_call("", "ping\n");
+                write.params.remove("terminal_id");
+
+                let nothing_runs = executor.execute_tool_call(&write).await;
+                assert!(nothing_runs.is_err(), "{nothing_runs:?}");
+
+                let running = tokio::task::spawn_local({
+                    let executor = executor.clone();
+                    async move { executor.execute_tool_call(&bash_call("sleep 44")).await }
+                });
+                // The write follows the command at once, before its terminal exists.
+                tokio::task::yield_now().await;
+                let written = executor.execute_tool_call(&write).await;
+                assert!(written.is_ok(), "{written:?}");
+                assert_eq!(next_entry(&mut log).await, "create sleep 44");
+                let mut seen = [next_entry(&mut log).await, next_entry(&mut log).await];
+                seen.sort();
+                assert_eq!(seen, ["wait term-1", "write_stdin term-1"]);
+
+                let second = tokio::task::spawn_local({
+                    let executor = executor.clone();
+                    async move { executor.execute_tool_call(&bash_call("sleep 45")).await }
+                });
+                assert_eq!(next_entry(&mut log).await, "create sleep 45");
+                assert_eq!(next_entry(&mut log).await, "wait term-2");
+                let ambiguous = executor.execute_tool_call(&write).await;
+                assert!(ambiguous.is_err(), "{ambiguous:?}");
+                assert!(
+                    log.try_recv().is_err(),
+                    "an ambiguous write reaches no terminal"
+                );
+
+                running.abort();
+                second.abort();
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn bash_stdin_cancelled_while_waiting_for_a_terminal_writes_nothing() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (conn, mut log) = make_terminal_conn().await;
+                let (_tmp, perm_path) = temp_perm_path();
+                let (gate, gate_handler) = AcpPermissionGate::new(conn.clone(), Some(perm_path));
+                tokio::task::spawn_local(gate_handler);
+                let (executor, handler) = AcpShellExecutor::new(
+                    conn,
+                    acp::v1::schema::SessionId::new("s1"),
+                    Some(gate),
+                    60,
+                );
+                tokio::task::spawn_local(handler);
+                let running = tokio::task::spawn_local({
+                    let executor = executor.clone();
+                    async move { executor.execute_tool_call(&bash_call("sleep 44")).await }
+                });
+                assert_eq!(next_entry(&mut log).await, "create sleep 44");
+                assert_eq!(next_entry(&mut log).await, "wait term-1");
+
+                // A write whose caller has gone by the time it can be delivered.
+                let (reply, _) = oneshot::channel();
+                executor
+                    .request_tx
+                    .send(TerminalMessage::WriteStdin(StdinWriteRequest {
+                        session_id: acp::v1::schema::SessionId::new("s1"),
+                        terminal_id: None,
+                        data: b"stale\n".to_vec(),
+                        reply,
+                    }))
+                    .await
+                    .unwrap_or_else(|_| panic!("the handler runs"));
+                let mut write = bash_stdin_call("", "ping\n");
+                write.params.remove("terminal_id");
+                for _ in 0..2 {
+                    let written = executor.execute_tool_call(&write).await;
+                    assert!(written.is_ok(), "{written:?}");
+                    assert_eq!(next_entry(&mut log).await, "write_stdin term-1");
+                }
+                assert!(log.try_recv().is_err(), "the cancelled write was delivered");
+
+                running.abort();
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn bash_stdin_reports_what_became_of_the_write() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (conn, mut log) = make_terminal_conn().await;
+                let (_tmp, perm_path) = temp_perm_path();
+                let (gate, gate_handler) = AcpPermissionGate::new(conn.clone(), Some(perm_path));
+                tokio::task::spawn_local(gate_handler);
+                let (executor, handler) = AcpShellExecutor::new(
+                    conn,
+                    acp::v1::schema::SessionId::new("s1"),
+                    Some(gate),
+                    60,
+                );
+                tokio::task::spawn_local(handler);
+
+                let running = tokio::task::spawn_local({
+                    let executor = executor.clone();
+                    async move { executor.execute_tool_call(&bash_call("sleep 44")).await }
+                });
+                assert_eq!(next_entry(&mut log).await, "create sleep 44");
+                assert_eq!(next_entry(&mut log).await, "wait term-1");
+
+                let written = executor
+                    .execute_tool_call(&bash_stdin_call("term-1", "ping\n"))
+                    .await;
+                assert!(written.is_ok(), "{written:?}");
+                assert_eq!(next_entry(&mut log).await, "write_stdin term-1");
+
+                let refused = executor
+                    .execute_tool_call(&bash_stdin_call("term-9", "ping\n"))
+                    .await;
+                assert!(refused.is_err(), "{refused:?}");
+                assert_eq!(next_entry(&mut log).await, "write_stdin term-9");
+
+                running.abort();
+                assert_eq!(next_entry(&mut log).await, "kill term-1");
+                assert_eq!(next_entry(&mut log).await, "wait term-1");
+                assert_eq!(next_entry(&mut log).await, "release term-1");
+
+                executor
+                    .execute_tool_call(&bash_call("echo hi"))
+                    .await
+                    .expect("the command runs");
+                assert_eq!(next_entry(&mut log).await, "create echo hi");
+                assert_eq!(next_entry(&mut log).await, "wait term-2");
+                assert_eq!(next_entry(&mut log).await, "release term-2");
+
+                let gone = executor
+                    .execute_tool_call(&bash_stdin_call("term-1", "ping\n"))
+                    .await;
+                assert!(gone.is_err(), "{gone:?}");
+                assert!(log.try_recv().is_err(), "a released terminal gets no write");
+
+                let next_command = tokio::task::spawn_local({
+                    let executor = executor.clone();
+                    async move { executor.execute_tool_call(&bash_call("reuse 46")).await }
+                });
+                assert_eq!(next_entry(&mut log).await, "create reuse 46");
+                assert_eq!(next_entry(&mut log).await, "wait term-1");
+                let written = executor
+                    .execute_tool_call(&bash_stdin_call("term-1", "ping\n"))
+                    .await;
+                assert!(written.is_ok(), "{written:?}");
+                next_command.abort();
             })
             .await;
     }

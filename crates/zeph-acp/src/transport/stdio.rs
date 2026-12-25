@@ -19,6 +19,7 @@
 
 use std::pin::Pin;
 use std::sync::Arc;
+use std::time::Duration;
 
 use agent_client_protocol as acp;
 use futures::{AsyncWrite, AsyncWriteExt as _};
@@ -26,8 +27,9 @@ use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 use tokio_util::sync::CancellationToken;
 use zeph_memory::store::SqliteStore;
 
-use crate::agent::{AgentSpawner, ZephAcpAgentState, run_agent};
+use crate::agent::{AgentSpawner, ZephAcpAgentState, run_agent_until};
 use crate::error::AcpError;
+use crate::transport::departure::Departure;
 use crate::transport::{AcpServerConfig, ReadyNotification};
 
 async fn write_ready_notification<W>(
@@ -194,12 +196,18 @@ pub async fn serve_stdio(
                 }
             };
             let local = tokio::task::LocalSet::new();
-            let connection = Box::pin(run_agent(
+            let client = Departure::default();
+            let connection = Box::pin(run_agent_until(
                 state,
-                acp::ByteStreams::new(stdout, tokio::io::stdin().compat()),
+                acp::ByteStreams::new(
+                    client.output(stdout),
+                    client.input(tokio::io::stdin().compat()),
+                ),
+                client.drained.clone(),
             ));
+            let served = serve_and_close(&teardown_state, connection, &shutdown, &client);
             let result = rt
-                .block_on(local.run_until(serve_and_close(&teardown_state, connection, &shutdown)))
+                .block_on(local.run_until(served))
                 .map_err(|e| AcpError::Transport(e.to_string()));
             let _ = tx.send(result);
         })
@@ -239,37 +247,74 @@ where
     let shutdown = server_config.shutdown.clone();
     let state = build_agent_state(spawner, server_config, owner_key).await;
     let local = tokio::task::LocalSet::new();
-    let transport = acp::ByteStreams::new(writer, reader);
-    let connection = Box::pin(run_agent(Arc::clone(&state), transport));
+    let client = Departure::default();
+    let transport = acp::ByteStreams::new(client.output(writer), client.input(reader));
+    let connection = Box::pin(run_agent_until(
+        Arc::clone(&state),
+        transport,
+        client.drained.clone(),
+    ));
     local
-        .run_until(serve_and_close(&state, connection, &shutdown))
+        .run_until(serve_and_close(&state, connection, &shutdown, &client))
         .await
         .map_err(|e| AcpError::Transport(e.to_string()))
 }
 
-/// Serve `connection` until it ends or `shutdown` is cancelled, then drain the sessions, which
-/// the per-connection runtime would otherwise drop.
+/// How long the connection of a client that has left still waits for the drain to send its
+/// requests, such as killing a terminal command, before it fails them.
+const DEPARTED_GRACE: Duration = Duration::from_secs(1);
+
+/// How long the connection of a client that has left may take to write out what it has accepted,
+/// once the sessions have drained.
+const DEPARTED_FLUSH: Duration = Duration::from_secs(5);
+
+/// Serve `connection` until it fails, the client leaves or `shutdown` is cancelled, then drain
+/// the sessions, which the per-connection runtime would otherwise drop.
 ///
-/// On shutdown the connection is served during the drain, so that it still carries what the
-/// drain asks of the client, such as killing a running terminal command (#7453).
+/// The connection is served during the drain, so that it still reads the output of the sessions
+/// (#7485) and carries what the drain asks of the client, such as killing a running terminal
+/// command (#7453).
 async fn serve_and_close(
     state: &ZephAcpAgentState,
     mut connection: Pin<Box<impl Future<Output = acp::Result<()>>>>,
     shutdown: &CancellationToken,
+    client: &Departure,
 ) -> acp::Result<()> {
     let ended = tokio::select! {
         result = &mut connection => Some(result),
         () = shutdown.cancelled() => None,
+        () = client.left.cancelled() => None,
     };
     let mut close = std::pin::pin!(state.close_connection());
-    let result = if let Some(result) = ended {
-        result
-    } else {
+    if let Some(result) = ended {
+        close.await;
+        return result;
+    }
+    let mut grace = std::pin::pin!(async {
+        client.left.cancelled().await;
+        tokio::time::sleep(DEPARTED_GRACE).await;
+    });
+    loop {
         tokio::select! {
-            () = &mut close => return Ok(()),
-            result = &mut connection => result,
+            () = &mut close => break,
+            result = &mut connection => {
+                close.await;
+                return result;
+            }
+            () = &mut grace, if !client.end_input.is_cancelled() => client.end_input.cancel(),
         }
-    };
-    close.await;
-    result
+    }
+    // A client that stays attached has nothing left to be told.
+    if !client.left.is_cancelled() {
+        return Ok(());
+    }
+    client.end_input.cancel();
+    client.drained.cancel();
+    // A client that keeps its reading end open without reading would hold the writes forever.
+    tokio::select! {
+        biased;
+        result = connection => result,
+        () = shutdown.cancelled() => Ok(()),
+        () = tokio::time::sleep(DEPARTED_FLUSH) => Ok(()),
+    }
 }

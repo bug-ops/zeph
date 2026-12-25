@@ -122,7 +122,7 @@ THEN the message is delivered to the underlying channel without the handler know
 | FR-004 | WHEN `list()` is called THEN the system SHALL return `CommandInfo` for every registered handler in registration order | must |
 | FR-005 | WHEN a handler returns `CommandOutput::Exit` THEN the system SHALL propagate this to the caller and the agent loop SHALL terminate | must |
 | FR-006 | WHEN a handler returns `CommandOutput::Silent` THEN the system SHALL produce no user-facing output for that command | must |
-| FR-007 | WHEN a handler is feature-gated THEN it SHALL set `feature_gate: Some("feature-name")` in its `CommandInfo` so `/help` can annotate it | should |
+| FR-007 | WHEN a command needs a cargo feature of the root package THEN its handler and `COMMANDS` entry SHALL set `feature_gate: Some("feature-name")` so `/help` can annotate it; any other command SHALL set `None`, and every named feature SHALL be declared in the root `Cargo.toml` (#7476) | should |
 | FR-008 | WHEN `CommandRegistry::find_handler()` is called THEN it SHALL return the handler index and name without executing the handler | should |
 
 ---

@@ -115,7 +115,7 @@ pub struct ShellOutputEnvelope {
 
 ### Key Invariants
 
-- `exit_code` in `AuditEntry` is `None` only for non-shell tools — never `None` for shell calls
+- `exit_code` in `AuditEntry` is `None` only for non-shell tools and for shell calls that ran no process — never `None` for a shell run that ended on its own
 - `truncated = true` is set when stdout/stderr is cut to fit the output cap — the LLM must see the flag
 - The envelope structure is stable — callers must not parse `raw_response` as plain text for shell results
 
@@ -155,7 +155,8 @@ pub struct ShellOutputEnvelope {
 - `TimedOut` -> `Err(ToolError::Timeout)` + audit `Timeout`; `Cancelled` -> `Err(ToolError::Cancelled)`.
 - `LaunchFailed` (spawn failure, sandbox setup error) -> `Err(ToolError::Shell { category: PermanentFailure })` chosen without text matching, audit `Error`. A launch failure is always an `Err`, including ones whose text lacks "permission denied"/"no such file" (previously `Ok`).
 - `Exited` + exit 0 -> `Success`; `Exited` + non-zero -> `Ok(NonZeroExit(n))` unless `classify_shell_exit` assigns a category (below), in which case `Err(ToolError::Shell)`. Multi-block bash calls report the first non-success block status.
-- `Exited` classified as `Err(ToolError::Shell)` (exit 126/127 and text-refined non-zero exits) writes exactly one audit `Error` entry, like `LaunchFailed` (#7006); every `Err` outcome of the shell executor is audited.
+- `Exited` classified as `Err(ToolError::Shell)` (exit 126/127 and text-refined non-zero exits) writes exactly one audit `Error` entry, like `LaunchFailed` (#7006); every `Err` outcome of the shell executor is audited, except `ConfirmationRequired`, which does not end the call.
+- A call that ends before any command runs leaves exactly one entry naming the reason, with `error_category` set (#7471): `blocked` for the blocklist, a permission deny rule, the risk chain, a path outside the sandbox and a refused background spawn; `error` for invalid parameters, an unresolvable execution context and a required snapshot that failed. All of them are recorded at one exit point (`ShellExecutor::refuse`). NEVER return such an error without going through it.
 - Audit `Success` iff exit 0. `ToolEvent::Completed.success = !status.is_failure()`.
 - Background runs report the real process exit code (previously collapsed to 0/1); `success` = exited with 0.
 
@@ -224,7 +225,7 @@ allow_read = []    # if non-empty, only matching paths are allowed (after deny c
 
 - Both absolute (`/usr/...`) and relative (`src/...`) paths must be detected
 - URL-shaped tokens (`http://...`) must not be treated as paths even if they contain `/`
-- Extracted paths feed the shell path check and the transaction snapshot scope
+- Extracted paths feed the shell path check and the transaction snapshot scope; the snapshot also takes [bare file names](#snapshot-paths), which the path check does not
 
 ## Permission Rule Input
 
@@ -719,14 +720,19 @@ Relative paths are resolved against the working directory of the run's execution
 
 A redirection target ends at whitespace or a shell operator and loses its quotes; quoted text is scanned for redirections too (#7468).
 
+In a write command, a bare name of an existing regular file under the working directory is snapshotted as well when a part of the command writes it, so that `rm f.txt` and `tee f.txt` are covered (#7491). The command is split at `;`, `|`, `&`, newlines, parentheses and backticks, and in each part only the arguments of a command that writes them count: `rm`, `mv`, `tee`, `touch`, `chmod`, `chown`, `patch`, `truncate`, `shred`, `unlink`; the last argument of `cp`, `ln` and `install`; `sed`/`perl` editing in place; `git checkout|restore|rm|mv`. A script given to `sh -c` or `eval` is read the same way. Such a file that cannot be copied or does not fit into `max_snapshot_bytes` is left out with a warning in the log and in the output; with `snapshot_required = true` it fails the snapshot and the command is refused, as a path-like word does. NEVER take a bare name from a part that only reads it: the rollback would undo what someone else wrote to the file while the command ran, and its size or mode would decide whether the written files are protected.
+
+A rollback leaves a file alone when its content, permission bits, owner and extended attributes are as captured, and does not count it as restored. For the same reason a checkpoint (`checkpoints_enabled`) keeps only the files the command changed, and a command that changed none records no checkpoint: undo must not revert a later edit of a file the command did not change. Not covered: a file that a bare name only creates (`touch new.txt`, the destination of `mv a.txt new.txt`) is not removed by a rollback, glob patterns and variables are not expanded, the names a command reads from its input (`xargs rm`) are not known, an option with a separate value before the command name (`sudo -u bob rm a`) hides the command, and the files that `cp`, `ln` or `install` writes into a `-t` directory are not known.
+
 ### Write Detection
 
-Write commands are detected via `WRITE_INDICATORS` heuristic (keywords like `rm`, `mv`, `cp`, `dd`, `truncate`, `tee`) plus redirection target extraction (`>`, `>>`). False negatives are acceptable; false positives only cause unnecessary snapshots.
+A command is a write command when it contains a `WRITE_INDICATORS` keyword (`rm`, `mv`, `cp`, `tee`, `touch`, `sed -i`, a redirection and the like) or when the parser described under Snapshot Paths finds an argument that a command writes. NEVER let the keyword list alone decide: it is narrower than the parser. `dd` is not recognised (#7497). False negatives are accepted as the limit of a text heuristic. False positives are not free: a rollback writes a captured file back, so it also undoes what someone else wrote to it while the command ran. Path-like words (`./a`, `dir/a`) and redirection targets are still taken from the whole command.
 
 ### New Variants
 
 - `ToolError::SnapshotFailed` — snapshot could not be captured; used when `snapshot_required = true`
 - `AuditResult::Rollback` — emitted when a rollback is performed
+- `AuditResult::RollbackFailed` — emitted instead when any entry could not be restored or deleted, with the counts and the first error (#7471)
 - `ToolEvent::Rollback` — broadcast to TUI/channels on rollback
 
 ### Key Invariants
@@ -737,6 +743,8 @@ Write commands are detected via `WRITE_INDICATORS` heuristic (keywords like `rm`
 - Only regular files are captured
 - A backup MUST be used only while its path still leads to the file written at capture
 - Limit: a writable file in a directory that is not writable is not restored, because the replacement has to create a file in that directory
+- A restored file keeps its permission bits and, on Unix, its owner, group and extended attributes (POSIX ACLs on Linux included) as they were at capture (#7490). Setting them is best effort: what this process may not set is logged and the content is still restored. NEVER keep a set-user-ID or set-group-ID bit when the matching id could not be restored, nor the group permission bits when the group could not be restored
+- Limit: hard links of a changed file are not kept. The replacement is a new file, so other links to the old one keep what the command wrote. Attributes that are not extended attributes (macOS ACLs, file flags, timestamps) are not restored
 - Partial restore is a hard error
 - User-requested commands bypass the gate unconditionally — opt-in only
 - `max_snapshot_bytes = 0` means unlimited; any other value is a hard cap

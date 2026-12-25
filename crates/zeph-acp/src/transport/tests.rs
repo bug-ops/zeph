@@ -311,6 +311,7 @@ async fn post_returns_500_when_writer_is_closed() {
         output_tx: tx,
         last_activity: AtomicU64::new(0),
         idle_timeout_secs: 1800,
+        output_ended: tokio_util::sync::CancellationToken::new(),
     });
     state.connections.insert(session_id.clone(), handle);
 
@@ -845,6 +846,7 @@ async fn reaper_removes_expired_connections() {
             // Set last_activity to 0 (Unix epoch) so it's always expired.
             last_activity: AtomicU64::new(0),
             idle_timeout_secs: 30,
+            output_ended: tokio_util::sync::CancellationToken::new(),
         }),
     );
 
@@ -1361,6 +1363,54 @@ async fn shutdown_token_closes_the_connection_after_draining_it() {
     assert_eq!(drained_rx.try_recv(), Ok(()), "the session was not drained");
 }
 
+/// Initialize a client that has terminals, open one session and serve its command until the
+/// agent waits for it to exit. Returns the session id.
+async fn run_until_a_terminal_command_waits<R, W>(
+    lines: &mut tokio::io::Lines<R>,
+    write: &mut W,
+) -> serde_json::Value
+where
+    R: tokio::io::AsyncBufRead + Unpin,
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    use tokio::io::AsyncWriteExt as _;
+
+    let initialize = serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+        "params": {"protocolVersion": 1, "clientCapabilities": {"terminal": true}}});
+    write
+        .write_all(format!("{initialize}\n").as_bytes())
+        .await
+        .unwrap();
+    let mut session_id = serde_json::Value::Null;
+    loop {
+        let line = lines.next_line().await.unwrap().expect("a message");
+        let message: serde_json::Value = serde_json::from_str(&line).unwrap();
+        let answer = match message["method"].as_str() {
+            Some("session/request_permission") => {
+                serde_json::json!({"jsonrpc": "2.0", "id": message["id"],
+                    "result": {"outcome": {"outcome": "selected", "optionId": "allow_once"}}})
+            }
+            Some("terminal/create") => serde_json::json!({"jsonrpc": "2.0",
+                "id": message["id"], "result": {"terminalId": "term-1"}}),
+            // The command never exits by itself.
+            Some("terminal/wait_for_exit") => return session_id,
+            // Refused before the initialization has completed.
+            None if message["id"] == 1 => serde_json::json!({"jsonrpc": "2.0", "id": 2,
+                "method": "session/new",
+                "params": {"cwd": std::env::temp_dir(), "mcpServers": []}}),
+            None if message["id"] == 2 => {
+                session_id = message["result"]["sessionId"].clone();
+                continue;
+            }
+            _ => continue,
+        };
+        write
+            .write_all(format!("{answer}\n").as_bytes())
+            .await
+            .unwrap();
+    }
+}
+
 /// A client with terminals whose command outlives it until the server is stopped. During the
 /// stop it asks for a session and a turn, and answers the kill only once both are refused.
 ///
@@ -1376,50 +1426,28 @@ where
 {
     use tokio::io::AsyncWriteExt as _;
 
-    let initialize = serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "initialize",
-        "params": {"protocolVersion": 1, "clientCapabilities": {"terminal": true}}});
-    write
-        .write_all(format!("{initialize}\n").as_bytes())
-        .await
-        .unwrap();
+    let session_id = run_until_a_terminal_command_waits(lines, write).await;
+    shutdown.cancel();
     let mut ended = Vec::new();
-    let mut session_id = serde_json::Value::Null;
     // The kill stays unanswered, so that the stop is under way while the two requests sent
     // during it are answered.
     let mut kill_id = None;
     let mut refused = 0;
     while let Ok(Some(line)) = lines.next_line().await {
         let message: serde_json::Value = serde_json::from_str(&line).unwrap();
-        if message["method"].is_null() {
-            match message["id"].as_u64() {
-                Some(2) => session_id = message["result"]["sessionId"].clone(),
-                Some(id @ (3 | 4)) => {
-                    assert!(message["error"].is_object(), "request {id}: {message}");
-                    refused += 1;
-                    if refused == 2 {
-                        let response = serde_json::json!({"jsonrpc": "2.0",
-                            "id": kill_id.take(), "result": {}});
-                        write
-                            .write_all(format!("{response}\n").as_bytes())
-                            .await
-                            .unwrap();
-                    }
-                }
-                _ => {}
+        if message["method"].is_null() && matches!(message["id"].as_u64(), Some(3 | 4)) {
+            assert!(message["error"].is_object(), "{message}");
+            refused += 1;
+            if refused == 2 {
+                let response = serde_json::json!({"jsonrpc": "2.0",
+                    "id": kill_id.take(), "result": {}});
+                write
+                    .write_all(format!("{response}\n").as_bytes())
+                    .await
+                    .unwrap();
             }
         }
-        let reply = match message["method"].as_str() {
-            Some("session/request_permission") => {
-                serde_json::json!({"outcome": {"outcome": "selected",
-                    "optionId": "allow_once"}})
-            }
-            Some("terminal/create") => serde_json::json!({"terminalId": "term-1"}),
-            // The command never exits by itself.
-            Some("terminal/wait_for_exit") if ended.is_empty() => {
-                shutdown.cancel();
-                continue;
-            }
-            Some("terminal/wait_for_exit") => serde_json::json!({}),
+        match message["method"].as_str() {
             Some("terminal/kill") => {
                 ended.push("terminal/kill".to_owned());
                 kill_id = Some(message["id"].clone());
@@ -1436,24 +1464,11 @@ where
                     .unwrap();
                 continue;
             }
-            Some("terminal/release") => {
-                ended.push("terminal/release".to_owned());
-                serde_json::json!({})
-            }
-            // Refused before the initialization has completed.
-            None if message["id"] == 1 => {
-                let session = serde_json::json!({"jsonrpc": "2.0", "id": 2,
-                    "method": "session/new",
-                    "params": {"cwd": std::env::temp_dir(), "mcpServers": []}});
-                write
-                    .write_all(format!("{session}\n").as_bytes())
-                    .await
-                    .unwrap();
-                continue;
-            }
+            Some("terminal/release") => ended.push("terminal/release".to_owned()),
+            Some("terminal/wait_for_exit") => {}
             _ => continue,
-        };
-        let response = serde_json::json!({"jsonrpc": "2.0", "id": message["id"], "result": reply});
+        }
+        let response = serde_json::json!({"jsonrpc": "2.0", "id": message["id"], "result": {}});
         write
             .write_all(format!("{response}\n").as_bytes())
             .await
@@ -1462,35 +1477,38 @@ where
     (ended, refused)
 }
 
+/// An agent in the middle of a `bash` call when its input ends.
+fn bash_in_flight_spawner() -> SendAgentSpawner {
+    Arc::new(|mut channel: LoopbackChannel, ctx: Option<AcpContext>, _| {
+        Box::pin(async move {
+            use zeph_core::channel::Channel as _;
+            use zeph_tools::ToolExecutor as _;
+            let executor = ctx
+                .and_then(|ctx| ctx.shell_executor)
+                .expect("the client has terminals");
+            let call = zeph_tools::ToolCall {
+                tool_id: zeph_tools::ToolName::new("bash"),
+                params: serde_json::Map::from_iter([("command".to_owned(), "sleep 44".into())]),
+                attribution: zeph_tools::CallAttribution::default(),
+                context: None,
+                tool_call_id: None,
+            };
+            tokio::select! {
+                _ = executor.execute_tool_call(&call) => {}
+                () = async { while matches!(channel.recv().await, Ok(Some(_))) {} } => {}
+            }
+        }) as Pin<Box<dyn std::future::Future<Output = ()> + 'static>>
+    })
+}
+
 /// #7453: a terminal command still running when the server is stopped is killed and released
 /// while the connection can still carry the requests, and no new work is taken by then.
 #[tokio::test]
 async fn shutdown_kills_the_running_terminal_command_before_the_connection_closes() {
     use tokio::io::{AsyncBufReadExt as _, BufReader};
     use tokio_util::compat::{TokioAsyncReadCompatExt as _, TokioAsyncWriteCompatExt as _};
-    use zeph_tools::ToolExecutor as _;
 
-    // An agent in the middle of a `bash` call when its input ends.
-    let spawner: SendAgentSpawner =
-        Arc::new(|mut channel: LoopbackChannel, ctx: Option<AcpContext>, _| {
-            Box::pin(async move {
-                use zeph_core::channel::Channel as _;
-                let executor = ctx
-                    .and_then(|ctx| ctx.shell_executor)
-                    .expect("the client has terminals");
-                let call = zeph_tools::ToolCall {
-                    tool_id: zeph_tools::ToolName::new("bash"),
-                    params: serde_json::Map::from_iter([("command".to_owned(), "sleep 44".into())]),
-                    attribution: zeph_tools::CallAttribution::default(),
-                    context: None,
-                    tool_call_id: None,
-                };
-                tokio::select! {
-                    _ = executor.execute_tool_call(&call) => {}
-                    () = async { while matches!(channel.recv().await, Ok(Some(_))) {} } => {}
-                }
-            }) as Pin<Box<dyn std::future::Future<Output = ()> + 'static>>
-        });
+    let spawner = bash_in_flight_spawner();
     let config = AcpServerConfig::default();
     let shutdown = config.shutdown.clone();
     let (client, server) = tokio::io::duplex(64 * 1024);
@@ -1516,6 +1534,212 @@ async fn shutdown_kills_the_running_terminal_command_before_the_connection_close
     outcome.unwrap();
     assert_eq!(ended, ["terminal/kill", "terminal/release"]);
     assert_eq!(refused, 2, "session/new and session/prompt during the stop");
+}
+
+/// #7485: a client that stops sending in the middle of a `bash` call is still told to kill it.
+#[tokio::test]
+async fn a_client_that_stops_sending_is_told_to_kill_its_terminal_command() {
+    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+    use tokio_util::compat::{TokioAsyncReadCompatExt as _, TokioAsyncWriteCompatExt as _};
+
+    let (client, server) = tokio::io::duplex(64 * 1024);
+    let (server_read, server_write) = tokio::io::split(server);
+    let serve = crate::transport::stdio::serve_connection(
+        bash_in_flight_spawner(),
+        AcpServerConfig::default(),
+        server_write.compat_write(),
+        server_read.compat(),
+        crate::transport::OWNER_KEY_LOCAL.to_owned(),
+    );
+    let client = async move {
+        let (read, mut write) = tokio::io::split(client);
+        let mut lines = BufReader::new(read).lines();
+        run_until_a_terminal_command_waits(&mut lines, &mut write).await;
+        write.shutdown().await.unwrap();
+        let mut methods = Vec::new();
+        while let Ok(Some(line)) = lines.next_line().await {
+            let message: serde_json::Value = serde_json::from_str(&line).unwrap();
+            methods.extend(message["method"].as_str().map(str::to_owned));
+        }
+        methods
+    };
+
+    let (outcome, methods) = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        tokio::join!(serve, client)
+    })
+    .await
+    .expect("the connection must end");
+
+    outcome.unwrap();
+    assert!(
+        methods.iter().any(|method| method == "terminal/kill"),
+        "{methods:?}"
+    );
+}
+
+/// An agent that still has output to send once its input has ended, as a turn that is cut off
+/// does. The first receiver reports the start of the turn, the second how many sends failed.
+fn mid_turn_spawner() -> (
+    SendAgentSpawner,
+    tokio::sync::oneshot::Receiver<()>,
+    tokio::sync::oneshot::Receiver<usize>,
+) {
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+    let (failed_tx, failed_rx) = tokio::sync::oneshot::channel::<usize>();
+    let signals = Arc::new(parking_lot::Mutex::new(Some((started_tx, failed_tx))));
+    let spawner: SendAgentSpawner = Arc::new(move |mut channel: LoopbackChannel, _, _| {
+        let signals = signals.lock().take();
+        Box::pin(async move {
+            use zeph_core::channel::Channel as _;
+            let _ = channel.recv().await;
+            let Some((started, failed)) = signals else {
+                return;
+            };
+            let _ = started.send(());
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            let mut refused = 0;
+            for _ in 0..8 {
+                refused += usize::from(channel.send_chunk("late").await.is_err());
+            }
+            refused += usize::from(channel.flush_chunks().await.is_err());
+            let _ = failed.send(refused);
+            while matches!(channel.recv().await, Ok(Some(_))) {}
+        }) as Pin<Box<dyn std::future::Future<Output = ()> + 'static>>
+    });
+    (spawner, started_rx, failed_rx)
+}
+
+/// Serve a client that leaves in the middle of a turn: it stops sending, and unless
+/// `keeps_reading` it stops reading too.
+async fn leave_mid_turn(keeps_reading: bool) {
+    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+    use tokio_util::compat::{TokioAsyncReadCompatExt as _, TokioAsyncWriteCompatExt as _};
+
+    let (spawner, started_rx, failed_rx) = mid_turn_spawner();
+    let (client, server) = tokio::io::duplex(64 * 1024);
+    let (server_read, server_write) = tokio::io::split(server);
+    let serve = crate::transport::stdio::serve_connection(
+        spawner,
+        AcpServerConfig::default(),
+        server_write.compat_write(),
+        server_read.compat(),
+        crate::transport::OWNER_KEY_LOCAL.to_owned(),
+    );
+    let client = async move {
+        let (read, mut write) = tokio::io::split(client);
+        let mut lines = BufReader::new(read).lines();
+        let session_id = open_one_session(&mut lines, &mut write).await;
+        let prompt = serde_json::json!({"jsonrpc": "2.0", "id": 3, "method": "session/prompt",
+            "params": {"sessionId": session_id,
+                "prompt": [{"type": "text", "text": "hello"}]}});
+        write
+            .write_all(format!("{prompt}\n").as_bytes())
+            .await
+            .unwrap();
+        started_rx.await.expect("the turn starts");
+        if keeps_reading {
+            write.shutdown().await.unwrap();
+            while let Ok(Some(_)) = lines.next_line().await {}
+        }
+    };
+
+    let (outcome, ()) = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        tokio::join!(serve, client)
+    })
+    .await
+    .expect("the connection must end");
+
+    outcome.expect("a client that leaves is not a transport error");
+    assert_eq!(failed_rx.await, Ok(0), "the agent found its output closed");
+}
+
+/// #7485: the end of the input in the middle of a turn refuses the agent none of its output.
+#[tokio::test]
+async fn a_turn_cut_off_by_the_end_of_the_input_can_still_send() {
+    leave_mid_turn(true).await;
+}
+
+/// #7479: neither does a client that drops the connection, as a closed WebSocket does.
+#[tokio::test]
+async fn a_turn_cut_off_by_a_dropped_client_can_still_send() {
+    leave_mid_turn(false).await;
+}
+
+/// Serve a client that stops sending in the middle of a turn and keeps its reading end open
+/// without reading, with more output queued than the pipe holds. With `stop`, the server is
+/// stopped while the connection still tries to write it out. Returns how long serving then took
+/// to end, counted from the stop or else from the end of the input.
+async fn serve_a_client_that_stops_reading(stop: bool) -> std::time::Duration {
+    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+    use tokio_util::compat::{TokioAsyncReadCompatExt as _, TokioAsyncWriteCompatExt as _};
+
+    let spawner: SendAgentSpawner = Arc::new(|mut channel: LoopbackChannel, _, _| {
+        Box::pin(async move {
+            use zeph_core::channel::Channel as _;
+            let _ = channel.recv().await;
+            for _ in 0..64 {
+                let _ = channel.send_chunk(&"x".repeat(1024)).await;
+                let _ = channel.flush_chunks().await;
+            }
+            while matches!(channel.recv().await, Ok(Some(_))) {}
+        }) as Pin<Box<dyn std::future::Future<Output = ()> + 'static>>
+    });
+    let config = AcpServerConfig::default();
+    let shutdown = config.shutdown.clone();
+    let (client, server) = tokio::io::duplex(8 * 1024);
+    let (server_read, server_write) = tokio::io::split(server);
+    let serve = crate::transport::stdio::serve_connection(
+        spawner,
+        config,
+        server_write.compat_write(),
+        server_read.compat(),
+        crate::transport::OWNER_KEY_LOCAL.to_owned(),
+    );
+    let (read, mut write) = tokio::io::split(client);
+    let mut lines = BufReader::new(read).lines();
+    let client = async {
+        let session_id = open_one_session(&mut lines, &mut write).await;
+        let prompt = serde_json::json!({"jsonrpc": "2.0", "id": 3, "method": "session/prompt",
+            "params": {"sessionId": session_id,
+                "prompt": [{"type": "text", "text": "hello"}]}});
+        write
+            .write_all(format!("{prompt}\n").as_bytes())
+            .await
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        write.shutdown().await.unwrap();
+        if stop {
+            tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+            shutdown.cancel();
+        }
+        tokio::time::Instant::now()
+    };
+
+    tokio::time::timeout(std::time::Duration::from_mins(1), async {
+        let mut serve = std::pin::pin!(serve);
+        let since = tokio::select! {
+            result = &mut serve => panic!("serving ended too early: {result:?}"),
+            since = client => since,
+        };
+        serve.await.unwrap();
+        since.elapsed()
+    })
+    .await
+    .expect("the connection must end")
+}
+
+/// A client that left and reads nothing cannot keep the connection open.
+#[tokio::test(start_paused = true)]
+async fn a_client_that_stops_reading_does_not_hold_its_connection() {
+    let took = serve_a_client_that_stops_reading(false).await;
+    assert!(took <= std::time::Duration::from_secs(10), "{took:?}");
+}
+
+/// #7453: nor can it keep a stopped server from ending.
+#[tokio::test(start_paused = true)]
+async fn a_stop_ends_the_wait_for_a_client_that_stops_reading() {
+    let took = serve_a_client_that_stops_reading(true).await;
+    assert!(took < std::time::Duration::from_secs(1), "{took:?}");
 }
 
 /// #7448: a `session/cancel` that arrives in the same write as its prompt ends it, so the prompt
@@ -1671,4 +1895,112 @@ async fn a_disconnected_agent_keeps_its_slot_until_it_ends() {
     .await
     .expect("the slot must be freed when the agent thread ends");
     assert!(ended.load(std::sync::atomic::Ordering::Acquire));
+}
+
+/// The data of the next event of an SSE `body` whose lines are JSON-RPC messages.
+async fn next_sse_line<S>(body: &mut S, seen: &mut String) -> Option<String>
+where
+    S: futures::Stream<Item = Result<axum::body::Bytes, axum::Error>> + Unpin,
+{
+    use futures::StreamExt as _;
+
+    loop {
+        if let Some((event, rest)) = seen.split_once("\n\n") {
+            let data = event
+                .lines()
+                .find_map(|line| line.strip_prefix("data: "))
+                .map(str::to_owned);
+            *seen = rest.to_owned();
+            if data.is_some() {
+                return data;
+            }
+            continue;
+        }
+        let chunk = tokio::time::timeout(std::time::Duration::from_secs(10), body.next())
+            .await
+            .expect("the stream neither sent anything nor ended")?;
+        seen.push_str(std::str::from_utf8(&chunk.unwrap()).unwrap());
+    }
+}
+
+/// #7480: what the drain of a stopping server asks of the client still reaches it.
+#[tokio::test]
+async fn an_event_stream_carries_what_the_agent_sends_while_it_drains() {
+    use axum::http::header;
+    use tokio::sync::Mutex;
+    use tokio_util::sync::CancellationToken;
+
+    let shutdown = CancellationToken::new();
+    let state = test_state().with_shutdown(shutdown.clone());
+    let session_id = uuid::Uuid::new_v4().to_string();
+    // The agent side of this connection is driven by the test.
+    let (writer, _agent_reader) = tokio::io::duplex(1024);
+    let (tx, _) = tokio::sync::broadcast::channel(16);
+    let output_ended = CancellationToken::new();
+    state.connections.insert(
+        session_id.clone(),
+        Arc::new(ConnectionHandle {
+            writer: Arc::new(Mutex::new(writer)),
+            output_tx: tx.clone(),
+            last_activity: AtomicU64::new(u64::MAX),
+            idle_timeout_secs: 1800,
+            output_ended: output_ended.clone(),
+        }),
+    );
+
+    let request = Request::builder()
+        .method("GET")
+        .uri("/acp")
+        .header(header::ACCEPT, "text/event-stream")
+        .header("acp-session-id", session_id)
+        .body(Body::empty())
+        .unwrap();
+    let response = acp_router(state).oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut body = response.into_body().into_data_stream();
+    let mut seen = String::new();
+
+    shutdown.cancel();
+    tx.send("terminal/kill".to_owned()).unwrap();
+    assert_eq!(
+        next_sse_line(&mut body, &mut seen).await.as_deref(),
+        Some("terminal/kill"),
+        "the stop must not end the stream while the agent drains"
+    );
+
+    // What the agent wrote before it ended is delivered, then the stream ends.
+    tx.send("terminal/release".to_owned()).unwrap();
+    output_ended.cancel();
+    assert_eq!(
+        next_sse_line(&mut body, &mut seen).await.as_deref(),
+        Some("terminal/release")
+    );
+    assert_eq!(next_sse_line(&mut body, &mut seen).await, None);
+}
+
+/// #7479: the socket is closed once the agent side of the connection ends.
+#[tokio::test]
+async fn a_websocket_is_closed_when_its_agent_ends() {
+    use futures::StreamExt as _;
+    use tokio_tungstenite::tungstenite::Message;
+
+    let shutdown = tokio_util::sync::CancellationToken::new();
+    let state = test_state().with_shutdown(shutdown.clone());
+    let addr = serve_on_random_port(acp_router(state)).await;
+    let (mut socket, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/acp/ws"))
+        .await
+        .unwrap();
+
+    // Stopping the server ends the connection's agent while the client stays attached.
+    shutdown.cancel();
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            match socket.next().await {
+                Some(Ok(Message::Close(_)) | Err(_)) | None => break,
+                Some(Ok(_)) => {}
+            }
+        }
+    })
+    .await
+    .expect("the socket must be closed once the agent has ended");
 }

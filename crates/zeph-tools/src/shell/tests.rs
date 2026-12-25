@@ -212,6 +212,14 @@ async fn timeout_logged_as_audit_timeout_not_error() {
 
 #[cfg(not(target_os = "windows"))]
 async fn audited_executor(dir: &tempfile::TempDir) -> (ShellExecutor, std::path::PathBuf) {
+    audited_executor_with(&default_config(), dir).await
+}
+
+#[cfg(not(target_os = "windows"))]
+async fn audited_executor_with(
+    config: &ShellConfig,
+    dir: &tempfile::TempDir,
+) -> (ShellExecutor, std::path::PathBuf) {
     use crate::audit::AuditLogger;
     use crate::config::AuditConfig;
     let log_path = dir.path().join("audit.log");
@@ -225,10 +233,7 @@ async fn audited_executor(dir: &tempfile::TempDir) -> (ShellExecutor, std::path:
             .await
             .unwrap(),
     );
-    (
-        ShellExecutor::new(&default_config()).with_audit(logger),
-        log_path,
-    )
+    (ShellExecutor::new(config).with_audit(logger), log_path)
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -2426,6 +2431,20 @@ fn is_write_command_positive() {
     assert!(is_write_command("touch new.txt"));
     assert!(is_write_command("mkdir newdir"));
     assert!(is_write_command("tee output.log"));
+    for command in [
+        "truncate -s 0 f",
+        "unlink f",
+        "shred f",
+        "ln -f a b",
+        "install a b",
+        "perl -pi -e s/a/b/ f",
+        "sed -E -i.bak s/a/b/ f",
+        "sed --in-place s/a/b/ f",
+        "git restore f",
+        "echo x; sudo truncate -s 0 f",
+    ] {
+        assert!(is_write_command(command), "{command}");
+    }
 }
 
 #[test]
@@ -2437,6 +2456,9 @@ fn is_write_command_negative() {
     assert!(!is_write_command("echo hello"));
     assert!(!is_write_command("pwd"));
     assert!(!is_write_command("wc -l file.txt"));
+    assert!(!is_write_command("sed -n 1p file.txt"));
+    assert!(!is_write_command("perl -Mstrict -ne print file.txt"));
+    assert!(!is_write_command("git log file.txt"));
 }
 
 #[test]
@@ -2475,7 +2497,8 @@ fn affected_paths_with_scope() {
         "cat ./main.rs > /tmp/backup.txt",
         std::path::Path::new("."),
         &scope,
-    );
+    )
+    .named;
     // ./main.rs matches *.rs, /tmp/backup.txt does not
     assert!(
         paths
@@ -2496,7 +2519,7 @@ fn affected_paths_no_scope() {
     use super::transaction::affected_paths;
 
     // Use a redirect so extract_redirection_targets captures the target path.
-    let paths = affected_paths("echo hello > /tmp/out.txt", std::path::Path::new("."), &[]);
+    let paths = affected_paths("echo hello > /tmp/out.txt", std::path::Path::new("."), &[]).named;
     assert!(
         paths
             .iter()
@@ -3625,6 +3648,64 @@ mod resolve_context {
     }
 
     // --- with_environments validation ---
+
+    #[test]
+    fn with_environments_rejects_unknown_default_env() {
+        let dir = tempfile::tempdir().unwrap();
+        let error = executor_for_dir(&dir)
+            .with_environments(HashMap::new(), Some("ghost".to_owned()))
+            .unwrap_err();
+        assert!(error.contains("ghost"), "{error}");
+    }
+
+    #[test]
+    fn with_environments_stores_a_resolved_cwd() {
+        let mut registry = HashMap::new();
+        registry.insert(
+            "rel".to_owned(),
+            ExecutionContext::trusted_from_parts(
+                Some("rel".to_owned()),
+                Some(PathBuf::from("src")),
+                BTreeMap::default(),
+            ),
+        );
+        let executor = ShellExecutor::new(&default_config())
+            .with_environments(registry, None)
+            .unwrap();
+        let stored = &executor.environments["rel"];
+        let expected = std::env::current_dir().unwrap().join("src");
+        assert_eq!(
+            stored.cwd(),
+            Some(expected.canonicalize().unwrap().as_path())
+        );
+        assert!(stored.is_trusted());
+    }
+
+    #[test]
+    fn trusted_default_env_does_not_pass_blocked_skill_env() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut registry = HashMap::new();
+        registry.insert(
+            "ops".to_owned(),
+            ExecutionContext::trusted_from_parts(Some("ops".to_owned()), None, BTreeMap::default()),
+        );
+        let executor = executor_for_dir(&dir)
+            .with_environments(registry, Some("ops".to_owned()))
+            .unwrap();
+        executor.set_skill_env(Some(
+            [("SECRET_SKILL", "hidden"), ("SKILL_VAR", "visible")]
+                .map(|(k, v)| (k.to_owned(), v.to_owned()))
+                .into_iter()
+                .collect(),
+        ));
+        let resolved = executor.resolve_context(None).unwrap();
+        assert!(resolved.trusted);
+        assert!(!resolved.env.contains_key("SECRET_SKILL"));
+        assert_eq!(
+            resolved.env.get("SKILL_VAR").map(String::as_str),
+            Some("visible")
+        );
+    }
 
     #[test]
     fn with_environments_rejects_cwd_outside_allowed_paths() {
@@ -5045,4 +5126,427 @@ async fn quoted_match_naming_a_directory_does_not_void_the_snapshot() {
     executor.execute_tool_call(&call).await.unwrap();
 
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "original");
+}
+
+/// The audit entries written after the first `skip` ones.
+#[cfg(unix)]
+fn audit_entries(log_path: &std::path::Path, skip: usize) -> Vec<serde_json::Value> {
+    std::fs::read_to_string(log_path)
+        .unwrap()
+        .lines()
+        .skip(skip)
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+/// Regression for #7471.
+#[cfg(unix)]
+#[tokio::test]
+async fn every_refused_call_leaves_one_audit_entry() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let locked = root.join("locked.txt");
+    std::fs::write(&locked, b"data").unwrap();
+    std::fs::set_permissions(&locked, std::os::unix::fs::PermissionsExt::from_mode(0o000)).unwrap();
+    let config = ShellConfig {
+        snapshot_required: true,
+        risk_chain_threshold: Some(0.2),
+        ..transactional_config(&root)
+    };
+    let (executor, log_path) = audited_executor_with(&config, &dir).await;
+    let executor = executor.with_risk_chain(Arc::new(RiskChainAccumulator::new(None, &config)));
+
+    let unknown_environment = ToolCall {
+        context: Some(crate::ExecutionContext::new().with_name("nowhere")),
+        ..run_call("echo hi", false, None)
+    };
+    let invalid_params = ToolCall {
+        params: [("command".to_owned(), serde_json::json!(7))]
+            .into_iter()
+            .collect(),
+        ..run_call("", false, None)
+    };
+    let refused = [
+        (run_call("cat ../secret", false, Some(&root)), "blocked"),
+        (run_call("cat ../secret", true, Some(&root)), "blocked"),
+        (
+            run_call("echo hi", false, Some(std::path::Path::new("/"))),
+            "blocked",
+        ),
+        (unknown_environment, "error"),
+        (invalid_params, "error"),
+        (run_call("touch ./locked.txt", false, Some(&root)), "error"),
+        // Scores over the threshold, so it goes last: the score stays in the accumulator.
+        (run_call("cat .env", false, Some(&root)), "blocked"),
+    ];
+
+    for (index, (call, kind)) in refused.iter().enumerate() {
+        executor.execute_tool_call(call).await.unwrap_err();
+        let entries = audit_entries(&log_path, index);
+        assert_eq!(entries.len(), 1, "{call:?}: {entries:?}");
+        assert_eq!(entries[0]["result"]["type"], *kind, "{entries:?}");
+        assert!(entries[0]["error_category"].is_string(), "{entries:?}");
+    }
+
+    let entries = audit_entries(&log_path, refused.len() - 1);
+    assert!(
+        entries[0]["result"]["reason"]
+            .as_str()
+            .unwrap()
+            .starts_with("risk chain blocked"),
+        "{entries:?}"
+    );
+}
+
+/// Regression for #7471.
+#[cfg(unix)]
+#[tokio::test]
+async fn failed_rollback_leaves_an_audit_entry() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    std::fs::create_dir(root.join("sub")).unwrap();
+    std::fs::write(root.join("sub/f.txt"), b"original").unwrap();
+    let (executor, log_path) = audited_executor_with(&transactional_config(&root), &dir).await;
+
+    let command = "echo x > sub/f.txt; mv sub other; ln -s other sub; exit 2";
+    executor
+        .execute_tool_call(&run_call(command, false, Some(&root)))
+        .await
+        .unwrap();
+
+    let entries = audit_entries(&log_path, 0);
+    assert_eq!(entries.len(), 2, "{entries:?}");
+    assert_eq!(entries[0]["result"]["type"], "rollback_failed");
+    assert_eq!(entries[0]["result"]["failed"], 1);
+    assert_eq!(entries[1]["result"]["type"], "error");
+}
+
+/// Regression for #7491.
+#[cfg(unix)]
+#[tokio::test]
+async fn bare_file_names_are_restored() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let executor = ShellExecutor::new(&transactional_config(&root));
+
+    for (name, command) in [
+        ("f.txt", "rm f.txt; exit 2"),
+        ("f.txt", "echo x | tee f.txt; exit 2"),
+        ("f.txt", "(rm f.txt); exit 2"),
+        ("f.txt", "sh -c 'rm f.txt'; exit 2"),
+        ("my file.txt", "rm \"my file.txt\"; exit 2"),
+    ] {
+        let file = root.join(name);
+        std::fs::write(&file, b"original").unwrap();
+
+        executor
+            .execute_tool_call(&run_call(command, false, Some(&root)))
+            .await
+            .unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(&file).ok().as_deref(),
+            Some("original"),
+            "{command}"
+        );
+    }
+}
+
+/// A group of this process other than `current`, if it has one.
+#[cfg(unix)]
+fn other_group(current: u32) -> Option<u32> {
+    let out = std::process::Command::new("id").arg("-G").output().ok()?;
+    String::from_utf8(out.stdout)
+        .ok()?
+        .split_whitespace()
+        .filter_map(|group| group.parse().ok())
+        .find(|group| *group != current)
+}
+
+/// Regression for #7490.
+#[cfg(unix)]
+#[tokio::test]
+async fn rollback_keeps_group_attributes_and_mode() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let file = root.join("f.txt");
+    std::fs::write(&file, b"original").unwrap();
+    let has_xattrs = xattr::set(&file, "user.zeph.test", b"kept").is_ok();
+    let created_group = std::fs::metadata(&file).unwrap().gid();
+    let group = other_group(created_group)
+        .filter(|group| std::os::unix::fs::chown(&file, None, Some(*group)).is_ok())
+        .unwrap_or(created_group);
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o440)).unwrap();
+    let executor = ShellExecutor::new(&transactional_config(&root));
+
+    executor
+        .execute_tool_call(&run_call("rm -f ./f.txt; exit 2", false, Some(&root)))
+        .await
+        .unwrap();
+
+    let meta = std::fs::metadata(&file).unwrap();
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "original");
+    assert_eq!(meta.gid(), group);
+    assert_eq!(meta.mode() & 0o7777, 0o440);
+    if has_xattrs {
+        assert_eq!(
+            xattr::get(&file, "user.zeph.test").unwrap().as_deref(),
+            Some(b"kept".as_slice())
+        );
+    }
+}
+
+/// A file the failed command left as it was must not be replaced by the rollback.
+#[cfg(unix)]
+#[tokio::test]
+async fn rollback_leaves_an_untouched_file_in_place() {
+    use std::os::unix::fs::MetadataExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let read = root.join("read.txt");
+    std::fs::write(&read, b"kept").unwrap();
+    std::fs::hard_link(&read, root.join("link.txt")).unwrap();
+    std::fs::write(root.join("out.txt"), b"original").unwrap();
+    let inode = std::fs::metadata(&read).unwrap().ino();
+    let executor = ShellExecutor::new(&transactional_config(&root));
+
+    executor
+        .execute_tool_call(&run_call(
+            "touch read.txt; echo x > out.txt; exit 2",
+            false,
+            Some(&root),
+        ))
+        .await
+        .unwrap();
+
+    let meta = std::fs::metadata(&read).unwrap();
+    assert_eq!((meta.ino(), meta.nlink()), (inode, 2));
+    assert_eq!(
+        std::fs::read_to_string(root.join("out.txt")).unwrap(),
+        "original"
+    );
+}
+
+/// Undo must not revert a later edit of a file the command did not change.
+#[cfg(unix)]
+#[tokio::test]
+async fn undo_keeps_later_edits_of_files_the_command_only_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let read = root.join("read.txt");
+    let written = root.join("out.txt");
+    std::fs::write(&read, b"first").unwrap();
+    std::fs::write(&written, b"original").unwrap();
+    let executor = ShellExecutor::new(&ShellConfig {
+        checkpoints_enabled: true,
+        ..transactional_config(&root)
+    });
+
+    executor
+        .execute_tool_call(&run_call(
+            "touch read.txt; echo x > out.txt",
+            false,
+            Some(&root),
+        ))
+        .await
+        .unwrap();
+    std::fs::write(&read, b"edited").unwrap();
+    executor.checkpoint_undo(1);
+
+    assert_eq!(std::fs::read_to_string(&read).unwrap(), "edited");
+    assert_eq!(std::fs::read_to_string(&written).unwrap(), "original");
+}
+
+/// Files the command deleted or created stay in its checkpoint.
+#[cfg(unix)]
+#[tokio::test]
+async fn undo_restores_deleted_and_removes_created_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let deleted = root.join("old.txt");
+    std::fs::write(&deleted, b"original").unwrap();
+    let executor = ShellExecutor::new(&ShellConfig {
+        checkpoints_enabled: true,
+        ..transactional_config(&root)
+    });
+
+    executor
+        .execute_tool_call(&run_call(
+            "rm old.txt; echo x > new.txt",
+            false,
+            Some(&root),
+        ))
+        .await
+        .unwrap();
+    executor.checkpoint_undo(1);
+
+    assert_eq!(std::fs::read_to_string(&deleted).unwrap(), "original");
+    assert!(!root.join("new.txt").exists());
+}
+
+/// A file that a command only reads must neither void nor weaken the snapshot.
+#[cfg(unix)]
+#[tokio::test]
+async fn files_only_read_do_not_disturb_the_snapshot() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let out = root.join("out.txt");
+    std::fs::write(root.join("big.log"), "x\n".repeat(4096)).unwrap();
+    let locked = root.join("locked");
+    std::fs::write(&locked, b"data").unwrap();
+    std::fs::set_permissions(&locked, std::os::unix::fs::PermissionsExt::from_mode(0o000)).unwrap();
+    let executor = ShellExecutor::new(&ShellConfig {
+        snapshot_required: true,
+        max_snapshot_bytes: 1024,
+        ..transactional_config(&root)
+    });
+
+    for command in [
+        "grep -c x big.log > out.txt; exit 2",
+        "cat big.log > out.txt; exit 2",
+        "echo new > out.txt; cat locked 2>/dev/null; exit 2",
+    ] {
+        std::fs::write(&out, b"original").unwrap();
+
+        executor
+            .execute_tool_call(&run_call(command, false, Some(&root)))
+            .await
+            .unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(&out).unwrap(),
+            "original",
+            "{command}"
+        );
+    }
+}
+
+/// What someone else writes to an input while the command runs must survive the rollback.
+#[cfg(unix)]
+#[tokio::test]
+async fn rollback_keeps_another_writers_change_to_an_input() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let notes = root.join("notes.txt");
+    std::fs::write(&notes, b"first").unwrap();
+    std::fs::write(root.join("out.txt"), b"original").unwrap();
+    // Writes the input from outside the command text, as an editor would.
+    std::fs::write(root.join("edit.sh"), b"printf edited > notes.txt").unwrap();
+    let executor = ShellExecutor::new(&transactional_config(&root));
+
+    executor
+        .execute_tool_call(&run_call(
+            "cat notes.txt > out.txt; sh edit.sh; exit 2",
+            false,
+            Some(&root),
+        ))
+        .await
+        .unwrap();
+
+    assert_eq!(std::fs::read_to_string(&notes).unwrap(), "edited");
+    assert_eq!(
+        std::fs::read_to_string(root.join("out.txt")).unwrap(),
+        "original"
+    );
+}
+
+/// A bare name that cannot be captured is reported and leaves the rest of the snapshot intact.
+#[cfg(unix)]
+#[tokio::test]
+async fn bare_name_over_the_limit_is_left_out_with_a_warning() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let out = root.join("out.txt");
+    let big = root.join("big.log");
+    std::fs::write(&out, b"original").unwrap();
+    std::fs::write(&big, "x\n".repeat(4096)).unwrap();
+    let executor = ShellExecutor::new(&ShellConfig {
+        max_snapshot_bytes: 1024,
+        ..transactional_config(&root)
+    });
+
+    let output = executor
+        .execute_tool_call(&run_call(
+            "rm big.log; echo new > out.txt; exit 2",
+            false,
+            Some(&root),
+        ))
+        .await
+        .unwrap()
+        .unwrap();
+
+    assert!(
+        output.summary.contains("not covered by rollback"),
+        "{}",
+        output.summary
+    );
+    assert_eq!(std::fs::read_to_string(&out).unwrap(), "original");
+    assert!(!big.exists());
+}
+
+/// A file the command writes is not left unprotected when a snapshot is required.
+#[cfg(unix)]
+#[tokio::test]
+async fn bare_name_over_the_limit_is_refused_when_a_snapshot_is_required() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let big = root.join("big.log");
+    std::fs::write(&big, "x\n".repeat(4096)).unwrap();
+    let executor = ShellExecutor::new(&ShellConfig {
+        snapshot_required: true,
+        max_snapshot_bytes: 1024,
+        ..transactional_config(&root)
+    });
+
+    let error = executor
+        .execute_tool_call(&run_call("rm big.log", false, Some(&root)))
+        .await
+        .unwrap_err();
+
+    assert!(
+        matches!(error, ToolError::SnapshotFailed { .. }),
+        "{error:?}"
+    );
+    assert!(big.exists());
+}
+
+/// The gate that decides on a snapshot must not be narrower than the parser that fills it.
+#[cfg(unix)]
+#[tokio::test]
+async fn every_writing_command_is_rolled_back() {
+    for command in [
+        "truncate -s 0 f.txt",
+        "unlink f.txt",
+        "perl -pi -e s/keep/lost/ f.txt",
+        "sed -E -i.bak s/keep/lost/ f.txt",
+        "ln -f other f.txt",
+        "install other f.txt",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let file = root.join("f.txt");
+        std::fs::write(&file, b"keep").unwrap();
+        std::fs::write(root.join("other"), b"other").unwrap();
+        let config = ShellConfig {
+            snapshot_required: true,
+            ..transactional_config(&root)
+        };
+        let (executor, log_path) = audited_executor_with(&config, &dir).await;
+
+        executor
+            .execute_tool_call(&run_call(&format!("{command}; exit 2"), false, Some(&root)))
+            .await
+            .unwrap();
+
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "keep", "{command}");
+        // A restored file proves that the command had changed it.
+        let entries = audit_entries(&log_path, 0);
+        assert_eq!(
+            entries[0]["result"]["restored"], 1,
+            "{command}: {entries:?}"
+        );
+    }
 }

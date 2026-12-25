@@ -18,6 +18,7 @@
 pub const QUARANTINE_DENIED: &[&str] = &[
     // Shell execution
     "bash",
+    "bash_stdin",
     // File write/mutation tools (FileExecutor IDs)
     "write",
     "edit",

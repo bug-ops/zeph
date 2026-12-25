@@ -11,7 +11,7 @@ Execute any shell command via the `bash` tool. Commands are sandboxed:
 - **Confirmation**: destructive commands (`rm`, `git push -f`, `drop table`) require a y/N prompt
 - **Output filtering**: test results, git diffs, and clippy output are automatically stripped of noise to reduce token usage
 - **Structured output envelope**: shell results include exit code, stdout, stderr as separate fields for reliable parsing
-- **Transactional execution**: when enabled, the shell executor snapshots the working directory before execution and can rollback on failure. Configure `max_snapshot_bytes` to limit snapshot size
+- **Transactional execution**: when enabled, the shell executor snapshots the files it finds named in a command, not the whole working directory, and can roll them back on failure ([limits](../advanced/tools.md#shellexecutor--transactional-rollback)). Configure `max_snapshot_bytes` to limit snapshot size
 - **Credential scrubbing**: environment variables matching credential patterns are scrubbed from subprocess environments
 - **Detection limits**: indirect execution via process substitution, here-strings, `eval`, or variable expansion bypasses blocked-command detection; these patterns trigger a confirmation prompt instead
 

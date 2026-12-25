@@ -101,6 +101,7 @@ fn register_ws_session(state: &AcpHttpState, session_id: &str) {
                     .as_secs(),
             ),
             idle_timeout_secs: state.server_config.session_idle_timeout_secs,
+            output_ended: tokio_util::sync::CancellationToken::new(),
         }),
     );
 }
@@ -141,7 +142,7 @@ async fn handle_ws(socket: WebSocket, state: AcpHttpState, owner_key: String, sl
     // Read task: receives WS frames, forwards text to agent, handles ping/pong/close.
     // EXEMPT(#5144): connection-scoped tasks joined locally via tokio::select!/timeout;
     // TaskSupervisor::spawn returns no joinable handle — migrating breaks the join semantics.
-    let read_task = tokio::spawn(async move {
+    let mut read_task = tokio::spawn(async move {
         let mut ping_tick = tokio::time::interval(WS_PING_INTERVAL);
         let mut last_pong_at = tokio::time::Instant::now();
 
@@ -201,18 +202,25 @@ async fn handle_ws(socket: WebSocket, state: AcpHttpState, owner_key: String, sl
     // Agent-to-WS task: reads agent output lines and enqueues text frames.
     // EXEMPT(#5144): see read_task — connection-scoped, joined via select!.
     let frame_tx_agent = frame_tx;
-    let agent_task = tokio::spawn(async move {
+    let mut agent_task = tokio::spawn(async move {
         let mut lines = BufReader::new(reader).lines();
         while let Ok(Some(line)) = lines.next_line().await {
             if frame_tx_agent.send(WsFrame::Text(line)).await.is_err() {
-                break;
+                return;
             }
         }
+        // The agent side is over while the client may still be attached.
+        let _ = frame_tx_agent
+            .send(WsFrame::Close(Some(axum::extract::ws::CloseFrame {
+                code: 1000,
+                reason: "agent connection ended".into(),
+            })))
+            .await;
     });
 
     // Write task: drains the frame channel and sends to the WS sink.
     // EXEMPT(#5144): see read_task — connection-scoped, awaited via timeout below.
-    let write_task = tokio::spawn(async move {
+    let mut write_task = tokio::spawn(async move {
         while let Some(frame) = frame_rx.recv().await {
             let msg = match frame {
                 WsFrame::Text(t) => Message::Text(t.into()),
@@ -227,13 +235,21 @@ async fn handle_ws(socket: WebSocket, state: AcpHttpState, owner_key: String, sl
     });
 
     tokio::select! {
-        _ = read_task => {},
-        _ = agent_task => {},
+        _ = &mut read_task => {},
+        _ = &mut agent_task => {},
     }
+    // Dropping a join handle detaches its task, which would keep pinging the socket (#7479).
+    read_task.abort();
+    agent_task.abort();
 
     // Give the write task up to 1 second to flush any buffered frames (e.g. close frame)
     // before dropping the sink.
-    let _ = tokio::time::timeout(Duration::from_secs(1), write_task).await;
+    if tokio::time::timeout(Duration::from_secs(1), &mut write_task)
+        .await
+        .is_err()
+    {
+        write_task.abort();
+    }
 
     // Ensure cleanup on any exit path.
     state.remove_connection(&session_id);

@@ -231,12 +231,22 @@ fn claude_pricing_with_cache_read(
     }
 }
 
-/// Strips a trailing `-YYYYMMDD` snapshot suffix so a dated id resolves to its base entry.
+/// Strips a trailing `-YYYYMMDD` (Anthropic) or `-YYYY-MM-DD` (`OpenAI`) snapshot suffix so a
+/// dated id resolves to its base entry.
 fn strip_date_suffix(model: &str) -> &str {
-    match model.rsplit_once('-') {
-        Some((base, date)) if date.len() == 8 && date.bytes().all(|b| b.is_ascii_digit()) => base,
-        _ => model,
-    }
+    // `d` marks a digit; every other byte must match literally.
+    const SUFFIX_SHAPES: [&[u8]; 2] = [b"-dddddddd", b"-dddd-dd-dd"];
+    SUFFIX_SHAPES
+        .iter()
+        .find_map(|shape| {
+            let (base, suffix) = model.split_at_checked(model.len().checked_sub(shape.len())?)?;
+            let matches = suffix.bytes().zip(*shape).all(|(byte, &slot)| match slot {
+                b'd' => byte.is_ascii_digit(),
+                literal => byte == literal,
+            });
+            matches.then_some(base)
+        })
+        .unwrap_or(model)
 }
 
 fn openai_pricing(prompt: f64, completion: f64) -> ModelPricing {
@@ -402,8 +412,8 @@ impl CostTracker {
         self
     }
 
-    /// Resolves `model` to its pricing entry, falling back to the id without a `-YYYYMMDD`
-    /// snapshot suffix.
+    /// Resolves `model` to its pricing entry, falling back to the id without its dated snapshot
+    /// suffix.
     fn pricing_for(&self, model: &str, speed: ServiceSpeed) -> Option<&ModelPricing> {
         let table = match speed {
             ServiceSpeed::Fast => &self.fast_pricing,
@@ -1126,6 +1136,45 @@ mod tests {
         assert!((read("claude-mythos-5") - 0.1).abs() < 1e-9);
         assert!((read("claude-mythos-5-1") - 0.025).abs() < 1e-9);
         assert!((read("claude-mythos-5-2") - 0.02).abs() < 1e-9);
+    }
+
+    #[test]
+    fn iso_dated_openai_snapshot_resolves_to_base_entry() {
+        let tracker = CostTracker::new(DailyBudget::Unlimited);
+        let usage = TokenUsage {
+            input: 1_000,
+            output: 1_000,
+            ..TokenUsage::default()
+        };
+        let price = |model: &str| {
+            tracker
+                .price_of(model, usage, ServiceSpeed::Standard)
+                .as_f64()
+        };
+        assert!(price("gpt-4o-mini-2024-07-18") > 0.0);
+        assert!((price("gpt-4o-mini-2024-07-18") - price("gpt-4o-mini")).abs() < f64::EPSILON);
+        assert!((price("gpt-5-2025-08-07") - price("gpt-5")).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn strip_date_suffix_accepts_only_complete_date_shapes() {
+        assert_eq!(strip_date_suffix("gpt-5-mini-2025-08-07"), "gpt-5-mini");
+        assert_eq!(
+            strip_date_suffix("claude-sonnet-5-5-20261001"),
+            "claude-sonnet-5-5"
+        );
+        for untouched in [
+            "gpt-4o-mini",
+            "claude-sonnet-5-5",
+            "gpt-4-0613",
+            "gpt-4o-2024-7-18",
+            "gpt-4o-2024-07",
+            "gpt-4o20240718",
+            "2024-07-18",
+            "модель-4o",
+        ] {
+            assert_eq!(strip_date_suffix(untouched), untouched);
+        }
     }
 
     #[test]

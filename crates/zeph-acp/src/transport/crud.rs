@@ -569,6 +569,7 @@ mod tests {
             output_tx: tx,
             last_activity: AtomicU64::new(0),
             idle_timeout_secs: 1800,
+            output_ended: tokio_util::sync::CancellationToken::new(),
         });
         state.connections.insert(session_id.clone(), handle);
 

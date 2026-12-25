@@ -40,6 +40,15 @@ pub(crate) async fn drain_deadline(stopping: &CancellationToken) {
     tracing::warn!("requests still open after the stop, closing the HTTP server");
 }
 
+/// The graceful-shutdown future of an ACP HTTP server: completes once `stopping` fired and every
+/// agent connection has drained. Until then the client still posts the replies the drain asks
+/// for, such as to `terminal/kill` (#7480).
+#[cfg(feature = "acp-http")]
+pub(crate) async fn acp_drained(state: zeph_acp::AcpHttpState, stopping: CancellationToken) {
+    stopping.cancelled().await;
+    state.shutdown_connections().await;
+}
+
 /// Completes on a SIGTERM or Ctrl-C sent after `stopping` fired: the request to stop waiting
 /// for the shutdown.
 #[cfg(feature = "session")]

@@ -145,10 +145,6 @@ impl CommandHandler<CommandContext<'_>> for GuidelinesCommand {
         SlashCategory::Memory
     }
 
-    fn feature_gate(&self) -> Option<&'static str> {
-        Some("compression-guidelines")
-    }
-
     fn requires_auth(&self) -> bool {
         false
     }

@@ -11,8 +11,10 @@ use crate::agent_setup;
 use crate::bootstrap::{AppBuilder, create_mcp_registry};
 #[cfg(feature = "gateway")]
 use crate::gateway_spawn::spawn_gateway_server;
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
+use zeph_core::LoopbackEvent;
 use zeph_core::agent::Agent;
+use zeph_core::channel::{ChannelMessage, PromptId, RevocableMessage};
 use zeph_core::config::Config;
 use zeph_llm::LlmProvider as _;
 
@@ -43,7 +45,7 @@ fn build_default_card(
 fn spawn_a2a_server(
     config: &Config,
     shutdown_rx: watch::Receiver<bool>,
-    loopback_handle: zeph_core::LoopbackHandle,
+    daemon_input: DaemonInput,
     sanitizer: zeph_core::ContentSanitizer,
     // Intentionally not injected into the per-request handler tasks (those are
     // short-lived OneShot spawns managed by the A2A server internally).
@@ -64,7 +66,7 @@ fn spawn_a2a_server(
 
     let processor: std::sync::Arc<dyn zeph_a2a::TaskProcessor> =
         std::sync::Arc::new(AgentTaskProcessor {
-            loopback_handle: std::sync::Arc::new(tokio::sync::Mutex::new(loopback_handle)),
+            daemon_input: std::sync::Arc::new(tokio::sync::Mutex::new(daemon_input)),
             sanitizer,
             drain_timeout: std::time::Duration::from_millis(config.a2a.drain_timeout_ms),
         });
@@ -199,8 +201,113 @@ async fn resolve_ibct_keys(
     Ok(keys)
 }
 
+/// Capacity of the daemon agent's input and output channels.
+const DAEMON_CHANNEL_CAPACITY: usize = 64;
+
+/// The A2A request that waits for its turn.
+struct Route {
+    prompt_id: PromptId,
+    events: mpsc::Sender<LoopbackEvent>,
+}
+
+type RouteSlot = std::sync::Arc<parking_lot::Mutex<Option<Route>>>;
+
+/// The daemon agent's input, shared by A2A requests and gateway webhooks.
+#[derive(Clone)]
+pub(crate) struct DaemonInput {
+    input: mpsc::Sender<RevocableMessage>,
+    route: RouteSlot,
+}
+
+impl DaemonInput {
+    /// Queues `message` and returns the events of the turn it starts, ending with `Flush`.
+    ///
+    /// Returns `None` when the agent no longer reads its input. Only one request may wait at a
+    /// time.
+    async fn request(&self, message: ChannelMessage) -> Option<mpsc::Receiver<LoopbackEvent>> {
+        let prompt_id = PromptId::unique();
+        let (events, turn) = mpsc::channel(DAEMON_CHANNEL_CAPACITY);
+        *self.route.lock() = Some(Route { prompt_id, events });
+        self.input.send(announced(message, prompt_id)).await.ok()?;
+        Some(turn)
+    }
+
+    /// A sender for messages whose replies nobody reads.
+    #[cfg(any(feature = "gateway", test))]
+    fn unanswered_sender(
+        &self,
+        supervisor: &zeph_common::TaskSupervisor,
+    ) -> mpsc::Sender<ChannelMessage> {
+        let (tx, mut rx) = mpsc::channel(DAEMON_CHANNEL_CAPACITY);
+        let input = self.input.clone();
+        supervisor.spawn_oneshot("daemon_unanswered_input".into(), move || async move {
+            while let Some(message) = rx.recv().await {
+                // Announced so that its turn is never taken for a waiting request's.
+                let message = announced(message, PromptId::unique());
+                if input.send(message).await.is_err() {
+                    break;
+                }
+            }
+        });
+        tx
+    }
+}
+
+fn announced(message: ChannelMessage, prompt_id: PromptId) -> RevocableMessage {
+    RevocableMessage {
+        message,
+        cancel: tokio_util::sync::CancellationToken::new(),
+        id: Some(prompt_id),
+    }
+}
+
+/// Connects the daemon agent's channel to its inputs and starts the task that reads its output
+/// for as long as the agent runs.
+///
+/// Turns that no A2A request asked for (webhooks, scheduled tasks) would otherwise fill the
+/// output channel and stall the agent (#7470).
+pub(crate) fn daemon_io(
+    channel: zeph_core::LoopbackChannel,
+    output: mpsc::Receiver<LoopbackEvent>,
+    supervisor: &zeph_common::TaskSupervisor,
+) -> (zeph_core::LoopbackChannel, DaemonInput) {
+    let (input, input_rx) = mpsc::channel(DAEMON_CHANNEL_CAPACITY);
+    let route = RouteSlot::default();
+    let router_route = std::sync::Arc::clone(&route);
+    supervisor.spawn_oneshot("daemon_output_router".into(), move || {
+        route_agent_output(output, router_route)
+    });
+    (
+        channel.with_revocable_input(input_rx),
+        DaemonInput { input, route },
+    )
+}
+
+/// Reads all agent output and hands the waiting request the events of its own turn only.
+async fn route_agent_output(mut output: mpsc::Receiver<LoopbackEvent>, route: RouteSlot) {
+    let mut current: Option<mpsc::Sender<LoopbackEvent>> = None;
+    while let Some(event) = output.recv().await {
+        if let LoopbackEvent::PromptStarted(id) = event {
+            current = route
+                .lock()
+                .take_if(|waiting| waiting.prompt_id == id)
+                .map(|waiting| waiting.events);
+            continue;
+        }
+        let Some(events) = &current else {
+            continue;
+        };
+        let turn_ended = matches!(event, LoopbackEvent::Flush);
+        // A request that gave up has dropped its receiver: the rest of its turn is discarded.
+        if events.send(event).await.is_err() || turn_ended {
+            current = None;
+        }
+    }
+}
+
 pub(crate) struct AgentTaskProcessor {
-    pub(crate) loopback_handle: std::sync::Arc<tokio::sync::Mutex<zeph_core::LoopbackHandle>>,
+    /// Locked while a request waits for its turn, which `DaemonInput` routes one at a time.
+    pub(crate) daemon_input: std::sync::Arc<tokio::sync::Mutex<DaemonInput>>,
     pub(crate) sanitizer: zeph_core::ContentSanitizer,
     pub(crate) drain_timeout: std::time::Duration,
 }
@@ -234,7 +341,7 @@ impl zeph_a2a::TaskProcessor for AgentTaskProcessor {
         event_tx: tokio::sync::mpsc::Sender<zeph_a2a::ProcessorEvent>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), zeph_a2a::A2aError>> + Send>>
     {
-        let handle = self.loopback_handle.clone();
+        let daemon_input = self.daemon_input.clone();
         let sanitizer = self.sanitizer.clone();
 
         let drain_timeout = self.drain_timeout;
@@ -252,11 +359,10 @@ impl zeph_a2a::TaskProcessor for AgentTaskProcessor {
                 )
                 .body;
             let owner_key = a2a_owner_key(&message);
-            let mut handle = handle.lock().await;
+            let daemon_input = daemon_input.lock().await;
 
-            handle
-                .input_tx
-                .send(zeph_core::ChannelMessage {
+            let mut turn = daemon_input
+                .request(ChannelMessage {
                     text: user_text,
                     attachments: vec![],
                     is_guest_context: false,
@@ -264,7 +370,7 @@ impl zeph_a2a::TaskProcessor for AgentTaskProcessor {
                     owner_key: Some(owner_key),
                 })
                 .await
-                .map_err(|_| zeph_a2a::A2aError::Server("agent channel closed".to_owned()))?;
+                .ok_or_else(|| zeph_a2a::A2aError::Server("agent channel closed".to_owned()))?;
 
             event_tx
                 .send(zeph_a2a::ProcessorEvent::StatusUpdate {
@@ -275,7 +381,7 @@ impl zeph_a2a::TaskProcessor for AgentTaskProcessor {
                 .map_err(|_| zeph_a2a::A2aError::Server("event channel closed".to_owned()))?;
 
             let mut exited_on_flush = false;
-            while let Some(event) = handle.output_rx.recv().await {
+            while let Some(event) = turn.recv().await {
                 match event {
                     zeph_core::LoopbackEvent::Chunk(text) => {
                         let _ = event_tx
@@ -316,17 +422,13 @@ impl zeph_a2a::TaskProcessor for AgentTaskProcessor {
                 }
             }
 
-            // Wait for Flush — the definitive end-of-turn sentinel always emitted by the
-            // agent loop after FullMessage or stop-hint paths. This prevents stale tail
-            // events (e.g. the Flush that follows FullMessage, Usage, SessionTitle) from
-            // leaking into the next request's recv loop.
-            // A timeout guards against an agent loop panic that holds the sender Arc alive
-            // without ever emitting Flush, which would otherwise block indefinitely.
+            // The turn goes on after `FullMessage`; complete the task only once it has ended.
+            // The timeout guards against an agent loop that never emits `Flush`.
             if !exited_on_flush {
                 let drain = async {
                     loop {
-                        match handle.output_rx.recv().await {
-                            Some(zeph_core::LoopbackEvent::Flush) | None => break,
+                        match turn.recv().await {
+                            Some(LoopbackEvent::Flush) | None => break,
                             Some(_) => {} // discard tail events
                         }
                     }
@@ -496,6 +598,54 @@ where
     .with_interaction_config(zeph_core::InteractionConfig::from_config(config))
     .maybe_init_tool_schema_filter(config.agent.tool_filter.clone(), deps.embedding_provider)
     .await
+}
+
+/// The daemon's shell: permissions, output filters, sandbox and `[execution]` environments.
+///
+/// # Errors
+///
+/// Fails when an `[execution]` environment is invalid.
+///
+/// # Panics
+///
+/// Panics when the sandbox cannot be initialized and `strict` or `fail_if_unavailable` is set.
+fn daemon_shell_executor(
+    config: &Config,
+    permission_policy: zeph_tools::PermissionPolicy,
+    supervisor: &zeph_common::TaskSupervisor,
+) -> anyhow::Result<zeph_tools::ShellExecutor> {
+    let filter_registry = if config.tools.filters.enabled {
+        zeph_tools::OutputFilterRegistry::default_filters(&config.tools.filters)
+    } else {
+        zeph_tools::OutputFilterRegistry::new(false)
+    };
+    let mut shell_executor =
+        agent_setup::new_shell_executor(&config.tools.shell, &config.execution)?
+            .with_permissions(permission_policy)
+            .with_output_filters(filter_registry)
+            .with_task_supervisor(supervisor.clone());
+    if config.tools.sandbox.enabled {
+        let denied_present = !config.tools.sandbox.denied_domains.is_empty();
+        match zeph_tools::sandbox::build_sandbox_with_policy(
+            config.tools.sandbox.strict,
+            config.tools.sandbox.fail_if_unavailable,
+            denied_present,
+        ) {
+            Ok(backend) => {
+                let name = backend.name();
+                let policy = agent_setup::sandbox_policy_from_config(&config.tools.sandbox);
+                shell_executor = shell_executor.with_sandbox(std::sync::Arc::from(backend), policy);
+                tracing::info!(backend = name, "OS sandbox enabled (daemon)");
+            }
+            Err(e) if config.tools.sandbox.strict || config.tools.sandbox.fail_if_unavailable => {
+                panic!("sandbox initialization failed: {e}");
+            }
+            Err(e) => {
+                tracing::warn!("OS sandbox unavailable, running without isolation: {e}");
+            }
+        }
+    }
+    Ok(shell_executor)
 }
 
 /// The loopback channel the daemon's agent runs on: nobody watches it, so confirmations are
@@ -679,11 +829,6 @@ pub(crate) async fn run_daemon(
         daemon_mode: true,
     };
 
-    let filter_registry = if config.tools.filters.enabled {
-        zeph_tools::OutputFilterRegistry::default_filters(&config.tools.filters)
-    } else {
-        zeph_tools::OutputFilterRegistry::new(false)
-    };
     let permission_policy =
         zeph_tools::build_permission_policy(&config.tools, config.security.autonomy_level);
     // Spec 050 §2 / #6561: created here (rather than alongside `trajectory_risk_slot` below) so
@@ -691,31 +836,8 @@ pub(crate) async fn run_daemon(
     // post-construction setter for the queue. Mirrors src/runner.rs.
     let trajectory_signal_queue: zeph_tools::RiskSignalQueue =
         std::sync::Arc::new(parking_lot::Mutex::new(Vec::new()));
-    let mut shell_executor = zeph_tools::ShellExecutor::new(&config.tools.shell)
-        .with_permissions(permission_policy.clone())
-        .with_output_filters(filter_registry)
-        .with_task_supervisor(task_supervisor.clone());
-    if config.tools.sandbox.enabled {
-        let denied_present = !config.tools.sandbox.denied_domains.is_empty();
-        match zeph_tools::sandbox::build_sandbox_with_policy(
-            config.tools.sandbox.strict,
-            config.tools.sandbox.fail_if_unavailable,
-            denied_present,
-        ) {
-            Ok(backend) => {
-                let name = backend.name();
-                let policy = crate::agent_setup::sandbox_policy_from_config(&config.tools.sandbox);
-                shell_executor = shell_executor.with_sandbox(std::sync::Arc::from(backend), policy);
-                tracing::info!(backend = name, "OS sandbox enabled (daemon)");
-            }
-            Err(e) if config.tools.sandbox.strict || config.tools.sandbox.fail_if_unavailable => {
-                panic!("sandbox initialization failed: {e}");
-            }
-            Err(e) => {
-                tracing::warn!("OS sandbox unavailable, running without isolation: {e}");
-            }
-        }
-    }
+    let mut shell_executor =
+        daemon_shell_executor(config, permission_policy.clone(), &task_supervisor)?;
     let mut scrape_executor = zeph_tools::WebScrapeExecutor::new(&config.tools.scrape)
         .with_egress_config(config.tools.egress.clone());
     let web_search_api_key = config
@@ -1113,6 +1235,11 @@ pub(crate) async fn run_daemon(
     let provider_config_snapshot = agent_setup::build_provider_config_snapshot(config);
 
     let (loopback_channel, loopback_handle) = daemon_channel(config);
+    let (loopback_channel, daemon_input) = daemon_io(
+        loopback_channel,
+        loopback_handle.output_rx,
+        &task_supervisor,
+    );
 
     // Pre-resolve RL embed dim before embedding_provider is moved into the agent builder.
     let rl_embed_dim_resolved = if config.skills.rl_routing_enabled {
@@ -1205,6 +1332,7 @@ pub(crate) async fn run_daemon(
         memory.sqlite().pool().clone(),
     );
 
+    let exit_audit_logger = daemon_audit_logger.clone();
     let agent = if let Some(logger) = daemon_audit_logger {
         agent.with_audit_logger(logger)
     } else {
@@ -1364,15 +1492,16 @@ pub(crate) async fn run_daemon(
         .await;
 
     let a2a_sanitizer = zeph_core::ContentSanitizer::new(&config.security.content_isolation);
-    // Clone input_tx before consuming loopback_handle so the gateway can also inject
-    // messages into the agent loop after the A2A server takes ownership of the handle.
     #[cfg(feature = "gateway")]
-    let gateway_input_tx = loopback_handle.input_tx.clone();
+    let gateway_input_tx = config
+        .gateway
+        .enabled
+        .then(|| daemon_input.unanswered_sender(&task_supervisor));
     let ibct_keys = resolve_ibct_keys(config, app.vault()).await?;
     spawn_a2a_server(
         config,
         shutdown_rx.clone(),
-        loopback_handle,
+        daemon_input,
         a2a_sanitizer,
         Some(task_supervisor.clone()),
         &provider,
@@ -1380,7 +1509,7 @@ pub(crate) async fn run_daemon(
     );
 
     #[cfg(feature = "gateway")]
-    if config.gateway.enabled {
+    if let Some(gateway_input_tx) = gateway_input_tx {
         spawn_gateway_server(
             config,
             shutdown_rx.clone(),
@@ -1456,6 +1585,13 @@ pub(crate) async fn run_daemon(
     task_supervisor.abort(crate::agent_setup::MCP_OAUTH_TASK);
     shutdown_mcp_manager.shutdown_all_shared().await;
     agent.shutdown().await;
+    crate::exit::release(
+        None,
+        Some(&task_supervisor),
+        std::time::Duration::from_secs(10),
+        exit_audit_logger.as_ref(),
+    )
+    .await;
 
     // Dropping the guard releases the flock and unlinks the pid file.
     drop(pid_guard);
@@ -1466,6 +1602,96 @@ pub(crate) async fn run_daemon(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #7470: turns nobody reads (webhooks) neither stall the agent once they exceed the output
+    /// channel, nor leak into the next A2A request.
+    #[tokio::test]
+    async fn a2a_request_receives_only_its_own_turn_after_many_webhook_turns() {
+        use zeph_a2a::TaskProcessor as _;
+
+        let webhook_turns = 2 * DAEMON_CHANNEL_CAPACITY;
+        let mut responses = vec!["webhook-reply".to_owned(); webhook_turns];
+        responses.push("a2a-reply".to_owned());
+        let supervisor =
+            zeph_common::TaskSupervisor::new(tokio_util::sync::CancellationToken::new());
+        let (channel, handle) = daemon_channel(&Config::default());
+        let (channel, daemon_input) = daemon_io(channel, handle.output_rx, &supervisor);
+        let webhooks = daemon_input.unanswered_sender(&supervisor);
+        let mut agent = Agent::new(
+            zeph_llm::any::AnyProvider::Mock(zeph_llm::mock::MockProvider::with_responses(
+                responses,
+            )),
+            channel,
+            zeph_skills::registry::SkillRegistry::empty(),
+            None,
+            5,
+            zeph_tools::ShellExecutor::new(&zeph_tools::ShellConfig::default()),
+        );
+        let processor = AgentTaskProcessor {
+            daemon_input: std::sync::Arc::new(tokio::sync::Mutex::new(daemon_input)),
+            sanitizer: zeph_core::ContentSanitizer::new(
+                &zeph_core::ContentIsolationConfig::default(),
+            ),
+            drain_timeout: std::time::Duration::from_secs(5),
+        };
+        let client = async {
+            for i in 0..webhook_turns {
+                let message = ChannelMessage {
+                    text: format!("webhook {i}"),
+                    attachments: vec![],
+                    is_guest_context: false,
+                    is_from_bot: false,
+                    owner_key: None,
+                };
+                webhooks.send(message).await.unwrap();
+            }
+            // Every webhook must be queued ahead of the request.
+            while webhooks.capacity() < webhooks.max_capacity() {
+                tokio::task::yield_now().await;
+            }
+            let (event_tx, mut events) = mpsc::channel(256);
+            processor
+                .process("task".into(), zeph_a2a::Message::user_text("hi"), event_tx)
+                .await
+                .unwrap();
+            let mut reply = String::new();
+            while let Some(event) = events.recv().await {
+                if let zeph_a2a::ProcessorEvent::ArtifactChunk { text, .. } = event {
+                    reply.push_str(&text);
+                }
+            }
+            reply
+        };
+
+        let reply = tokio::select! {
+            _ = Box::pin(agent.run()) => panic!("agent ended"),
+            reply = tokio::time::timeout(std::time::Duration::from_secs(60), client) => reply,
+        };
+
+        assert_eq!(reply.expect("the agent stalled"), "a2a-reply");
+    }
+
+    /// #7483: the daemon applies `[execution] default_env`.
+    #[tokio::test]
+    async fn daemon_shell_applies_the_default_execution_environment() {
+        use crate::agent_setup::execution_fixture as fixture;
+        use zeph_tools::executor::ToolExecutor;
+
+        let mut config = Config::load(std::path::Path::new("/nonexistent")).unwrap();
+        let _dir = fixture::set_default_environment(&mut config);
+        let supervisor =
+            zeph_common::TaskSupervisor::new(tokio_util::sync::CancellationToken::new());
+        let shell = daemon_shell_executor(
+            &config,
+            zeph_tools::PermissionPolicy::default().with_autonomy(zeph_tools::AutonomyLevel::Full),
+            &supervisor,
+        )
+        .unwrap();
+
+        fixture::assert_ran_in_default_environment(
+            shell.execute_tool_call(&fixture::probe_call()).await,
+        );
+    }
     use std::assert_matches;
     use zeph_config::channels::A2aServerConfig;
     use zeph_config::providers::{ProviderEntry, ProviderKind, SttConfig};

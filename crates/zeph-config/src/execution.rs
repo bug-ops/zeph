@@ -34,7 +34,13 @@ use serde::{Deserialize, Serialize};
 /// # Note on case sensitivity
 ///
 /// Environment names are **case-sensitive**. Convention is lowercase (`"repo"`, `"scratch"`).
-/// An unknown `default_env` or `context.name` is a hard error at resolution time.
+/// An unknown `default_env` is a hard error when the shell executor is built, and an unknown
+/// `context.name` when the call is resolved.
+///
+/// # Note on ACP
+///
+/// In ACP sessions the `bash` tool runs in the IDE terminal, or is not offered when the IDE has
+/// none. These environments do not apply to it.
 #[derive(Debug, Default, Deserialize, Serialize, Clone)]
 pub struct ExecutionConfig {
     /// Name of the environment applied when a `ToolCall` carries no explicit context

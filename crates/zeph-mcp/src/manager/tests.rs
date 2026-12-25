@@ -2664,3 +2664,66 @@ async fn tool_snapshot_lists_a_duplicated_configured_server_once_at_its_first_po
 
     assert_eq!(names_of(&mgr.tool_snapshot().await), ["zz:t", "aa:t"]);
 }
+
+/// Whether the process still runs; a killed child that nobody has reaped yet does not count.
+#[cfg(unix)]
+fn process_is_running(pid: u32) -> bool {
+    let output = std::process::Command::new("ps")
+        .args(["-o", "stat=", "-p", &pid.to_string()])
+        .output()
+        .unwrap();
+    let stat = String::from_utf8_lossy(&output.stdout);
+    !stat.trim().is_empty() && !stat.trim_start().starts_with('Z')
+}
+
+/// #7474: a server still in its handshake dies with the runtime that started it.
+#[cfg(unix)]
+#[test]
+fn stdio_server_does_not_outlive_the_runtime_that_started_it() {
+    let pid_file = std::env::temp_dir().join(format!("zeph-mcp-server-{}.pid", std::process::id()));
+    let _ = std::fs::remove_file(&pid_file);
+    let script = format!(
+        "echo $$ > '{0}.tmp' && mv '{0}.tmp' '{0}'; exec sleep 600",
+        pid_file.display()
+    );
+    let mut entry = make_entry("hanging");
+    entry.transport = McpTransport::Stdio {
+        command: "sh".into(),
+        args: vec!["-c".into(), script],
+        env: HashMap::new(),
+    };
+    entry.timeout = Duration::from_mins(1);
+    let manager = McpManager::new(vec![entry], vec!["sh".into()], PolicyEnforcer::new(vec![]));
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let pid: u32 = runtime.block_on(async {
+        tokio::spawn(async move { manager.connect_all().await });
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Ok(pid) = tokio::fs::read_to_string(&pid_file).await {
+                    break pid.trim().parse().unwrap();
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the server did not start")
+    });
+    drop(runtime);
+    let _ = std::fs::remove_file(&pid_file);
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while process_is_running(pid) {
+        if std::time::Instant::now() >= deadline {
+            let _ = std::process::Command::new("kill")
+                .args(["-9", &pid.to_string()])
+                .status();
+            panic!("the server outlived the runtime");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
