@@ -37,7 +37,7 @@ use zeph_memory::store::SqliteStore;
 use crate::fs::AcpFileExecutor;
 use crate::lsp::DiagnosticsCache;
 use crate::permission::AcpPermissionGate;
-use crate::terminal::AcpShellExecutor;
+use crate::terminal::{AcpShellExecutor, StdinSupport};
 use crate::transport::SharedAvailableModels;
 
 /// Factory that creates a provider by `{provider}:{model}` key.
@@ -498,6 +498,8 @@ pub struct ZephAcpAgentState {
     available_models: SharedAvailableModels,
     /// Shared MCP manager for `ext_method` add/remove/list.
     pub(crate) mcp_manager: Option<Arc<McpManager>>,
+    /// Whether this connection may add and remove the servers of `mcp_manager`.
+    pub(crate) mcp_server_changes: mcp_ext::McpServerChanges,
     /// Ownership map and release queue for IDE-provided MCP servers on this connection.
     ide_mcp: Arc<ide_mcp::IdeMcpRegistry>,
     /// Project rule file paths advertised in `new_session` `_meta`.
@@ -596,6 +598,7 @@ impl ZephAcpAgentState {
             can_read,
             can_write,
             ide_supports_terminal,
+            terminal_stdin,
             ide_supports_lsp,
         } = NegotiatedCaps::from_client(&self.client_caps.read(), self.lsp_config.enabled);
 
@@ -626,6 +629,7 @@ impl ZephAcpAgentState {
                 session_id.clone(),
                 Some(perm_gate.clone()),
                 self.timeouts.terminal_secs,
+                terminal_stdin,
             );
             // EXEMPT(#5144): per-session handler, same reasoning as perm_handler above.
             tokio::spawn(self.terminal_handlers.track_future(shell_handler));
@@ -1092,10 +1096,11 @@ mod ide_mcp;
 mod lsp_events;
 #[cfg(feature = "fuzzing")]
 pub(crate) use lsp_events::decode_notification;
-mod mcp_ext;
+pub(crate) mod mcp_ext;
 mod model;
 mod output;
 mod reaper;
+pub use reaper::CONNECTION_CLOSE_TIMEOUT;
 mod session;
 mod slash;
 mod turn;
@@ -1268,8 +1273,8 @@ pub(crate) async fn run_agent_until(
         .await
 }
 
-/// Per-session view of the IDE capabilities negotiated in `initialize()`; every flag is
-/// `false` unless the client advertised it (deny by default).
+/// Per-session view of the IDE capabilities negotiated in `initialize()`; every capability is
+/// off unless the client advertised it (deny by default).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[expect(
     clippy::struct_excessive_bools,
@@ -1279,6 +1284,7 @@ struct NegotiatedCaps {
     can_read: bool,
     can_write: bool,
     ide_supports_terminal: bool,
+    terminal_stdin: StdinSupport,
     ide_supports_lsp: bool,
 }
 
@@ -1288,6 +1294,14 @@ impl NegotiatedCaps {
             can_read: caps.fs.read_text_file,
             can_write: caps.fs.write_text_file,
             ide_supports_terminal: caps.terminal,
+            terminal_stdin: match caps
+                .meta
+                .as_ref()
+                .and_then(|m| m.get("terminal_write_stdin"))
+            {
+                Some(serde_json::Value::Bool(true)) => StdinSupport::Offered,
+                _ => StdinSupport::Withheld,
+            },
             ide_supports_lsp: lsp_enabled
                 && caps.meta.as_ref().is_some_and(|m| m.contains_key("lsp")),
         }
@@ -1342,6 +1356,7 @@ mod negotiated_caps_tests {
                 can_read: false,
                 can_write: false,
                 ide_supports_terminal: false,
+                terminal_stdin: StdinSupport::Withheld,
                 ide_supports_lsp: false,
             }
         );
@@ -1366,6 +1381,21 @@ mod negotiated_caps_tests {
             .fs(acp::v1::schema::FileSystemCapabilities::new().write_text_file(true));
         let caps = NegotiatedCaps::from_client(&write, true);
         assert!(!caps.can_read && caps.can_write && !caps.ide_supports_lsp);
+    }
+
+    #[test]
+    fn terminal_stdin_needs_a_literal_true() {
+        let stdin_of = |value: serde_json::Value| {
+            let mut meta = acp::v1::schema::Meta::new();
+            meta.insert("terminal_write_stdin".to_owned(), value);
+            let client = acp::v1::schema::ClientCapabilities::new().meta(meta);
+            NegotiatedCaps::from_client(&client, false).terminal_stdin
+        };
+
+        assert_eq!(stdin_of(serde_json::json!(true)), StdinSupport::Offered);
+        for value in [serde_json::json!(false), serde_json::json!("true")] {
+            assert_eq!(stdin_of(value), StdinSupport::Withheld);
+        }
     }
 
     #[test]

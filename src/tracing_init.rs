@@ -10,6 +10,8 @@ use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 use zeph_core::config::{LogRotation, LoggingConfig, TelemetryConfig};
 
+use crate::exit::{StopPublisher, StopSignal, warn_to_stderr};
+
 /// Guards that must be kept alive for the process lifetime.
 ///
 /// Dropping any guard flushes and closes the corresponding writer.
@@ -18,10 +20,9 @@ pub(crate) struct TracingGuards {
     /// Async file-writer guard for the rolling log file, held in a shared take-once cell.
     /// `None` when file logging is disabled.
     ///
-    /// The cell is shared with [`spawn_sigterm_flush_task`] (SIGTERM) and
-    /// [`flush_and_exit_on_ctrlc`] (Ctrl-C) so that whichever of the three racing paths —
-    /// normal `TracingGuards` drop, a SIGTERM arriving mid-session, or Ctrl-C — runs first
-    /// flushes the guard; the other two find `None` and no-op. This is unconditional (unlike
+    /// The cell is shared with [`WriterCells`] so that whichever racing path — normal
+    /// `TracingGuards` drop, or a stop that has to end the process by hand — runs first
+    /// flushes the guard; the other finds `None` and no-ops. This is unconditional (unlike
     /// `chrome_guard`) because file logging is not gated behind the `profiling` feature
     /// (generalizes the `chrome_guard` pattern from #6683; see #6693, #6696).
     pub(crate) log_guard: Option<LogGuardCell>,
@@ -29,10 +30,9 @@ pub(crate) struct TracingGuards {
     /// feature is absent or telemetry is disabled. Dropping the inner guard writes the final
     /// `]` to the JSON trace file.
     ///
-    /// The cell is shared with [`spawn_sigterm_flush_task`] (SIGTERM) and
-    /// [`flush_and_exit_on_ctrlc`] (Ctrl-C) so that whichever of the three racing paths —
-    /// normal `TracingGuards` drop, a SIGTERM arriving mid-session, or Ctrl-C — runs first
-    /// flushes the guard; the other two find `None` and no-op (see #6683, #6696).
+    /// The cell is shared with [`WriterCells`] so that whichever racing path — normal
+    /// `TracingGuards` drop, or a stop that has to end the process by hand — runs first
+    /// flushes the guard; the other finds `None` and no-ops (see #6683, #6696).
     #[cfg(feature = "profiling")]
     pub(crate) chrome_guard: Option<ChromeGuardCell>,
     /// Pyroscope push guard. `None` when the `profiling-pyroscope` feature is absent,
@@ -54,11 +54,10 @@ pub(crate) struct TracingGuards {
 // Drop order: otel_provider shuts down first (flushes pending spans), then
 // take_and_flush_guard_cells takes and flushes log_guard, then chrome_guard, each from its
 // shared cell (rather than relying on Arc refcounting or struct-field-declaration-order drop
-// glue, since spawn_sigterm_flush_task and flush_and_exit_on_ctrlc each hold their own clone of
-// both cells). The log-then-chrome order is not load-bearing — the two writers are independent
+// glue, since the stop watchers hold their own `WriterCells` clones). The log-then-chrome order is not load-bearing — the two writers are independent
 // files, so either order is correct — it is simply the order take_and_flush_guard_cells checks
-// them in. What IS load-bearing is the explicit take-and-drop itself: once a SIGTERM-flush task
-// or the Ctrl-C flush path is live, each holds a second `Arc` clone of both cells, so merely
+// them in. What IS load-bearing is the explicit take-and-drop itself: once a stop watcher is
+// live, it holds a second `Arc` clone of both cells, so merely
 // dropping `TracingGuards`'s own clone would not run the inner guard's `Drop` (the refcount
 // would still be nonzero) — see #6693, #6696.
 impl Drop for TracingGuards {
@@ -67,7 +66,7 @@ impl Drop for TracingGuards {
         if let Some(provider) = self.otel_provider.take()
             && let Err(e) = provider.shutdown()
         {
-            eprintln!("zeph: OTLP provider shutdown error: {e}");
+            warn_to_stderr(format_args!("OTLP provider shutdown error: {e}"));
         }
         take_and_flush_guard_cells(
             self.log_guard.as_ref(),
@@ -80,12 +79,11 @@ impl Drop for TracingGuards {
 /// Takes each guard out of its shared cell (if still present) and drops it in place, running
 /// the writer's flush-on-drop logic. Returns `true` if at least one guard was actually flushed.
 ///
-/// Shared by [`TracingGuards::drop`], [`spawn_sigterm_flush_task`], and
-/// [`flush_and_exit_on_ctrlc`] so the load-bearing lock-then-flush pattern is defined exactly
+/// Shared by [`TracingGuards::drop`] and [`WriterCells::flush`] so the load-bearing lock-then-flush pattern is defined exactly
 /// once instead of being copy-pasted a third time. For each cell, `locked` is an explicit
 /// binding (never the shorthand `drop(cell.lock().take())`) so the lock is held across the
 /// flush by ordinary block scoping — this is load-bearing: it serializes this path against
-/// whichever other path (SIGTERM flush, Ctrl-C flush, or `TracingGuards::drop`) is racing on the
+/// whichever other path (a stop watcher or `TracingGuards::drop`) is racing on the
 /// same cell, so neither can ever observe or produce a half-flushed writer. Do NOT split a
 /// branch into two statements (`let taken = cell.lock().take(); drop(taken);`) — that releases
 /// the lock before the flush runs and reintroduces the truncation bug #6683 fixes (critic
@@ -113,44 +111,52 @@ fn take_and_flush_guard_cells(
     flushed_something
 }
 
-/// Drops `guards` — running [`TracingGuards`]'s take-and-flush `Drop` logic — and then exits
-/// with `code`.
-///
-/// Use this instead of a bare `std::process::exit` at any call site where a `TracingGuards`
-/// value is still alive on the stack: `std::process::exit` runs no destructors, so it silently
-/// truncates the log file and/or local trace file without this wrapper (#6696).
-pub(crate) fn exit_with_flush(guards: TracingGuards, code: i32) -> ! {
-    drop(guards);
-    std::process::exit(code);
+/// Clones of the writer guard cells, for a path that ends the process without dropping
+/// [`TracingGuards`].
+#[derive(Clone)]
+pub(crate) struct WriterCells {
+    log: Option<LogGuardCell>,
+    #[cfg(feature = "profiling")]
+    chrome: Option<ChromeGuardCell>,
 }
 
-/// Flushes whichever of `log_guard_cell` / `chrome_guard_cell` still holds a guard, then exits
-/// with `code`.
-///
-/// Mirrors [`spawn_sigterm_flush_task`]'s flush step but for Ctrl-C (`SIGINT`): unlike SIGTERM,
-/// Ctrl-C is handled by `runner.rs`'s `early_ctrlc` task, which previously called
-/// `std::process::exit` directly — running no destructors and skipping `TracingGuards::drop`'s
-/// flush entirely (#6696). Callers pass clones of the same cells stored in `TracingGuards`, so
-/// this races safely against the normal drop path exactly like `spawn_sigterm_flush_task` does.
-///
-/// Cross-platform: `tokio::signal::ctrl_c()` works on every platform including non-Unix, unlike
-/// `spawn_sigterm_flush_task` which is `#[cfg(unix)]`-only — so wiring this into `early_ctrlc`
-/// closes the non-Unix Ctrl-C flush gap that `spawn_sigterm_flush_task`'s doc comment used to
-/// flag as an open follow-up.
-///
-/// Does not flush `otel_provider` or `pyroscope_guard` — same scope as
-/// `spawn_sigterm_flush_task`, which covers only the file-log and local-trace writers.
-pub(crate) fn flush_and_exit_on_ctrlc(
-    log_guard_cell: Option<&LogGuardCell>,
-    #[cfg(feature = "profiling")] chrome_guard_cell: Option<&ChromeGuardCell>,
-    code: i32,
+impl WriterCells {
+    /// Flushes the file-log and local-trace writers. Returns `false` when there was none left.
+    ///
+    /// The OTLP and Pyroscope guards are not covered.
+    fn flush(&self) -> bool {
+        take_and_flush_guard_cells(
+            self.log.as_ref(),
+            #[cfg(feature = "profiling")]
+            self.chrome.as_ref(),
+        )
+    }
+}
+
+impl TracingGuards {
+    pub(crate) fn writers(&self) -> WriterCells {
+        WriterCells {
+            log: self.log_guard.clone(),
+            #[cfg(feature = "profiling")]
+            chrome: self.chrome_guard.clone(),
+        }
+    }
+}
+
+/// Hands a stop signal to `run` and, only if the process has to be ended without it, flushes
+/// the writers and ends it. `second` completes when the stop is requested again.
+pub(crate) async fn stop_or_end(
+    stop: &StopPublisher,
+    signal: StopSignal,
+    second: impl Future<Output = ()>,
+    writers: &WriterCells,
 ) -> ! {
-    take_and_flush_guard_cells(
-        log_guard_cell,
-        #[cfg(feature = "profiling")]
-        chrome_guard_cell,
-    );
-    std::process::exit(code);
+    let why = stop.escalate(signal, second).await;
+    warn_to_stderr(format_args!(
+        "stopping on {signal:?} without releasing: {why:?}"
+    ));
+    writers.flush();
+    signal.end_process()
 }
 
 /// Resolve the effective log file path from CLI and config sources.
@@ -195,16 +201,11 @@ fn resolve_log_path(
 /// When `tui_mode` is true and no file log sink is configured, a warning is printed to
 /// stderr before the TUI takes over, because the OTLP layer becomes the sole subscriber.
 ///
-/// `owns_sigterm_elsewhere` must be `true` whenever some other code path reached by this
-/// invocation will install its own SIGTERM handler and own graceful shutdown — `--daemon`
-/// mode, `zeph serve-sessions`, and `zeph scheduler serve` all do (see `src/daemon.rs`,
-/// `src/serve/mod.rs`, `src/commands/scheduler_daemon.rs`). The caller computes this from
-/// already-parsed CLI/config state before dispatch, since `init_tracing` runs before the
-/// subcommand match. Passing `false` for a path that in fact owns SIGTERM itself would let the
-/// SIGTERM flush task (installed by [`spawn_sigterm_flush_task`] — covers the file-log writer
-/// unconditionally, plus the local Chrome trace writer when the `profiling` feature is enabled)
-/// race and beat that path's graceful drain with a hard exit — this is exactly critic finding
-/// C1 for #6683, and the same hazard applies to the file-log writer (#6693).
+/// `stop` must be `None` whenever some other code path reached by this invocation installs its
+/// own SIGTERM handler and owns graceful shutdown: `--daemon`, `zeph serve-sessions`,
+/// `zeph scheduler serve` and the ACP servers do. Otherwise a watcher task is installed for
+/// SIGTERM, and for SIGHUP when stdout is a terminal, which publishes the signal on `stop`
+/// (#6683, #6693, #7495).
 #[expect(
     clippy::too_many_lines,
     reason = "Tracing initialization configures the subscriber, optional writers, filters, and exporter layers as one startup transaction."
@@ -217,7 +218,7 @@ pub(crate) fn init_tracing(
     // When true (`--json` mode), the stderr fmt layer is suppressed so no human-readable
     // text can interleave with the machine-readable JSONL stream on stdout.
     json_mode: bool,
-    owns_sigterm_elsewhere: bool,
+    stop: Option<StopPublisher>,
     #[cfg(feature = "profiling")] metrics_collector: Option<
         std::sync::Arc<zeph_core::metrics::MetricsCollector>,
     >,
@@ -380,28 +381,22 @@ pub(crate) fn init_tracing(
     #[cfg(feature = "profiling")]
     let chrome_guard = build_chrome_layer(telemetry, &mut layers);
 
-    // Wrap log_guard in a shared take-once cell so the SIGTERM flush task below and the normal
+    // Wrap log_guard in a shared take-once cell so the stop watcher below and the normal
     // `TracingGuards::drop` path can race safely for the file-log writer, mirroring
     // `chrome_guard`'s `ChromeGuardCell` pattern (see `TracingGuards::drop`'s doc comment).
     let log_guard: Option<LogGuardCell> =
         log_guard.map(|guard| std::sync::Arc::new(parking_lot::Mutex::new(Some(guard))));
 
-    // Installing the SIGTERM flush task is a process-global side effect (it registers a signal
-    // listener that overrides SIGTERM's default disposition for the whole process) — kept
-    // visible here at the process-level function rather than buried inside a helper (critic
-    // finding M2). See `should_install_sigterm_flush_task`'s doc comment for the decision logic
-    // (critic finding S3: this gate is unconditional, not `profiling`-gated, so it is unit-tested).
-    #[cfg(feature = "profiling")]
-    let has_guard_to_flush = log_guard.is_some() || chrome_guard.is_some();
-    #[cfg(not(feature = "profiling"))]
-    let has_guard_to_flush = log_guard.is_some();
-    let owns_terminal = runtime_ctx.tui_mode || std::io::stdin().is_terminal();
-    if should_install_sigterm_flush_task(owns_sigterm_elsewhere, has_guard_to_flush, owns_terminal)
-    {
-        spawn_sigterm_flush_task(
-            log_guard.clone(),
-            #[cfg(feature = "profiling")]
-            chrome_guard.clone(),
+    // Installing the watcher is a process-global side effect (it overrides SIGTERM's default
+    // disposition), so it stays visible here at the process-level function.
+    if let Some(stop) = stop {
+        spawn_stop_watcher(
+            stop,
+            WriterCells {
+                log: log_guard.clone(),
+                #[cfg(feature = "profiling")]
+                chrome: chrome_guard.clone(),
+            },
         );
     }
 
@@ -635,9 +630,8 @@ fn create_private_trace_file(
 
 /// Shared take-once cell holding the file-log [`WorkerGuard`].
 ///
-/// Cloned between [`TracingGuards::log_guard`](TracingGuards) and, when nothing else on the
-/// current invocation's path already owns SIGTERM, the task spawned by
-/// [`spawn_sigterm_flush_task`] — whichever path runs first takes the guard and drops it,
+/// Cloned between [`TracingGuards::log_guard`](TracingGuards) and the [`WriterCells`] of the
+/// stop watchers: whichever path runs first takes the guard and drops it,
 /// flushing pending log lines to the file; the other finds `None` and no-ops. Mirrors
 /// `ChromeGuardCell` but is unconditional: file logging is not gated behind the `profiling`
 /// feature (see #6693). Not an intra-doc link because `ChromeGuardCell` is itself
@@ -646,9 +640,8 @@ type LogGuardCell = std::sync::Arc<parking_lot::Mutex<Option<WorkerGuard>>>;
 
 /// Shared take-once cell holding the Chrome trace [`FlushGuard`](tracing_chrome::FlushGuard).
 ///
-/// Cloned between [`TracingGuards::chrome_guard`](TracingGuards) and, when nothing else on the
-/// current invocation's path already owns SIGTERM, the task spawned by
-/// [`spawn_sigterm_flush_task`] — whichever path runs first takes the guard and drops it,
+/// Cloned between [`TracingGuards::chrome_guard`](TracingGuards) and the [`WriterCells`] of the
+/// stop watchers: whichever path runs first takes the guard and drops it,
 /// closing the trace file's JSON array; the other finds `None` and no-ops.
 #[cfg(feature = "profiling")]
 type ChromeGuardCell = std::sync::Arc<parking_lot::Mutex<Option<tracing_chrome::FlushGuard>>>;
@@ -660,8 +653,7 @@ type ChromeGuardCell = std::sync::Arc<parking_lot::Mutex<Option<tracing_chrome::
 /// is not `Local`.
 ///
 /// This function only constructs the layer and the guard cell — it does not decide whether to
-/// install the SIGTERM flush handler; see [`init_tracing`]'s `owns_sigterm_elsewhere` parameter
-/// and [`spawn_sigterm_flush_task`] for that (critic finding M2: that decision is a
+/// install the stop watcher; see [`init_tracing`]'s `stop` parameter for that (critic finding M2: that decision is a
 /// process-global side effect and belongs at the process-level call site, not hidden here).
 #[cfg(feature = "profiling")]
 fn build_chrome_layer(
@@ -733,115 +725,53 @@ fn silence_sdk_bodies(filter: tracing_subscriber::EnvFilter) -> tracing_subscrib
     }
 }
 
-/// Decides whether `init_tracing` should call [`spawn_sigterm_flush_task`].
+/// Watches for SIGTERM, and for SIGHUP when stdout is a terminal, and hands the signal to `run`
+/// through `stop`. Flushes the writers and ends the process by the signal only when `run` does
+/// not take it, on a second signal, or when the release takes too long (see
+/// [`StopPublisher::escalate`]).
 ///
-/// `true` only when nothing else on this invocation's path already owns SIGTERM
-/// (`owns_sigterm_elsewhere` is `false` — see [`init_tracing`]'s parameter doc, critic finding
-/// C1), and there is something to do before dying: a guard cell to flush
-/// (`has_guard_to_flush`) or a terminal whose raw mode must be left (`owns_terminal`, #7400).
-/// With neither, installing the task would override SIGTERM's default disposition for no
-/// benefit. Extracted as a pure function (critic finding S3) because this gate is unconditional
-/// (not `profiling`-gated) as of #6693, so a mis-wire would silently regress graceful shutdown
-/// in every default/CI build, not just `profiling` builds.
-fn should_install_sigterm_flush_task(
-    owns_sigterm_elsewhere: bool,
-    has_guard_to_flush: bool,
-    owns_terminal: bool,
-) -> bool {
-    !owns_sigterm_elsewhere && (has_guard_to_flush || owns_terminal)
-}
-
-/// Installs a SIGTERM handler that restores the terminal, flushes pending log/trace writers and
-/// then re-raises SIGTERM.
+/// SIGHUP is left alone when stdout is not a terminal, so that `nohup` keeps working. A repeated
+/// SIGHUP does not count as a second signal: closing a terminal can deliver it twice.
 ///
-/// Registering a `tokio::signal::unix::signal` listener replaces SIGTERM's default
-/// terminate-immediately disposition, so once installed, this task becomes responsible for
-/// actually ending the process. It does so by flushing whichever of `log_guard_cell` /
-/// `chrome_guard_cell` still holds a guard (bounded: each guard's `Drop` blocks briefly on its
-/// writer thread's join) and then calling [`signal_hook::low_level::emulate_default_handler`],
-/// which resets SIGTERM's disposition back to `SIG_DFL` and re-raises it — the process therefore
-/// still dies *by the signal* (`WIFSIGNALED`, `WTERMSIG == SIGTERM`), matching what external
-/// supervisors (systemd `SuccessExitStatus`/`Restart=on-failure`, launchd, container runtimes,
-/// `zeph scheduler stop`'s wait loop) expect from an unhandled `SIGTERM`, rather than a plain
-/// `exit(143)` (`WIFEXITED`) that reads identically via `$?` but is distinguishable via
-/// `wait`/`waitpid` (critic finding S3, point 1, originally for #6683). If
-/// `emulate_default_handler` itself errors (documented as occurring only for an unrecognized
-/// signal, which `SIGTERM` never is), `std::process::exit` is used as a fallback so the process
-/// still terminates rather than hanging forever.
+/// The listeners are registered before this returns. A process-global handler outlives the task,
+/// so when the runtime cannot schedule it, only `SIGKILL` ends the process.
 ///
-/// `log_guard_cell` covers the file-log writer unconditionally (#6693); `chrome_guard_cell` is
-/// only present when the `profiling` feature is enabled. Both cells use `Mutex<Option<_>>::take`,
-/// which is idempotent, so this task and `TracingGuards::drop` racing on the same cell(s) can
-/// never double-flush or observe a half-flushed state.
-///
-/// **Caller must not install this task for a path that owns SIGTERM itself** — see
-/// [`init_tracing`]'s `owns_sigterm_elsewhere` parameter (critic finding C1).
-///
-/// Known limitation, not fixable by this task (critic finding S3, point 2): the
-/// `tokio::signal::unix::signal` registration installs a process-global handler that outlives
-/// this task and is never explicitly removed. If the tokio runtime cannot schedule this task —
-/// e.g. every worker thread is blocked in CPU-bound or blocking synchronous work — the process
-/// cannot react to `SIGTERM` at all until scheduling resumes, and `SIGKILL` is required instead.
-/// This directly affects the project's own `pkill -f "target/.*zeph"` live-testing teardown habit
-/// (`.claude/rules/continuous-improvement.md`) in that specific pathological case.
-///
-/// Unix only: `pkill`'s default signal (the reproduction path for #6683/#6693) is a Unix concept:
-/// on non-Unix platforms this is a no-op.
-///
-/// Ctrl-C is handled separately by `early_ctrlc` (`src/runner.rs`), which now calls
-/// [`flush_and_exit_on_ctrlc`] instead of a bare `std::process::exit` (#6696), so both signals
-/// flush `log_guard_cell`/`chrome_guard_cell` before the process terminates — including on
-/// non-Unix platforms, where this SIGTERM task is a no-op but the Ctrl-C path still runs since
-/// `tokio::signal::ctrl_c()` is cross-platform.
+/// Unix only: on other platforms Ctrl-C during startup is the only stop signal.
 #[cfg(unix)]
-fn spawn_sigterm_flush_task(
-    log_guard_cell: Option<LogGuardCell>,
-    #[cfg(feature = "profiling")] chrome_guard_cell: Option<ChromeGuardCell>,
-) {
+fn spawn_stop_watcher(stop: StopPublisher, writers: WriterCells) {
+    use tokio::signal::unix::{Signal, SignalKind, signal};
+
+    async fn received(listener: Option<&mut Signal>) {
+        match listener {
+            Some(listener) => {
+                listener.recv().await;
+            }
+            None => std::future::pending().await,
+        }
+    }
+
+    let Ok(mut terminate) = signal(SignalKind::terminate()) else {
+        return;
+    };
+    let mut hangup = std::io::stdout()
+        .is_terminal()
+        .then(|| signal(SignalKind::hangup()).ok())
+        .flatten();
     let fut = async move {
-        let Ok(mut sigterm) =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-        else {
-            return;
+        let first = tokio::select! {
+            _ = terminate.recv() => StopSignal::Terminate,
+            () = received(hangup.as_mut()) => StopSignal::Hangup,
         };
-        sigterm.recv().await;
-        restore_terminal_before_exit();
-        let flushed_something = take_and_flush_guard_cells(
-            log_guard_cell.as_ref(),
-            #[cfg(feature = "profiling")]
-            chrome_guard_cell.as_ref(),
-        );
-        if flushed_something {
-            eprintln!("[zeph] received SIGTERM: flushed pending log/trace writers before exit");
-        }
-        if let Err(e) =
-            signal_hook::low_level::emulate_default_handler(signal_hook::consts::SIGTERM)
-        {
-            eprintln!(
-                "[zeph] warning: failed to re-raise SIGTERM after flush ({e}); exiting directly"
-            );
-            std::process::exit(143); // 128 + SIGTERM(15): conventional signal-termination exit code
-        }
+        let second = async {
+            terminate.recv().await;
+        };
+        stop_or_end(&stop, first, second, &writers).await;
     };
     tokio::spawn(fut); // EXEMPT(#5143): TaskSupervisor is not yet constructed at tracing-init time
 }
 
-/// Dying by signal runs no destructors, so the raw mode and alternate screen are left here.
-#[cfg(unix)]
-fn restore_terminal_before_exit() {
-    #[cfg(feature = "tui")]
-    zeph_tui::restore_terminal_on_exit();
-    if let Err(e) = zeph_channels::restore_terminal_mode() {
-        eprintln!("[zeph] warning: failed to restore the terminal: {e}");
-    }
-}
-
 #[cfg(not(unix))]
-fn spawn_sigterm_flush_task(
-    _log_guard_cell: Option<LogGuardCell>,
-    #[cfg(feature = "profiling")] _chrome_guard_cell: Option<ChromeGuardCell>,
-) {
-}
+fn spawn_stop_watcher(_stop: StopPublisher, _writers: WriterCells) {}
 
 /// Build the OTLP gRPC trace layer and append it to `layers`.
 ///
@@ -1243,26 +1173,6 @@ mod tests {
         assert_eq!(mode_of(&path), 0o600);
     }
 
-    /// Verify the full truth table of `should_install_sigterm_flush_task` (critic finding S3):
-    /// the gate is unconditional (not `profiling`-gated), so a mis-wire here would silently
-    /// regress graceful shutdown in every default/CI build. The task must be installed if and
-    /// only if nothing else owns SIGTERM and there is a guard to flush or a terminal to restore.
-    #[test]
-    fn should_install_sigterm_flush_task_truth_table() {
-        for owns_elsewhere in [false, true] {
-            for has_guard in [false, true] {
-                for owns_terminal in [false, true] {
-                    assert_eq!(
-                        should_install_sigterm_flush_task(owns_elsewhere, has_guard, owns_terminal),
-                        !owns_elsewhere && (has_guard || owns_terminal),
-                        "owns_elsewhere={owns_elsewhere} has_guard={has_guard} \
-                         owns_terminal={owns_terminal}"
-                    );
-                }
-            }
-        }
-    }
-
     #[test]
     fn resolve_log_path_no_cli_empty_config_returns_none() {
         assert!(resolve_log_path(None, "").is_none());
@@ -1562,7 +1472,7 @@ mod tests {
         );
         assert_eq!(layers.len(), 1, "one chrome layer should be appended");
         // Take and drop the guard from its cell to flush and close the file, mirroring what
-        // TracingGuards::drop and spawn_sigterm_flush_task each do.
+        // TracingGuards::drop and WriterCells::flush each do.
         let taken = guard.and_then(|cell| cell.lock().take());
         assert!(taken.is_some(), "expected the guard cell to hold a guard");
         drop(taken);
@@ -1585,7 +1495,7 @@ mod tests {
 
     /// Verify that `TracingGuards::drop` takes and flushes the chrome guard from its shared
     /// cell, closing the trace file's JSON array, even while a second clone of the cell (standing
-    /// in for the SIGTERM task's clone in [`spawn_sigterm_flush_task`]) is still alive (#6683).
+    /// in for a stop watcher's clone) is still alive (#6683).
     #[cfg(feature = "profiling")]
     #[test]
     fn tracing_guards_drop_flushes_chrome_guard_cell() {
@@ -1670,7 +1580,7 @@ mod tests {
 
     /// Verify that `TracingGuards::drop` takes and flushes the log guard from its shared cell,
     /// persisting pending log lines to disk, even while a second clone of the cell (standing in
-    /// for the SIGTERM task's clone in [`spawn_sigterm_flush_task`]) is still alive. Generalizes
+    /// for a stop watcher's clone) is still alive. Generalizes
     /// `tracing_guards_drop_flushes_chrome_guard_cell` to the unconditional file-log cell (#6693).
     #[test]
     fn tracing_guards_drop_flushes_log_guard_cell() {
@@ -1737,9 +1647,9 @@ mod tests {
         );
     }
 
-    /// Verify that `spawn_sigterm_flush_task` installs its listener without panicking and
-    /// without touching the chrome guard cell before an actual signal arrives — the normal flush
-    /// path (`TracingGuards::drop`) must still work undisturbed while the task is parked waiting.
+    /// Verify that `spawn_stop_watcher` installs its listeners without panicking and without
+    /// touching the chrome guard cell before an actual signal arrives — the normal flush path
+    /// (`TracingGuards::drop`) must still work undisturbed while the task is parked waiting.
     ///
     /// This necessarily registers a real, process-wide SIGTERM listener for the remainder of
     /// the test process (critic finding M3: unavoidable for testing installation at all — the
@@ -1747,7 +1657,7 @@ mod tests {
     /// affect other tests in the same nextest-per-process test binary).
     #[cfg(feature = "profiling")]
     #[tokio::test]
-    async fn spawn_sigterm_flush_task_does_not_touch_chrome_guard_before_signal() {
+    async fn stop_watcher_does_not_touch_chrome_guard_before_signal() {
         use zeph_core::config::{TelemetryBackend, TelemetryConfig};
         let dir = tempfile::TempDir::new().expect("tempdir");
         let telemetry = TelemetryConfig {
@@ -1760,28 +1670,37 @@ mod tests {
             Box<dyn tracing_subscriber::Layer<tracing_subscriber::Registry> + Send + Sync>,
         > = Vec::new();
         let cell = build_chrome_layer(&telemetry, &mut layers).expect("guard cell");
-        spawn_sigterm_flush_task(None, Some(std::sync::Arc::clone(&cell)));
+        spawn_stop_watcher(
+            crate::exit::stop_channel().0,
+            WriterCells {
+                log: None,
+                chrome: Some(std::sync::Arc::clone(&cell)),
+            },
+        );
         // Give the spawned listener task a chance to register before this test ends.
         tokio::task::yield_now().await;
         let taken = cell.lock().take();
         assert!(
             taken.is_some(),
-            "normal flush path must still work with the SIGTERM task installed"
+            "normal flush path must still work with the stop watcher installed"
         );
     }
 
-    /// Verify that `spawn_sigterm_flush_task` installs its listener without panicking and
-    /// without touching the log guard cell before an actual signal arrives — mirrors
-    /// `spawn_sigterm_flush_task_does_not_touch_chrome_guard_before_signal` but for the
-    /// unconditional file-log cell (#6693).
+    /// Verify that `spawn_stop_watcher` installs its listeners without panicking and without
+    /// touching the log guard cell before an actual signal arrives — mirrors
+    /// `stop_watcher_does_not_touch_chrome_guard_before_signal` but for the unconditional
+    /// file-log cell (#6693).
     #[tokio::test]
-    async fn spawn_sigterm_flush_task_does_not_touch_log_guard_before_signal() {
+    async fn stop_watcher_does_not_touch_log_guard_before_signal() {
         let (_non_blocking, log_guard) = tracing_appender::non_blocking(std::io::sink());
         let cell: LogGuardCell = std::sync::Arc::new(parking_lot::Mutex::new(Some(log_guard)));
-        spawn_sigterm_flush_task(
-            Some(std::sync::Arc::clone(&cell)),
-            #[cfg(feature = "profiling")]
-            None,
+        spawn_stop_watcher(
+            crate::exit::stop_channel().0,
+            WriterCells {
+                log: Some(std::sync::Arc::clone(&cell)),
+                #[cfg(feature = "profiling")]
+                chrome: None,
+            },
         );
         // Give the spawned listener task a chance to register before this test ends.
         tokio::task::yield_now().await;

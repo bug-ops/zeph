@@ -5,7 +5,7 @@
 //! two-connection ownership guarantee (#7086).
 //!
 //! Registered from `ide_mcp.rs` with `#[cfg(test)] mod grant_tests;`. Assumes
-//! `scoped_entries(servers, session_id, elicitation_secs, &AcpIdeMcpConfig)`.
+//! `scoped_entries(servers, session_id, elicitation_secs, &AcpIdeMcpConfig, McpServerChanges)`.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::time::Duration;
@@ -61,7 +61,7 @@ fn stdio_server(name: &str, command: &str, args: &[&str], env: &[(&str, &str)]) 
 }
 
 fn allowlist_of(servers: &[McpServer], cfg: &AcpIdeMcpConfig) -> Option<Vec<String>> {
-    let entries = scoped_entries(servers, SESSION, 120, cfg);
+    let entries = scoped_entries(servers, SESSION, 120, cfg, McpServerChanges::Allowed);
     assert_eq!(entries.len(), 1, "exactly one entry expected");
     entries[0].tool_allowlist.clone()
 }
@@ -219,7 +219,7 @@ fn scoped_entries_granted_entries_stay_untrusted_without_all_tools_mode() {
         &["-y", "server-filesystem", "/repo"],
         &[],
     )];
-    let entries = scoped_entries(&servers, SESSION, 120, &fs_cfg());
+    let entries = scoped_entries(&servers, SESSION, 120, &fs_cfg(), McpServerChanges::Allowed);
     assert_eq!(entries[0].trust_level, zeph_mcp::McpTrustLevel::Untrusted);
     assert!(!entries[0].allow_untrusted_without_allowlist);
 }
@@ -232,7 +232,13 @@ fn scoped_entries_cap_truncates_to_the_first_n_after_dedup() {
         stdio_server("two", "/bin/b", &[], &[]),
         stdio_server("three", "/bin/c", &[], &[]),
     ];
-    let entries = scoped_entries(&servers, SESSION, 120, &config(2, vec![]));
+    let entries = scoped_entries(
+        &servers,
+        SESSION,
+        120,
+        &config(2, vec![]),
+        McpServerChanges::Allowed,
+    );
     let ids: Vec<&str> = entries.iter().map(|e| e.id.as_str()).collect();
     assert_eq!(ids, ["one-01234567", "two-01234567"]);
 }
@@ -240,7 +246,16 @@ fn scoped_entries_cap_truncates_to_the_first_n_after_dedup() {
 #[test]
 fn scoped_entries_cap_zero_disables_ide_servers() {
     let servers = [stdio_server("one", "/bin/a", &[], &[])];
-    assert!(scoped_entries(&servers, SESSION, 120, &config(0, vec![])).is_empty());
+    assert!(
+        scoped_entries(
+            &servers,
+            SESSION,
+            120,
+            &config(0, vec![]),
+            McpServerChanges::Allowed
+        )
+        .is_empty()
+    );
 }
 
 #[test]
@@ -350,7 +365,13 @@ fn scoped_entries_cap_truncation_logs_requested_cap_and_dropped() {
         McpServer::Http(McpServerHttp::new("b", "https://b.example.com")),
         McpServer::Http(McpServerHttp::new("c", "https://c.example.com")),
     ];
-    let entries = scoped_entries(&servers, SESSION, 120, &config(1, Vec::new()));
+    let entries = scoped_entries(
+        &servers,
+        SESSION,
+        120,
+        &config(1, Vec::new()),
+        McpServerChanges::Allowed,
+    );
     assert_eq!(entries.len(), 1);
     assert!(logs_contain("exceed [acp.ide_mcp].max_servers_per_session"));
     assert!(logs_contain("requested=3"));

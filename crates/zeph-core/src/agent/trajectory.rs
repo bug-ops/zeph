@@ -267,37 +267,6 @@ impl TrajectorySentinel {
         }
     }
 
-    /// Initialise a child sentinel for a spawned subagent per FR-CG-011.
-    ///
-    /// When the parent is at `>= Elevated`, the child starts with a damped copy of the
-    /// parent's score (`parent_score * subagent_inheritance_factor`). This prevents
-    /// a subagent spawn from acting as a free risk reset.
-    ///
-    /// # Examples
-    ///
-    /// ```rust
-    /// use zeph_core::agent::trajectory::{TrajectorySentinel, RiskSignal, RiskLevel, VigilRiskLevel};
-    /// use zeph_config::TrajectorySentinelConfig;
-    ///
-    /// let mut parent = TrajectorySentinel::new(TrajectorySentinelConfig::default());
-    /// let _ = parent.advance_turn();
-    /// parent.record(RiskSignal::VigilFlagged(VigilRiskLevel::High));
-    /// parent.record(RiskSignal::PolicyDeny);
-    ///
-    /// let child = parent.spawn_child();
-    /// // Child starts with some inherited score when parent is >= Elevated.
-    /// ```
-    #[must_use]
-    pub fn spawn_child(&self) -> TrajectorySentinel {
-        let mut child = TrajectorySentinel::new(self.cfg.clone());
-        if self.current_risk() >= RiskLevel::Elevated {
-            let parent_score = self.score_now();
-            let damped = parent_score * self.cfg.subagent_inheritance_factor.get();
-            child.seed_score(damped);
-        }
-        child
-    }
-
     /// Advance the turn counter and apply multiplicative decay.
     ///
     /// MUST be called once per turn, **before** any `PolicyGateExecutor::check_policy` runs.
@@ -471,30 +440,6 @@ impl TrajectorySentinel {
         self.critical_consecutive_turns = 0;
         self.last_signal_turn = 0;
         self.activity = ToolActivity::default();
-    }
-
-    /// Seed the sentinel with an initial score for subagent inheritance.
-    ///
-    /// Inserts a synthetic signal at turn 0 with the given weight. Only called
-    /// from `spawn_child` — not part of the normal signal path.
-    fn seed_score(&mut self, score: f32) {
-        debug_assert!(score >= 0.0, "seed score must be non-negative");
-        // Store a sentinel marker in the buffer so the seed participates in decay on the
-        // next advance_turn(). We encode it as (turn=0, PolicyDeny) × N where N is
-        // the number of PolicyDeny weights that sum to score. This is approximate but
-        // correct in terms of decay behavior.
-        let weight = RiskSignal::PolicyDeny.default_weight();
-        // Use floor to avoid overshooting the parent's score (P2 requirement).
-        #[expect(
-            clippy::cast_possible_truncation,
-            clippy::cast_sign_loss,
-            reason = "reps narrows a value whose domain-specific range is bounded at this conversion site; converts a value that is nonnegative by the domain invariant at this site"
-        )]
-        let reps = (score / weight).floor() as usize;
-        for _ in 0..reps {
-            self.buf.push_back((0, RiskSignal::PolicyDeny));
-        }
-        self.cached_score = None; // will be recomputed from buf
     }
 
     /// The current turn counter (for diagnostics and audit logging only).
@@ -687,36 +632,6 @@ mod tests {
             s.record(RiskSignal::VigilFlagged(VigilRiskLevel::High));
             assert!(!s.score_now().is_nan(), "score became NaN");
         }
-    }
-
-    #[test]
-    fn spawn_child_inherits_score_when_elevated() {
-        let mut parent = TrajectorySentinel::new(TrajectorySentinelConfig::default());
-        let _ = parent.advance_turn();
-        parent.record(RiskSignal::PolicyDeny);
-        parent.record(RiskSignal::PolicyDeny);
-        // parent at Elevated (score ~3.0)
-        assert!(parent.current_risk() >= RiskLevel::Elevated);
-        let child = parent.spawn_child();
-        assert!(
-            child.score_now() > 0.0,
-            "child must inherit non-zero score from elevated parent"
-        );
-        assert!(
-            child.score_now() < parent.score_now(),
-            "child score must be damped relative to parent"
-        );
-    }
-
-    #[test]
-    fn spawn_child_no_inheritance_when_calm() {
-        let parent = TrajectorySentinel::new(TrajectorySentinelConfig::default());
-        assert_eq!(parent.current_risk(), RiskLevel::Calm);
-        let child = parent.spawn_child();
-        assert!(
-            child.score_now().abs() < f32::EPSILON,
-            "calm parent must not seed child"
-        );
     }
 
     #[test]

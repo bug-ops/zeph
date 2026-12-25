@@ -20,12 +20,13 @@
 use std::collections::VecDeque;
 use std::io::Write as _;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use parking_lot::Mutex;
 use zeph_common::ToolName;
 use zeph_common::error_taxonomy::{ErrorDomain, ToolErrorCategory};
 pub use zeph_common::risk::VigilRiskLevel;
+use zeph_sanitizer::secret_mask::SecretMaskRegistry;
 
 use crate::config::AuditConfig;
 
@@ -113,6 +114,7 @@ impl EgressEvent {
 #[derive(Debug)]
 pub struct AuditLogger {
     destination: AuditDestination,
+    secret_mask: OnceLock<Arc<SecretMaskRegistry>>,
 }
 
 #[derive(Debug)]
@@ -615,7 +617,99 @@ impl AuditLogger {
             _ => AuditDestination::Stdout,
         };
 
-        Ok(Self { destination })
+        Ok(Self {
+            destination,
+            secret_mask: OnceLock::new(),
+        })
+    }
+
+    /// Keeps the secrets of `registry` out of every record queued from now on.
+    ///
+    /// Tool arguments reach executors with secret placeholders already resolved, so a record built
+    /// from them would hold the values. Each registered value is written as its placeholder. The
+    /// first registry attached stays for the life of the logger.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::sync::Arc;
+    /// use zeph_sanitizer::secret_mask::SecretMaskRegistry;
+    /// use zeph_tools::{AuditConfig, AuditLogger};
+    ///
+    /// # async fn demo() -> std::io::Result<()> {
+    /// let logger = AuditLogger::from_config(&AuditConfig::default(), false).await?;
+    /// logger.attach_secret_mask(Arc::new(SecretMaskRegistry::new()));
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn attach_secret_mask(&self, registry: Arc<SecretMaskRegistry>) {
+        self.secret_mask.get_or_init(|| registry);
+    }
+
+    /// `text` with every registered secret written as its placeholder.
+    ///
+    /// For callers that shorten a record field themselves: masking has to see the whole text,
+    /// because a cut can split a secret so that it no longer matches.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::sync::Arc;
+    /// use zeph_sanitizer::SecretCategory;
+    /// use zeph_sanitizer::secret_mask::SecretMaskRegistry;
+    /// use zeph_tools::{AuditConfig, AuditLogger};
+    ///
+    /// # #[tokio::main(flavor = "current_thread")]
+    /// # async fn main() -> std::io::Result<()> {
+    /// let registry = Arc::new(SecretMaskRegistry::new());
+    /// registry.register("KEY", "supersecretvalue1", SecretCategory::ApiKey);
+    ///
+    /// let logger = AuditLogger::from_config(&AuditConfig::default(), false).await?;
+    /// logger.attach_secret_mask(registry);
+    ///
+    /// assert!(!logger.mask_text("key: supersecretvalue1").contains("supersecret"));
+    /// # Ok(())
+    /// # }
+    /// ```
+    #[must_use]
+    pub fn mask_text(&self, text: &str) -> String {
+        let mut value = serde_json::Value::String(text.to_owned());
+        if let Some(registry) = self.secret_mask.get() {
+            mask_strings(&mut value, registry);
+        }
+        match value {
+            serde_json::Value::String(masked) => masked,
+            other => other.to_string(),
+        }
+    }
+
+    /// Call arguments as written to `command`: masked, serialized and cut to 500 characters.
+    ///
+    /// Masking runs first, before JSON escaping or the cut can change or split a secret.
+    pub(crate) fn params_text(
+        &self,
+        params: &serde_json::Map<String, serde_json::Value>,
+    ) -> String {
+        let mut params = serde_json::Value::Object(params.clone());
+        if let Some(registry) = self.secret_mask.get() {
+            mask_strings(&mut params, registry);
+        }
+        let text = params.to_string();
+        if text.chars().count() > 500 {
+            let cut: String = text.chars().take(497).collect();
+            format!("{cut}\u{2026}")
+        } else {
+            text
+        }
+    }
+
+    fn to_line(&self, record: &impl serde::Serialize) -> serde_json::Result<String> {
+        let Some(registry) = self.secret_mask.get().filter(|r| !r.is_empty()) else {
+            return serde_json::to_string(record);
+        };
+        let mut record = serde_json::to_value(record)?;
+        mask_strings(&mut record, registry);
+        serde_json::to_string(&record)
     }
 
     /// Serialize `entry` to JSON and append it to the configured destination.
@@ -677,7 +771,7 @@ impl AuditLogger {
     }
 
     fn enqueue(&self, record: &impl serde::Serialize, what: &str) {
-        let json = match serde_json::to_string(record) {
+        let json = match self.to_line(record) {
             Ok(j) => j,
             Err(err) => {
                 tracing::error!("{what} serialization failed: {err}");
@@ -691,6 +785,28 @@ impl AuditLogger {
             }
             AuditDestination::File(sink) => sink.queue.lock().push_back(format!("{json}\n")),
         }
+    }
+}
+
+fn mask_strings(value: &mut serde_json::Value, registry: &SecretMaskRegistry) {
+    use serde_json::Value;
+
+    match value {
+        Value::String(text) => {
+            // A record may hold arguments as JSON text, where a secret appears escaped.
+            if text.starts_with('{')
+                && let Ok(mut nested @ Value::Object(_)) = serde_json::from_str(text)
+            {
+                mask_strings(&mut nested, registry);
+                *text = nested.to_string();
+            }
+            if registry.would_mask(text) {
+                *text = registry.mask(text);
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(|v| mask_strings(v, registry)),
+        Value::Object(map) => map.values_mut().for_each(|v| mask_strings(v, registry)),
+        Value::Null | Value::Bool(_) | Value::Number(_) => {}
     }
 }
 
@@ -1323,5 +1439,46 @@ mod tests {
             ]
         );
         assert_eq!(object["caller_id"], "alice");
+    }
+
+    #[tokio::test]
+    async fn attached_secret_mask_covers_text_and_json_fields() {
+        let secret = "first line\n\"second\" line";
+        let registry = Arc::new(SecretMaskRegistry::new());
+        registry.register("KEY", secret, zeph_sanitizer::SecretCategory::Password);
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit.log");
+        let config = crate::config::AuditConfig {
+            destination: crate::config::AuditDestination::File(path.clone()),
+            ..Default::default()
+        };
+        let logger = AuditLogger::from_config(&config, false).await.unwrap();
+        logger.attach_secret_mask(Arc::clone(&registry));
+
+        for command in [
+            format!("echo {secret}"),
+            serde_json::json!({ "command": secret }).to_string(),
+        ] {
+            let entry = AuditEntry {
+                command,
+                ..AuditEntry::new(
+                    ToolName::new("bash"),
+                    AuditResult::Error {
+                        message: secret.to_owned(),
+                    },
+                    crate::executor::CallAttribution::default(),
+                )
+            };
+            logger.log(&entry).await;
+        }
+
+        let log = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(log.lines().count(), 2);
+        assert!(
+            !log.contains("second"),
+            "part of the secret was written: {log}"
+        );
+        assert_eq!(log.matches("<SECRET:password:").count(), 4);
     }
 }

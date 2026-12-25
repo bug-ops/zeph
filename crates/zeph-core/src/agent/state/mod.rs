@@ -1373,6 +1373,40 @@ impl MessageState {
     }
 }
 
+/// Flatten a connect outcome into the row the metrics views render.
+fn server_status(
+    outcome: &zeph_mcp::ServerConnectOutcome,
+    shadowed_tools: usize,
+) -> crate::metrics::McpServerStatus {
+    use crate::metrics::McpServerConnectionStatus;
+
+    let id = outcome.id.to_string();
+    match &outcome.status {
+        zeph_mcp::ConnectStatus::Connected {
+            tool_count,
+            input_schemas_dropped,
+            output_schemas_dropped,
+        } => crate::metrics::McpServerStatus {
+            id,
+            status: McpServerConnectionStatus::Connected,
+            tool_count: *tool_count,
+            error: String::new(),
+            input_schemas_dropped: *input_schemas_dropped,
+            output_schemas_dropped: *output_schemas_dropped,
+            shadowed_tools,
+        },
+        zeph_mcp::ConnectStatus::Failed { reason } => crate::metrics::McpServerStatus {
+            id,
+            status: McpServerConnectionStatus::Failed,
+            tool_count: 0,
+            error: reason.as_str().to_owned(),
+            input_schemas_dropped: 0,
+            output_schemas_dropped: 0,
+            shadowed_tools,
+        },
+    }
+}
+
 impl McpState {
     /// Store `outcome`, replacing an earlier one for the same server.
     pub(crate) fn record_outcome(&mut self, outcome: zeph_mcp::ServerConnectOutcome) {
@@ -1386,7 +1420,7 @@ impl McpState {
     pub(crate) fn forget_failed(&mut self, server_id: &str) -> bool {
         let before = self.server_outcomes.len();
         self.server_outcomes
-            .retain(|o| o.connected || o.id != server_id);
+            .retain(|o| o.is_connected() || o.id != server_id);
         before != self.server_outcomes.len()
     }
 
@@ -1402,7 +1436,11 @@ impl McpState {
                 .len();
             (providing, providing)
         } else {
-            let connected = self.server_outcomes.iter().filter(|o| o.connected).count();
+            let connected = self
+                .server_outcomes
+                .iter()
+                .filter(|o| o.is_connected())
+                .count();
             (self.server_outcomes.len(), connected)
         }
     }
@@ -1416,18 +1454,8 @@ impl McpState {
             .map_or_default(|m| m.tool_collisions());
         self.server_outcomes
             .iter()
-            .map(|o| crate::metrics::McpServerStatus {
-                id: o.id.to_string(),
-                status: if o.connected {
-                    crate::metrics::McpServerConnectionStatus::Connected
-                } else {
-                    crate::metrics::McpServerConnectionStatus::Failed
-                },
-                tool_count: o.tool_count,
-                error: o.error.clone(),
-                input_schemas_dropped: o.input_schemas_dropped,
-                output_schemas_dropped: o.output_schemas_dropped,
-                shadowed_tools: collisions
+            .map(|o| {
+                let shadowed_tools = collisions
                     .iter()
                     .filter(|c| c.server_b.as_str() == o.id.as_str())
                     .count()
@@ -1435,7 +1463,8 @@ impl McpState {
                         .native_shadows
                         .iter()
                         .filter(|s| s.server_id.as_str() == o.id.as_str())
-                        .count(),
+                        .count();
+                server_status(o, shadowed_tools)
             })
             .collect()
     }

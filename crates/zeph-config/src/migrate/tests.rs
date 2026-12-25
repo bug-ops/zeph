@@ -10,8 +10,8 @@ use std::assert_matches;
 fn migrations_registry_has_all_steps() {
     assert_eq!(
         MIGRATIONS.len(),
-        126,
-        "MIGRATIONS registry must contain all 126 sequential steps"
+        127,
+        "MIGRATIONS registry must contain all 127 sequential steps"
     );
     for m in MIGRATIONS.iter() {
         assert!(
@@ -2196,7 +2196,7 @@ fn migrate_focus_auto_consolidate_noop_when_only_commented_section() {
 
 #[test]
 fn registry_has_fifty_entries() {
-    assert_eq!(MIGRATIONS.len(), 126);
+    assert_eq!(MIGRATIONS.len(), 127);
 }
 
 /// Mirrors the SC-003 wire-X-into-registry check below for `MigrateTuiPanelSizing` (#6675):
@@ -2437,6 +2437,7 @@ fn registry_preserves_order_matches_dispatch() {
         "migrate_planner_max_tokens_default",
         "migrate_trajectory_tool_pairs",
         "migrate_unattended_confirmation",
+        "migrate_trajectory_inheritance_factor",
     ];
     let actual: Vec<&str> = MIGRATIONS.iter().map(|m| m.name()).collect();
     assert_eq!(actual, expected);
@@ -6138,5 +6139,34 @@ fn header_anchored_steps_insert_once_below_any_header_form() {
             assert_eq!(second.changed_count, 0, "{src:?}");
             assert_eq!(second.output, first.output);
         }
+    }
+}
+
+// ── migrate_trajectory_inheritance_factor (#7391) ──────────────────────
+
+#[test]
+fn migrate_trajectory_inheritance_factor_removes_the_key_once() {
+    let src = "[security.trajectory]\n# keep\nhigh_at = 4.0\nsubagent_inheritance_factor = 0.5\n";
+    let first = migrate_trajectory_inheritance_factor(src).unwrap();
+    assert_eq!(first.changed_count, 1);
+    assert_eq!(
+        first.output,
+        "[security.trajectory]\n# keep\nhigh_at = 4.0\n"
+    );
+    let second = migrate_trajectory_inheritance_factor(&first.output).unwrap();
+    assert_eq!(second.changed_count, 0);
+    assert_eq!(second.output, first.output);
+}
+
+#[test]
+fn migrate_trajectory_inheritance_factor_leaves_other_configs_alone() {
+    for src in [
+        "",
+        "[security]\nredact_secrets = true\n",
+        "[security.trajectory]\n# subagent_inheritance_factor = 0.5\nhigh_at = 4.0\n",
+    ] {
+        let result = migrate_trajectory_inheritance_factor(src).unwrap();
+        assert_eq!(result.changed_count, 0, "{src}");
+        assert_eq!(result.output, src);
     }
 }

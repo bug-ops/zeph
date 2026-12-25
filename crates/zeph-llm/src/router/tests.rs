@@ -3167,6 +3167,23 @@ async fn router_names_the_serving_model_before_any_tool_call() {
     assert_eq!(provider.effective_model_identifier(), "alpha-model");
 }
 
+#[tokio::test]
+async fn serving_model_looks_through_a_nested_router() {
+    let mut mock = crate::mock::MockProvider::with_responses(vec!["ok".into()]).with_name("leaf");
+    mock.model_identifier_override = Some("leaf-model".into());
+    let inner = AnyProvider::Router(Box::new(RouterProvider::new(vec![AnyProvider::Mock(mock)])));
+    let provider = AnyProvider::Router(Box::new(RouterProvider::new(vec![inner])));
+    assert_eq!(provider.serving_model(), None);
+
+    provider
+        .chat(&[Message::from_legacy(Role::User, "q")])
+        .await
+        .unwrap();
+
+    assert_eq!(provider.serving_model(), Some("leaf-model"));
+    assert_eq!(provider.effective_model_identifier(), "leaf-model");
+}
+
 /// A metered provider reports each call once, and an explicit biller sees nothing to add.
 #[tokio::test]
 async fn metered_router_reports_discarded_and_served_calls_once() {

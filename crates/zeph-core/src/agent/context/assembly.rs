@@ -666,7 +666,8 @@ impl<C: Channel> Agent<C> {
         // point for the messages just cleared above — `self.msg.messages` is now empty, so
         // `context_max_trust_level` (see #6558's fix, `sanitize.rs`) has nothing to find and
         // will not resurrect this value on the next tool dispatch.
-        *self.services.security.memory_consent_trust.write() = 0;
+        *self.services.security.memory_consent_trust.write() =
+            zeph_sanitizer::ContentTrustLevel::Trusted;
 
         self.context_manager.reset_compaction();
         self.services.focus.reset();

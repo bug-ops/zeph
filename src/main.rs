@@ -174,6 +174,9 @@ use cli::Cli;
 // debugging, leaving headroom as `Config` grows new fields over time.
 const MAIN_THREAD_STACK_SIZE: usize = 32 * 1024 * 1024;
 
+/// How long dropping the runtime waits for blocking work, such as a pending read of stdin.
+const RUNTIME_SHUTDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
 const URL_OPEN_DEPTH_VAR: &str = "ZEPH_URL_OPEN_DEPTH";
 
 /// Re-entrancy state of a `zeph url-open` dispatch (INV-LOOP).
@@ -225,10 +228,16 @@ fn main() -> anyhow::Result<()> {
         .name("zeph-main".into())
         .stack_size(MAIN_THREAD_STACK_SIZE)
         .spawn(move || {
-            tokio::runtime::Builder::new_multi_thread()
+            let runtime = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
-                .build()?
-                .block_on(Box::pin(runner::run(cli)))
+                .build()?;
+            let ended = runtime.block_on(Box::pin(runner::run(cli)));
+            // Dropping the tasks kills the child processes they still own (#7495).
+            runtime.shutdown_timeout(RUNTIME_SHUTDOWN_TIMEOUT);
+            match ended? {
+                exit::RunEnd::Finished => Ok(()),
+                exit::RunEnd::Signalled(signal) => signal.end_process(),
+            }
         })?
         .join()
         .expect("zeph-main thread panicked")

@@ -139,7 +139,7 @@ impl<T: ToolExecutor> AdversarialPolicyGateExecutor<T> {
     async fn write_audit(&self, call: &ToolCall, decision: &str, result: AuditResult) {
         let Some(audit) = &self.audit else { return };
         let entry = AuditEntry {
-            command: params_summary(&call.params),
+            command: audit.params_text(&call.params),
             adversarial_policy_decision: Some(decision.to_owned()),
             ..AuditEntry::new(call.tool_id.clone(), result, call.attribution.clone())
         };
@@ -210,16 +210,6 @@ impl<T: ToolExecutor> ToolExecutor for AdversarialPolicyGateExecutor<T> {
 
     fn checkpoint_list(&self) -> crate::executor::CheckpointListResult {
         self.inner.checkpoint_list()
-    }
-}
-
-fn params_summary(params: &serde_json::Map<String, serde_json::Value>) -> String {
-    let s = serde_json::to_string(params).unwrap_or_default();
-    if s.chars().count() > 500 {
-        let truncated: String = s.chars().take(497).collect();
-        format!("{truncated}\u{2026}")
-    } else {
-        s
     }
 }
 

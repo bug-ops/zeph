@@ -67,7 +67,18 @@ max_daily_cents = 2500   # Daily spending limit in cents (default: 2500 = $25.00
 | GPT-4o | $2.50 | $10.00 |
 | GPT-4o mini | $0.15 | $0.60 |
 | GPT-5 mini | $0.25 | $2.00 |
+| Gemini 4 Carbon | $4.00 | $20.00 |
+| Gemini 4 Neon | $3.00 | $15.00 |
+| Gemini Helium, Gemini 4 Hydrogen | $1.50 | $7.50 |
+| Gemini 3.8 Flash, 3.6 Flash | $1.50 | $7.50 |
+| Gemini 3.5 Flash-Lite | $0.30 | $2.50 |
+| Gemini 3.1 Flash-Lite | $0.25 | $1.50 |
+| Gemini 3.1 Pro Preview | $4.00 | $18.00 |
+| Gemini 3 Flash Preview | $0.50 | $3.00 |
+| Gemini 2.5 Flash-Lite | $0.10 | $0.40 |
 | Ollama (local) | Free | Free |
+
+Gemini rows use the Standard tier text rate. Where Google's price depends on the date or the prompt size, Zeph uses the higher rate, so the daily limit is never under-counted. Model ids that Google reroutes are billed at the target model's rate. A Gemini model without a built-in price is recorded as zero and logs a warning.
 
 Budget resets at UTC midnight. When `max_daily_cents` is reached, LLM calls are blocked until the next reset.
 
@@ -92,7 +103,7 @@ Current spend is exposed as `cost_spent_cents` in `MetricsSnapshot` and visible 
 
 ### Per-Provider Cost Breakdown
 
-`CostTracker` records token usage per provider name alongside the aggregate totals. Cache pricing is applied automatically per provider type (Claude: cache read = 10% of prompt, cache write = 125%; OpenAI: cache read = 50%; others: 0%).
+`CostTracker` records token usage per provider name alongside the aggregate totals. Cache pricing is applied automatically per provider type (Claude: cache read = 10% of prompt or less, cache write = 125%; OpenAI: cache read = 50%; Gemini: the listed cache-read rate; others: 0%).
 
 The `/status` CLI command renders a per-provider table when cost tracking is enabled:
 

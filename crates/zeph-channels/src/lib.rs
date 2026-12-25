@@ -47,6 +47,7 @@ pub mod auth;
 pub mod cli;
 mod common;
 pub mod confirm;
+pub mod console;
 #[cfg(feature = "discord")]
 pub mod discord;
 pub mod json_cli;

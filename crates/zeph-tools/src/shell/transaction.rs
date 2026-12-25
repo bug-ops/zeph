@@ -715,9 +715,13 @@ fn is_command_prefix(word: &str) -> bool {
         || word.contains('=')
 }
 
-/// The arguments that the command `name` writes; none when it only reads them.
-fn written_operands<'a>(name: &str, args: &'a [String]) -> Vec<&'a String> {
-    let mut operands = args.iter().filter(|arg| !arg.starts_with('-'));
+/// The files that the command `name` writes, as its arguments name them; none when it only
+/// reads them.
+fn written_operands<'a>(name: &str, args: &'a [String]) -> Vec<&'a str> {
+    let mut operands = args
+        .iter()
+        .map(String::as_str)
+        .filter(|arg| !arg.starts_with('-'));
     // The rest of a cluster after one of these flags is its value, as in `-Mstrict`.
     let takes_value = if name == "perl" { "eEFImM" } else { "efl" };
     let edits_in_place = |arg: &String| {
@@ -737,14 +741,11 @@ fn written_operands<'a>(name: &str, args: &'a [String]) -> Vec<&'a String> {
             operands.next_back().into_iter().collect()
         }
         "sed" | "perl" if args.iter().any(edits_in_place) => operands.collect(),
-        "git"
-            if matches!(
-                operands.next().map(String::as_str),
-                Some("checkout" | "restore" | "rm" | "mv")
-            ) =>
-        {
+        "git" if matches!(operands.next(), Some("checkout" | "restore" | "rm" | "mv")) => {
             operands.collect()
         }
+        // `dd` names its files as `key=value` operands, and `if=` is only read.
+        "dd" => operands.filter_map(|arg| arg.strip_prefix("of=")).collect(),
         _ => Vec::new(),
     }
 }
@@ -767,7 +768,7 @@ fn collect_written_words(command: &str, found: &mut Vec<String>) {
             found.extend(
                 written_operands(super::cmd_basename(name), args)
                     .into_iter()
-                    .cloned(),
+                    .map(str::to_owned),
             );
         }
     }
@@ -873,6 +874,10 @@ mod tests {
             ("cp -t dir a", &[]),
             ("git log a", &[]),
             ("echo rm a", &[]),
+            ("dd if=a of=b bs=1M", &["b"]),
+            ("sudo dd of=\"a b\" < c", &["a b"]),
+            ("sh -c 'dd if=a of=b'", &["b"]),
+            ("dd if=a", &[]),
         ];
         for (command, expected) in cases {
             let mut words = Vec::new();

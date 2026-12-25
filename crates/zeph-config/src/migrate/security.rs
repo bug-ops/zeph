@@ -311,6 +311,49 @@ pub fn migrate_unattended_confirmation(toml_src: &str) -> Result<MigrationResult
     })
 }
 
+/// Removes `[security.trajectory] subagent_inheritance_factor`, which never had an effect: a
+/// sub-agent runs its tools under the parent's live risk level (#7391).
+///
+/// # Errors
+///
+/// Returns [`MigrateError`] when `toml_src` is not valid TOML.
+///
+/// # Examples
+///
+/// ```
+/// use zeph_config::migrate::migrate_trajectory_inheritance_factor;
+///
+/// let out = migrate_trajectory_inheritance_factor(
+///     "[security.trajectory]\nsubagent_inheritance_factor = 0.5\nhigh_at = 4.0\n",
+/// )?;
+/// assert_eq!(out.output, "[security.trajectory]\nhigh_at = 4.0\n");
+/// # Ok::<(), zeph_config::migrate::MigrateError>(())
+/// ```
+pub fn migrate_trajectory_inheritance_factor(
+    toml_src: &str,
+) -> Result<MigrationResult, MigrateError> {
+    let mut doc = toml_src.parse::<DocumentMut>()?;
+    let removed = doc
+        .get_mut("security")
+        .and_then(Item::as_table_like_mut)
+        .and_then(|security| security.get_mut("trajectory"))
+        .and_then(Item::as_table_like_mut)
+        .and_then(|trajectory| trajectory.remove("subagent_inheritance_factor"))
+        .is_some();
+    if !removed {
+        return Ok(MigrationResult {
+            output: toml_src.to_owned(),
+            changed_count: 0,
+            sections_changed: Vec::new(),
+        });
+    }
+    Ok(MigrationResult {
+        output: doc.to_string(),
+        changed_count: 1,
+        sections_changed: vec!["security.trajectory".to_owned()],
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

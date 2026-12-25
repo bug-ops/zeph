@@ -3219,3 +3219,44 @@ async fn ext_session_delete_drains_the_session_off_the_dispatch_loop() {
     }))
     .await;
 }
+
+/// MCP servers are added and removed over the stdio connection only; a byte-stream connection,
+/// which HTTP and `WebSocket` use, is refused.
+#[tokio::test]
+async fn byte_stream_connections_cannot_add_or_remove_mcp_servers() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let (sw, sr, cw, cr) = duplex_pair();
+            let config = test_config("test-agent");
+            let server_fut =
+                serve_connection(noop_spawner(), config, sw, sr, "acp-local".to_owned());
+            let client_fut =
+                acp::Client
+                    .v1()
+                    .connect_with(acp::ByteStreams::new(cw, cr), async |cx| {
+                        cx.send_request(acp::v1::schema::InitializeRequest::new(
+                            acp::schema::ProtocolVersion::LATEST,
+                        ))
+                        .block_task()
+                        .await?;
+                        for method in ["_agent/mcp/add", "_agent/mcp/remove"] {
+                            let params = serde_json::value::RawValue::from_string(
+                                r#"{"id":"x"}"#.to_owned(),
+                            )
+                            .unwrap();
+                            let request = acp::v1::schema::ClientRequest::ExtMethodRequest(
+                                acp::v1::schema::ExtRequest::new(method, params.into()),
+                            );
+                            let error = cx.send_request(request).block_task().await.unwrap_err();
+                            assert!(format!("{error:?}").contains("stdio"), "{error:?}");
+                        }
+                        Ok(())
+                    });
+            tokio::select! {
+                result = client_fut => result.expect("client failed"),
+                result = server_fut => panic!("server ended first: {result:?}"),
+            }
+        })
+        .await;
+}

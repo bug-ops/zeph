@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 use std::path::PathBuf;
+use std::time::Duration;
 
 use zeph_config::{ProviderName, SubAgentConfig, ThinkingEffort};
 
@@ -16,6 +17,10 @@ use crate::state::SubAgentState;
 use zeph_common::trust_level::{TranscriptTrustSchema, TurnContextTrust};
 
 use crate::transcript::{TranscriptMeta, TranscriptWriter, sweep_old_transcripts};
+
+/// How long [`SubAgentManager::collect`] waits for a task to end after it published its final
+/// state.
+const COLLECT_JOIN_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// What a resumable transcript ran with, returned by [`SubAgentManager::resume_target`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -36,7 +41,8 @@ impl SubAgentManager {
     /// # Errors
     ///
     /// Returns [`SubAgentError::NotFound`] if the task ID is unknown,
-    /// [`SubAgentError::Spawn`] if the task panicked.
+    /// [`SubAgentError::Spawn`] if the task panicked, or if it is still running after 30 s, in
+    /// which case it is aborted.
     #[tracing::instrument(name = "subagent.manager.collect", skip_all, fields(task_id = task_id))]
     pub async fn collect(&mut self, task_id: &str) -> Result<String, SubAgentError> {
         let mut handle = self
@@ -60,10 +66,20 @@ impl SubAgentManager {
         // skip the fleet `mark_terminal` call and final `TranscriptMeta` write below,
         // leaving both stuck showing the agent as still active even though it has just
         // been removed from `self.agents` (issue #6408).
+        // The bound sits here, not around `collect`: the agent is already removed, so dropping
+        // this future would lose the terminal bookkeeping below.
         let result: Result<String, SubAgentError> = if let Some(jh) = handle.join_handle.take() {
-            match jh.join().await {
-                Ok(inner) => inner,
-                Err(e) => Err(SubAgentError::Spawn(e.to_string())),
+            let abort = jh.abort_handle();
+            match tokio::time::timeout(COLLECT_JOIN_TIMEOUT, jh.join()).await {
+                Ok(Ok(inner)) => inner,
+                Ok(Err(e)) => Err(SubAgentError::Spawn(e.to_string())),
+                Err(_) => {
+                    abort.abort();
+                    Err(SubAgentError::Spawn(format!(
+                        "sub-agent task did not end within {}s and was aborted",
+                        COLLECT_JOIN_TIMEOUT.as_secs()
+                    )))
+                }
             }
         } else {
             Ok(String::new())
@@ -195,6 +211,26 @@ impl SubAgentManager {
             .get(task_id)
             .and_then(|h| h.join_handle.as_ref())
             .is_some_and(zeph_common::task_supervisor::BlockingHandle::is_finished)
+    }
+
+    /// Whether the task backing `task_id` has not ended yet, so [`Self::collect`] would wait.
+    ///
+    /// A run publishes its final state before its task has saved the transcript and released its
+    /// worktree. Returns `false` for an unknown `task_id` or a handle with no `join_handle`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use zeph_subagent::SubAgentManager;
+    ///
+    /// assert!(!SubAgentManager::new(4).is_task_running("unknown"));
+    /// ```
+    #[must_use]
+    pub fn is_task_running(&self, task_id: &str) -> bool {
+        self.agents
+            .get(task_id)
+            .and_then(|h| h.join_handle.as_ref())
+            .is_some_and(|join| !join.is_finished())
     }
 
     /// Return the definition for a specific agent by `task_id`.

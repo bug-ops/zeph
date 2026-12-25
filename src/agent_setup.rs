@@ -605,19 +605,7 @@ pub(crate) async fn build_tool_setup(
         mcp_manager_builder = mcp_manager_builder.with_embedding_guard(guard);
         if let Some(sup) = supervisor {
             let fut = drain_embedding_guard_events(rx);
-            let cell = std::sync::Arc::new(parking_lot::Mutex::new(Some(fut)));
-            sup.spawn(zeph_common::TaskDescriptor {
-                name: "embed_guard_drain",
-                restart: zeph_common::RestartPolicy::RunOnce,
-                factory: move || {
-                    let f = cell.lock().take();
-                    async move {
-                        if let Some(f) = f {
-                            f.await;
-                        }
-                    }
-                },
-            });
+            sup.spawn_oneshot(std::sync::Arc::from("embed_guard_drain"), move || fut);
         } else {
             tokio::spawn(drain_embedding_guard_events(rx)); // EXEMPT(#5143): supervisor not available at this call site (acp.rs passes None)
         }
@@ -725,7 +713,7 @@ pub(crate) fn new_shell_executor(
 /// `[execution]` is validated at startup, so a failure here means an environment directory
 /// changed since then. The session's shell then denies every command instead of running outside
 /// its environment.
-#[cfg(any(feature = "acp", feature = "session"))]
+#[cfg(feature = "session")]
 pub(crate) fn session_shell_executor(
     shell: &zeph_config::tools::ShellConfig,
     execution: &zeph_config::ExecutionConfig,
@@ -747,7 +735,7 @@ pub(crate) fn session_shell_executor(
 /// `.with_risk_chain(...)`.
 ///
 /// Every entry point that builds its own `ShellExecutor` (`runner.rs` via [`build_tool_setup`],
-/// `daemon.rs`, `acp.rs`, `serve/deps.rs`) must call this so the multi-step shell attack-chain
+/// `daemon.rs`, `serve/deps.rs`) must call this so the multi-step shell attack-chain
 /// detector (`SensitiveRead` -> `NetworkEgress`, e.g. `exfil_read_then_send`) is actually
 /// enforced — without it, `ShellExecutor::execute`'s risk-chain check is silently skipped
 /// (#6578). Pass the returned `Arc` to `Agent::with_risk_chain_accumulator` (via
@@ -755,12 +743,12 @@ pub(crate) fn session_shell_executor(
 /// than its cross-turn window and recomputes the score — see
 /// [`zeph_tools::risk_chain::RiskChainAccumulator::advance_turn`]) at each turn boundary.
 ///
-/// # Cross-session isolation in ACP/serve (#6588)
+/// # Cross-session isolation in serve (#6588)
 ///
 /// [`zeph_tools::RiskChainAccumulator`]'s own contract is "one instance per agent session."
 /// `runner.rs` and `daemon.rs` satisfy this exactly by calling this function once per process
-/// (one agent per process). `acp.rs`'s `spawn_acp_agent` and `serve/agent_factory.rs`'s
-/// `build_agent_factory` call this function once per **session**, each with a fresh
+/// (one agent per process). `serve/agent_factory.rs`'s
+/// `build_agent_factory` calls this function once per **session**, each with a fresh
 /// `ShellExecutor` and that session's own `trajectory_signal_queue` — so every concurrent
 /// session gets its own accumulator instead of sharing one built at connection/server scope.
 /// Without this, `Agent::begin_turn()`'s `advance_turn()` call on whatever accumulator it holds
@@ -777,7 +765,7 @@ pub(crate) fn session_shell_executor(
 /// `risk_chain_window_turns` (#6603) is resolved from it internally by
 /// [`RiskChainAccumulator::new`](zeph_tools::RiskChainAccumulator::new) (`None` resolves to
 /// [`zeph_tools::risk_chain::DEFAULT_CROSS_TURN_WINDOW_TURNS`]) — passing the config directly,
-/// rather than requiring each of the 4 call sites to extract and forward the raw field, removes a
+/// rather than requiring each call site to extract and forward the raw field, removes a
 /// class of silent-default bug where a call site could pass the wrong value (or forget to look
 /// one up at all) and get an unannounced default instead of a compile-time-visible mismatch; see
 /// that module's docs for why the default is narrower than the sibling
@@ -936,19 +924,7 @@ pub(crate) fn spawn_ctrl_c_handler(
         )
     };
     let fut = handle_ctrl_c(next_press, cancel_signal, shutdown_tx);
-    let cell = std::sync::Arc::new(parking_lot::Mutex::new(Some(fut)));
-    supervisor.spawn(zeph_common::TaskDescriptor {
-        name: "ctrl_c_handler",
-        restart: zeph_common::RestartPolicy::RunOnce,
-        factory: move || {
-            let f = cell.lock().take();
-            async move {
-                if let Some(f) = f {
-                    f.await;
-                }
-            }
-        },
-    });
+    supervisor.spawn_oneshot(std::sync::Arc::from("ctrl_c_handler"), move || fut);
     supervisor
 }
 
@@ -1204,8 +1180,8 @@ pub(crate) async fn build_typed_pages_state(
 /// `apply_injection_classifier_with_cfg`'s existing convention).
 pub(crate) struct SecurityWiringInputs {
     /// The `Arc` returned by [`wire_risk_chain`] — the same instance attached to the entry
-    /// point's `ShellExecutor` (#6578).
-    pub(crate) risk_chain_accumulator: Arc<zeph_tools::RiskChainAccumulator>,
+    /// point's `ShellExecutor` (#6578). `None` for an entry point without a local shell.
+    pub(crate) risk_chain_accumulator: Option<Arc<zeph_tools::RiskChainAccumulator>>,
     /// `config.memory.shadow_memory.clone()` (#6579).
     pub(crate) mage_accumulator_config: zeph_config::TrajectoryRiskAccumulatorConfig,
     /// The result of [`build_typed_pages_state`] (#6574).
@@ -1262,8 +1238,11 @@ pub(crate) fn apply_security_pipeline<C: Channel>(
     agent: Agent<C>,
     inputs: SecurityWiringInputs,
 ) -> Agent<C> {
+    let agent = match inputs.risk_chain_accumulator {
+        Some(accumulator) => agent.with_risk_chain_accumulator(accumulator),
+        None => agent,
+    };
     let agent = agent
-        .with_risk_chain_accumulator(inputs.risk_chain_accumulator)
         .with_mage_accumulator_config(inputs.mage_accumulator_config)
         .with_typed_pages_state(inputs.typed_pages_state);
 
@@ -1821,10 +1800,10 @@ fn spawn_index_progress_printer(mut rx: tokio::sync::watch::Receiver<zeph_index:
         while rx.changed().await.is_ok() {
             let p = rx.borrow_and_update().clone();
             if p.files_total > 0 {
-                eprintln!(
+                zeph_channels::console::err_line(format_args!(
                     "Indexing codebase in the background ({} files) — you can start chatting now.",
                     p.files_total
-                );
+                ));
                 break;
             }
         }
@@ -1864,39 +1843,19 @@ fn spawn_background_indexer(
                     "project indexed"
                 );
                 if cli_mode {
-                    eprintln!(
+                    zeph_channels::console::err_line(format_args!(
                         "Codebase indexed: {} files, {} chunks ({}s) — code search is ready.",
                         report.files_indexed,
                         report.chunks_created,
                         report.duration_ms / 1000,
-                    );
+                    ));
                 }
             }
             Err(e) => tracing::warn!("background indexing failed: {e:#}"),
         }
     };
     if let Some(sup) = supervisor {
-        // Wrap the one-shot future in Arc<parking_lot::Mutex<Option<_>>> so the Fn factory
-        // can hand it off on the first (and only) call. RunOnce tasks are never restarted,
-        // so take() will be Some exactly once.
-        let fut_cell = std::sync::Arc::new(parking_lot::Mutex::new(Some(fut)));
-        sup.spawn(zeph_common::TaskDescriptor {
-            name: "index_project",
-            restart: zeph_common::RestartPolicy::RunOnce,
-            factory: move || {
-                let f = fut_cell.lock().take();
-                async move {
-                    if let Some(f) = f {
-                        f.await;
-                    } else {
-                        tracing::warn!(
-                            "index_project RunOnce factory called after handoff — \
-                             task will not restart; this indicates a policy misconfiguration"
-                        );
-                    }
-                }
-            },
-        });
+        sup.spawn_oneshot(std::sync::Arc::from("index_project"), move || fut);
     } else {
         tokio::spawn(fut); // EXEMPT(#5143): no-supervisor fallback for spawn_background_indexer — None branch
     }
@@ -1933,19 +1892,7 @@ fn spawn_index_progress_status_forwarder(
         }
     };
     if let Some(sup) = supervisor {
-        let fut_cell = std::sync::Arc::new(parking_lot::Mutex::new(Some(fut)));
-        sup.spawn(zeph_common::TaskDescriptor {
-            name: "index_project_progress",
-            restart: zeph_common::RestartPolicy::RunOnce,
-            factory: move || {
-                let f = fut_cell.lock().take();
-                async move {
-                    if let Some(f) = f {
-                        f.await;
-                    }
-                }
-            },
-        });
+        sup.spawn_oneshot(std::sync::Arc::from("index_project_progress"), move || fut);
     } else {
         tokio::spawn(fut); // EXEMPT(#5143): no-supervisor fallback, mirrors spawn_background_indexer's None branch
     }
@@ -2185,15 +2132,8 @@ where
 /// Assembles the `file -> scrape -> cwd -> diagnostics -> get_current_time` composite chain —
 /// identical to [`build_base_executor_chain`] but *without* the `shell` slot.
 ///
-/// Used by entry points where `ShellExecutor` must be rebuilt fresh per session instead of
-/// shared connection/server-wide, so each session gets its own [`zeph_tools::RiskChainAccumulator`]
-/// (#6588: ACP's `spawn_acp_agent`, serve's per-session agent factory — both genuinely
-/// multi-session-per-process). The caller composes the returned chain with a fresh
-/// per-session `ShellExecutor` as an *outer* layer:
-/// `CompositeExecutor::new(fresh_shell_executor, DynExecutor(Arc::new(this)))`. Note the
-/// resulting nesting order (shell outermost) differs from [`build_base_executor_chain`]'s
-/// (file outermost) — harmless, since `CompositeExecutor` dispatches by unique tool name, not
-/// slot order.
+/// Used by ACP, whose sessions have no local shell: a session's `shell` is the one the IDE
+/// provides, composed as an *outer* layer over this chain (#7501).
 ///
 /// CLI (`runner.rs`) and the daemon (`daemon.rs`) are single-session-per-process, so a shared
 /// `ShellExecutor` built once is already correct there — they use
@@ -2271,17 +2211,21 @@ pub(crate) fn with_search_executor<B: zeph_tools::ToolExecutor>(
 /// `SkillLoaderExecutor`/`SkillInvokeExecutor`) share the identical cell — a call site with
 /// no skill-executor counterpart to share with may pass a fresh
 /// `zeph_common::TurnTrustFloor::default()`.
+///
+/// `audit` records the calls the gate refuses, which no executor below it sees (#7500).
 pub(crate) fn apply_common_tool_gating(
     inner: zeph_tools::DynExecutor,
     permission_policy: &zeph_tools::PermissionPolicy,
     turn_trust_floor: zeph_common::TurnTrustFloor,
     mcp_tool_ids: zeph_tools::McpToolIdsHandle,
+    audit: Option<&Arc<zeph_tools::AuditLogger>>,
 ) -> zeph_tools::DynExecutor {
     apply_tool_gating_in_directory(
         inner,
         permission_policy,
         turn_trust_floor,
         mcp_tool_ids,
+        audit,
         None,
     )
 }
@@ -2293,11 +2237,15 @@ pub(crate) fn apply_tool_gating_in_directory(
     permission_policy: &zeph_tools::PermissionPolicy,
     turn_trust_floor: zeph_common::TurnTrustFloor,
     mcp_tool_ids: zeph_tools::McpToolIdsHandle,
+    audit: Option<&Arc<zeph_tools::AuditLogger>>,
     tool_directory: Option<zeph_tools::ToolDirectory>,
 ) -> zeph_tools::DynExecutor {
     let mut gated = zeph_tools::TrustGateExecutor::new(inner, permission_policy.clone())
         .with_trust_floor(turn_trust_floor)
         .with_mcp_tool_ids(mcp_tool_ids);
+    if let Some(logger) = audit {
+        gated = gated.with_audit(Arc::clone(logger));
+    }
     if let Some(directory) = tool_directory {
         gated = gated.with_tool_directory(directory);
     }
@@ -3406,24 +3354,6 @@ pub(crate) fn start_mcp_tool_refresh(
 #[cfg(any(feature = "a2a", feature = "acp"))]
 pub(crate) const MCP_OAUTH_TASK: &str = "mcp.oauth_deferred";
 
-/// Which part of a process runs the OAuth MCP handshakes of a long-lived entry point.
-#[cfg(any(feature = "a2a", feature = "acp"))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum OAuthStartup {
-    /// This entry point connects the OAuth servers.
-    Connect,
-    /// A sibling transport of the same process connects them (ACP `both`), since a second
-    /// handshake would ask the user to authorize again.
-    #[cfg_attr(
-        not(any(test, feature = "acp-http")),
-        expect(
-            dead_code,
-            reason = "only the ACP HTTP transport has a sibling transport"
-        )
-    )]
-    LeaveToSibling,
-}
-
 /// Connect the OAuth MCP servers in the background, which `McpManager::connect_all` skips.
 ///
 /// Spawns [`MCP_OAUTH_TASK`] on `supervisor`; abort it before the manager is torn down. Call it
@@ -3434,38 +3364,19 @@ pub(crate) fn start_mcp_oauth_connect(
     manager: &std::sync::Arc<zeph_mcp::McpManager>,
     supervisor: &zeph_common::TaskSupervisor,
     config: &Config,
-    startup: OAuthStartup,
 ) {
     if config.cli.safe_mode || !manager.has_oauth_servers() {
         return;
     }
-    match startup {
-        OAuthStartup::LeaveToSibling => {
-            let servers: Vec<String> = config
-                .mcp
-                .servers
-                .iter()
-                .filter(|s| s.oauth.as_ref().is_some_and(|o| o.enabled))
-                .map(|s| s.id.to_string())
-                .collect();
-            tracing::warn!(
-                ?servers,
-                "this transport does not get the OAuth MCP servers: only the stdio transport \
-                 of this process connects them"
-            );
-        }
-        OAuthStartup::Connect => {
-            let manager = std::sync::Arc::clone(manager);
-            supervisor.spawn(zeph_common::TaskDescriptor {
-                name: MCP_OAUTH_TASK,
-                restart: zeph_common::RestartPolicy::RunOnce,
-                factory: move || {
-                    let manager = std::sync::Arc::clone(&manager);
-                    async move { manager.connect_oauth_deferred().await }
-                },
-            });
-        }
-    }
+    let manager = std::sync::Arc::clone(manager);
+    supervisor.spawn(zeph_common::TaskDescriptor {
+        name: MCP_OAUTH_TASK,
+        restart: zeph_common::RestartPolicy::RunOnce,
+        factory: move || {
+            let manager = std::sync::Arc::clone(&manager);
+            async move { manager.connect_oauth_deferred().await }
+        },
+    });
 }
 
 /// Test support: a provider that asks for `calls` in its first reply and then answers in text.
@@ -3935,7 +3846,7 @@ mod tests {
     }
 
     /// A session whose environment directory is gone must not run outside it.
-    #[cfg(any(feature = "acp", feature = "session"))]
+    #[cfg(feature = "session")]
     #[tokio::test]
     async fn session_shell_executor_denies_commands_when_the_environment_is_gone() {
         use zeph_tools::executor::ToolExecutor;
@@ -5017,6 +4928,7 @@ mod tests {
             &zeph_tools::PermissionPolicy::default(),
             zeph_common::TurnTrustFloor::default(),
             mcp_ids_handle_for(std::slice::from_ref(&mcp_tool)),
+            None,
         );
         gated.set_effective_trust(zeph_common::SkillTrustLevel::Quarantined);
 
@@ -5067,6 +4979,7 @@ mod tests {
             &policy,
             zeph_common::TurnTrustFloor::default(),
             mcp_ids_handle_for(std::slice::from_ref(&mcp_tool)),
+            None,
         );
         gated.set_effective_trust(zeph_common::SkillTrustLevel::Trusted);
 
@@ -5144,6 +5057,7 @@ mod tests {
             &policy,
             zeph_common::TurnTrustFloor::default(),
             mcp_ids_handle_for(&[]),
+            None,
         );
         let executor = apply_policy_gate_chain(
             trust_gated,
@@ -5214,6 +5128,7 @@ mod tests {
             &policy,
             zeph_common::TurnTrustFloor::default(),
             mcp_ids_handle_for(&[]),
+            None,
         );
         let executor = apply_policy_gate_chain(
             trust_gated,
@@ -5496,8 +5411,9 @@ mod tests {
             Arc::new(parking_lot::RwLock::new(zeph_tools::RiskLevel::Calm));
         let trajectory_signal_queue: zeph_tools::RiskSignalQueue =
             Arc::new(parking_lot::Mutex::new(Vec::new()));
-        let memory_consent_trust_slot: zeph_core::memory_tools::MemoryConsentTrustSlot =
-            Arc::new(parking_lot::RwLock::new(0u8));
+        let memory_consent_trust_slot: zeph_core::memory_tools::MemoryConsentTrustSlot = Arc::new(
+            parking_lot::RwLock::new(zeph_common::trust_level::TurnContextTrust::Trusted),
+        );
         let (mcp_tool_list, _mcp_tool_reader) = zeph_mcp::McpToolList::new(Vec::new());
 
         let store = zeph_core::agent::shadow_sentinel::ShadowEventStore::new(memory_pool().await);
@@ -5522,7 +5438,7 @@ mod tests {
         };
 
         let inputs = SecurityWiringInputs {
-            risk_chain_accumulator: Arc::clone(&risk_chain_accumulator),
+            risk_chain_accumulator: Some(Arc::clone(&risk_chain_accumulator)),
             mage_accumulator_config: zeph_config::TrajectoryRiskAccumulatorConfig {
                 enabled: true,
                 ..Default::default()
@@ -5699,41 +5615,27 @@ mod tests {
         config
     }
 
-    /// Run `start_mcp_oauth_connect` once per role on its own supervisor and return how many of
-    /// them registered the OAuth task.
+    /// Run `start_mcp_oauth_connect` on its own supervisor and return how many tasks it
+    /// registered under the OAuth task name.
     #[cfg(any(feature = "a2a", feature = "acp"))]
-    fn oauth_tasks(config: &Config, roles: &[OAuthStartup]) -> usize {
-        roles
+    fn oauth_tasks(config: &Config) -> usize {
+        let manager = Arc::new(crate::bootstrap::create_mcp_manager_with_vault(
+            config, false, None,
+        ));
+        let supervisor =
+            zeph_common::TaskSupervisor::new(tokio_util::sync::CancellationToken::new());
+        start_mcp_oauth_connect(&manager, &supervisor, config);
+        supervisor
+            .snapshot()
             .iter()
-            .map(|&role| {
-                let manager = Arc::new(crate::bootstrap::create_mcp_manager_with_vault(
-                    config, false, None,
-                ));
-                let supervisor =
-                    zeph_common::TaskSupervisor::new(tokio_util::sync::CancellationToken::new());
-                start_mcp_oauth_connect(&manager, &supervisor, config, role);
-                supervisor
-                    .snapshot()
-                    .iter()
-                    .filter(|t| &*t.name == MCP_OAUTH_TASK)
-                    .count()
-            })
-            .sum()
+            .filter(|t| &*t.name == MCP_OAUTH_TASK)
+            .count()
     }
 
     #[cfg(any(feature = "a2a", feature = "acp"))]
     #[tokio::test]
     async fn mcp_oauth_connect_is_registered_on_the_supervisor() {
-        assert_eq!(oauth_tasks(&oauth_config(), &[OAuthStartup::Connect]), 1);
-    }
-
-    #[cfg(any(feature = "a2a", feature = "acp"))]
-    #[tokio::test]
-    #[tracing_test::traced_test]
-    async fn mcp_oauth_connect_runs_once_for_two_transports_of_one_process() {
-        let roles = [OAuthStartup::Connect, OAuthStartup::LeaveToSibling];
-        assert_eq!(oauth_tasks(&oauth_config(), &roles), 1);
-        assert!(logs_contain("remote"), "the skipped server must be named");
+        assert_eq!(oauth_tasks(&oauth_config()), 1);
     }
 
     #[cfg(any(feature = "a2a", feature = "acp"))]
@@ -5741,7 +5643,7 @@ mod tests {
     async fn mcp_oauth_connect_spawns_nothing_in_safe_mode_or_without_oauth_servers() {
         let mut safe = oauth_config();
         safe.cli.safe_mode = true;
-        assert_eq!(oauth_tasks(&safe, &[OAuthStartup::Connect]), 0);
-        assert_eq!(oauth_tasks(&Config::default(), &[OAuthStartup::Connect]), 0);
+        assert_eq!(oauth_tasks(&safe), 0);
+        assert_eq!(oauth_tasks(&Config::default()), 0);
     }
 }

@@ -445,6 +445,35 @@ impl RouterProvider {
             .or_else(|| self.state.last_active_provider.lock().clone())
     }
 
+    /// Model of the provider that served the latest response, falling back to the tool path's
+    /// last selected provider while no response is recorded.
+    ///
+    /// Unlike `effective_model_identifier` it never yields the `"router"` placeholder, so a
+    /// caller can pick its own fallback. Concurrent dispatch on a shared slot is
+    /// last-writer-wins.
+    ///
+    /// Returns `None` when no child has served yet or the child reports no model.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use zeph_llm::router::RouterProvider;
+    ///
+    /// assert_eq!(RouterProvider::new(vec![]).serving_model(), None);
+    /// ```
+    #[must_use]
+    pub fn serving_model(&self) -> Option<&str> {
+        let name = self.serving_provider_name()?;
+        if let Some(child) = self.state.providers.iter().find(|p| p.name() == name) {
+            return child.serving_model();
+        }
+        self.coe
+            .as_ref()
+            .filter(|c| c.secondary.name() == name)
+            .map(|c| c.secondary_model.as_str())
+            .filter(|model| !model.is_empty())
+    }
+
     /// Returns the `provider_kind_str` of the last provider selected by the router.
     ///
     /// Used by [`crate::any::AnyProvider::provider_kind_str`] to attribute cost to the

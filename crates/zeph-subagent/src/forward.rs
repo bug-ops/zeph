@@ -36,6 +36,7 @@
 //! LLM context, they exist purely for live human-facing display.
 
 use std::collections::{HashMap, VecDeque};
+use std::io::Write as _;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -521,9 +522,11 @@ fn state_str(state: SubAgentState) -> &'static str {
     }
 }
 
-/// Write one `--bare` stdout event as a single JSON line (M6: one `println!` per chunk,
-/// never multi-write — `println!` takes Rust's internal stdout lock per call, so this is
-/// line-atomic even when interleaved with the main output path).
+/// Write one `--bare` stdout event as a single JSON line (M6: one locked write per chunk,
+/// never multi-write, so this is line-atomic even when interleaved with the main output path).
+///
+/// A write error is ignored: `println!` would panic on a closed terminal, and the process aborts
+/// on panic.
 fn emit_bare_line(chunk: &SanitizedChunk) {
     #[derive(serde::Serialize)]
     struct BareForwardEvent<'a> {
@@ -551,7 +554,7 @@ fn emit_bare_line(chunk: &SanitizedChunk) {
         state,
     };
     if let Ok(line) = serde_json::to_string(&event) {
-        println!("{line}");
+        let _ = writeln!(std::io::stdout().lock(), "{line}");
     }
 }
 

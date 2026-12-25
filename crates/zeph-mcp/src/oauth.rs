@@ -31,7 +31,7 @@ use zeph_config::{
     ClientMetadataUrl, McpOAuthClient, OAuthClientId, OAuthIssuer, PreRegisteredAuth,
 };
 
-use crate::error::McpError;
+use crate::error::{CallbackStep, McpError, OAuthEndpoint, OAuthRejection, OAuthStep};
 
 /// Authentication state of a pre-registered OAuth client.
 #[derive(Debug, Clone)]
@@ -249,7 +249,7 @@ impl OAuthIdentity {
 ///
 /// Returns `McpError::OAuthIssuerMismatch` when either document names another issuer,
 /// `McpError::OAuthInsecureTokenEndpoint` when a client secret would travel unencrypted, and
-/// `McpError::OAuthError` when discovery fails.
+/// `McpError::OAuth` when discovery fails.
 pub(crate) async fn resolve_session_metadata(
     server_id: &str,
     trusted: bool,
@@ -267,10 +267,7 @@ pub(crate) async fn resolve_session_metadata(
         pinning_oauth_http_client(server_id, trusted),
     )
     .await
-    .map_err(|e| McpError::OAuthError {
-        server_id: server_id.to_owned(),
-        message: e.to_string(),
-    })?;
+    .map_err(|e| McpError::oauth(server_id, OAuthStep::Initialize, e))?;
     let metadata = discover_metadata(server_id, &issuer).await?;
     require_issuer(server_id, pinned, &metadata)?;
 
@@ -293,10 +290,7 @@ async fn discover_metadata(
         .resolve_metadata()
         .await
         .map(|resolution| resolution.metadata)
-        .map_err(|e| McpError::OAuthError {
-            server_id: server_id.to_owned(),
-            message: format!("metadata discovery failed: {e}"),
-        })
+        .map_err(|e| McpError::oauth(server_id, OAuthStep::Discovery, e))
 }
 
 fn require_issuer(
@@ -658,7 +652,8 @@ pub struct OAuthCallback {
 /// # Errors
 ///
 /// Returns `McpError::OAuthCallbackTimeout` if no callback arrives within `timeout`,
-/// or `McpError::OAuthError` on parse failures.
+/// `McpError::OAuthCallbackIo` when the listener fails, or `McpError::OAuthRejected` when the
+/// request lacks the code or the state.
 #[cfg_attr(
     feature = "profiling",
     tracing::instrument(
@@ -673,10 +668,17 @@ pub async fn await_oauth_callback(
     server_id: &str,
 ) -> Result<OAuthCallback, McpError> {
     let accept_fut = async {
-        let (mut stream, _) = listener.accept().await.map_err(|e| McpError::OAuthError {
-            server_id: server_id.to_owned(),
-            message: format!("callback server accept failed: {e}"),
-        })?;
+        let io_failed = |step| {
+            move |source| McpError::OAuthCallbackIo {
+                server_id: server_id.to_owned(),
+                step,
+                source,
+            }
+        };
+        let (mut stream, _) = listener
+            .accept()
+            .await
+            .map_err(io_failed(CallbackStep::Accept))?;
 
         // Read in a loop until the HTTP header terminator (\r\n\r\n) is found or the
         // buffer reaches the cap. A single read() may return a partial TCP segment.
@@ -687,10 +689,7 @@ pub async fn await_oauth_callback(
             let n = stream
                 .read(&mut chunk)
                 .await
-                .map_err(|e| McpError::OAuthError {
-                    server_id: server_id.to_owned(),
-                    message: format!("callback read failed: {e}"),
-                })?;
+                .map_err(io_failed(CallbackStep::Read))?;
             if n == 0 {
                 break;
             }
@@ -740,14 +739,10 @@ fn parse_callback_params(query: &str, server_id: &str) -> Result<OAuthCallback, 
         }
     }
 
-    let code = code.ok_or_else(|| McpError::OAuthError {
-        server_id: server_id.to_owned(),
-        message: "OAuth callback missing 'code' parameter".into(),
-    })?;
-    let state = state.ok_or_else(|| McpError::OAuthError {
-        server_id: server_id.to_owned(),
-        message: "OAuth callback missing 'state' parameter".into(),
-    })?;
+    let code =
+        code.ok_or_else(|| McpError::oauth_rejected(server_id, OAuthRejection::MissingCode))?;
+    let state =
+        state.ok_or_else(|| McpError::oauth_rejected(server_id, OAuthRejection::MissingState))?;
 
     Ok(OAuthCallback {
         code,
@@ -803,7 +798,7 @@ fn hex_val(b: u8) -> Option<u8> {
 ///
 /// # Errors
 ///
-/// Returns `McpError::OAuthError` if any endpoint resolves to a private/reserved IP.
+/// Returns `McpError::OAuthRejected` if any endpoint resolves to a private/reserved IP.
 #[cfg_attr(
     feature = "profiling",
     tracing::instrument(
@@ -818,42 +813,29 @@ pub async fn validate_oauth_metadata_urls(
 ) -> Result<(), McpError> {
     use crate::client::validate_url_ssrf;
 
-    validate_url_ssrf(&metadata.token_endpoint)
-        .await
-        .map_err(|_| McpError::OAuthError {
-            server_id: server_id.to_owned(),
-            message: format!(
-                "SSRF: token_endpoint '{}' resolves to private IP",
-                metadata.token_endpoint
-            ),
+    let endpoints = [
+        (OAuthEndpoint::Token, Some(&metadata.token_endpoint)),
+        (
+            OAuthEndpoint::Registration,
+            metadata.registration_endpoint.as_ref(),
+        ),
+        (
+            OAuthEndpoint::Authorization,
+            Some(&metadata.authorization_endpoint),
+        ),
+        (OAuthEndpoint::Jwks, metadata.jwks_uri.as_ref()),
+    ];
+    for (endpoint, url) in endpoints {
+        let Some(url) = url else { continue };
+        validate_url_ssrf(url).await.map_err(|_| {
+            McpError::oauth_rejected(
+                server_id,
+                OAuthRejection::PrivateEndpoint {
+                    endpoint,
+                    url: url.clone(),
+                },
+            )
         })?;
-
-    if let Some(ref reg_url) = metadata.registration_endpoint {
-        validate_url_ssrf(reg_url)
-            .await
-            .map_err(|_| McpError::OAuthError {
-                server_id: server_id.to_owned(),
-                message: format!("SSRF: registration_endpoint '{reg_url}' resolves to private IP"),
-            })?;
-    }
-
-    validate_url_ssrf(&metadata.authorization_endpoint)
-        .await
-        .map_err(|_| McpError::OAuthError {
-            server_id: server_id.to_owned(),
-            message: format!(
-                "SSRF: authorization_endpoint '{}' resolves to private IP",
-                metadata.authorization_endpoint
-            ),
-        })?;
-
-    if let Some(ref jwks) = metadata.jwks_uri {
-        validate_url_ssrf(jwks)
-            .await
-            .map_err(|_| McpError::OAuthError {
-                server_id: server_id.to_owned(),
-                message: format!("SSRF: jwks_uri '{jwks}' resolves to private IP"),
-            })?;
     }
 
     Ok(())
@@ -893,21 +875,34 @@ mod tests {
     #[test]
     fn parse_callback_params_missing_code() {
         let result = parse_callback_params("state=xyz", "srv");
-        assert_matches!(result.err(), Some(McpError::OAuthError { .. }));
+        assert_matches!(
+            result.err(),
+            Some(McpError::OAuthRejected {
+                reason: OAuthRejection::MissingCode,
+                ..
+            })
+        );
     }
 
     #[test]
     fn parse_callback_params_missing_state() {
         let result = parse_callback_params("code=abc", "srv");
-        assert_matches!(result.err(), Some(McpError::OAuthError { .. }));
+        assert_matches!(
+            result.err(),
+            Some(McpError::OAuthRejected {
+                reason: OAuthRejection::MissingState,
+                ..
+            })
+        );
     }
 
     #[test]
     fn oauth_error_variants_display() {
-        let err = McpError::OAuthError {
-            server_id: "todoist".into(),
-            message: "metadata discovery failed".into(),
-        };
+        let err = McpError::oauth(
+            "todoist",
+            OAuthStep::Discovery,
+            rmcp::transport::auth::AuthError::NoAuthorizationSupport,
+        );
         assert!(err.to_string().contains("todoist"));
         assert!(err.to_string().contains("metadata discovery failed"));
 
@@ -930,7 +925,7 @@ mod tests {
         let err = validate_oauth_metadata_urls("srv", &metadata)
             .await
             .unwrap_err();
-        assert_matches!(err, McpError::OAuthError { .. });
+        assert_matches!(err, McpError::OAuthRejected { .. });
         assert!(err.to_string().contains("token_endpoint"));
     }
 
@@ -944,7 +939,7 @@ mod tests {
         let err = validate_oauth_metadata_urls("srv", &metadata)
             .await
             .unwrap_err();
-        assert_matches!(err, McpError::OAuthError { .. });
+        assert_matches!(err, McpError::OAuthRejected { .. });
         assert!(err.to_string().contains("authorization_endpoint"));
     }
 
@@ -959,7 +954,7 @@ mod tests {
         let err = validate_oauth_metadata_urls("srv", &metadata)
             .await
             .unwrap_err();
-        assert_matches!(err, McpError::OAuthError { .. });
+        assert_matches!(err, McpError::OAuthRejected { .. });
         assert!(err.to_string().contains("jwks_uri"));
     }
 

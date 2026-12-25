@@ -99,28 +99,10 @@ fn spawn_a2a_server(
     );
 
     if let Some(sup) = supervisor {
-        // Wrap the one-shot server in Arc<parking_lot::Mutex<Option<_>>> so the Fn factory
-        // can hand it off on the first (and only) call. RunOnce tasks are never restarted,
-        // so take() will be Some exactly once.
-        let cell = std::sync::Arc::new(parking_lot::Mutex::new(Some(a2a_server)));
-        sup.spawn(zeph_common::TaskDescriptor {
-            name: "a2a_server",
-            restart: zeph_common::RestartPolicy::RunOnce,
-            factory: move || {
-                let server = cell.lock().take();
-                async move {
-                    if let Some(s) = server {
-                        if let Err(e) = s.serve().await {
-                            tracing::error!("A2A server error: {e:#}");
-                        }
-                    } else {
-                        tracing::warn!(
-                            "a2a_server RunOnce factory called after handoff — \
-                             task will not restart; this indicates a policy misconfiguration"
-                        );
-                    }
-                }
-            },
+        sup.spawn_oneshot(std::sync::Arc::from("a2a_server"), move || async move {
+            if let Err(e) = a2a_server.serve().await {
+                tracing::error!("A2A server error: {e:#}");
+            }
         });
     } else {
         tokio::spawn(async move {
@@ -740,19 +722,7 @@ pub(crate) async fn run_daemon(
                 Err(e) => tracing::warn!("overflow cleanup failed: {e}"),
             }
         };
-        let cell = std::sync::Arc::new(parking_lot::Mutex::new(Some(fut)));
-        mem_supervisor.spawn(zeph_common::TaskDescriptor {
-            name: "overflow_cleanup",
-            restart: zeph_common::RestartPolicy::RunOnce,
-            factory: move || {
-                let f = cell.lock().take();
-                async move {
-                    if let Some(f) = f {
-                        f.await;
-                    }
-                }
-            },
-        });
+        mem_supervisor.spawn_oneshot(std::sync::Arc::from("overflow_cleanup"), move || fut);
     }
 
     // #5914/#5979/#6180: memory maintenance loops, via the shared
@@ -781,19 +751,7 @@ pub(crate) async fn run_daemon(
             let _ = rx.changed().await;
             cancel.cancel();
         };
-        let cell = std::sync::Arc::new(parking_lot::Mutex::new(Some(fut)));
-        mem_supervisor.spawn(zeph_common::TaskDescriptor {
-            name: "mem_shutdown_bridge",
-            restart: zeph_common::RestartPolicy::RunOnce,
-            factory: move || {
-                let f = cell.lock().take();
-                async move {
-                    if let Some(f) = f {
-                        f.await;
-                    }
-                }
-            },
-        });
+        mem_supervisor.spawn_oneshot(std::sync::Arc::from("mem_shutdown_bridge"), move || fut);
     }
 
     let daemon_cancel = tokio_util::sync::CancellationToken::new();
@@ -805,19 +763,7 @@ pub(crate) async fn run_daemon(
             let _ = rx.changed().await;
             cancel.cancel();
         };
-        let cell = std::sync::Arc::new(parking_lot::Mutex::new(Some(fut)));
-        task_supervisor.spawn(zeph_common::TaskDescriptor {
-            name: "daemon_shutdown_bridge",
-            restart: zeph_common::RestartPolicy::RunOnce,
-            factory: move || {
-                let f = cell.lock().take();
-                async move {
-                    if let Some(f) = f {
-                        f.await;
-                    }
-                }
-            },
-        });
+        task_supervisor.spawn_oneshot(std::sync::Arc::from("daemon_shutdown_bridge"), move || fut);
     }
 
     task_supervisor.spawn_oneshot(std::sync::Arc::from("daemon_status_log"), move || {
@@ -860,19 +806,7 @@ pub(crate) async fn run_daemon(
             web_search_executor = Some(w.with_egress_tx(egress_tx, dropped));
         }
         let fut = agent_setup::drain_egress_events(egress_rx, None);
-        let cell = std::sync::Arc::new(parking_lot::Mutex::new(Some(fut)));
-        task_supervisor.spawn(zeph_common::TaskDescriptor {
-            name: "egress_drain",
-            restart: zeph_common::RestartPolicy::RunOnce,
-            factory: move || {
-                let f = cell.lock().take();
-                async move {
-                    if let Some(f) = f {
-                        f.await;
-                    }
-                }
-            },
-        });
+        task_supervisor.spawn_oneshot(std::sync::Arc::from("egress_drain"), move || fut);
     }
     let mut daemon_audit_logger: Option<std::sync::Arc<zeph_tools::AuditLogger>> = None;
     if config.tools.audit.enabled
@@ -894,7 +828,7 @@ pub(crate) async fn run_daemon(
     // `SensitiveRead` -> `NetworkEgress` chain check entirely. Passes `trajectory_signal_queue`
     // (created above) so a chain split across turns still reaches `TrajectorySentinel`/MAGE.
     // The daemon runs one agent per process (not multi-session), so a single instance for the
-    // process lifetime is correct here — unlike ACP/serve (#6588), no per-session rebuild needed.
+    // process lifetime is correct here — unlike serve (#6588), no per-session rebuild needed.
     let (shell_executor, risk_chain_accumulator) = agent_setup::wire_risk_chain(
         shell_executor,
         std::sync::Arc::clone(&trajectory_signal_queue),
@@ -934,12 +868,7 @@ pub(crate) async fn run_daemon(
         Some(&task_supervisor),
         !config.cli.safe_mode,
     );
-    crate::agent_setup::start_mcp_oauth_connect(
-        &mcp_manager,
-        &task_supervisor,
-        config,
-        crate::agent_setup::OAuthStartup::Connect,
-    );
+    crate::agent_setup::start_mcp_oauth_connect(&mcp_manager, &task_supervisor, config);
     // Retain a reference for explicit pre-shutdown so child processes are killed while the
     // tokio runtime is still live (fixes #2693: ChildWithCleanup::drop races with shutdown).
     let shutdown_mcp_manager = std::sync::Arc::clone(&mcp_manager);
@@ -986,7 +915,9 @@ pub(crate) async fn run_daemon(
     // Write-time memory-consent gate (issue #6490, MemGhost): the slot is created here and
     // shared with the `Agent` via `with_memory_consent_trust_slot` below.
     let memory_consent_trust_slot: zeph_core::memory_tools::MemoryConsentTrustSlot =
-        std::sync::Arc::new(parking_lot::RwLock::new(0u8));
+        std::sync::Arc::new(parking_lot::RwLock::new(
+            zeph_common::trust_level::TurnContextTrust::Trusted,
+        ));
     let memory_executor = {
         let mut e = zeph_core::memory_tools::MemoryToolExecutor::with_validator(
             std::sync::Arc::clone(&memory),
@@ -1061,6 +992,7 @@ pub(crate) async fn run_daemon(
         &permission_policy,
         turn_trust_floor.clone(),
         mcp_ids_handle.clone(),
+        daemon_audit_logger.as_ref(),
     );
     // #5958: shared trajectory risk slot — written by begin_turn(), read by PolicyGateExecutor.
     // Mirrors src/runner.rs; previously the daemon never created this, so TrajectorySentinel
@@ -1303,7 +1235,7 @@ pub(crate) async fn run_daemon(
     let agent = agent_setup::apply_security_pipeline(
         agent,
         agent_setup::SecurityWiringInputs {
-            risk_chain_accumulator,
+            risk_chain_accumulator: Some(risk_chain_accumulator),
             mage_accumulator_config: config.memory.shadow_memory.clone(),
             typed_pages_state,
             trajectory_risk_slot,
@@ -1546,19 +1478,7 @@ pub(crate) async fn run_daemon(
         }
         let _ = shutdown_tx_signal.send(true);
     };
-    let signal_cell = std::sync::Arc::new(parking_lot::Mutex::new(Some(signal_fut)));
-    task_supervisor.spawn(zeph_common::TaskDescriptor {
-        name: "signal_handler",
-        restart: zeph_common::RestartPolicy::RunOnce,
-        factory: move || {
-            let f = signal_cell.lock().take();
-            async move {
-                if let Some(f) = f {
-                    f.await;
-                }
-            }
-        },
-    });
+    task_supervisor.spawn_oneshot(std::sync::Arc::from("signal_handler"), move || signal_fut);
 
     // Spawn a sentinel task for the supervisor to track; agent runs in current task.
 
@@ -2575,6 +2495,7 @@ mod tests {
             &zeph_tools::PermissionPolicy::default(),
             zeph_common::TurnTrustFloor::default(),
             agent_setup::mcp_ids_handle_for(std::slice::from_ref(&mcp_tool)),
+            None,
         );
         gated.set_effective_trust(zeph_common::SkillTrustLevel::Quarantined);
 
@@ -2723,6 +2644,7 @@ mod tests {
             &zeph_tools::PermissionPolicy::default(),
             zeph_common::TurnTrustFloor::default(),
             agent_setup::mcp_ids_handle_for(std::slice::from_ref(&mcp_tool)),
+            None,
         );
         zeph_tools::ToolExecutor::set_effective_trust(
             &trust_gated,
@@ -2953,6 +2875,7 @@ mod tests {
             &zeph_tools::PermissionPolicy::default().with_autonomy(zeph_tools::AutonomyLevel::Full),
             zeph_common::TurnTrustFloor::default(),
             agent_setup::mcp_ids_handle_for(&[]),
+            None,
         );
 
         let policy_config = zeph_tools::PolicyConfig {

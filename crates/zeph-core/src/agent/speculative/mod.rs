@@ -173,6 +173,11 @@ impl SpeculationEngine {
         self.config.confidence_threshold.get()
     }
 
+    /// Whether the executor allows `tool_id` to run before the model has finished the call.
+    fn is_speculatable(&self, tool_id: &str) -> bool {
+        self.executor.is_tool_speculatable_erased(tool_id)
+    }
+
     /// Try to dispatch `prediction` speculatively.
     ///
     /// Returns `false` when the call is skipped (not speculatable, trust gate, dispatch gate,
@@ -197,7 +202,7 @@ impl SpeculationEngine {
             debug!(tool_id = %tool_id, %rejection, "speculative skip: dispatch gate");
             return false;
         }
-        if !self.executor.is_tool_speculatable_erased(tool_id.as_ref()) {
+        if !self.is_speculatable(tool_id.as_ref()) {
             return false;
         }
 

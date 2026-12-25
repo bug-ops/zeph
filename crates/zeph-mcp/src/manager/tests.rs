@@ -92,7 +92,7 @@ async fn connect_all_skips_failing_servers() {
     let (tools, outcomes) = mgr.connect_all().await;
     assert_eq!(tools.as_slice(), [] as [McpTool; 0]);
     assert_eq!(outcomes.len(), 2);
-    assert!(outcomes.iter().all(|o| !o.connected));
+    assert!(outcomes.iter().all(|o| !o.is_connected()));
     assert_eq!(
         mgr.list_servers().await,
         [] as [zeph_common::types::McpServerId; 0]
@@ -554,6 +554,34 @@ impl McpManager {
     }
 }
 
+// --- server instructions ---
+
+#[tokio::test]
+async fn instructions_follow_the_admitted_servers_and_leave_with_the_server() {
+    let mgr = McpManager::new(vec![], vec![], PolicyEnforcer::new(vec![]));
+    for id in ["a", "b"] {
+        let client = McpClient::new_disconnected_for_test(id);
+        mgr.commit_added_server(&make_entry(id), client, vec![], None)
+            .await
+            .expect("commit must succeed");
+        mgr.inject_instructions_for_testing(id, &format!("rules of {id}"))
+            .await;
+    }
+
+    assert_eq!(
+        mgr.server_instructions_where(|_| true).await,
+        "rules of a\n\nrules of b"
+    );
+    assert_eq!(
+        mgr.server_instructions_where(|id| id == "b").await,
+        "rules of b"
+    );
+
+    mgr.remove_server("a").await.expect("remove must succeed");
+    assert_eq!(mgr.server_instructions_where(|_| true).await, "rules of b");
+    assert_eq!(mgr.server_instructions("a").await, None);
+}
+
 // --- commit_added_server ---
 
 #[tokio::test]
@@ -830,31 +858,95 @@ async fn connect_oauth_deferred_publishes_failed_outcome_with_reason() {
     let outcomes = rx.borrow().clone();
     assert_eq!(outcomes.len(), 1);
     assert_eq!(outcomes[0].id.as_str(), "oauth-srv");
-    assert!(!outcomes[0].connected);
+    let ConnectStatus::Failed { reason } = &outcomes[0].status else {
+        panic!("must not be connected: {outcomes:?}");
+    };
     assert!(
-        outcomes[0].error.contains("ZEPH_MCP_MISSING"),
-        "reason must name the missing vault key: {}",
-        outcomes[0].error
+        reason.as_str().contains("ZEPH_MCP_MISSING"),
+        "reason must name the missing vault key: {reason}"
     );
 }
 
+#[tokio::test]
+async fn failed_oauth_reason_names_the_step_and_its_cause() {
+    let mut entry = make_oauth_entry("oauth-srv");
+    entry.trust_level = McpTrustLevel::Trusted;
+    let mgr = McpManager::new(vec![entry], vec![], PolicyEnforcer::new(vec![]))
+        .with_oauth_credential_store(
+            "oauth-srv",
+            Arc::new(rmcp::transport::auth::InMemoryCredentialStore::default())
+                as Arc<dyn rmcp::transport::auth::CredentialStore>,
+        );
+    let rx = mgr.subscribe_deferred_outcomes();
+
+    mgr.connect_oauth_deferred().await;
+
+    let outcomes = rx.borrow().clone();
+    let ConnectStatus::Failed { reason } = &outcomes[0].status else {
+        panic!("must not be connected: {outcomes:?}");
+    };
+    let (step, cause) = reason
+        .as_str()
+        .split_once("for server 'oauth-srv': ")
+        .unwrap_or_else(|| panic!("no cause in: {reason}"));
+    assert_eq!(step, "OAuth metadata discovery failed ");
+    assert_ne!(cause, "");
+}
+
 #[test]
-fn failed_outcome_reason_is_scrubbed_and_bounded() {
-    let reason = format!(
+fn failure_reason_is_scrubbed_and_bounded() {
+    let raw = format!(
         "denied \u{1b}[31m https://user:hunter2pass@auth.example/token sk-test-abc123def456 {}",
         "x".repeat(2000)
     );
-    let outcome = ServerConnectOutcome::failed("s".into(), &reason);
+    let reason = FailureReason::new(&raw);
+    let text = reason.as_str();
 
-    assert!(!outcome.connected);
-    assert!(!outcome.error.contains('\u{1b}'), "{}", outcome.error);
-    assert!(!outcome.error.contains("hunter2pass"), "{}", outcome.error);
-    assert!(
-        !outcome.error.contains("sk-test-abc123def456"),
-        "{}",
-        outcome.error
+    assert!(!text.contains('\u{1b}'), "{text}");
+    assert!(!text.contains("hunter2pass"), "{text}");
+    assert!(!text.contains("sk-test-abc123def456"), "{text}");
+    assert!(text.chars().count() <= super::MAX_FAILURE_REASON_CHARS + 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn shutdown_returns_at_the_limit_while_a_call_holds_the_clients() {
+    let mgr = McpManager::new(vec![], vec![], PolicyEnforcer::new(vec![]));
+    let in_flight = mgr.clients.read().await;
+    let started = tokio::time::Instant::now();
+
+    mgr.shutdown_all_shared().await;
+
+    assert_eq!(started.elapsed(), McpManager::SHUTDOWN_TIMEOUT);
+    drop(in_flight);
+}
+
+#[tokio::test(start_paused = true)]
+async fn shutdown_ends_a_call_in_flight_and_closes_every_server() {
+    let mgr = McpManager::new(vec![], vec![], PolicyEnforcer::new(vec![]));
+    let (slow, _server) = McpClient::new_unresponsive_for_test("slow");
+    mgr.commit_added_server(&make_entry("slow"), slow, vec![], None)
+        .await
+        .expect("commit must succeed");
+    let idle = McpClient::new_disconnected_for_test("idle");
+    mgr.commit_added_server(&make_entry("idle"), idle, vec![], None)
+        .await
+        .expect("commit must succeed");
+    let started = tokio::time::Instant::now();
+
+    let (call, ()) = tokio::join!(
+        mgr.call_tool("slow", "any_tool", serde_json::json!({})),
+        async {
+            tokio::task::yield_now().await;
+            mgr.shutdown_all_shared().await;
+        }
     );
-    assert!(outcome.error.chars().count() <= super::MAX_FAILURE_REASON_CHARS + 1);
+
+    assert_matches!(call, Err(McpError::ManagerShuttingDown { .. }));
+    assert!(started.elapsed() < McpManager::SHUTDOWN_TIMEOUT);
+    assert_eq!(
+        mgr.list_servers().await,
+        [] as [zeph_common::types::McpServerId; 0]
+    );
 }
 
 /// Regression for #6118: `spawn_oauth_connections` must insert the server ID into
@@ -2060,7 +2152,7 @@ async fn connect_all_does_not_orphan_tool_list_locked_on_connect_failure() {
     let (tools, outcomes) = mgr.connect_all().await;
 
     assert_eq!(tools.as_slice(), [] as [McpTool; 0]);
-    assert!(outcomes.iter().all(|o| !o.connected));
+    assert!(outcomes.iter().all(|o| !o.is_connected()));
     assert!(
         !mgr.is_tool_list_locked_for_test("locked-fail"),
         "tool_list_locked must not retain a stale entry after connect_all fails to connect"
@@ -2175,10 +2267,7 @@ fn is_retryable_connect_error_exhaustive() {
             message: "nope".into(),
         },
         McpError::PolicyViolation("denied".into()),
-        McpError::OAuthError {
-            server_id: "s".into(),
-            message: "e".into(),
-        },
+        McpError::oauth_rejected("s", crate::error::OAuthRejection::SessionLost),
         McpError::OAuthCallbackTimeout {
             server_id: "s".into(),
             timeout_secs: 10,

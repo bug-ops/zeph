@@ -11,7 +11,7 @@ use crate::providers::ProviderName;
 use crate::tools::{AutonomyLevel, PreExecutionVerifierConfig};
 
 use crate::defaults::default_true;
-use crate::fraction::{UnitClosed, UnitUpperClosed};
+use crate::fraction::UnitUpperClosed;
 use crate::vigil::VigilConfig;
 
 /// Fine-grained controls for the skill body scanner.
@@ -182,9 +182,6 @@ fn default_alert_threshold() -> f32 {
 fn default_auto_recover_after_turns() -> u32 {
     16
 }
-fn default_subagent_inheritance_factor() -> UnitClosed {
-    const { UnitClosed::literal(0.5) }
-}
 fn default_high_call_rate_threshold() -> u32 {
     12
 }
@@ -280,7 +277,8 @@ impl ToolPairRule {
 
 /// Configuration for `TrajectorySentinel`, nested under `[security.trajectory]` in TOML.
 ///
-/// Controls signal decay, risk level thresholds, auto-recovery, and subagent inheritance.
+/// Controls signal decay, risk level thresholds and auto-recovery. Sub-agents have no sentinel of
+/// their own: their tool calls run through the parent's executor and its live risk level.
 ///
 /// # Example (TOML)
 ///
@@ -292,7 +290,6 @@ impl ToolPairRule {
 /// critical_at = 8.0
 /// alert_threshold = 4.0
 /// auto_recover_after_turns = 16
-/// subagent_inheritance_factor = 0.5
 /// ```
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct TrajectorySentinelConfig {
@@ -323,12 +320,6 @@ pub struct TrajectorySentinelConfig {
     /// Consecutive `Critical` turns before a hard auto-recover reset. Minimum 4. Default 16.
     #[serde(default = "default_auto_recover_after_turns")]
     pub auto_recover_after_turns: u32,
-    /// Fraction of parent score inherited by a subagent when parent is `>= Elevated`.
-    ///
-    /// Default 0.5 (≈ one decay half-life). Config validator warns when this deviates
-    /// more than 0.1 from `decay_per_turn ^ (ln(0.5) / ln(decay_per_turn))`.
-    #[serde(default = "default_subagent_inheritance_factor")]
-    pub subagent_inheritance_factor: UnitClosed,
     /// Tool-call count per 3-turn window above which `HighCallRate` fires. Default 12.
     #[serde(default = "default_high_call_rate_threshold")]
     pub high_call_rate_threshold: u32,
@@ -352,7 +343,6 @@ impl Default for TrajectorySentinelConfig {
             critical_at: default_critical_at(),
             alert_threshold: default_alert_threshold(),
             auto_recover_after_turns: default_auto_recover_after_turns(),
-            subagent_inheritance_factor: default_subagent_inheritance_factor(),
             high_call_rate_threshold: default_high_call_rate_threshold(),
             unusual_read_threshold: default_unusual_read_threshold(),
             tool_pairs: default_tool_pairs(),
@@ -389,20 +379,6 @@ impl TrajectorySentinelConfig {
         }
         for rule in &self.tool_pairs {
             rule.validate()?;
-        }
-        // Advisory: warn when subagent_inheritance_factor deviates from calibrated value.
-        let decay = self.decay_per_turn.get();
-        if decay < 1.0 {
-            let ideal = decay.powf(0.5_f32.ln() / decay.ln());
-            if (self.subagent_inheritance_factor.get() - ideal).abs() > 0.1 {
-                // Not a hard error — warn only.
-                tracing::warn!(
-                    configured = self.subagent_inheritance_factor.get(),
-                    ideal = ideal,
-                    decay = decay,
-                    "trajectory.subagent_inheritance_factor deviates from calibrated value by more than 0.1"
-                );
-            }
         }
         Ok(())
     }
@@ -674,7 +650,7 @@ pub struct SecurityConfig {
     pub vigil: VigilConfig,
     /// Trajectory risk sentinel configuration.
     ///
-    /// Controls signal decay, risk level thresholds, auto-recovery, and subagent inheritance.
+    /// Controls signal decay, risk level thresholds and auto-recovery.
     /// See spec 050 and `crates/zeph-core/src/agent/trajectory.rs`.
     #[serde(default)]
     pub trajectory: TrajectorySentinelConfig,

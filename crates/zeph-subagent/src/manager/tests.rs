@@ -202,6 +202,30 @@ async fn collect_removes_agent() {
     let _ = result;
 }
 
+#[tokio::test(start_paused = true)]
+async fn collect_aborts_a_task_that_never_ends() {
+    let mut mgr = make_manager();
+    let join = mgr.spawn_agent_task(std::sync::Arc::from("stuck"), || {
+        std::future::pending::<Result<String, SubAgentError>>()
+    });
+    let abort = join.abort_handle();
+    let mut handle = SubAgentHandle::for_test("stuck", sample_def());
+    handle.join_handle = Some(join);
+    mgr.agents.insert("stuck".to_owned(), handle);
+
+    let error = mgr.collect("stuck").await.unwrap_err();
+
+    assert_matches!(error, SubAgentError::Spawn(_));
+    assert!(!mgr.agents.contains_key("stuck"));
+    for _ in 0..100 {
+        if abort.is_finished() {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert!(abort.is_finished(), "the stuck task must be aborted");
+}
+
 #[tokio::test]
 async fn collect_unknown_task_id_returns_not_found() {
     let mut mgr = make_manager();

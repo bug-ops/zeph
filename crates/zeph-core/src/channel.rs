@@ -344,9 +344,10 @@ pub trait Channel: Send {
     /// Whether output sent between turns reaches the user.
     ///
     /// Returns `false` for channels that pair each outbound message with an inbound request
-    /// (ACP, the daemon's A2A processor and loopback-backed gateway, `--json`): there, a message sent while no request is
-    /// being served is discarded or taken as the answer to the next request. Agent-initiated
-    /// between-turn output, such as the goal auto-check report, is skipped on those channels.
+    /// (the daemon's A2A processor and loopback-backed gateway, `--json`): there, a message sent
+    /// while no request is being served is discarded or taken as the answer to the next request.
+    /// Agent-initiated between-turn output, such as the goal auto-check report, is skipped on
+    /// those channels.
     fn delivers_between_turns(&self) -> bool {
         true
     }
@@ -1011,6 +1012,7 @@ pub struct LoopbackChannel {
     output_tx: tokio::sync::mpsc::Sender<LoopbackEvent>,
     ask_user_responder: Option<std::sync::Arc<dyn AskUserResponder>>,
     unattended_confirmation: UnattendedConfirmation,
+    between_turn_delivery: bool,
 }
 
 impl LoopbackChannel {
@@ -1031,6 +1033,7 @@ impl LoopbackChannel {
                 ask_user_responder: None,
                 idle: None,
                 unattended_confirmation: UnattendedConfirmation::Decline,
+                between_turn_delivery: false,
             },
             LoopbackHandle {
                 input_tx,
@@ -1148,6 +1151,28 @@ impl LoopbackChannel {
         self.idle = Some(idle);
         self
     }
+
+    /// Accept messages the agent sends outside a turn, such as a finished experiment or a goal
+    /// auto-check report.
+    ///
+    /// Off by default: a caller that pairs each reply with a request would discard such a message
+    /// or take it as the answer to the next one. Enable it only when the output is read for the
+    /// whole life of the channel.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use zeph_core::channel::{Channel, LoopbackChannel};
+    ///
+    /// let (channel, _handle) = LoopbackChannel::pair(4);
+    /// assert!(!channel.delivers_between_turns());
+    /// assert!(channel.with_between_turn_delivery().delivers_between_turns());
+    /// ```
+    #[must_use]
+    pub fn with_between_turn_delivery(mut self) -> Self {
+        self.between_turn_delivery = true;
+        self
+    }
 }
 
 impl Channel for LoopbackChannel {
@@ -1156,7 +1181,7 @@ impl Channel for LoopbackChannel {
     }
 
     fn delivers_between_turns(&self) -> bool {
-        false
+        self.between_turn_delivery
     }
 
     async fn recv(&mut self) -> Result<Option<ChannelMessage>, ChannelError> {

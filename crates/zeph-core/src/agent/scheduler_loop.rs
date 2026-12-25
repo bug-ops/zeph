@@ -4923,7 +4923,7 @@ mod tests {
         assert!(content.contains("<external-data"), "{content}");
         assert_eq!(
             *agent.services.security.memory_consent_trust.read(),
-            ContentTrustLevel::ExternalUntrusted as u8
+            ContentTrustLevel::ExternalUntrusted
         );
     }
 

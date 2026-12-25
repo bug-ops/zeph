@@ -161,14 +161,15 @@ fn risk_chain_signals_weight_above_fallback_tier() {
 /// later turn's `memory_save` confirmation-gate decision. Doc comments in `sanitize.rs`,
 /// `memory_tools.rs`, and `state/mod.rs` all claim this reset already happens here.
 #[test]
-fn begin_turn_resets_memory_consent_trust_to_zero() {
+fn begin_turn_resets_memory_consent_trust_to_trusted() {
     let mut agent = make_agent_with_mage();
     // Simulate sanitize_tool_output having ratcheted the slot up during the prior turn.
-    *agent.services.security.memory_consent_trust.write() = 2; // ExternalUntrusted
+    *agent.services.security.memory_consent_trust.write() =
+        zeph_sanitizer::ContentTrustLevel::ExternalUntrusted;
     let _turn = agent.begin_turn(TurnInput::new("hi".to_owned(), vec![]));
     assert_eq!(
         *agent.services.security.memory_consent_trust.read(),
-        0,
-        "memory_consent_trust must reset to 0 (Trusted) at the start of a new turn"
+        zeph_sanitizer::ContentTrustLevel::Trusted,
+        "memory_consent_trust must reset to Trusted at the start of a new turn"
     );
 }

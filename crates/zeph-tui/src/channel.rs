@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Andrei G <bug-ops>
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+use std::collections::VecDeque;
 use std::sync::Arc;
 
 use tokio::sync::mpsc;
@@ -99,6 +100,8 @@ pub struct TuiChannel {
     agent_event_tx: mpsc::Sender<AgentEvent>,
     accumulated: String,
     command_rx: Option<mpsc::Receiver<TuiCommand>>,
+    /// Input read by [`exit_requested`](Self::exit_requested), served before `user_input_rx`.
+    held_input: VecDeque<String>,
 }
 
 impl TuiChannel {
@@ -130,7 +133,37 @@ impl TuiChannel {
             agent_event_tx,
             accumulated: String::new(),
             command_rx: None,
+            held_input: VecDeque::new(),
         }
+    }
+
+    /// Wait until the user types `/exit` or `/quit`, for a host that does not read input yet.
+    ///
+    /// Other input read meanwhile stays queued, in order, for `recv` and `try_recv`. Cancel safe.
+    /// Never returns once the input side is closed.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use tokio::sync::mpsc;
+    /// use zeph_tui::TuiChannel;
+    ///
+    /// # tokio::runtime::Runtime::new().unwrap().block_on(async {
+    /// let (user_tx, user_rx) = mpsc::channel(16);
+    /// let (agent_tx, _agent_rx) = mpsc::channel(16);
+    /// let mut channel = TuiChannel::new(user_rx, agent_tx);
+    /// user_tx.send("/exit".to_owned()).await.unwrap();
+    /// channel.exit_requested().await;
+    /// # });
+    /// ```
+    pub async fn exit_requested(&mut self) {
+        while let Some(text) = self.user_input_rx.recv().await {
+            if matches!(text.trim(), "/exit" | "/quit") {
+                return;
+            }
+            self.held_input.push_back(text);
+        }
+        std::future::pending::<()>().await;
     }
 
     /// Attach an optional command receiver for slash-command dispatch.
@@ -197,7 +230,11 @@ impl Channel for TuiChannel {
         tracing::instrument(name = "tui.channel.recv", skip_all)
     )]
     async fn recv(&mut self) -> Result<Option<ChannelMessage>, ChannelError> {
-        match self.user_input_rx.recv().await {
+        let next = match self.held_input.pop_front() {
+            Some(text) => Some(text),
+            None => self.user_input_rx.recv().await,
+        };
+        match next {
             Some(text) => {
                 self.accumulated.clear();
                 Ok(Some(ChannelMessage {
@@ -213,7 +250,11 @@ impl Channel for TuiChannel {
     }
 
     fn try_recv(&mut self) -> Option<ChannelMessage> {
-        self.user_input_rx.try_recv().ok().map(|text| {
+        let next = self
+            .held_input
+            .pop_front()
+            .or_else(|| self.user_input_rx.try_recv().ok());
+        next.map(|text| {
             self.accumulated.clear();
             ChannelMessage {
                 text,

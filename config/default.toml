@@ -1068,8 +1068,6 @@ critical_at = 8.0
 alert_threshold = 4.0
 # Consecutive Critical turns before hard auto-reset (FR-CG-010, default: 16)
 auto_recover_after_turns = 16
-# Inheritance factor applied to parent score when spawning a subagent (default: 0.5)
-subagent_inheritance_factor = 0.5
 # Tool calls within 3 turns above which the HighCallRate signal fires (default: 12)
 high_call_rate_threshold = 12
 # Distinct paths read within window_turns above which UnusualReadVolume fires (default: 24)

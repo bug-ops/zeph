@@ -8,6 +8,9 @@
 //! the session, so two sessions that name the same server never collide, and is released when the
 //! session's [`IdeMcpLease`] is dropped (close, delete, idle reaping, LRU eviction).
 //!
+//! The stdio connection registers every server of a request. Every other connection registers only
+//! the servers with an `[acp.ide_mcp]` operator grant.
+//!
 //! Release is asynchronous (`Drop` cannot await), so the scoped id of a session that is closed and
 //! immediately loaded again can still have a release queued while the new session attaches. Every
 //! attach therefore takes ownership of its ids first, and a queued release only removes a server
@@ -29,6 +32,7 @@ use zeph_mcp::{McpError, McpManager, McpTool, ServerEntry};
 use crate::mcp_bridge::acp_mcp_servers_to_entries;
 
 use super::ZephAcpAgentState;
+use super::mcp_ext::McpServerChanges;
 
 /// Registration surface of the MCP manager that the IDE lease protocol needs.
 ///
@@ -378,8 +382,7 @@ fn granted_allowlist(
     } else {
         tracing::warn!(
             server = %name,
-            "IDE MCP server does not match its operator grant (transport, args or env keys); \
-             exposing zero tools"
+            "IDE MCP server does not match its operator grant (transport, args or env keys)"
         );
         None
     }
@@ -389,12 +392,14 @@ fn granted_allowlist(
 /// the servers of one request.
 ///
 /// Servers stay `Untrusted` and `allow_untrusted_without_allowlist` stays `false`, so a server
-/// without a matching grant exposes zero tools.
+/// without a matching grant exposes zero tools. Unless `changes` is `Allowed`, such a server is
+/// dropped before it takes a place under the cap.
 fn scoped_entries(
     servers: &[acp::v1::schema::McpServer],
     session_id: &str,
     elicitation_default_timeout_secs: u64,
     grants: &zeph_config::AcpIdeMcpConfig,
+    changes: McpServerChanges,
 ) -> Vec<ServerEntry> {
     let mut seen = HashSet::new();
     let mut entries: Vec<ServerEntry> = acp_mcp_servers_to_entries(
@@ -408,6 +413,13 @@ fn scoped_entries(
             return None;
         }
         entry.tool_allowlist = granted_allowlist(&entry, grants);
+        if entry.tool_allowlist.is_none() && changes == McpServerChanges::Refused {
+            tracing::warn!(
+                server = %entry.id,
+                "IDE MCP server without a matching operator grant is not connected"
+            );
+            return None;
+        }
         entry.id = scoped_server_id(entry.id.as_str(), session_id);
         Some(entry)
     })
@@ -426,6 +438,21 @@ fn scoped_entries(
 }
 
 impl ZephAcpAgentState {
+    /// The entries this connection registers for the `servers` of one session.
+    fn session_mcp_entries(
+        &self,
+        session_id: &str,
+        servers: &[acp::v1::schema::McpServer],
+    ) -> Vec<ServerEntry> {
+        scoped_entries(
+            servers,
+            session_id,
+            self.timeouts.elicitation_secs,
+            &self.ide_mcp.config,
+            self.mcp_server_changes,
+        )
+    }
+
     /// Register the IDE-provided `servers` of one session on the shared MCP manager.
     ///
     /// Shared by `session/new`, `session/load`, `session/fork` and `session/resume`. Ids are
@@ -440,12 +467,7 @@ impl ZephAcpAgentState {
         let Some(ref manager) = self.mcp_manager else {
             return IdeMcpAttachment::empty();
         };
-        let entries = scoped_entries(
-            servers,
-            &session_id.to_string(),
-            self.timeouts.elicitation_secs,
-            &self.ide_mcp.config,
-        );
+        let entries = self.session_mcp_entries(&session_id.to_string(), servers);
         if entries.is_empty() {
             return IdeMcpAttachment::empty();
         }
@@ -738,6 +760,46 @@ mod tests {
         }
     }
 
+    fn requested(state: &ZephAcpAgentState) -> Vec<ServerEntry> {
+        use acp::v1::schema::{McpServer, McpServerStdio};
+
+        let servers = ["granted", "other"]
+            .map(|name| McpServer::Stdio(McpServerStdio::new(name, "server-bin")));
+        state.session_mcp_entries("0123456789", &servers)
+    }
+
+    #[tokio::test]
+    async fn a_server_without_a_grant_reaches_add_server_on_the_stdio_connection_only() {
+        let grant = zeph_config::AcpIdeMcpGrant::new(
+            zeph_config::AcpIdeMcpTarget::Stdio {
+                command: "server-bin".to_owned(),
+                args: Vec::new(),
+                env_keys: std::collections::BTreeSet::new(),
+            },
+            vec!["read".to_owned()],
+        )
+        .expect("valid grant");
+        let config = Arc::new(zeph_config::AcpIdeMcpConfig {
+            max_servers_per_session: 10,
+            servers: std::iter::once(("granted".to_owned(), grant)).collect(),
+        });
+        let spawner: crate::AgentSpawner = Arc::new(|_ch, _ctx, _session| Box::pin(async {}));
+        let network = ZephAcpAgentState::new(spawner, 4, 1800, None).with_ide_mcp_config(config);
+
+        let host = FakeHost::default();
+        let entries = requested(&network);
+        let _attachment = network.ide_mcp.attach(&host, entries).await;
+        assert!(host.is_connected("granted-01234567"));
+        assert!(!host.is_connected("other-01234567"));
+
+        let stdio = network.with_mcp_server_changes(McpServerChanges::Allowed);
+        let host = FakeHost::default();
+        let entries = requested(&stdio);
+        let _attachment = stdio.ide_mcp.attach(&host, entries).await;
+        assert!(host.is_connected("granted-01234567"));
+        assert!(host.is_connected("other-01234567"));
+    }
+
     #[test]
     fn scoped_id_uses_first_eight_session_chars() {
         assert_eq!(scoped_server_id("ide", "abcdef0123456789"), "ide-abcdef01");
@@ -758,6 +820,7 @@ mod tests {
             "0123456789",
             120,
             &zeph_config::AcpIdeMcpConfig::default(),
+            McpServerChanges::Allowed,
         );
         let ids: Vec<&str> = entries.iter().map(|e| e.id.as_str()).collect();
         assert_eq!(ids, ["dup-01234567", "other-01234567"]);

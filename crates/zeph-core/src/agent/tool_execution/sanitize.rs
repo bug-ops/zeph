@@ -305,7 +305,7 @@ impl<C: Channel> Agent<C> {
         // value — reset only happens at turn boundaries (`process_response`/history clear).
         {
             let mut slot = self.services.security.memory_consent_trust.write();
-            *slot = (*slot).max(trust_level as u8);
+            *slot = (*slot).max(trust_level);
         }
         // The user's own answer to `ask_user` already took the channel-message path (secret
         // scrub, then `sanitize_channel_text_if_untrusted`) at its choke point; the tool-output
@@ -443,7 +443,7 @@ impl<C: Channel> Agent<C> {
         let effective =
             batch_dispatch_trust_level(tool_calls, mcp_ids).max(self.context_max_trust_level());
         let mut slot = self.services.security.memory_consent_trust.write();
-        *slot = (*slot).max(effective as u8);
+        *slot = (*slot).max(effective);
     }
 
     /// Run the SONAR NLI entailment check on tool output and record a flagged verdict.
@@ -960,7 +960,7 @@ mod consent_gate_dispatch_tests {
         agent.ratchet_memory_consent_trust_for_dispatch(&[call(&id)], &ids);
         assert_eq!(
             *agent.services.security.memory_consent_trust.read(),
-            zeph_sanitizer::ContentTrustLevel::ExternalUntrusted as u8
+            zeph_sanitizer::ContentTrustLevel::ExternalUntrusted
         );
     }
 
@@ -978,7 +978,7 @@ mod consent_gate_dispatch_tests {
         agent.ratchet_memory_consent_trust_for_dispatch(&tool_calls, &McpToolIds::default());
         assert_eq!(
             *agent.services.security.memory_consent_trust.read(),
-            zeph_sanitizer::ContentTrustLevel::ExternalUntrusted as u8
+            zeph_sanitizer::ContentTrustLevel::ExternalUntrusted
         );
     }
 
@@ -989,7 +989,10 @@ mod consent_gate_dispatch_tests {
         let mut agent = make_agent();
         let tool_calls = vec![call("memory_save")];
         agent.ratchet_memory_consent_trust_for_dispatch(&tool_calls, &McpToolIds::default());
-        assert_eq!(*agent.services.security.memory_consent_trust.read(), 0);
+        assert_eq!(
+            *agent.services.security.memory_consent_trust.read(),
+            zeph_sanitizer::ContentTrustLevel::Trusted
+        );
     }
 }
 

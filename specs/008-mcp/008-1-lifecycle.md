@@ -159,23 +159,9 @@ Failed servers are marked `Error` in `ServerConnectOutcome` and their tools are 
 
 ## Graceful Shutdown
 
-Cleanup on agent termination — `McpManager` is dropped after the agent loop exits:
+Every entry point shuts the MCP servers down while the runtime still runs, before the supervised tasks stop: after its session ends by itself or on a stop signal (#7495). A TUI session stops its TUI first, so that nothing is drawn or typed during the release. `McpManager::shutdown_all_shared` cancels the startup retries, ends the tool calls in flight (`McpError::ManagerShuttingDown`) and closes all clients under one deadline; a server still alive then is killed when its client or the runtime is dropped.
 
-```rust
-impl McpManager {
-    /// Shutdown all servers gracefully (by-value self, no timeout param).
-    /// 
-    /// Consumes the manager; servers are shut down as part of the Drop impl.
-    pub async fn shutdown_all(self) {
-        // Cancel pending requests for all servers
-        // Send shutdown signal if server supports it
-        // Close stdio handles or HTTP connections
-        // Wait for graceful close or force-terminate
-    }
-}
-```
-
-**Timeout behavior**: shutdown is not time-bounded in the public API. The agent loop exit triggers a shutdown cascade; slow servers do not block agent termination since the manager is dropped.
+`ServerConnectOutcome { id, status }`, where `status` is `Connected { tool_count, input_schemas_dropped, output_schemas_dropped }` or `Failed { reason }`. `reason` is a `FailureReason`, scrubbed and bounded by its only constructor. `McpManager::shutdown_all_shared` shuts clients down concurrently and returns within `McpManager::SHUTDOWN_TIMEOUT` (5 s).
 
 ## Tool Registry Coordination
 

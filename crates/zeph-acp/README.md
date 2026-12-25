@@ -45,12 +45,12 @@ zeph-acp = { version = "0.25", features = ["acp-http"] }
 | `agent` | `AcpContext` — IDE-proxied capabilities (file executor, shell executor, permission gate, cancel signal) wired into the agent loop per session; `SessionContext` — per-session identity carrying `session_id`, `conversation_id`, and `working_dir` so each ACP session maps to exactly one Zeph conversation in SQLite; `AgentSpawner` factory type; `ZephAcpAgent` ACP protocol handler with multi-session isolation (each session gets its own `ConversationId`), LRU eviction, idle reaper, SQLite persistence, rich content support (images, embedded resources, tool locations), runtime model switching via `ProviderFactory`, and MCP server management via `ext_method` |
 | `transport` | `serve_stdio` / `serve_connection` (stdio), HTTP+SSE handlers (`post_handler`, `get_handler`), WebSocket handler (`ws_upgrade_handler`), duplex bridge, axum router; `AcpServerConfig` |
 | `fs` | `AcpFileExecutor` — file system executor backed by IDE-proxied ACP file operations |
-| `terminal` | `AcpShellExecutor` — shell executor backed by IDE-proxied ACP terminal; configurable command timeout with `kill_terminal` on expiry; the terminal is released as soon as its output is read |
+| `terminal` | `AcpShellExecutor` — shell executor backed by IDE-proxied ACP terminal; configurable command timeout with `kill_terminal` on expiry; the terminal is released as soon as its output is read; `bash_stdin` is offered only to a client that declares `_meta.terminal_write_stdin: true` |
 | `permission` | `AcpPermissionGate` — forwards tool permission requests to the IDE for user approval; persists "always allow/deny" decisions to TOML file |
 | `mcp_bridge` | `acp_mcp_servers_to_entries` — converts ACP-advertised MCP servers (Stdio, Http, Sse) into `McpServerEntry` configs |
 | `error` | `AcpError` typed error enum (includes `ResourceLink` variant for resolution failures) |
 
-**Re-exports:** `AcpContext`, `AgentSpawner`, `ProviderFactory`, `SessionContext`, `AcpError`, `AcpFileExecutor`, `AcpPermissionGate`, `AcpShellExecutor`, `AcpServerConfig`, `serve_connection`, `serve_stdio`, `acp_mcp_servers_to_entries`
+**Re-exports:** `AcpContext`, `AgentSpawner`, `ProviderFactory`, `SessionContext`, `AcpError`, `AcpFileExecutor`, `AcpPermissionGate`, `AcpShellExecutor`, `StdinSupport`, `AcpServerConfig`, `serve_connection`, `serve_stdio`, `acp_mcp_servers_to_entries`
 
 **Re-exports (feature `acp-http`):** `SendAgentSpawner`, `AcpHttpState`, `acp_router`
 
@@ -136,26 +136,18 @@ Each tool call is identified by a UUID generated per invocation. The UUID is thr
 
 ## Subagent IDE visibility
 
-Three `_meta` extensions give IDEs (Zed, VS Code ACP) structured visibility into sub-agent execution:
+Two extensions give IDEs (Zed, VS Code ACP) structured visibility into sub-agent execution:
 
 ### Parent tool use ID propagation (#1008)
 
 Every `session_update` emitted by a sub-agent carries `_meta.claudeCode.parentToolUseId` set to the tool call ID that spawned it. IDEs use this to nest sub-agent output under the originating tool card, so multi-agent runs render as collapsible trees rather than interleaved flat messages.
-
-### Terminal streaming (#1009)
-
-`AcpShellExecutor` streams shell output in real time instead of buffering until completion:
-
-- Each chunk of stdout/stderr is emitted as a `session_update` with `_meta.terminal_output`.
-- When the command exits, a final `session_update` with `_meta.terminal_exit` carries the exit code.
-- IDEs display the output inside the tool card as it arrives.
 
 ### Tool call location (#1010)
 
 `ToolCall.location` carries a `filePath` for file read/write tool calls. IDEs move the editor cursor to the referenced file as the agent works, so the user always sees which file is being modified without manually switching tabs.
 
 **Tip:**
-> All three extensions are additive `_meta` fields — they are ignored by clients that do not recognize them and require no feature flag.
+> Both extensions are additive `_meta` fields — they are ignored by clients that do not recognize them and require no feature flag.
 
 ### Terminal command timeout
 
@@ -206,7 +198,7 @@ This signals to the IDE that the agent supports session config options (`session
 
 ## IDE MCP servers per session
 
-IDE-supplied `mcpServers` are registered per session on new, load, fork, and resume, using session-suffixed ids, and are released when the session closes. Their tools stay hidden unless the operator grants them in `[acp.ide_mcp.servers.<name>]`, pinned to the exact `command` + `args` (or `url`) and `env_keys`; `max_servers_per_session` (default 10, `0` disables) caps attachments. The `ask_user` elicitation bridge starts for new, loaded, forked, and resumed sessions.
+IDE-supplied `mcpServers` are registered per session on new, load, fork, and resume, using session-suffixed ids, and are released when the session closes. Their tools stay hidden unless the operator grants them in `[acp.ide_mcp.servers.<name>]`, pinned to the exact `command` + `args` (or `url`) and `env_keys`, and every connection other than stdio starts granted servers only; `max_servers_per_session` (default 10, `0` disables) caps attachments. The `ask_user` elicitation bridge starts for new, loaded, forked, and resumed sessions.
 
 ```toml
 [acp.ide_mcp]
@@ -302,6 +294,8 @@ Config options include `SessionConfigOptionCategory` for IDE grouping:
 | `_agent/mcp/add` | Register a new MCP server |
 | `_agent/mcp/remove` | Remove a running MCP server |
 
+`_agent/mcp/add` and `_agent/mcp/remove` are served on the stdio connection only. HTTP and WebSocket connections receive an `invalid request` error; `_agent/mcp/list` is served on every connection.
+
 Requires a shared `McpManager` reference set via `AcpServerConfig::mcp_manager`.
 
 ## Session lifecycle
@@ -319,7 +313,7 @@ Requires a shared `McpManager` reference set via `AcpServerConfig::mcp_manager`.
 
 | Config field | Type | Default | Env override |
 |-------------|------|---------|--------------|
-| `acp.max_sessions` | usize | `16` | `ZEPH_ACP_MAX_SESSIONS` |
+| `acp.max_sessions` | usize | `4` | `ZEPH_ACP_MAX_SESSIONS` |
 | `acp.session_idle_timeout_secs` | u64 | `1800` | `ZEPH_ACP_SESSION_IDLE_TIMEOUT_SECS` |
 | `acp.permission_file` | PathBuf | `~/.config/zeph/acp-permissions.toml` | `ZEPH_ACP_PERMISSION_FILE` |
 | `acp.timeouts.terminal_secs` | u64 | `120` | — |

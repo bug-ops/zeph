@@ -159,7 +159,7 @@ impl<T: ToolExecutor> PolicyGateExecutor<T> {
     ) {
         let Some(audit) = &self.audit else { return };
         let entry = AuditEntry {
-            command: truncate_params(&call.params),
+            command: audit.params_text(&call.params),
             error_category,
             error_domain: error_category.map(|_| AuditErrorDomain::Security),
             ..AuditEntry::new(call.tool_id.clone(), result, call.attribution.clone())
@@ -194,11 +194,12 @@ impl<T: ToolExecutor> PolicyGateExecutor<T> {
                 debug!(tool = %call.tool_id, trace = %trace, "policy: allow");
                 if let Some(audit) = &self.audit {
                     let entry = AuditEntry {
-                        command: truncate_params(&call.params),
+                        command: audit.params_text(&call.params),
                         policy_match: Some(trace.clone()),
-                        mcp_server_id: self.mcp_tool_ids.as_ref().and_then(|ids| {
-                            ids.snapshot().server_id(call.tool_id.as_str()).cloned()
-                        }),
+                        mcp_server_id: self
+                            .mcp_tool_ids
+                            .as_ref()
+                            .and_then(|ids| ids.server_of(call.tool_id.as_str())),
                         ..AuditEntry::new(
                             call.tool_id.clone(),
                             AuditResult::Allowed,
@@ -214,7 +215,7 @@ impl<T: ToolExecutor> PolicyGateExecutor<T> {
                 self.push_signal(RiskSignal::PolicyDeny);
                 if let Some(audit) = &self.audit {
                     let entry = AuditEntry {
-                        command: truncate_params(&call.params),
+                        command: audit.params_text(&call.params),
                         error_category: Some(ToolErrorCategory::PolicyBlocked.into()),
                         error_domain: Some(ErrorDomain::Action.into()),
                         policy_match: Some(trace.clone()),
@@ -325,16 +326,6 @@ impl<T: ToolExecutor> ToolExecutor for PolicyGateExecutor<T> {
     }
 }
 
-fn truncate_params(params: &serde_json::Map<String, serde_json::Value>) -> String {
-    let s = serde_json::to_string(params).unwrap_or_default();
-    if s.chars().count() > 500 {
-        let truncated: String = s.chars().take(497).collect();
-        format!("{truncated}…")
-    } else {
-        s
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::assert_matches;
@@ -437,6 +428,40 @@ mod tests {
         }
 
         crate::tool_executor_no_inner_defaults!();
+    }
+
+    #[tokio::test]
+    async fn denied_call_is_audited_without_registered_secrets() {
+        use zeph_sanitizer::secret_mask::{SecretCategory, SecretMaskRegistry};
+
+        let secret = r#"pa"ss\\word-0123456789"#;
+        let registry = Arc::new(SecretMaskRegistry::new());
+        registry.register("KEY", secret, SecretCategory::Password);
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit.log");
+        let config = crate::config::AuditConfig {
+            destination: crate::config::AuditDestination::File(path.clone()),
+            ..Default::default()
+        };
+        let audit = Arc::new(AuditLogger::from_config(&config, false).await.unwrap());
+        audit.attach_secret_mask(registry);
+        let policy = PolicyConfig {
+            enabled: true,
+            default_effect: DefaultEffect::Deny,
+            rules: vec![],
+            policy_file: None,
+            policy_provider: ProviderName::default(),
+        };
+        let gate = make_gate(&policy).with_audit(audit);
+
+        gate.execute_tool_call(&make_call_with_path("read", secret))
+            .await
+            .unwrap_err();
+
+        let log = std::fs::read_to_string(&path).unwrap();
+        assert!(!log.contains("word-0123456789"), "secret written: {log}");
+        assert!(log.contains("<SECRET:password:"));
     }
 
     #[tokio::test]

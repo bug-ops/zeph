@@ -147,6 +147,7 @@ impl<C: Channel> Agent<C> {
     /// the terminal state without needing to re-resolve the agent definition afterwards
     /// (#6570). A cancelled agent whose task is still unwinding is left for a later poll.
     ///
+    /// A run whose task is still ending is left for a later poll, so the agent loop never waits.
     /// Every collect error yields a `Failed` entry (`Canceled` for a cancelled run). A foreground
     /// run whose failure or cancel was already shown is removed without an entry.
     #[tracing::instrument(name = "core.agent.poll_subagents", skip_all, level = "debug")]
@@ -162,7 +163,11 @@ impl<C: Channel> Agent<C> {
             .into_iter()
             .filter_map(|(id, status)| match status.state {
                 state @ (zeph_subagent::SubAgentState::Completed
-                | zeph_subagent::SubAgentState::Failed) => Some((id, state)),
+                | zeph_subagent::SubAgentState::Failed)
+                    if !mgr.is_task_running(&id) =>
+                {
+                    Some((id, state))
+                }
                 // Joining a task that is still unwinding would block the agent loop.
                 state @ zeph_subagent::SubAgentState::Canceled if mgr.is_task_finished(&id) => {
                     Some((id, state))
@@ -399,8 +404,9 @@ impl<C: Channel> Agent<C> {
     /// sending to the user and emitting lifecycle events.
     ///
     /// Cancelling the lifecycle token (Ctrl+C) cancels the sub-agent and ends the wait.
-    /// A failed or cancelled run is marked as reported; a completed one is not, because the
-    /// background poll delivers its full result.
+    /// A completed run is collected here, so its full result is the reply and no later notice
+    /// follows. A cancel that arrives while its task is still ending leaves the result to the
+    /// background poll. A failed or cancelled run is marked as reported.
     async fn poll_subagent_until_done(
         &mut self,
         task_id: &str,
@@ -419,34 +425,43 @@ impl<C: Channel> Agent<C> {
                     .run_until_cancelled(self.relay_subagent_questions(task_id))
                     .await;
             }
-            if cancel.is_cancelled() {
+            let cancelled = cancel.is_cancelled();
+            if cancelled {
                 // A dropped question would leave its "waiting" status behind.
                 self.channel.clear_status_best_effort().await;
-                let mgr = self.services.orchestration.subagent_manager.as_mut()?;
+            }
+            let mgr = self.services.orchestration.subagent_manager.as_mut()?;
+            let status = mgr.statuses().into_iter().find(|(id, _)| id == task_id);
+            let status = status.map(|(_, status)| status);
+            // A completed run already has its result, which a cancel must not discard.
+            if cancelled
+                && status
+                    .as_ref()
+                    .is_none_or(|s| s.state != SubAgentState::Completed)
+            {
                 if let Err(e) = mgr.cancel(task_id) {
                     tracing::warn!(task_id, error = %e, "failed to cancel sub-agent");
                 }
                 break (format!("{label} was cancelled."), false);
             }
-
-            let mgr = self.services.orchestration.subagent_manager.as_ref()?;
-            let statuses = mgr.statuses();
-            let Some((_, status)) = statuses.iter().find(|(id, _)| id == task_id) else {
+            let Some(status) = status else {
                 break (format!("{label} completed (no status available)."), true);
             };
             match status.state {
+                // `status.last_message` is only a short status snippet.
+                SubAgentState::Completed if !mgr.is_task_running(task_id) => {
+                    return self.collect_foreground_result(task_id, label).await;
+                }
+                // The task is still saving the run. Waiting in this loop keeps Ctrl+C working,
+                // which joining it would not.
+                SubAgentState::Completed if cancelled => {
+                    let reply = format!("{label} completed; its result follows once it is saved.");
+                    return Some((reply, true));
+                }
                 SubAgentState::Completed => {
-                    let msg = status.last_message.as_deref().map_or_else(
-                        || "done".into(),
-                        |m| {
-                            scrub_subagent_text(
-                                m,
-                                self.services.security.secret_registry.as_deref(),
-                                &self.services.security.pii_filter,
-                            )
-                        },
-                    );
-                    break (format!("{label} completed: {msg}"), true);
+                    self.channel
+                        .send_status_best_effort(&format!("{label}: saving the result"))
+                        .await;
                 }
                 SubAgentState::Failed => {
                     let msg = status.last_message.as_deref().map_or_else(
@@ -488,6 +503,41 @@ impl<C: Channel> Agent<C> {
         }
         Some(result)
     }
+    /// Collect a completed foreground run and build its reply from the whole scrubbed result.
+    ///
+    /// Collecting removes the run from the manager, so the background poll cannot announce it
+    /// a second time.
+    #[tracing::instrument(
+        name = "core.subagent.collect_foreground",
+        skip_all,
+        level = "debug",
+        fields(task_id = task_id)
+    )]
+    async fn collect_foreground_result(
+        &mut self,
+        task_id: &str,
+        label: &str,
+    ) -> Option<(String, bool)> {
+        let mgr = self.services.orchestration.subagent_manager.as_mut()?;
+        let (text, success) = match mgr.collect(task_id).await {
+            Ok(output) => (output, true),
+            Err(e) => (e.to_string(), false),
+        };
+        let text = scrub_subagent_text(
+            &text,
+            self.services.security.secret_registry.as_deref(),
+            &self.services.security.pii_filter,
+        );
+        let reply = if !success {
+            format!("{label} failed: {text}")
+        } else if text.is_empty() {
+            format!("{label} completed: done")
+        } else {
+            format!("{label} completed: {text}")
+        };
+        Some((reply, success))
+    }
+
     /// Resolve a unique full `task_id` from a prefix. Returns `None` if the manager is absent,
     /// `Some(Err(msg))` on ambiguity/not-found, `Some(Ok(full_id))` on success.
     fn resolve_agent_id_prefix(&mut self, prefix: &str) -> Option<Result<String, String>> {
@@ -1525,12 +1575,6 @@ impl<C: Channel> Agent<C> {
                 .tool_list
                 .as_ref()
                 .map(zeph_mcp::McpToolListWriter::ids_handle),
-            // F3 spec 050 §4: propagate seeded score when parent is >= Elevated.
-            seed_trajectory_score: {
-                let child = self.services.security.trajectory.spawn_child();
-                let score = child.score_now();
-                if score > 0.0 { Some(score) } else { None }
-            },
             budget_gate: self.subagent_budget_gate(),
             content_isolation: self.runtime.config.security.content_isolation.clone(),
             credential_scrub: self.runtime.config.redact_credentials.into(),
@@ -3478,7 +3522,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn foreground_poll_and_status_mask_secret_shape() {
+    async fn foreground_reply_and_status_mask_secret_shape() {
         let provider = mock_provider(vec![
             "thinking about it".into(),
             format!("here is a key: {AWS_KEY}"),
@@ -3498,6 +3542,34 @@ mod tests {
         assert!(resp.contains("completed"), "{resp}");
         assert!(!resp.contains(AWS_KEY), "{resp}");
         assert!(resp.contains("[REDACTED]"), "{resp}");
+
+        // A foreground run leaves the manager once collected, so `/agent status` is checked on a
+        // finished run that no poll has reaped yet.
+        let provider = mock_provider(vec![
+            "thinking about it".into(),
+            format!("here is a key: {AWS_KEY}"),
+        ]);
+        let mut agent = agent_with_helper(provider);
+        agent
+            .handle_agent_background("helper", "do work", &SpawnOverrides::default())
+            .await
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let mgr = agent.services.orchestration.subagent_manager.as_ref();
+                let finished = mgr
+                    .unwrap()
+                    .statuses()
+                    .iter()
+                    .all(|(_, status)| status.state == zeph_subagent::SubAgentState::Completed);
+                if finished {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the background run must complete");
 
         let status = agent.handle_agent_status().unwrap();
         assert!(!status.contains(AWS_KEY), "{status}");
@@ -3605,7 +3677,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn completed_foreground_run_delivers_its_full_result_once() {
+    async fn completed_foreground_run_replies_with_its_full_result_and_no_notice() {
         let full = "long result ".repeat(30);
         let mut agent = agent_with_helper(mock_provider(vec!["thinking".into(), full.clone()]));
         let reply = Box::pin(agent.handle_agent_spawn_foreground(
@@ -3616,10 +3688,97 @@ mod tests {
         .await
         .unwrap();
 
-        assert!(!reply.contains(&full), "the reply carries only a snippet");
+        assert!(reply.contains(&full), "{reply}");
+        let notices = completion_notices_after_reap(&mut agent).await;
+        assert!(notices.is_empty(), "{notices:?}");
+        let mgr = agent.services.orchestration.subagent_manager.as_ref();
+        assert!(mgr.is_some_and(|m| m.statuses().is_empty()));
+    }
+
+    /// A run that published `Completed` while its task cannot end until the sender is used.
+    async fn agent_with_unsaved_run(
+        answer: String,
+    ) -> (Agent<MockChannel>, String, std::sync::mpsc::Sender<()>) {
+        let mut agent = agent_with_helper(mock_provider(vec!["thinking".into(), answer]));
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let config = agent.services.orchestration.subagent_config.clone();
+        let provider = agent.provider.clone();
+        let executor = Arc::clone(&agent.tool_executor);
+        let mgr = agent.services.orchestration.subagent_manager.as_mut();
+        let mgr = mgr.unwrap();
+        let task_id = mgr
+            .spawn_for_task(
+                "helper",
+                "do work",
+                provider,
+                executor,
+                None,
+                &config,
+                zeph_subagent::SpawnContext::default(),
+                move |_, _| {
+                    let _ = released.recv();
+                },
+            )
+            .await
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while mgr
+                .statuses()
+                .iter()
+                .any(|(_, s)| s.state != zeph_subagent::SubAgentState::Completed)
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the run must publish its final state");
+        (agent, task_id, release)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cancel_while_a_completed_run_is_saved_keeps_its_result() {
+        let full = "long result ".repeat(30);
+        let (mut agent, task_id, release) = Box::pin(agent_with_unsaved_run(full.clone())).await;
+        agent.runtime.lifecycle.cancel_token.cancel();
+        let limit = std::time::Duration::from_secs(5);
+
+        let wait = Box::pin(agent.poll_subagent_until_done(&task_id, "Sub-agent"));
+        let (reply, success) = tokio::time::timeout(limit, wait)
+            .await
+            .expect("a cancel must end the wait")
+            .unwrap();
+        assert!(success, "{reply}");
+        assert!(reply.contains("result follows"), "{reply}");
+        tokio::time::timeout(limit, agent.notify_completed_subagents())
+            .await
+            .expect("the background poll must not wait for the task")
+            .unwrap();
+        assert_eq!(agent.channel.sent_messages(), Vec::<String>::new());
+
+        release.send(()).unwrap();
         let notices = completion_notices_after_reap(&mut agent).await;
         assert_eq!(notices.len(), 1, "{notices:?}");
         assert!(notices[0].contains(&full), "{notices:?}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn foreground_wait_returns_the_result_once_the_run_is_saved() {
+        let full = "long result ".repeat(30);
+        let (mut agent, task_id, release) = Box::pin(agent_with_unsaved_run(full.clone())).await;
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            release.send(()).unwrap();
+        });
+
+        let (reply, success) = Box::pin(agent.poll_subagent_until_done(&task_id, "Sub-agent"))
+            .await
+            .unwrap();
+
+        releaser.join().unwrap();
+        assert!(success, "{reply}");
+        assert!(reply.contains(&full), "{reply}");
+        let notices = completion_notices_after_reap(&mut agent).await;
+        assert_eq!(notices, Vec::<String>::new());
     }
 
     #[tokio::test]

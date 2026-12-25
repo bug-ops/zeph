@@ -361,7 +361,7 @@ async fn read_overflow_counts_external_pre_dispatch_only_beside_memory_save() {
         name: name.to_owned().into(),
         input: serde_json::json!({}),
     };
-    let external = zeph_sanitizer::ContentTrustLevel::ExternalUntrusted as u8;
+    let external = zeph_sanitizer::ContentTrustLevel::ExternalUntrusted;
 
     let mut with_save = agent();
     with_save.ratchet_memory_consent_trust_for_dispatch(

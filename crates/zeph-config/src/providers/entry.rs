@@ -520,6 +520,7 @@ impl ProviderEntry {
 
         // B1: warn on irrelevant fields.
         self.warn_irrelevant_fields();
+        self.warn_ignored_base_url();
 
         // W6: Candle STT-only provider (stt_model set, no model) is valid — no warning needed.
         // Warn if Ollama has stt_model set (Ollama does not support Whisper API).
@@ -625,16 +626,25 @@ impl ProviderEntry {
                     );
                 }
             }
-            ProviderKind::Compatible | ProviderKind::Candle => {}
-            ProviderKind::Cocoon => {
-                if self.base_url.is_some() {
-                    tracing::warn!(
-                        provider = name,
-                        "field `base_url` is ignored for cocoon providers; use `cocoon_client_url` instead"
-                    );
-                }
-            }
+            ProviderKind::Compatible | ProviderKind::Candle | ProviderKind::Cocoon => {}
         }
+    }
+
+    fn warn_ignored_base_url(&self) {
+        if self.base_url.is_none() {
+            return;
+        }
+        let message = match self.provider_type {
+            ProviderKind::Claude => {
+                "field `base_url` is ignored for claude providers; requests go to the default \
+                 Anthropic endpoint"
+            }
+            ProviderKind::Cocoon => {
+                "field `base_url` is ignored for cocoon providers; use `cocoon_client_url` instead"
+            }
+            _ => return,
+        };
+        tracing::warn!(provider = self.effective_name(), "{message}");
     }
 
     fn validate_gonka_nodes(&self) -> Result<(), crate::error::ConfigError> {

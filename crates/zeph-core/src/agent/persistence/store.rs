@@ -246,7 +246,8 @@ impl<C: Channel> Agent<C> {
         if consent_cfg.audit_all
             && let Some(logger) = self.tool_orchestrator.audit_logger.clone()
         {
-            let preview: String = content.chars().take(120).collect();
+            // Mask before the cut: a split value no longer matches.
+            let preview: String = logger.mask_text(content).chars().take(120).collect();
             // "tool_output" identifies writes tagged via persist_message_with_provenance
             // (the disclosed write-time gap); "conversation" covers the default-trusted
             // path (direct user turns, model/assistant output).

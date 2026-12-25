@@ -35,7 +35,7 @@ use zeph_tools::is_private_ip;
 
 use crate::McpTrustLevel;
 use crate::elicitation::ElicitationEvent;
-use crate::error::McpError;
+use crate::error::{McpError, OAuthRejection, OAuthStep};
 use crate::oauth::{OAuthCallback, OAuthIdentity};
 use crate::stdio::ServerProcess;
 use crate::tool::McpTool;
@@ -127,15 +127,15 @@ async fn bind_callback_listener(
 ) -> Result<(tokio::net::TcpListener, u16), McpError> {
     let listener = tokio::net::TcpListener::bind(format!("127.0.0.1:{callback_port}"))
         .await
-        .map_err(|e| McpError::OAuthError {
+        .map_err(|source| McpError::OAuthCallbackBind {
             server_id: server_id.into(),
-            message: format!("callback server bind failed: {e}"),
+            source,
         })?;
     let port = listener
         .local_addr()
-        .map_err(|e| McpError::OAuthError {
+        .map_err(|source| McpError::OAuthCallbackBind {
             server_id: server_id.into(),
-            message: format!("failed to get listener address: {e}"),
+            source,
         })?
         .port();
     Ok((listener, port))
@@ -187,10 +187,7 @@ async fn restore_cached_session(
     if let Some(config) = identity.confidential_client(url) {
         manager
             .configure_client(config)
-            .map_err(|e| McpError::OAuthError {
-                server_id: server_id.into(),
-                message: format!("client configuration failed: {e}"),
-            })?;
+            .map_err(|e| McpError::oauth(server_id, OAuthStep::ConfigureClient, e))?;
     }
     Ok(CachedSession::Restored)
 }
@@ -747,7 +744,8 @@ impl McpClient {
     ///
     /// # Errors
     ///
-    /// Returns `McpError::OAuthError` on metadata discovery, SSRF, or authorization failures,
+    /// Returns `McpError::OAuth`, `McpError::OAuthRejected` or `McpError::OAuthCallbackBind` on
+    /// metadata discovery, SSRF, or authorization failures,
     /// `McpError::OAuthClientSecretMissing` when the configured client secret is unavailable,
     /// `McpError::OAuthIssuerMismatch` when the server uses another authorization server than
     /// the pinned one, `McpError::OAuthInsecureTokenEndpoint` when the secret would travel
@@ -799,10 +797,7 @@ impl McpClient {
         let oauth_http_client = crate::oauth::pinning_oauth_http_client(server_id, trusted);
         let mut manager = AuthorizationManager::new_with_oauth_http_client(url, oauth_http_client)
             .await
-            .map_err(|e| McpError::OAuthError {
-                server_id: server_id.into(),
-                message: e.to_string(),
-            })?;
+            .map_err(|e| McpError::oauth(server_id, OAuthStep::Initialize, e))?;
         manager.set_state_store(InMemoryStateStore::new());
 
         // Step 2: verify the authorization server, then check for cached tokens.
@@ -854,10 +849,7 @@ impl McpClient {
         );
         let session = AuthorizationSession::new(manager, request)
             .await
-            .map_err(|(_, e)| McpError::OAuthError {
-                server_id: server_id.into(),
-                message: format!("authorization start failed: {e}"),
-            })?;
+            .map_err(|(_, e)| McpError::oauth(server_id, OAuthStep::StartAuthorization, e))?;
         let auth_url = session.get_authorization_url().to_owned();
         let state = OAuthState::Session(session);
 
@@ -888,7 +880,7 @@ impl McpClient {
     ///
     /// # Errors
     ///
-    /// Returns `McpError::OAuthError` if token exchange fails or the connection
+    /// Returns `McpError::OAuth` if token exchange fails, or a connection error if the connection
     /// cannot be established.
     #[cfg_attr(
         feature = "profiling",
@@ -906,17 +898,15 @@ impl McpClient {
                 callback.issuer.as_deref(),
             )
             .await
-            .map_err(|e| McpError::OAuthError {
-                server_id: pending.server_id.to_string(),
-                message: format!("token exchange failed: {e}"),
+            .map_err(|e| {
+                McpError::oauth(pending.server_id.as_str(), OAuthStep::TokenExchange, e)
             })?;
 
         let manager = pending
             .oauth_state
             .into_authorization_manager()
-            .ok_or_else(|| McpError::OAuthError {
-                server_id: pending.server_id.to_string(),
-                message: "unexpected state after handle_callback".into(),
+            .ok_or_else(|| {
+                McpError::oauth_rejected(pending.server_id.as_str(), OAuthRejection::SessionLost)
             })?;
 
         let client = build_hardened_client(pending.server_id.as_str(), pending.pinned.as_ref())?;
@@ -1148,6 +1138,30 @@ impl McpClient {
             service: Arc::new(service),
             timeout: Duration::from_secs(5),
         }
+    }
+
+    /// Stub client whose server reads nothing and never answers, so a call stays in flight.
+    ///
+    /// The returned half keeps the transport open.
+    #[cfg(test)]
+    pub(crate) fn new_unresponsive_for_test(
+        server_id: impl Into<McpServerId>,
+    ) -> (Self, tokio::io::DuplexStream) {
+        let mut client = Self::new_disconnected_for_test(server_id);
+        let (tx, _rx) = tokio::sync::mpsc::channel::<ToolRefreshEvent>(16);
+        let handler = ToolListChangedHandler::new(
+            "test",
+            tx,
+            Arc::new(DashMap::new()),
+            Arc::new(vec![]),
+            1024,
+            None,
+            Duration::from_secs(5),
+        );
+        let (client_rw, server_rw) = tokio::io::duplex(4096);
+        client.service = Arc::new(rmcp::service::serve_directly(handler, client_rw, None));
+        client.timeout = Duration::from_hours(1);
+        (client, server_rw)
     }
 
     /// Graceful shutdown.
@@ -1640,7 +1654,7 @@ mod tests {
         )
         .await;
 
-        assert_matches!(result.err(), Some(McpError::OAuthError { .. }));
+        assert_matches!(result.err(), Some(McpError::OAuth { .. }));
         assert_eq!(token_requests(&attacker).await, 0);
         assert_eq!(token_requests(&pinned).await, 0);
     }
@@ -1807,7 +1821,8 @@ mod tests {
     fn assert_refused_for_issuer(result: Result<McpClient, McpError>) {
         assert_matches!(
             result.err(),
-            Some(McpError::OAuthError { message, .. }) if message.contains("issuer")
+            Some(e @ McpError::OAuth { step: OAuthStep::TokenExchange, .. })
+                if e.chain_message().contains("issuer")
         );
     }
 

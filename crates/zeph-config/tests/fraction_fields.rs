@@ -140,12 +140,6 @@ fraction_field!(
     Closed
 );
 fraction_field!(
-    trajectory_subagent_inheritance_factor,
-    zeph_config::TrajectorySentinelConfig,
-    "subagent_inheritance_factor",
-    Closed
-);
-fraction_field!(
     speculative_confidence_threshold,
     zeph_config::tools::SpeculativeConfig,
     "confidence_threshold",

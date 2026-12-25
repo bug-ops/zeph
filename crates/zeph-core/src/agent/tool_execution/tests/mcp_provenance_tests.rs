@@ -98,7 +98,7 @@ fn assert_external(agent: &Agent<MockChannel>, result: &(String, Option<u8>)) {
     assert_eq!(result.1, Some(EXTERNAL));
     assert_eq!(
         *agent.services.security.memory_consent_trust.read(),
-        EXTERNAL
+        ContentTrustLevel::ExternalUntrusted
     );
 }
 
@@ -254,7 +254,7 @@ async fn long_id_from_a_live_executor_definition_classifies_as_external() {
 /// Records the memory-consent slot at the moment the tool executes.
 struct SlotProbeExecutor {
     slot: crate::memory_tools::MemoryConsentTrustSlot,
-    seen: std::sync::Arc<std::sync::Mutex<Option<u8>>>,
+    seen: std::sync::Arc<std::sync::Mutex<Option<ContentTrustLevel>>>,
 }
 
 impl zeph_tools::ToolExecutor for SlotProbeExecutor {
@@ -279,7 +279,7 @@ impl zeph_tools::ToolExecutor for SlotProbeExecutor {
 #[tokio::test]
 async fn consent_slot_is_external_before_a_registered_mcp_call_executes() {
     let (id, _) = github_mcp_tool_ids();
-    let slot = std::sync::Arc::new(parking_lot::RwLock::new(0u8));
+    let slot = std::sync::Arc::new(parking_lot::RwLock::new(ContentTrustLevel::Trusted));
     let seen = std::sync::Arc::new(std::sync::Mutex::new(None));
     let executor = SlotProbeExecutor {
         slot: std::sync::Arc::clone(&slot),
@@ -302,7 +302,7 @@ async fn consent_slot_is_external_before_a_registered_mcp_call_executes() {
         .unwrap();
     assert_eq!(
         *seen.lock().unwrap(),
-        Some(EXTERNAL),
+        Some(ContentTrustLevel::ExternalUntrusted),
         "the slot must already be ExternalUntrusted while the MCP call runs"
     );
 }

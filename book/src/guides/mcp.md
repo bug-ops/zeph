@@ -164,9 +164,9 @@ also announced, so you can open it yourself:
 - **Daemon:** find the URL in the log (`WARN`, "OAuth authorization required").
 - **ACP:** the URL is printed to stderr, so stdout stays a clean protocol stream.
 
-With `--acp-transport both`, only the stdio transport connects OAuth servers. HTTP sessions of that
-process do not get their tools, and Zeph logs a warning naming the skipped servers. Run the HTTP
-transport on its own if HTTP clients need them. Safe mode connects no OAuth server.
+With `[acp] transport = "both"`, the stdio and HTTP transports share the MCP servers, so you
+authorize each OAuth server once and both transports get its tools. Safe mode connects no OAuth
+server.
 
 ### When You Are Asked to Authorize Again
 
@@ -397,7 +397,7 @@ Tool descriptions from MCP servers are capped at a configurable limit to prevent
 
 MCP servers can provide a plain-text `instructions` field in their `initialize` response. When present, Zeph injects these instructions as a dedicated block in the system prompt so the LLM understands how to use the server's tools effectively.
 
-Instructions from all connected servers are concatenated (sorted by server ID for determinism) and injected once per turn. Each server's instructions are separated by a blank line.
+Instructions of the connected servers are concatenated (sorted by their text for determinism) and injected once per turn, separated by a blank line. An ACP session receives only those of the configured servers and of the servers it attached itself. Removing a server removes its instructions.
 
 > [!NOTE]
 > Without server instructions the LLM must infer tool behavior from schema descriptions alone, which can lead to incorrect parameter choices or missed capabilities. Well-written server instructions significantly improve tool selection accuracy.

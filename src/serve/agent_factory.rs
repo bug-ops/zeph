@@ -177,8 +177,9 @@ pub(crate) async fn build_agent_factory(
     let memory_validation_config = deps.session_config.security.memory_validation.clone();
     // Write-time memory-consent gate (issue #6490, MemGhost): the slot is created here and
     // shared with the `Agent` via `with_memory_consent_trust_slot` below.
-    let memory_consent_trust_slot: zeph_core::memory_tools::MemoryConsentTrustSlot =
-        Arc::new(parking_lot::RwLock::new(0u8));
+    let memory_consent_trust_slot: zeph_core::memory_tools::MemoryConsentTrustSlot = Arc::new(
+        parking_lot::RwLock::new(zeph_common::trust_level::TurnContextTrust::Trusted),
+    );
     let consent_gate_config = deps.session_config.consent_gate.clone();
     let consent_gate = consent_gate_config.enabled.then(|| {
         (
@@ -452,7 +453,7 @@ pub(crate) async fn build_agent_factory(
         agent = crate::agent_setup::apply_security_pipeline(
             agent,
             crate::agent_setup::SecurityWiringInputs {
-                risk_chain_accumulator,
+                risk_chain_accumulator: Some(risk_chain_accumulator),
                 mage_accumulator_config: deps.shadow_memory_config,
                 typed_pages_state: deps.typed_pages_state,
                 trajectory_risk_slot,
@@ -542,6 +543,7 @@ fn gate_serve_session_executor(
         permission_policy,
         turn_trust_floor,
         mcp_ids.clone(),
+        audit_logger,
     );
     let gated = crate::agent_setup::apply_policy_gate_chain(
         trust_gated,

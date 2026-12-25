@@ -20,14 +20,23 @@ pub enum McpToolScope {
 }
 
 impl McpToolScope {
+    /// Whether the server `server_id` belongs to this scope.
+    #[must_use]
+    pub fn admits(&self, server_id: &str) -> bool {
+        match self {
+            Self::AllServers => true,
+            Self::Servers(servers) => servers.contains(server_id),
+        }
+    }
+
     /// Keep the tools this scope admits, preserving their order.
     #[must_use]
     pub fn filter(&self, tools: Vec<zeph_mcp::McpTool>) -> Vec<zeph_mcp::McpTool> {
         match self {
             Self::AllServers => tools,
-            Self::Servers(servers) => tools
+            Self::Servers(_) => tools
                 .into_iter()
-                .filter(|t| servers.contains(&t.server_id))
+                .filter(|t| self.admits(t.server_id.as_str()))
                 .collect(),
         }
     }
@@ -100,12 +109,17 @@ fn format_mcp_list(
     }
     let mut failed = outcomes
         .iter()
-        .filter(|o| !o.connected && !server_ids.contains(&o.id))
+        .filter_map(|o| match &o.status {
+            zeph_mcp::ConnectStatus::Failed { reason } if !server_ids.contains(&o.id) => {
+                Some((&o.id, reason))
+            }
+            _ => None,
+        })
         .peekable();
     if failed.peek().is_some() {
         output.push_str("\n\nFailed MCP servers:");
-        for o in failed {
-            let _ = write!(output, "\n- {}: {}", o.id, o.error);
+        for (id, reason) in failed {
+            let _ = write!(output, "\n- {id}: {reason}");
         }
     }
     output.push_str(&format_shadowed_tools(collisions, native_shadows));
@@ -199,14 +213,14 @@ impl<C: Channel> Agent<C> {
                     .mcp
                     .record_outcome(zeph_mcp::ServerConnectOutcome {
                         id: entry.id.clone(),
-                        connected: true,
-                        tool_count: count,
-                        error: String::new(),
-                        // `McpManager::add_server` doesn't surface sanitizer schema-drop
-                        // counts to its caller today — dynamic add is a pre-existing gap in
-                        // this metric, not a regression from this fix.
-                        input_schemas_dropped: 0,
-                        output_schemas_dropped: 0,
+                        status: zeph_mcp::ConnectStatus::Connected {
+                            tool_count: count,
+                            // `McpManager::add_server` doesn't surface sanitizer schema-drop
+                            // counts to its caller today — dynamic add is a pre-existing gap in
+                            // this metric, not a regression from this fix.
+                            input_schemas_dropped: 0,
+                            output_schemas_dropped: 0,
+                        },
                     });
                 self.services.mcp.extend_tools(tools);
                 self.services.mcp.sync_executor_tools();
@@ -348,7 +362,10 @@ impl<C: Channel> Agent<C> {
             m.mcp_connected_count = mcp_connected_count;
         });
         if let Some(ref manager) = self.services.mcp.manager {
-            let instructions = manager.all_server_instructions().await;
+            let scope = &self.services.mcp.tool_scope;
+            let instructions = manager
+                .server_instructions_where(|id| scope.admits(id))
+                .await;
             if !instructions.is_empty() {
                 system_prompt.push_str("\n\n");
                 system_prompt.push_str(&instructions);
@@ -1462,11 +1479,9 @@ mod tests {
         .with_metrics(metrics_tx);
         agent.apply_mcp_outcomes(vec![zeph_mcp::ServerConnectOutcome {
             id: "linear".into(),
-            connected: false,
-            tool_count: 0,
-            error: "refused".into(),
-            input_schemas_dropped: 0,
-            output_schemas_dropped: 0,
+            status: zeph_mcp::ConnectStatus::Failed {
+                reason: zeph_mcp::FailureReason::new("refused"),
+            },
         }]);
 
         let reply = agent.handle_mcp_command("remove linear").await.unwrap();
