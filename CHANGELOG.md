@@ -24,14 +24,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
-- `tools`: refused and failed shell calls are audited; rollback covers bare relative file names and keeps owner, group and extended attributes; checkpoints keep only changed files. (#7471, #7491, #7490) (#PR)
-- `config`, `daemon`, `serve`: `[execution]` environments apply as in the CLI. **BREAKING:** startup fails on an unknown `default_env` or an environment `cwd` that is missing or outside `allowed_paths`; `env_blocklist` also applies to skill env. (#7483) (#PR)
-- `daemon`: A2A requests no longer receive webhook turn output, and unread turns no longer stall the agent; `acp` transport `both` starts on a fresh database. (#7470, #7484) (#PR)
-- every entry point stops background runs, flushes their audit entries and stops stdio MCP servers on a normal exit. (#7473, #7474) (#PR)
-- `acp`: event streams stay open until agents drain, the WebSocket closes with the agent, sessions running their own turn are not evicted, normal stop logs no channel errors. (#7480, #7479, #7488, #7485) (#PR)
-- `acp`: `bash_stdin` reaches the running command; `terminal_id` is optional. **BREAKING:** the call fails when the client does not acknowledge `terminal/write_stdin`, quarantine denies it, new `AcpError::NoStdinTarget`, `AcpHttpState::with_shutdown` replaces `AcpServerConfig::shutdown`. (#7486) (#PR)
-- `core`, `commands`: dated OpenAI model ids are priced; `/help` no longer names features that do not exist; `acp` without `acp-http` lints cleanly. (#7472, #7476, #7478) (#PR)
-- `tools`: the sandbox isolation test passes on x86_64 Linux. (#7494) (#PR)
+- `tools`: refused and failed shell calls are audited; rollback covers bare relative file names and keeps owner, group and extended attributes; checkpoints keep only changed files. (#7471, #7491, #7490) (#7510)
+- `config`, `daemon`, `serve`: `[execution]` environments apply as in the CLI. **BREAKING:** startup fails on an unknown `default_env` or an environment `cwd` that is missing or outside `allowed_paths`; `env_blocklist` also applies to skill env. (#7483) (#7510)
+- `daemon`: A2A requests no longer receive webhook turn output, and unread turns no longer stall the agent; `acp` transport `both` starts on a fresh database. (#7470, #7484) (#7510)
+- every entry point stops background runs, flushes their audit entries and stops stdio MCP servers on a normal exit. (#7473, #7474) (#7510)
+- `acp`: event streams stay open until agents drain, the WebSocket closes with the agent, sessions running their own turn are not evicted, normal stop logs no channel errors. (#7480, #7479, #7488, #7485) (#7510)
+- `acp`: `bash_stdin` reaches the running command; `terminal_id` is optional. **BREAKING:** the call fails when the client does not acknowledge `terminal/write_stdin`, quarantine denies it, new `AcpError::NoStdinTarget`, `AcpHttpState::with_shutdown` replaces `AcpServerConfig::shutdown`. (#7486) (#7510)
+- `core`, `commands`: dated OpenAI model ids are priced; `/help` no longer names features that do not exist; `acp` without `acp-http` lints cleanly. (#7472, #7476, #7478) (#7510)
+- `tools`: the sandbox isolation test passes on x86_64 Linux. (#7494) (#7510)
 - `acp`: cancel and server stop kill IDE terminal commands, finished terminals are released, and self-started turn output is delivered between prompts. (#7458, #7452, #7469) (#7493)
 - `acp`: `SIGTERM`/`Ctrl-C` drain sessions with a bounded wait; `/model` keeps the temperature preset; every `bash_stdin` payload is shown and granted. **BREAKING:** new `AcpServerConfig::shutdown`; `AcpShellExecutor::release_terminal` removed. (#7453, #7464) (#7493)
 - `tools`: rollback snapshots cover the execution directory and redirection targets next to operators or quotes; restore replaces files atomically; background shell runs are audited but not rolled back. (#7461, #7468, #7459) (#7493)
