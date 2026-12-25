@@ -159,6 +159,7 @@ uuid = "1.29.3"
 walkdir = "2.5.1"
 windows-sys = "0.61.2"
 wiremock = "0.6.5"
+xattr = "1.7.0"
 zeph-a2a = { path = "crates/zeph-a2a", version = "0.25.0" }
 zeph-acp = { path = "crates/zeph-acp", default-features = false, version = "0.25.0" }
 zeph-agent-context = { path = "crates/zeph-agent-context", default-features = false, version = "0.25.0" }

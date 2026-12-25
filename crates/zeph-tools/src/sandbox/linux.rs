@@ -368,12 +368,7 @@ fn rewrite_with_bwrap(
     }
 
     // Essential read-only bind mounts.
-    for ro in &["/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc"] {
-        let p = Path::new(ro);
-        if p.exists() {
-            bwrap_args.extend(["--ro-bind".into(), ro.into(), ro.into()]);
-        }
-    }
+    bwrap_args.extend(system_binds().map(Into::into));
 
     // /proc and /dev.
     bwrap_args.extend(["--proc".into(), "/proc".into()]);
@@ -418,6 +413,17 @@ fn rewrite_with_bwrap(
         .args(["-c", LAUNCHER_SCRIPT, "sh"])
         .arg(bwrap)
         .args(bwrap_args);
+}
+
+/// Directories a command needs in order to run at all, those of the dynamic loader included.
+const SYSTEM_DIRS: [&str; 6] = ["/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc"];
+
+/// `bwrap` arguments that bind read-only every system directory this host has.
+fn system_binds() -> impl Iterator<Item = &'static str> {
+    SYSTEM_DIRS
+        .into_iter()
+        .filter(|dir| Path::new(dir).exists())
+        .flat_map(|dir| ["--ro-bind", dir, dir])
 }
 
 /// Generate a synthetic `/etc/hosts` content that resolves denied hostnames to `0.0.0.0`.
@@ -531,7 +537,7 @@ pub fn apply_landlock(policy: &SandboxPolicy) -> Result<RestrictionStatus, Sandb
 
     // Essential system paths always need read access.
     let sys_read = AccessFs::ReadFile | AccessFs::ReadDir | AccessFs::Execute;
-    for sys_path in &["/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc"] {
+    for sys_path in SYSTEM_DIRS {
         let p = Path::new(sys_path);
         if p.exists() {
             let fd = PathFd::new(p).map_err(|e| SandboxError::Setup(std::io::Error::other(e)))?;
@@ -693,18 +699,9 @@ mod tests {
 
         // (a) Reading allowed path must succeed.
         let out_a = std::process::Command::new(&bwrap)
+            .args(["--unshare-user", "--unshare-pid"])
+            .args(system_binds())
             .args([
-                "--unshare-user",
-                "--unshare-pid",
-                "--ro-bind",
-                "/usr",
-                "/usr",
-                "--ro-bind",
-                "/bin",
-                "/bin",
-                "--ro-bind",
-                "/lib",
-                "/lib",
                 "--proc",
                 "/proc",
                 "--dev",
@@ -735,27 +732,12 @@ mod tests {
 
         // (b) Reading denied path must fail (not bound into bwrap namespace).
         let out_b = std::process::Command::new(&bwrap)
+            .args(["--unshare-user", "--unshare-pid"])
+            .args(system_binds())
             .args([
-                "--unshare-user",
-                "--unshare-pid",
-                "--ro-bind",
-                "/usr",
-                "/usr",
-                "--ro-bind",
-                "/bin",
-                "/bin",
-                "--ro-bind",
-                "/lib",
-                "/lib",
-                "--proc",
-                "/proc",
-                "--dev",
-                "/dev",
-                "--tmpfs",
-                "/tmp",
+                "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp",
                 // denied_path intentionally NOT bound.
-                "--",
-                "cat",
+                "--", "cat",
             ])
             .arg(&denied_path)
             .stdout(Stdio::piped())
@@ -767,6 +749,11 @@ mod tests {
             !out_b.status.success(),
             "child should fail to read denied path; stdout: {}",
             String::from_utf8_lossy(&out_b.stdout)
+        );
+        let stderr_b = String::from_utf8_lossy(&out_b.stderr);
+        assert!(
+            stderr_b.starts_with("cat:"),
+            "the read must fail in cat, not because cat did not start; stderr: {stderr_b}"
         );
 
         // (c) Parent process retains full filesystem access after child exits.

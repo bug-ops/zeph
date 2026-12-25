@@ -155,6 +155,27 @@ Background commands run under the same sandbox, environment filtering and confir
 
 Background runs are audited but not transactional. With `[tools.audit]` enabled, each run leaves an `allowed` entry when it starts and one final entry when it ends: `success`, `error`, `timeout` or `cancelled`. A spawn refused because of `max_background_runs` or a shutdown is recorded as `blocked`. A run stopped because Zeph is exiting may miss its `cancelled` entry. No snapshot is taken: `transactional`, `auto_rollback` and checkpoints apply to foreground commands only, so a failed background run keeps its file changes.
 
+## ShellExecutor — Transactional Rollback
+
+With `transactional = true` and `auto_rollback = true` in `[tools.shell]`, Zeph copies the files a foreground command is about to write and puts them back when the command times out or exits with code 2 or higher. When `auto_rollback_exit_codes` is set, only the listed codes count instead; a timeout always does. Which files those are is guessed from the command text: redirection targets, path-like arguments (`./a`, `dir/a`) and bare names of existing files given to a command that writes them (`rm a`, `tee a`). It is a safety net, not a filesystem transaction.
+
+What a rollback does not restore:
+
+- **Hard links of a changed file.** The file is restored as a new file, so other links to the old one keep what the command wrote.
+- **A file in a directory that is not writable**, even if the file itself is writable.
+- **Files the command only creates by a bare name** (`touch new.txt`, the destination of `mv a.txt new.txt`) are not removed.
+- **Names that are not spelled out** in the command: globs, variables, `xargs` input, the files written into a `-t` directory.
+- **Symbolic links, special files and timestamps.** Owner, group, permissions and extended attributes are restored as far as Zeph is allowed to set them.
+
+### Requiring a snapshot
+
+A snapshot can fail: a file cannot be read, a path-like argument names a directory, or the copies exceed `max_snapshot_bytes`. What happens then depends on `snapshot_required`:
+
+- `false` (default): the command runs and its output carries a warning. A failing path-like argument or redirection target leaves the command without rollback; a failing bare name leaves only that file uncovered.
+- `true`: the command is refused.
+
+`snapshot_required = true` only guarantees that every file Zeph recognised was copied. It does not cover the cases listed above.
+
 ## ShellExecutor — Process Groups
 
 On Unix every command runs in its own process group. A timeout, a cancelled turn or a stopping Zeph ends the whole group, including processes the command started, so background commands do not outlive Zeph. Outside the Linux sandbox the group first gets `SIGTERM` and 250 ms to clean up. A cancelled command is recorded as `cancelled` in the audit log. With auto-rollback enabled, the file changes of a cancelled foreground command are rolled back.

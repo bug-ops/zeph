@@ -3925,4 +3925,80 @@ mod tests {
             assert_eq!(cancelled, []);
         }
     }
+
+    // #7486: a `bash_stdin` held for confirmation ran only after the whole batch.
+    #[derive(Default)]
+    struct StdinWaitingExecutor(tokio::sync::Notify);
+
+    impl zeph_tools::executor::ToolExecutor for StdinWaitingExecutor {
+        fn tool_definitions(&self) -> Vec<zeph_tools::registry::ToolDef> {
+            ["bash", "bash_stdin"]
+                .into_iter()
+                .map(|id| zeph_tools::registry::ToolDef {
+                    id: id.into(),
+                    description: id.into(),
+                    schema: schemars::Schema::default(),
+                    invocation: zeph_tools::registry::InvocationHint::ToolCall,
+                    output_schema: None,
+                    server_id: None,
+                })
+                .collect()
+        }
+
+        fn execute(
+            &self,
+            _response: &str,
+        ) -> impl std::future::Future<
+            Output = Result<Option<zeph_tools::ToolOutput>, zeph_tools::ToolError>,
+        > + Send {
+            std::future::ready(Ok(None))
+        }
+
+        async fn execute_tool_call(
+            &self,
+            call: &ToolCall,
+        ) -> Result<Option<zeph_tools::ToolOutput>, zeph_tools::ToolError> {
+            if call.tool_id == "bash_stdin" {
+                self.0.notify_one();
+            } else {
+                self.0.notified().await;
+            }
+            Ok(None)
+        }
+        zeph_tools::tool_executor_no_inner_defaults!();
+    }
+
+    #[tokio::test]
+    async fn bash_stdin_runs_while_the_bash_call_of_its_batch_is_running() {
+        use zeph_llm::provider::{AssistantBlock, AssistantContent, ChatResponse};
+        let mut stdin = make_tool_req("bash_stdin");
+        stdin.id = "call_stdin".into();
+        let reply = ChatResponse::ToolUse {
+            content: AssistantContent::new(vec![
+                AssistantBlock::ToolUse(make_tool_req("bash")),
+                AssistantBlock::ToolUse(stdin),
+            ]),
+            replay: ThinkingReplay::Intact,
+            compaction: None,
+        };
+        let (provider, _) = zeph_llm::mock::MockProvider::default().with_tool_use(vec![reply]);
+        let (channel, _handle) = crate::channel::LoopbackChannel::pair(64);
+        let policy = zeph_tools::PermissionPolicy::from_legacy(&[], &[])
+            .with_autonomy(zeph_tools::AutonomyLevel::Supervised);
+        let mut agent = Agent::new(
+            zeph_llm::any::AnyProvider::Mock(provider),
+            channel.with_unattended_confirmation(zeph_config::UnattendedConfirmation::Approve),
+            zeph_skills::registry::SkillRegistry::empty(),
+            None,
+            5,
+            zeph_tools::TrustGateExecutor::new(StdinWaitingExecutor::default(), policy),
+        );
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            agent.process_response_native_tools(),
+        )
+        .await
+        .expect("bash_stdin must run while bash runs")
+        .unwrap();
+    }
 }

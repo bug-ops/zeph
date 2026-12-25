@@ -23,6 +23,7 @@ pub mod auth;
 pub mod crud;
 #[cfg(feature = "acp-http")]
 pub mod deep_link;
+mod departure;
 #[cfg(feature = "acp-http")]
 pub mod discovery;
 pub mod http;

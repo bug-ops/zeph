@@ -555,18 +555,20 @@ fn build_config_semantic_disabled() {
 }
 
 #[cfg(feature = "a2a")]
-#[test]
-fn agent_task_processor_construction() {
+#[tokio::test]
+async fn agent_task_processor_construction() {
     use crate::daemon::AgentTaskProcessor;
 
-    let (_, handle) = zeph_core::LoopbackChannel::pair(8);
+    let supervisor = zeph_common::TaskSupervisor::new(tokio_util::sync::CancellationToken::new());
+    let (channel, handle) = zeph_core::LoopbackChannel::pair(8);
+    let (_channel, daemon_input) = crate::daemon::daemon_io(channel, handle.output_rx, &supervisor);
     let sanitizer = zeph_core::ContentSanitizer::new(&zeph_core::ContentIsolationConfig::default());
     let processor = AgentTaskProcessor {
-        loopback_handle: std::sync::Arc::new(tokio::sync::Mutex::new(handle)),
+        daemon_input: std::sync::Arc::new(tokio::sync::Mutex::new(daemon_input)),
         sanitizer,
         drain_timeout: std::time::Duration::from_secs(30),
     };
-    assert_eq!(std::sync::Arc::strong_count(&processor.loopback_handle), 1);
+    assert_eq!(std::sync::Arc::strong_count(&processor.daemon_input), 1);
 }
 
 // Fix #2302: stale events left in output_rx after a completed request must be drained

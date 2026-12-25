@@ -532,6 +532,7 @@ impl AuditEntry {
 /// {"type":"allowed"}
 /// {"type":"cancelled"}
 /// {"type":"rollback","restored":3,"deleted":1}
+/// {"type":"rollback_failed","restored":2,"deleted":0,"failed":1,"message":"Permission denied"}
 /// ```
 #[derive(Debug, serde::Serialize)]
 #[serde(tag = "type")]
@@ -568,6 +569,18 @@ pub enum AuditResult {
         restored: usize,
         /// Number of newly-created files that were deleted during rollback.
         deleted: usize,
+    },
+    /// A rollback that could not undo every change: the files are left partly restored.
+    #[serde(rename = "rollback_failed")]
+    RollbackFailed {
+        /// Number of files restored to their pre-execution snapshot.
+        restored: usize,
+        /// Number of newly-created files that were deleted during rollback.
+        deleted: usize,
+        /// Number of snapshot entries that stay as the command left them.
+        failed: usize,
+        /// The first error met.
+        message: String,
     },
 }
 

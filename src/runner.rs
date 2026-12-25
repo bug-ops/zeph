@@ -353,20 +353,19 @@ where
 
 #[cfg(any(feature = "acp", test))]
 fn cli_requested_any_acp_mode(cli: &Cli) -> bool {
-    #[cfg(not(feature = "acp"))]
-    let _ = cli;
-
     #[cfg(feature = "acp")]
-    if cli.acp {
-        return true;
-    }
-
+    let stdio = cli.acp;
+    #[cfg(not(feature = "acp"))]
+    let stdio = {
+        let _ = cli;
+        false
+    };
     #[cfg(feature = "acp-http")]
-    if cli.acp_http {
-        return true;
-    }
+    let http = cli.acp_http;
+    #[cfg(not(feature = "acp-http"))]
+    let http = false;
 
-    false
+    stdio || http
 }
 
 /// Whether this invocation runs an ACP server, which shuts its sessions down on SIGTERM itself.
@@ -469,6 +468,16 @@ async fn run_configured_acp_autostart(
         }
         #[cfg(feature = "acp-http")]
         AcpTransport::Both => {
+            let migration = crate::acp::migrate_before_transports(
+                config_path.as_deref(),
+                vault_backend.as_deref(),
+                vault_key.as_deref(),
+                vault_path.as_deref(),
+            );
+            let Some(migrated) = shutdown.run_until_cancelled(Box::pin(migration)).await else {
+                return Ok(());
+            };
+            migrated?;
             // Either server ending stops the other, and both are awaited so that both save their
             // sessions.
             let (stdio, http) = tokio::join!(
@@ -1852,7 +1861,7 @@ async fn run_session(
             Some(&*supervisor),
             std::sync::Arc::clone(&trajectory_signal_queue),
         )
-        .await
+        .await?
     });
     #[cfg(not(feature = "tui"))]
     let mut tool_setup = agent_setup::build_tool_setup(
@@ -1870,7 +1879,7 @@ async fn run_session(
         Some(&*supervisor),
         std::sync::Arc::clone(&trajectory_signal_queue),
     )
-    .await;
+    .await?;
 
     let registry = std::sync::Arc::new(RwLock::new(registry));
     let all_meta_owned: Vec<zeph_skills::loader::SkillMeta> =
@@ -4242,7 +4251,7 @@ async fn run_session(
         } else {
             index_progress_rx
         };
-        return Box::pin(run_tui_agent(
+        let result = Box::pin(run_tui_agent(
             agent,
             TuiRunParams {
                 tui_handle,
@@ -4264,6 +4273,20 @@ async fn run_session(
             },
         ))
         .await;
+        if let Some(h) = oauth_deferred_handle {
+            h.abort();
+        }
+        if let Some(h) = cache_cleanup_handle {
+            h.abort();
+        }
+        crate::exit::release(
+            Some(&shutdown_mcp_manager),
+            Some(&supervisor),
+            std::time::Duration::from_secs(10),
+            exit_audit_logger.as_ref(),
+        )
+        .await;
+        return result;
     }
     // TUI feature compiled but running in CLI mode — backfill_rx not needed.
     #[cfg(feature = "tui")]
@@ -4314,17 +4337,13 @@ async fn run_session(
     if let Some(h) = cache_cleanup_handle {
         h.abort();
     }
-    supervisor
-        .shutdown_all(std::time::Duration::from_secs(10))
-        .await;
-    // The background runs stopped just now have queued their `cancelled` entries (#7459).
-    if let Some(logger) = exit_audit_logger
-        && tokio::time::timeout(std::time::Duration::from_secs(2), logger.flush())
-            .await
-            .is_err()
-    {
-        tracing::warn!("audit log flush timed out on exit");
-    }
+    crate::exit::release(
+        None,
+        Some(&supervisor),
+        std::time::Duration::from_secs(10),
+        exit_audit_logger.as_ref(),
+    )
+    .await;
     Ok(result?)
 }
 

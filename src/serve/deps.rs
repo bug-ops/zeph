@@ -666,6 +666,8 @@ pub(crate) async fn resolve_auth_token(app: &crate::bootstrap::AppBuilder) -> Op
 #[derive(Clone)]
 pub(crate) struct ShellSessionIngredients {
     pub(crate) config: zeph_config::tools::ShellConfig,
+    /// `[execution]` environments of every session's shell; validated at startup.
+    pub(crate) execution: zeph_config::ExecutionConfig,
     pub(crate) filters_config: zeph_config::tools::FilterConfig,
     pub(crate) sandbox: Option<(Arc<dyn zeph_tools::Sandbox>, zeph_tools::SandboxPolicy)>,
     pub(crate) task_supervisor: zeph_common::task_supervisor::TaskSupervisor,
@@ -677,6 +679,7 @@ impl Default for ShellSessionIngredients {
     fn default() -> Self {
         Self {
             config: zeph_config::tools::ShellConfig::default(),
+            execution: zeph_config::ExecutionConfig::default(),
             filters_config: zeph_config::tools::FilterConfig::default(),
             sandbox: None,
             task_supervisor: zeph_common::task_supervisor::TaskSupervisor::new(
@@ -790,8 +793,10 @@ async fn build_tool_executor(
             crate::agent_setup::with_search_executor(cwd_executor, web_search_executor),
         ),
     ));
+    crate::agent_setup::new_shell_executor(&config.tools.shell, &config.execution)?;
     let shell_ingredients = ShellSessionIngredients {
         config: config.tools.shell.clone(),
+        execution: config.execution.clone(),
         filters_config: config.tools.filters.clone(),
         sandbox: shell_sandbox,
         task_supervisor: supervisor.clone(),

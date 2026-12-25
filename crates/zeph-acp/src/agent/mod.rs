@@ -329,8 +329,10 @@ pub(crate) struct SessionEntry {
     /// See that constant's doc for why this exists.
     pub(crate) generation: u64,
     pub(crate) cancel_signal: Arc<tokio::sync::Notify>,
-    /// Epoch milliseconds; updated on every prompt.
-    pub(crate) last_active_ms: AtomicU64,
+    /// Set by the agent's channel while the agent waits for input.
+    pub(crate) agent_idle: Arc<AtomicBool>,
+    /// Epoch milliseconds; updated on every prompt and at the end of every turn.
+    pub(crate) last_active_ms: Arc<AtomicU64>,
     pub(crate) created_at: chrono::DateTime<chrono::Utc>,
     pub(crate) working_dir: Mutex<Option<std::path::PathBuf>>,
     /// Channel for sending notifications to the per-session drainer task.
@@ -419,13 +421,7 @@ impl SessionEntry {
     )]
     fn last_active(&self) -> std::time::Instant {
         let ms = self.last_active_ms.load(Ordering::Relaxed);
-        let now_ms = u64::try_from(
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_millis(),
-        )
-        .unwrap_or(u64::MAX);
+        let now_ms = epoch_ms();
         let elapsed_ms = now_ms.saturating_sub(ms);
         std::time::Instant::now()
             .checked_sub(std::time::Duration::from_millis(elapsed_ms))
@@ -440,15 +436,30 @@ impl SessionEntry {
     }
 
     fn touch(&self) {
-        let ms = u64::try_from(
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_millis(),
-        )
-        .unwrap_or(u64::MAX);
-        self.last_active_ms.store(ms, Ordering::Relaxed);
+        self.last_active_ms.store(epoch_ms(), Ordering::Relaxed);
     }
+
+    /// A prompt is in flight, or the agent runs a turn of its own (#7488).
+    fn is_busy(&self) -> bool {
+        self.current_prompt.lock().is_some()
+            || (!self.agent_idle.load(Ordering::Acquire)
+                && self
+                    .agent_loop_handle
+                    .lock()
+                    .as_ref()
+                    .is_some_and(|handle| !handle.is_finished()))
+    }
+}
+
+/// Now, in milliseconds since the Unix epoch.
+fn epoch_ms() -> u64 {
+    u64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis(),
+    )
+    .unwrap_or(u64::MAX)
 }
 
 type SessionMap = Arc<Mutex<std::collections::HashMap<acp::v1::schema::SessionId, SessionEntry>>>;
@@ -1149,6 +1160,18 @@ pub async fn run_agent(
     state: Arc<ZephAcpAgentState>,
     transport: impl acp::ConnectTo<acp::Agent>,
 ) -> acp::Result<()> {
+    let drained = CancellationToken::new();
+    drained.cancel();
+    run_agent_until(state, transport, drained).await
+}
+
+/// [`run_agent`] for a connection that is kept after the end of its input until `drained` is
+/// cancelled, so that the sessions can still be drained over it.
+pub(crate) async fn run_agent_until(
+    state: Arc<ZephAcpAgentState>,
+    transport: impl acp::ConnectTo<acp::Agent>,
+    drained: CancellationToken,
+) -> acp::Result<()> {
     #[cfg(feature = "unstable-session-fork")]
     use handlers::fork_session;
     use handlers::{
@@ -1237,6 +1260,10 @@ pub async fn run_agent(
             },
             acp::on_receive_dispatch!(),
         )
+        .on_close(async move |_cx| {
+            drained.cancelled().await;
+            Ok(())
+        })
         .connect_to(transport)
         .await
 }

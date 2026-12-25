@@ -25,10 +25,6 @@ impl CommandHandler<CommandContext<'_>> for LspCommand {
         SlashCategory::Debugging
     }
 
-    fn feature_gate(&self) -> Option<&'static str> {
-        Some("lsp-context")
-    }
-
     fn requires_auth(&self) -> bool {
         true
     }

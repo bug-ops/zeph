@@ -37,6 +37,7 @@ use crate::McpTrustLevel;
 use crate::elicitation::ElicitationEvent;
 use crate::error::McpError;
 use crate::oauth::{OAuthCallback, OAuthIdentity};
+use crate::stdio::ServerProcess;
 use crate::tool::McpTool;
 use zeph_common::types::McpServerId;
 
@@ -595,7 +596,7 @@ impl McpClient {
             cmd.env(k, v);
         }
 
-        let transport = if stderr_policy == StderrPolicy::Suppress {
+        let process = if stderr_policy == StderrPolicy::Suppress {
             let (proc, _stderr) = TokioChildProcess::builder(cmd)
                 .stderr(std::process::Stdio::null())
                 .spawn()
@@ -610,6 +611,7 @@ impl McpClient {
                 message: e.to_string(),
             })?
         };
+        let transport = ServerProcess::new(process);
 
         let service =
             finish_connect(server_id, timeout, transport, tx, last_refresh, handler_cfg).await?;

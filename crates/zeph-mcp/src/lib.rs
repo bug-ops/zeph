@@ -128,6 +128,7 @@ pub mod roots;
 pub mod sanitize;
 pub mod security;
 pub mod semantic_index;
+mod stdio;
 pub mod tool;
 pub mod tool_list;
 pub mod trust_score;

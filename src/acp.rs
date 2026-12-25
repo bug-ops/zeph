@@ -402,6 +402,8 @@ pub(crate) struct SharedAgentDeps {
     /// `ShellExecutor` per session — see `tool_executor`'s doc comment for why shell cannot be
     /// shared connection-wide the way the rest of the base chain is.
     shell_config: zeph_config::tools::ShellConfig,
+    /// `[execution]` environments of every session's shell; validated at startup.
+    execution_config: zeph_config::ExecutionConfig,
     /// `config.tools.filters` snapshot (#6588), rebuilt into a fresh `OutputFilterRegistry` per
     /// session alongside the fresh `ShellExecutor` above.
     shell_filters_config: zeph_config::tools::FilterConfig,
@@ -493,7 +495,7 @@ pub(crate) struct SharedAgentDeps {
 
     // MCP — runtime objects + config passed together to `with_mcp()`
     mcp_registry: Option<zeph_mcp::McpToolRegistry>,
-    mcp_manager: std::sync::Arc<zeph_mcp::McpManager>,
+    pub(crate) mcp_manager: std::sync::Arc<zeph_mcp::McpManager>,
     /// MCP image passthrough settings (sanitizer and per-result cap) applied to every session's
     /// `McpToolExecutor`; `None` when `--no-mcp-media` is set.
     mcp_media: Option<(std::sync::Arc<zeph_sanitizer::MediaSanitizer>, usize)>,
@@ -545,7 +547,7 @@ pub(crate) struct SharedAgentDeps {
     )>,
 
     /// Audit logger for pre-execution verifier blocks. `None` when audit is disabled.
-    audit_logger: Option<std::sync::Arc<zeph_tools::AuditLogger>>,
+    pub(crate) audit_logger: Option<std::sync::Arc<zeph_tools::AuditLogger>>,
 
     // Config snapshot — single source of truth for all config-derived agent settings
     session_config: zeph_core::AgentSessionConfig,
@@ -815,6 +817,8 @@ async fn build_acp_deps(
     // `ShellExecutor::with_shared_policy`), and config snapshots for
     // permissions/filters/task-supervisor.
     let shell_config = config.tools.shell.clone();
+    agent_setup::new_shell_executor(&shell_config, &config.execution)?;
+    let execution_config = config.execution.clone();
     let shell_filters_config = config.tools.filters.clone();
     let shell_policy_handle = zeph_tools::ShellPolicyHandle::new_shared(&config.tools.shell);
     let mut shell_sandbox: Option<(
@@ -1255,6 +1259,7 @@ async fn build_acp_deps(
         clock,
         permission_policy,
         shell_config,
+        execution_config,
         shell_filters_config,
         shell_sandbox,
         shell_task_supervisor: std::sync::Arc::clone(&acp_mem_supervisor),
@@ -1760,6 +1765,33 @@ fn compose_ide_shell(
     }
 }
 
+/// The shell of one ACP session, built from the connection-scoped ingredients in `d`.
+#[cfg(feature = "acp")]
+fn acp_session_shell(
+    d: &SharedAgentDeps,
+    permission_policy: zeph_tools::PermissionPolicy,
+) -> zeph_tools::ShellExecutor {
+    let mut shell = agent_setup::session_shell_executor(
+        &d.shell_config,
+        &d.execution_config,
+        permission_policy,
+    )
+    .with_output_filters(if d.shell_filters_config.enabled {
+        zeph_tools::OutputFilterRegistry::default_filters(&d.shell_filters_config)
+    } else {
+        zeph_tools::OutputFilterRegistry::new(false)
+    })
+    .with_task_supervisor((*d.shell_task_supervisor).clone())
+    .with_shared_policy(&d.shell_policy_handle);
+    if let Some((ref sandbox, ref policy)) = d.shell_sandbox {
+        shell = shell.with_sandbox(std::sync::Arc::clone(sandbox), policy.clone());
+    }
+    if let Some(ref logger) = d.audit_logger {
+        shell = shell.with_audit(std::sync::Arc::clone(logger));
+    }
+    shell
+}
+
 /// Spawn an `Agent` from shared deps and per-session context, then run its loop.
 ///
 /// Called once per ACP session. Each invocation creates independent per-session state:
@@ -1973,24 +2005,8 @@ async fn spawn_acp_agent(
     // policy handle, permission policy, audit logger, task supervisor) so nothing here re-does
     // real work; only the `ShellExecutor` struct itself and its `RiskChainAccumulator` (via
     // `wire_risk_chain`, #6561/#6588) are new.
-    let mut session_shell_executor = zeph_tools::ShellExecutor::new(&d.shell_config)
-        .with_permissions(permission_policy.clone())
-        .with_output_filters(if d.shell_filters_config.enabled {
-            zeph_tools::OutputFilterRegistry::default_filters(&d.shell_filters_config)
-        } else {
-            zeph_tools::OutputFilterRegistry::new(false)
-        })
-        .with_task_supervisor((*d.shell_task_supervisor).clone())
-        .with_shared_policy(&d.shell_policy_handle);
-    if let Some((ref sandbox, ref policy)) = d.shell_sandbox {
-        session_shell_executor =
-            session_shell_executor.with_sandbox(Arc::clone(sandbox), policy.clone());
-    }
-    if let Some(ref logger) = d.audit_logger {
-        session_shell_executor = session_shell_executor.with_audit(Arc::clone(logger));
-    }
     let (session_shell_executor, risk_chain_accumulator) = agent_setup::wire_risk_chain(
-        session_shell_executor,
+        acp_session_shell(&d, permission_policy.clone()),
         Arc::clone(&trajectory_signal_queue),
         &d.shell_config,
     );
@@ -2737,6 +2753,38 @@ fn collect_project_rules(skill_paths: &[PathBuf]) -> Vec<PathBuf> {
     rules
 }
 
+/// Applies pending database migrations before transports that run side by side open the database.
+///
+/// `SQLite` has no migration lock, so two first runs on a fresh database record the same version
+/// twice and one transport fails to start (#7484).
+///
+/// # Errors
+///
+/// Fails when the configuration cannot be loaded or a migration fails.
+#[cfg(feature = "acp-http")]
+pub(crate) async fn migrate_before_transports(
+    config_path: Option<&std::path::Path>,
+    vault_backend: Option<&str>,
+    vault_key: Option<&std::path::Path>,
+    vault_path: Option<&std::path::Path>,
+) -> anyhow::Result<()> {
+    let app = AppBuilder::new(
+        config_path,
+        vault_backend,
+        vault_key,
+        vault_path,
+        false,
+        false,
+    )
+    .await?;
+    let database = zeph_db::DbConfig {
+        url: crate::db_url::resolve_db_url(app.config()).to_owned(),
+        pool_size: 1,
+    };
+    database.connect().await?.close().await;
+    Ok(())
+}
+
 /// Run the ACP server over stdin/stdout.
 ///
 /// Supports multiple concurrent sessions via `SharedAgentDeps` — each `session/new` spawns
@@ -2790,7 +2838,39 @@ pub(crate) async fn run_acp_server(
     let Some(started) = shutdown.run_until_cancelled(Box::pin(startup)).await else {
         return Ok(());
     };
-    let (_app, mut deps, _keepalive) = started?;
+    let (_app, deps, _keepalive) = started?;
+
+    let mcp_manager = Arc::clone(&deps.mcp_manager);
+    let supervisor = Arc::clone(&deps.shell_task_supervisor);
+    let audit_logger = deps.audit_logger.clone();
+    let served = Box::pin(serve_acp_stdio(
+        deps,
+        cli_additional_dirs,
+        cli_auth_methods,
+        cli_message_ids,
+        shutdown,
+    ))
+    .await;
+    crate::exit::release(
+        Some(&mcp_manager),
+        Some(&supervisor),
+        std::time::Duration::from_secs(10),
+        audit_logger.as_ref(),
+    )
+    .await;
+    served
+}
+
+/// Serves ACP on stdin and stdout with `deps` until the input ends or `shutdown` fires.
+#[cfg(feature = "acp")]
+async fn serve_acp_stdio(
+    mut deps: SharedAgentDeps,
+    cli_additional_dirs: Vec<std::path::PathBuf>,
+    cli_auth_methods: Vec<String>,
+    cli_message_ids: Option<bool>,
+    shutdown: CancellationToken,
+) -> anyhow::Result<()> {
+    use std::sync::Arc;
 
     // Apply CLI overrides to config-derived values.
     let effective_additional_dirs = if cli_additional_dirs.is_empty() {
@@ -3013,13 +3093,15 @@ pub(crate) async fn run_acp_http_server(
 
     let listener = tokio::net::TcpListener::bind(&bind_addr).await?;
     tracing::info!("ACP HTTP server listening on {bind_addr}");
-    let stop = shutdown.clone().cancelled_owned();
+    let stop = crate::shutdown_signal::acp_drained(state.clone(), shutdown.clone());
     let mut server_task = tokio::spawn(async move {
         ::axum::serve(listener, router)
             .with_graceful_shutdown(stop)
             .await
     }); // EXEMPT(#5144): awaited at end of fn; joinable lifecycle needed
 
+    let mcp_manager = Arc::clone(&mcp_manager_for_acp);
+    let mut session_resources = None;
     let build = build_acp_deps(&app, None, Some(mcp_manager_for_acp), oauth_startup);
     let _keepalive = match shutdown
         .run_until_cancelled(Box::pin(build))
@@ -3030,6 +3112,10 @@ pub(crate) async fn run_acp_http_server(
             let available_models = std::sync::Arc::clone(&deps.acp_available_models);
             let provider = deps.provider.clone();
             zeph_acp::warm_model_caches(provider, available_models).await;
+            session_resources = Some((
+                Arc::clone(&deps.shell_task_supervisor),
+                deps.audit_logger.clone(),
+            ));
             *shared_deps.write().await = Some(Arc::new(deps));
             state.mark_ready();
             state.start_reaper();
@@ -3040,6 +3126,7 @@ pub(crate) async fn run_acp_http_server(
         Ok(None) => None,
         Err(err) => {
             server_task.abort();
+            mcp_manager.shutdown_all_shared().await;
             return Err(err);
         }
     };
@@ -3052,6 +3139,14 @@ pub(crate) async fn run_acp_http_server(
     };
     // Also after a server error: the open sessions are saved before the process exits.
     state.shutdown_connections().await;
+    let (supervisor, audit_logger) = session_resources.unzip();
+    crate::exit::release(
+        Some(&mcp_manager),
+        supervisor.as_deref(),
+        std::time::Duration::from_secs(10),
+        audit_logger.iter().flatten(),
+    )
+    .await;
     if let Some(served) = served {
         served??;
     }
@@ -5900,6 +5995,26 @@ mod tests {
         ))
         .await
         .expect("build_acp_deps must succeed against a mock-provider AppBuilder")
+    }
+
+    /// #7483: every ACP session's shell applies `[execution] default_env`.
+    #[cfg(feature = "acp")]
+    #[tokio::test]
+    async fn acp_session_shell_applies_the_default_execution_environment() {
+        use crate::agent_setup::execution_fixture as fixture;
+        use zeph_tools::executor::ToolExecutor;
+
+        let mut config = mock_acp_config();
+        let _dir = fixture::set_default_environment(&mut config);
+        let (deps, _keepalive) = Box::pin(mock_acp_deps(config)).await;
+        let shell = acp_session_shell(
+            &deps,
+            zeph_tools::PermissionPolicy::default().with_autonomy(zeph_tools::AutonomyLevel::Full),
+        );
+
+        fixture::assert_ran_in_default_environment(
+            shell.execute_tool_call(&fixture::probe_call()).await,
+        );
     }
 
     /// #7323: the ACP transports must start the OAuth MCP connection that `connect_all` skips,

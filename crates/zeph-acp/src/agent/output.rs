@@ -10,6 +10,7 @@
 //! gives up takes no output with it.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use parking_lot::Mutex;
@@ -57,6 +58,8 @@ pub(crate) struct SessionForwarder {
     pub(crate) session_id: acp::v1::schema::SessionId,
     pub(crate) notify_tx: NotifySender,
     pub(crate) ack_timeout: Duration,
+    /// Touched at the end of each turn, the agent's own included.
+    pub(crate) last_active_ms: Arc<AtomicU64>,
     #[cfg(feature = "unstable-session-usage")]
     pub(crate) usage: Arc<Mutex<SessionUsageAccumulator>>,
 }
@@ -183,24 +186,29 @@ impl SessionOutput {
         rx
     }
 
-    /// The task reading the output until the agent ends or [`Self::stop`] is called.
+    /// The task reading the output until the agent ends; after [`Self::stop`] it discards it.
     ///
     /// `None` when it has been taken already.
     pub(crate) fn router(
         &self,
         forwarder: SessionForwarder,
     ) -> Option<impl Future<Output = ()> + Send + use<>> {
-        let source = self.source.lock().take()?;
+        let mut source = self.source.lock().take()?;
         let mailbox = Arc::clone(&self.mailbox);
         let stop = self.stop.clone();
         Some(async move {
-            stop.run_until_cancelled(route_events(source, &mailbox, &forwarder))
+            stop.run_until_cancelled(route_events(&mut source, &mailbox, &forwarder))
                 .await;
             *mailbox.lock() = Mailbox::Closed;
+            // A closed channel would fail the drain of the agent with errors (#7485).
+            while let Some(event) = source.recv().await {
+                forwarder.record_usage(&event);
+            }
         })
     }
 
-    /// Stop reading, so that a full channel cannot stall a session that is being removed.
+    /// Stop showing the output, without letting a full channel stall a session that is being
+    /// removed.
     pub(crate) fn stop(&self) {
         self.stop.cancel();
     }
@@ -218,7 +226,7 @@ fn take_waiting(mailbox: &Mutex<Mailbox>) -> Option<Route> {
 }
 
 async fn route_events(
-    mut source: mpsc::Receiver<LoopbackEvent>,
+    source: &mut mpsc::Receiver<LoopbackEvent>,
     mailbox: &Mutex<Mailbox>,
     forwarder: &SessionForwarder,
 ) {
@@ -251,6 +259,11 @@ async fn route_events(
             abandoned = true;
         }
         let is_flush = matches!(event, LoopbackEvent::Flush);
+        if is_flush {
+            forwarder
+                .last_active_ms
+                .store(super::epoch_ms(), Ordering::Relaxed);
+        }
         if abandoned {
             abandoned = !is_flush;
             forwarder.record_usage(&event);

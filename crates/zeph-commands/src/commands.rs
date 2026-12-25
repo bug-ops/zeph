@@ -11,9 +11,8 @@ use crate::{CommandInfo, SlashCategory};
 
 /// All slash commands recognised by the agent loop, in display order.
 ///
-/// Feature-gated entries use `feature_gate: Some("feature-name")` for display
-/// purposes (showing `[requires: feature]` in `/help` output). All entries are
-/// always compiled in; gating is runtime-only via the `feature_gate` field.
+/// Entries that need a cargo feature of the root package use `feature_gate: Some("feature-name")`
+/// so `/help` shows `[requires: feature]`. Every entry is listed regardless of the build.
 pub const COMMANDS: &[CommandInfo] = &[
     // --- Debugging (info/status commands) ---
     CommandInfo {
@@ -49,7 +48,7 @@ pub const COMMANDS: &[CommandInfo] = &[
         args: "",
         description: "Show guardrail status (provider, model, action, timeout, stats)",
         category: SlashCategory::Debugging,
-        feature_gate: Some("guardrail"),
+        feature_gate: None,
     },
     CommandInfo {
         name: "/log",
@@ -236,7 +235,7 @@ pub const COMMANDS: &[CommandInfo] = &[
         args: "",
         description: "Show current compression guidelines",
         category: SlashCategory::Memory,
-        feature_gate: Some("compression-guidelines"),
+        feature_gate: None,
     },
     // --- Skills ---
     CommandInfo {
@@ -347,7 +346,7 @@ pub const COMMANDS: &[CommandInfo] = &[
         category: SlashCategory::Debugging,
         feature_gate: None,
     },
-    // --- Advanced (feature-gated) ---
+    // --- Advanced ---
     CommandInfo {
         name: "/trajectory",
         args: "[status|reset]",
@@ -381,14 +380,14 @@ pub const COMMANDS: &[CommandInfo] = &[
         args: "[subcommand]",
         description: "Experimental features",
         category: SlashCategory::Advanced,
-        feature_gate: Some("experiments"),
+        feature_gate: None,
     },
     CommandInfo {
         name: "/lsp",
         args: "",
         description: "Show LSP context status",
         category: SlashCategory::Debugging,
-        feature_gate: Some("lsp-context"),
+        feature_gate: None,
     },
     CommandInfo {
         name: "/policy",
@@ -402,14 +401,14 @@ pub const COMMANDS: &[CommandInfo] = &[
         args: "",
         description: "Show Focus Agent status (active session, knowledge block size)",
         category: SlashCategory::Advanced,
-        feature_gate: Some("context-compression"),
+        feature_gate: None,
     },
     CommandInfo {
         name: "/sidequest",
         args: "",
         description: "Show SideQuest eviction stats (passes run, tokens freed)",
         category: SlashCategory::Advanced,
-        feature_gate: Some("context-compression"),
+        feature_gate: None,
     },
     CommandInfo {
         name: "/cache-stats",
@@ -548,6 +547,64 @@ mod tests {
         assert!(!is_recognized_command("/subagent"));
         assert!(!is_recognized_command("/subagent spawn zeph --acp"));
         assert!(!is_recognized_command("/subagent spawn evil-command"));
+    }
+
+    fn root_features() -> Vec<&'static str> {
+        let (_, table) = include_str!("../../../Cargo.toml")
+            .split_once("\n[features]\n")
+            .expect("root manifest has a [features] table");
+        table
+            .lines()
+            .take_while(|line| !line.starts_with('['))
+            .filter(|line| line.starts_with(|c: char| c.is_ascii_lowercase()))
+            .filter_map(|line| line.split_once('=').map(|(name, _)| name.trim_end()))
+            .collect()
+    }
+
+    #[test]
+    fn listed_feature_gates_are_declared_features() {
+        let features = root_features();
+        assert!(features.contains(&"scheduler"));
+        for command in COMMANDS {
+            if let Some(gate) = command.feature_gate {
+                assert!(
+                    features.contains(&gate),
+                    "{}: `{gate}` is not a cargo feature",
+                    command.name
+                );
+            }
+        }
+    }
+
+    /// Handlers are read from source because `zeph-commands` has no list of all of them.
+    #[test]
+    fn handler_feature_gates_are_declared_features() {
+        let features = root_features();
+        let handlers = concat!(env!("CARGO_MANIFEST_DIR"), "/src/handlers");
+        let mut gates = 0;
+        for entry in std::fs::read_dir(handlers).expect("handlers directory") {
+            let path = entry.expect("directory entry").path();
+            if path.extension().is_none_or(|ext| ext != "rs") {
+                continue;
+            }
+            let source = std::fs::read_to_string(&path).expect("handler source");
+            for tail in source.split("fn feature_gate(&self)").skip(1) {
+                let body = tail.split_once('}').map_or(tail, |(body, _)| body);
+                let gate = body
+                    .split_once("Some(\"")
+                    .and_then(|(_, rest)| rest.split_once('"'))
+                    .map(|(gate, _)| gate);
+                if let Some(gate) = gate {
+                    gates += 1;
+                    assert!(
+                        features.contains(&gate),
+                        "{}: `{gate}` is not a cargo feature",
+                        path.display()
+                    );
+                }
+            }
+        }
+        assert!(gates > 0, "the source scan found no feature gate");
     }
 
     /// Every name in [`UNGATED_DISPATCH_COMMANDS`] must itself be a real, listed command —

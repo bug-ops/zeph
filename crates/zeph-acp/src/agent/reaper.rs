@@ -53,13 +53,7 @@ impl ZephAcpAgentState {
                             () = cancel.cancelled() => break,
                             _ = interval.tick() => {}
                         }
-                        let now_ms = u64::try_from(
-                            std::time::SystemTime::now()
-                                .duration_since(std::time::UNIX_EPOCH)
-                                .unwrap_or_default()
-                                .as_millis(),
-                        )
-                        .unwrap_or(u64::MAX);
+                        let now_ms = super::epoch_ms();
                         let idle_timeout_ms =
                             u64::try_from(idle_timeout.as_millis()).unwrap_or(u64::MAX);
                         let expired: Vec<_> = {
@@ -69,7 +63,7 @@ impl ZephAcpAgentState {
                                 .filter(|(_, e)| {
                                     let idle_ms = now_ms
                                         .saturating_sub(e.last_active_ms.load(Ordering::Relaxed));
-                                    e.current_prompt.lock().is_none() && idle_ms > idle_timeout_ms
+                                    !e.is_busy() && idle_ms > idle_timeout_ms
                                 })
                                 .map(|(id, _)| id.clone())
                                 .collect();
@@ -159,7 +153,7 @@ impl ZephAcpAgentState {
     /// Evict the oldest idle session when the session limit is reached, draining it in the
     /// background. A draining session no longer counts toward the limit.
     ///
-    /// Idle is defined as: no prompt in flight.
+    /// Idle is defined as: no prompt in flight and no turn of the agent's own.
     pub(crate) fn evict_oldest_idle_session_if_full(&self) -> acp::Result<()> {
         let drain = self.session_drain();
         let closing = {
@@ -169,7 +163,7 @@ impl ZephAcpAgentState {
             }
             let oldest = sessions
                 .iter()
-                .filter(|(_, e)| e.current_prompt.lock().is_none())
+                .filter(|(_, e)| !e.is_busy())
                 .min_by_key(|(_, e)| e.last_active_ms.load(Ordering::Relaxed))
                 .map(|(id, _)| id.clone());
             oldest.and_then(|id| drain.take(&mut sessions, &id))

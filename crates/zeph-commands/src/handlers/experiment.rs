@@ -33,10 +33,6 @@ impl CommandHandler<CommandContext<'_>> for ExperimentCommand {
         SlashCategory::Advanced
     }
 
-    fn feature_gate(&self) -> Option<&'static str> {
-        Some("experiments")
-    }
-
     fn requires_auth(&self) -> bool {
         true
     }

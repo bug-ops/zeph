@@ -62,10 +62,6 @@ impl CommandHandler<CommandContext<'_>> for GuardrailCommand {
         SlashCategory::Debugging
     }
 
-    fn feature_gate(&self) -> Option<&'static str> {
-        Some("guardrail")
-    }
-
     fn requires_auth(&self) -> bool {
         true
     }
@@ -103,10 +99,6 @@ impl CommandHandler<CommandContext<'_>> for FocusCommand {
         SlashCategory::Advanced
     }
 
-    fn feature_gate(&self) -> Option<&'static str> {
-        Some("context-compression")
-    }
-
     fn requires_auth(&self) -> bool {
         true
     }
@@ -142,10 +134,6 @@ impl CommandHandler<CommandContext<'_>> for SideQuestCommand {
 
     fn category(&self) -> SlashCategory {
         SlashCategory::Advanced
-    }
-
-    fn feature_gate(&self) -> Option<&'static str> {
-        Some("context-compression")
     }
 
     fn requires_auth(&self) -> bool {

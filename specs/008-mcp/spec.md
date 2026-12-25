@@ -61,6 +61,7 @@ McpManager
 - Capability negotiation: `initialize` → `tools/list` → register in tool registry
 - Health: each server has heartbeat; dead servers are restarted automatically
 - Shutdown: graceful SIGTERM → wait → SIGKILL fallback
+- **No server outlives zeph (#7474)**: a stdio transport dropped without a graceful shutdown (startup cancelled, runtime torn down) kills its process group synchronously, and every entry point with an MCP manager calls `shutdown_all_shared` on its way out, then stops its supervised tasks and flushes the audit log (#7473, `src/exit.rs`). Signal paths that end in `std::process::exit` run no destructors and are not covered
 - **Retry with jitter**: exponential backoff on connection failure, base configured by `startup_retry_backoff_ms`, capped at 8 s; jitter applies `[nominal * 3/4, nominal]` range (AWS-style); commit #4568
 
 ### Per-Server Config Fields (Added)

@@ -52,6 +52,10 @@ pub enum AcpError {
     #[error("broken pipe: terminal stdin closed")]
     BrokenPipe,
 
+    /// A write to stdin named no terminal while not exactly one command was running.
+    #[error("bash_stdin without terminal_id needs exactly one running command, found {running}")]
+    NoStdinTarget { running: usize },
+
     /// A `ResourceLink` URI could not be resolved (bad scheme, path traversal, SSRF, etc.).
     #[error("resource link error: {0}")]
     ResourceLink(String),

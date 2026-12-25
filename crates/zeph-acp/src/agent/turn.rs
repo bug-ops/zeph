@@ -926,8 +926,8 @@ mod prompt_turn_tests {
         assert!(agent.evict_oldest_idle_session_if_full().is_err());
     }
 
-    /// Closing a session stops reading its output, so that an agent blocked on a full channel
-    /// still reaches the end of its input.
+    /// Closing a session discards its output, so that an agent blocked on a full channel still
+    /// reaches the end of its input, and never finds the channel closed (#7485).
     #[tokio::test(start_paused = true)]
     async fn closing_a_session_releases_an_agent_blocked_on_output() {
         let spawner: AgentSpawner = Arc::new(|_ch, _ctx, _sc| Box::pin(async {}));
@@ -936,9 +936,13 @@ mod prompt_turn_tests {
         let (session_id, mut channel) = register_test_session(&agent, "blocked-output");
         let (drained_tx, drained_rx) = tokio::sync::oneshot::channel();
         let agent_loop = tokio::spawn(async move {
-            while channel.send_chunk("x").await.is_ok() {}
+            // Far more than the channel holds, as a cancelled turn may still have to say.
+            let mut refused = 0;
+            for _ in 0..1024 {
+                refused += usize::from(channel.send_chunk("x").await.is_err());
+            }
             while matches!(channel.recv().await, Ok(Some(_))) {}
-            let _ = drained_tx.send(());
+            let _ = drained_tx.send(refused);
         });
         agent.set_agent_loop_handle(&session_id, agent_loop);
 
@@ -947,7 +951,7 @@ mod prompt_turn_tests {
             .await
             .unwrap();
 
-        assert_eq!(drained_rx.await, Ok(()), "the loop must not be aborted");
+        assert_eq!(drained_rx.await, Ok(0), "the loop must not be aborted");
     }
 
     /// Regression test for #6673: `/review` must go through the same contention check as

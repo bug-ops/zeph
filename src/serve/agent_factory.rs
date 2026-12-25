@@ -194,16 +194,17 @@ pub(crate) async fn build_agent_factory(
     // task supervisor) so nothing here re-does real work; only the `ShellExecutor` struct
     // itself and its `RiskChainAccumulator` (via `wire_risk_chain`, wired to
     // `trajectory_signal_queue` above for #6561) are new.
-    let mut session_shell_executor = zeph_tools::ShellExecutor::new(&deps.shell_ingredients.config)
-        .with_permissions(deps.permission_policy.clone())
-        .with_output_filters(if deps.shell_ingredients.filters_config.enabled {
-            zeph_tools::OutputFilterRegistry::default_filters(
-                &deps.shell_ingredients.filters_config,
-            )
-        } else {
-            zeph_tools::OutputFilterRegistry::new(false)
-        })
-        .with_task_supervisor(deps.shell_ingredients.task_supervisor.clone());
+    let mut session_shell_executor = crate::agent_setup::session_shell_executor(
+        &deps.shell_ingredients.config,
+        &deps.shell_ingredients.execution,
+        deps.permission_policy.clone(),
+    )
+    .with_output_filters(if deps.shell_ingredients.filters_config.enabled {
+        zeph_tools::OutputFilterRegistry::default_filters(&deps.shell_ingredients.filters_config)
+    } else {
+        zeph_tools::OutputFilterRegistry::new(false)
+    })
+    .with_task_supervisor(deps.shell_ingredients.task_supervisor.clone());
     if let Some((ref sandbox, ref policy)) = deps.shell_ingredients.sandbox {
         session_shell_executor =
             session_shell_executor.with_sandbox(Arc::clone(sandbox), policy.clone());
@@ -2108,6 +2109,49 @@ mod tests {
         run_on_large_stack(
             "agent-factory-trust-state-test",
             build_agent_factory_gates_trust_state_independently_per_session_body,
+        );
+    }
+
+    /// #7483: every `serve-sessions` session's shell applies `[execution] default_env`.
+    #[test]
+    fn build_agent_factory_applies_the_default_execution_environment() {
+        run_on_large_stack(
+            "agent-factory-execution-env-test",
+            build_agent_factory_applies_the_default_execution_environment_body,
+        );
+    }
+
+    async fn build_agent_factory_applies_the_default_execution_environment_body() {
+        use crate::agent_setup::execution_fixture as fixture;
+
+        let memory = make_memory().await;
+        let cid = memory.sqlite().create_conversation().await.unwrap();
+        let mut config = zeph_core::config::Config::default();
+        let _dir = fixture::set_default_environment(&mut config);
+        let session_config = zeph_core::AgentSessionConfig::from_config(&config, 4096);
+        let (condenser, token_counter) = make_test_condenser();
+        let mut deps = make_gate_test_deps(
+            Arc::clone(&memory),
+            session_config,
+            condenser,
+            token_counter,
+            crate::agent_setup::PolicyGatePieces::default(),
+        );
+        deps.shell_ingredients.config = config.tools.shell.clone();
+        deps.shell_ingredients.execution = config.execution.clone();
+        deps.permission_policy =
+            zeph_tools::PermissionPolicy::default().with_autonomy(zeph_tools::AutonomyLevel::Full);
+
+        let session_id = zeph_common::SessionId::new("execution-env-session");
+        let (_, build_agent) = Box::pin(build_agent_factory(deps, session_id, cid, false)).await;
+        let (channel, _handle) = zeph_core::LoopbackChannel::pair(8);
+        let agent = build_agent(channel);
+
+        fixture::assert_ran_in_default_environment(
+            agent
+                .tool_executor_arc()
+                .execute_tool_call_erased(&fixture::probe_call())
+                .await,
         );
     }
 

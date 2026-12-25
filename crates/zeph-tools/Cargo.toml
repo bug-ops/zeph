@@ -66,6 +66,7 @@ sandbox = ["dep:landlock", "dep:seccompiler"]
 
 [target.'cfg(unix)'.dependencies]
 nix = { workspace = true, features = ["signal", "process"] }
+xattr.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 landlock    = { workspace = true, optional = true }

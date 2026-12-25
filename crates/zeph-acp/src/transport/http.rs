@@ -93,6 +93,8 @@ pub(crate) struct ConnectionHandle {
     /// Unix timestamp (seconds) of last successful write from a client request.
     pub(crate) last_activity: AtomicU64,
     pub(crate) idle_timeout_secs: u64,
+    /// Cancelled once everything the agent wrote has been sent to `output_tx`.
+    pub(crate) output_ended: CancellationToken,
 }
 
 #[cfg(feature = "acp-http")]
@@ -218,8 +220,6 @@ pub struct AcpHttpState {
     pub(crate) ready: Arc<AtomicBool>,
     /// Supervisor for long-lived HTTP-level background tasks (reaper).
     task_supervisor: Arc<TaskSupervisor>,
-    /// Ends every open event stream when cancelled.
-    streams_closed: CancellationToken,
     /// The agent connections that have not ended.
     running: TaskTracker,
 }
@@ -245,15 +245,16 @@ impl AcpHttpState {
             started_at: Instant::now(),
             ready: Arc::new(AtomicBool::new(false)),
             task_supervisor,
-            streams_closed: CancellationToken::new(),
             running: TaskTracker::new(),
         }
     }
 
-    /// End the open event streams when `shutdown` is cancelled (builder-style).
+    /// Stop the agent connections when `shutdown` is cancelled (builder-style).
     ///
-    /// An event stream otherwise ends only when its connection does, so a server with a graceful
-    /// shutdown would wait for every attached client. Pass the token that stops the server.
+    /// Replaces [`AcpServerConfig::shutdown`]. A server with a graceful shutdown waits for the
+    /// event streams of the attached clients, and each ends once its agent has drained: until
+    /// then it carries what the drain asks of the client, such as killing a running terminal
+    /// command (#7480). Pass the token that stops the server.
     ///
     /// # Examples
     ///
@@ -267,7 +268,7 @@ impl AcpHttpState {
     /// ```
     #[must_use]
     pub fn with_shutdown(mut self, shutdown: CancellationToken) -> Self {
-        self.streams_closed = shutdown;
+        Arc::make_mut(&mut self.server_config).shutdown = shutdown;
         self
     }
 
@@ -296,8 +297,11 @@ impl AcpHttpState {
     }
 
     /// Atomically reserve one of the `max_sessions` agent connections, shared by the HTTP and
-    /// WebSocket transports. `None` when all of them are taken.
+    /// WebSocket transports. `None` when all of them are taken or the server is stopping.
     pub(crate) fn try_reserve_agent_slot(&self) -> Option<AgentSlot> {
+        if self.server_config.shutdown.is_cancelled() {
+            return None;
+        }
         let max = self.server_config.max_sessions;
         self.agents
             .try_update(Ordering::AcqRel, Ordering::Relaxed, |taken| {
@@ -473,9 +477,12 @@ pub(crate) fn create_connection(
 
     let (tx, _) = broadcast::channel(256);
     let tx2 = tx.clone();
+    let output_ended = CancellationToken::new();
+    let ended_guard = output_ended.clone().drop_guard();
     // EXEMPT(#5144): per-connection SSE reader pump; self-terminating when the agent
     // thread closes the pipe. Per-connection naming would flood the registry.
     tokio::spawn(async move {
+        let _ended = ended_guard;
         let mut lines = BufReader::new(reader).lines();
         while let Ok(Some(line)) = lines.next_line().await {
             let _ = tx2.send(line);
@@ -488,6 +495,7 @@ pub(crate) fn create_connection(
         output_tx: tx,
         last_activity: AtomicU64::new(now_secs()),
         idle_timeout_secs: state.server_config.session_idle_timeout_secs,
+        output_ended,
     });
 
     state
@@ -496,15 +504,21 @@ pub(crate) fn create_connection(
     Ok((session_id, handle))
 }
 
-/// Every line the agent of `handle` writes from now on, until `shutdown` is cancelled.
+/// Every line the agent of `handle` writes from now on, until the agent has ended.
 #[cfg(feature = "acp-http")]
 fn event_stream(
     handle: &ConnectionHandle,
-    shutdown: CancellationToken,
 ) -> Sse<impl futures::Stream<Item = Result<Event, std::convert::Infallible>> + use<>> {
     let mut rx = handle.output_tx.subscribe();
+    let ended = handle.output_ended.clone();
     let stream = async_stream::stream! {
-        while let Some(Ok(line)) = shutdown.run_until_cancelled(rx.recv()).await {
+        loop {
+            let line = tokio::select! {
+                biased;
+                line = rx.recv() => line.ok(),
+                () = ended.cancelled() => rx.try_recv().ok(),
+            };
+            let Some(line) = line else { break };
             yield Ok(Event::default().event("message").data(line));
         }
     };
@@ -562,7 +576,7 @@ pub async fn post_handler(
     }
     handle.touch();
 
-    let mut response = event_stream(&handle, state.streams_closed.clone()).into_response();
+    let mut response = event_stream(&handle).into_response();
     response.headers_mut().insert(
         "acp-session-id",
         session_id
@@ -602,7 +616,7 @@ pub async fn get_handler(
         .map(|r| Arc::clone(&*r))
         .ok_or(StatusCode::NOT_FOUND)?;
 
-    Ok(event_stream(&handle, state.streams_closed.clone()))
+    Ok(event_stream(&handle))
 }
 
 /// `GET /sessions` — list all persisted ACP sessions ordered by last activity.
