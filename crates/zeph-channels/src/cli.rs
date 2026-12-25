@@ -23,6 +23,8 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::{Notify, mpsc, watch};
 use zeph_common::path_guard::{PathRejection, classify_relative_path};
+
+use crate::console;
 use zeph_core::channel::{
     ASK_USER_COMMAND_NOTICE, ASK_USER_RETRY_HINT, AskUserOutcome, AskUserRequest, AskUserSupport,
     Attachment, AttachmentKind, Channel, ChannelError, ChannelMessage, DeclineReason,
@@ -336,17 +338,17 @@ async fn process_line(
 
     if let Some(path) = trimmed.strip_prefix("/image").map(str::trim) {
         if path.is_empty() {
-            println!("Zeph: Usage: /image <path>");
+            console::out_line(format_args!("Zeph: Usage: /image <path>"));
             return Ok(None);
         }
         let path_owned = path.to_owned();
         if let Some(msg) = image_path_rejection_message(classify_relative_path(&path_owned)) {
-            println!("{msg}");
+            console::out_line(format_args!("{msg}"));
             return Ok(None);
         }
         match tokio::fs::read(&path_owned).await {
             Err(e) => {
-                println!("Zeph: Cannot read image {path_owned}: {e}");
+                console::out_line(format_args!("Zeph: Cannot read image {path_owned}: {e}"));
             }
             Ok(data) => {
                 let filename = std::path::Path::new(&path_owned)
@@ -359,7 +361,9 @@ async fn process_line(
                     data,
                     filename,
                 });
-                println!("Zeph: Image attached: {path_owned} ({size} bytes). Send your message.");
+                console::out_line(format_args!(
+                    "Zeph: Image attached: {path_owned} ({size} bytes). Send your message."
+                ));
             }
         }
         return Ok(None);
@@ -441,7 +445,7 @@ async fn run_tty_reader(
                     break;
                 };
                 if let Some(hint) = relay.press(Instant::now()) {
-                    eprintln!("{hint}");
+                    console::err_line(format_args!("{hint}"));
                 }
                 continue;
             }
@@ -778,7 +782,7 @@ impl Channel for CliChannel {
     /// [`flush_chunks`]: CliChannel::flush_chunks
     #[tracing::instrument(name = "channels.cli.send", skip_all, fields(msg_len = %text.len()))]
     async fn send(&mut self, text: &str) -> Result<(), ChannelError> {
-        println!("Zeph: {text}");
+        console::out_line(format_args!("Zeph: {text}"));
         Ok(())
     }
 
@@ -796,7 +800,7 @@ impl Channel for CliChannel {
     #[tracing::instrument(name = "channels.cli.send_chunk", skip_all, fields(chunk_len = chunk.len()))]
     async fn send_chunk(&mut self, chunk: &str) -> Result<(), ChannelError> {
         use std::io::{Write, stdout};
-        print!("{chunk}");
+        console::out(format_args!("{chunk}"));
         stdout().flush()?;
         self.accumulated.push_str(chunk);
         Ok(())
@@ -812,7 +816,7 @@ impl Channel for CliChannel {
     /// Always returns `Ok(())`.
     #[tracing::instrument(name = "channels.cli.flush_chunks", skip_all)]
     async fn flush_chunks(&mut self) -> Result<(), ChannelError> {
-        println!();
+        console::out_line(format_args!(""));
         self.accumulated.clear();
         Ok(())
     }
@@ -836,7 +840,7 @@ impl Channel for CliChannel {
         let guard = OwnedElicitGuard::acquire(&self.stdin_coord).await;
         // The line editor redraws a single terminal row, so a long question must not be part
         // of its prompt.
-        println!("{prompt}");
+        console::out_line(format_args!("{prompt}"));
         let answer_prompt = "[y/N]: ".to_owned();
         let result = read_prompt_line(&guard, self.shutdown.clone(), answer_prompt).await?;
 
@@ -868,7 +872,10 @@ impl Channel for CliChannel {
             return Ok(AskUserOutcome::Declined(DeclineReason::NonInteractive));
         }
         let guard = OwnedElicitGuard::acquire(&self.stdin_coord).await;
-        println!("\n{}", crate::ask_user::render_prompt(&request));
+        console::out_line(format_args!(
+            "\n{}",
+            crate::ask_user::render_prompt(&request)
+        ));
         loop {
             let shutdown = self.shutdown.clone();
             let result = read_prompt_line(&guard, shutdown, "> ".to_owned()).await?;
@@ -878,12 +885,14 @@ impl Channel for CliChannel {
             match classify_reply(&line) {
                 ReplyKind::Cancel => return Ok(AskUserOutcome::Cancelled),
                 ReplyKind::Command => {
-                    println!("{ASK_USER_COMMAND_NOTICE}");
+                    console::out_line(format_args!("{ASK_USER_COMMAND_NOTICE}"));
                     return Ok(AskUserOutcome::Cancelled);
                 }
                 ReplyKind::Answer(answer) => match request.parse_reply(&answer) {
                     Ok(parsed) => return Ok(AskUserOutcome::Answered(parsed)),
-                    Err(error) => println!("{ASK_USER_RETRY_HINT} ({error})"),
+                    Err(error) => {
+                        console::out_line(format_args!("{ASK_USER_RETRY_HINT} ({error})"));
+                    }
                 },
             }
         }
@@ -923,11 +932,11 @@ impl Channel for CliChannel {
 
         let guard = OwnedElicitGuard::acquire(&self.stdin_coord).await;
 
-        println!(
+        console::out_line(format_args!(
             "\n[MCP server '{}' is requesting input]",
             request.server_name
-        );
-        println!("{}", request.message);
+        ));
+        console::out_line(format_args!("{}", request.message));
 
         let mut values = serde_json::Map::new();
         for field in &request.fields {
@@ -941,10 +950,10 @@ impl Channel for CliChannel {
                     if let Some(value) = coerce_field_value(&trimmed, &field.field_type) {
                         values.insert(field_name, value);
                     } else {
-                        println!(
+                        console::out_line(format_args!(
                             "Invalid input for '{}' (expected {:?}), declining.",
                             field_name, field.field_type
-                        );
+                        ));
                         return Ok(ElicitationResponse::Declined);
                     }
                 }

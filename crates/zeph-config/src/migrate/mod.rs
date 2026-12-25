@@ -80,7 +80,8 @@ pub use memory::{
 };
 pub use plugins::migrate_plugins_reputation_config;
 pub use security::{
-    migrate_security_provider_refs, migrate_trajectory_tool_pairs, migrate_unattended_confirmation,
+    migrate_security_provider_refs, migrate_trajectory_inheritance_factor,
+    migrate_trajectory_tool_pairs, migrate_unattended_confirmation,
 };
 pub use serve::migrate_serve_config;
 pub use session::{
@@ -881,11 +882,11 @@ use steps::{
     MigrateSkillTrustRequireCheck, MigrateSkillsRegistry, MigrateSttToProvider,
     MigrateSupervisorConfig, MigrateTelegramAllowedUserIds,
     MigrateTelegramExpandableBlockquoteConfig, MigrateTelemetryConfig,
-    MigrateToolsCompressionConfig, MigrateTraceMetadata, MigrateTrajectoryToolPairs,
-    MigrateTuiDelights, MigrateTuiMouse, MigrateTuiPanelSizing, MigrateTuiThemeConfig,
-    MigrateTuiThemeDefaults, MigrateUnattendedConfirmation, MigrateUtilityHighGainTools,
-    MigrateVigilConfig, MigrateWorktreeConfig, MigrateWorktreeGitTimeout,
-    MigrateWorktreeQuotaFields,
+    MigrateToolsCompressionConfig, MigrateTraceMetadata, MigrateTrajectoryInheritanceFactor,
+    MigrateTrajectoryToolPairs, MigrateTuiDelights, MigrateTuiMouse, MigrateTuiPanelSizing,
+    MigrateTuiThemeConfig, MigrateTuiThemeDefaults, MigrateUnattendedConfirmation,
+    MigrateUtilityHighGainTools, MigrateVigilConfig, MigrateWorktreeConfig,
+    MigrateWorktreeGitTimeout, MigrateWorktreeQuotaFields,
 };
 
 /// Ordered registry of all sequential migration steps.
@@ -1158,6 +1159,8 @@ pub static MIGRATIONS: std::sync::LazyLock<Vec<Box<dyn Migration + Send + Sync>>
             Box::new(MigrateTrajectoryToolPairs),
             // Step 126 — advertise [security] unattended_confirmation
             Box::new(MigrateUnattendedConfirmation),
+            // Step 127 — remove the dead [security.trajectory] subagent_inheritance_factor
+            Box::new(MigrateTrajectoryInheritanceFactor),
         ]
     });
 

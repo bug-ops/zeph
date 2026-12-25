@@ -248,6 +248,10 @@ impl McpToolIdsHandle {
     pub fn contains(&self, id: &str) -> bool {
         self.0.read().contains(id)
     }
+
+    pub(crate) fn server_of(&self, id: &str) -> Option<McpServerId> {
+        self.0.read().server_id(id).cloned()
+    }
 }
 
 /// The single write path of an [`McpToolIdsHandle`].

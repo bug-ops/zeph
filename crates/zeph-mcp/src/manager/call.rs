@@ -40,7 +40,8 @@ impl McpManager {
     /// # Errors
     ///
     /// Returns `McpError::PolicyViolation` if the enforcer rejects the call,
-    /// or `McpError::ServerNotFound` if the server is not connected.
+    /// `McpError::ServerNotFound` if the server is not connected, or
+    /// `McpError::ManagerShuttingDown` if the manager shuts down before the call ends.
     #[cfg_attr(
         feature = "profiling",
         tracing::instrument(name = "mcp.manager.call_tool", skip_all, fields(server_id = %server_id, tool_name = %tool_name))
@@ -61,12 +62,25 @@ impl McpManager {
             .ok_or_else(|| McpError::ServerNotFound {
                 server_id: server_id.into(),
             })?;
-        let result = if let Some(tool_timeout_secs) = self.tool_timeout_secs {
-            client
-                .call_tool_with_timeout(tool_name, args, Duration::from_secs(tool_timeout_secs))
-                .await?
-        } else {
-            client.call_tool(tool_name, args).await?
+        let call = async {
+            if let Some(tool_timeout_secs) = self.tool_timeout_secs {
+                client
+                    .call_tool_with_timeout(tool_name, args, Duration::from_secs(tool_timeout_secs))
+                    .await
+            } else {
+                client.call_tool(tool_name, args).await
+            }
+        };
+        // Shutdown drains the clients under the write lock, so a call under way gives up its read
+        // lock at once instead of keeping every server open.
+        let result = tokio::select! {
+            biased;
+            result = call => result?,
+            () = self.shutdown_token.cancelled() => {
+                return Err(McpError::ManagerShuttingDown {
+                    server_id: server_id.into(),
+                });
+            }
         };
 
         if let Some(ref guard) = self.embedding_guard {

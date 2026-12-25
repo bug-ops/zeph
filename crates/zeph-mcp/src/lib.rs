@@ -145,9 +145,11 @@ pub use client::{EnvPolicy, OAuthConnectResult, OAuthPending, StderrPolicy, Tool
 pub use content::{render_content_block, render_content_blocks};
 pub use elicitation::ElicitationEvent;
 pub use embedding_guard::{EmbeddingAnomalyGuard, EmbeddingGuardEvent, EmbeddingGuardResult};
-pub use error::{McpError, McpErrorCode};
+pub use error::{CallbackStep, McpError, McpErrorCode, OAuthEndpoint, OAuthRejection, OAuthStep};
 pub use executor::McpToolExecutor;
-pub use manager::{McpManager, McpTransport, ServerConnectOutcome, ServerEntry};
+pub use manager::{
+    ConnectStatus, FailureReason, McpManager, McpTransport, ServerConnectOutcome, ServerEntry,
+};
 #[cfg(feature = "mock")]
 pub use mock::{McpCall, MockMcpCaller};
 pub use oauth::{OAuthCallback, OAuthClientAuth, OAuthIdentity};

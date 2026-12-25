@@ -485,6 +485,35 @@ impl AnyProvider {
         }
     }
 
+    /// Model that served the last call, looking through routers, triage and wrappers.
+    ///
+    /// Returns `None` for a router that has served nothing yet and for a provider without a
+    /// model id, so the `"router"` placeholder never reaches pricing or usage rows.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use zeph_llm::any::AnyProvider;
+    /// use zeph_llm::ollama::OllamaProvider;
+    ///
+    /// let provider = AnyProvider::Ollama(OllamaProvider::new(
+    ///     "http://localhost:11434",
+    ///     "llama3.2".into(),
+    ///     "embed".into(),
+    /// ));
+    /// assert_eq!(provider.serving_model(), Some("llama3.2"));
+    /// ```
+    #[must_use]
+    pub fn serving_model(&self) -> Option<&str> {
+        match self {
+            Self::Router(r) => r.serving_model(),
+            Self::Triage(t) => t.serving_model(),
+            Self::Masked(p) => p.inner().serving_model(),
+            Self::Metered(p) => p.inner().serving_model(),
+            other => Some(other.model_identifier()).filter(|model| !model.is_empty()),
+        }
+    }
+
     /// The instance one router dispatch attempt calls.
     ///
     /// The HTTP backends keep the usage of their last response on the instance, so a failed or

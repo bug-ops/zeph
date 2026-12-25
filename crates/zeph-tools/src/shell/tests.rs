@@ -5550,3 +5550,38 @@ async fn every_writing_command_is_rolled_back() {
         );
     }
 }
+
+#[tokio::test]
+#[cfg(not(target_os = "windows"))]
+async fn failure_message_masks_a_multi_line_value_in_the_audit_log() {
+    for redirect in ["", " >&2"] {
+        audit_failed_print_of_a_multi_line_value(redirect).await;
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+async fn audit_failed_print_of_a_multi_line_value(redirect: &str) {
+    use zeph_sanitizer::secret_mask::{SecretCategory, SecretMaskRegistry};
+
+    let dir = tempfile::tempdir().unwrap();
+    let (executor, log_path) = audited_executor(&dir).await;
+    let registry = std::sync::Arc::new(SecretMaskRegistry::new());
+    registry.register(
+        "KEY",
+        "QJXWVKZP-one\nMRTNBLGH-two",
+        SecretCategory::Password,
+    );
+    executor
+        .audit_logger
+        .as_ref()
+        .unwrap()
+        .attach_secret_mask(registry);
+
+    let command = format!(r"printf 'QJXW%s-one\nMRTN%s-two\n' VKZP BLGH{redirect}; exit 127");
+    let _ = executor.execute_tool_call(&bash_call(&command)).await;
+
+    let log = tokio::fs::read_to_string(&log_path).await.unwrap();
+    assert!(log.contains("<SECRET:"), "placeholder expected: {log}");
+    assert!(!log.contains("QJXWVKZP"), "value written in part: {log}");
+    assert!(!log.contains("MRTNBLGH"), "value written in part: {log}");
+}

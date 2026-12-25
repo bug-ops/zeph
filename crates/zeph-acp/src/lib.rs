@@ -90,8 +90,8 @@ pub mod terminal;
 pub mod transport;
 
 pub use agent::{
-    AcpContext, AgentSpawner, ProviderFactory, SessionContext, SessionStatusNotifier, run_agent,
-    warm_model_caches,
+    AcpContext, AgentSpawner, CONNECTION_CLOSE_TIMEOUT, ProviderFactory, SessionContext,
+    SessionStatusNotifier, run_agent, warm_model_caches,
 };
 pub use client::{
     AcpClientError, RunOutcome, SubagentConfig, SubagentHandle, run_session, spawn_subagent,
@@ -102,7 +102,7 @@ pub use fs::AcpFileExecutor;
 pub use lsp::{AcpLspProvider, DiagnosticsCache, LspProvider};
 pub use mcp_bridge::acp_mcp_servers_to_entries;
 pub use permission::AcpPermissionGate;
-pub use terminal::AcpShellExecutor;
+pub use terminal::{AcpShellExecutor, StdinSupport};
 pub use transport::{
     AcpClientToken, AcpServerConfig, OWNER_KEY_DEFAULT, OWNER_KEY_LOCAL, serve_connection,
     serve_stdio,

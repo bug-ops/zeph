@@ -311,7 +311,7 @@ impl ToolExecutor for WebScrapeExecutor {
                 Ok(output) => {
                     self.log_audit(
                         WEB_SCRAPE_ID,
-                        &redact_url_for_log(&instruction.url),
+                        &self.url_for_log(&instruction.url),
                         AuditResult::Success,
                         duration_ms,
                         None,
@@ -325,7 +325,7 @@ impl ToolExecutor for WebScrapeExecutor {
                     let audit_result = tool_error_to_audit_result(&e);
                     self.log_audit(
                         WEB_SCRAPE_ID,
-                        &redact_url_for_log(&instruction.url),
+                        &self.url_for_log(&instruction.url),
                         audit_result,
                         duration_ms,
                         Some(&e),
@@ -370,7 +370,7 @@ impl ToolExecutor for WebScrapeExecutor {
                 self.run_with_audit(
                     WEB_SCRAPE_ID,
                     WEB_SCRAPE_OUTPUT_NAME,
-                    &redact_url_for_log(&instruction.url),
+                    &self.url_for_log(&instruction.url),
                     call.attribution(),
                     correlation_id,
                     duration_ms,
@@ -389,7 +389,7 @@ impl ToolExecutor for WebScrapeExecutor {
                 self.run_with_audit(
                     FETCH_ID,
                     FETCH_ID,
-                    &redact_url_for_log(&p.url),
+                    &self.url_for_log(&p.url),
                     call.attribution(),
                     correlation_id,
                     duration_ms,
@@ -530,6 +530,20 @@ impl WebScrapeExecutor {
         }
     }
 
+    /// The form of `url` that audit entries and egress events carry.
+    fn url_for_log(&self, url: &str) -> String {
+        let Some(logger) = &self.audit_logger else {
+            return redact_url_for_log(url);
+        };
+        // Mask first: redaction re-encodes the query, after which a value no longer matches.
+        let masked = logger.mask_text(url);
+        // A placeholder in the host does not parse, and redaction would pass the text through.
+        if Url::parse(&masked).is_err() && Url::parse(url).is_ok() {
+            return "[url withheld]".to_owned();
+        }
+        redact_url_for_log(&masked)
+    }
+
     async fn log_egress_event(&self, event: &EgressEvent) {
         if let Some(ref logger) = self.audit_logger {
             logger.log_egress(event).await;
@@ -552,7 +566,7 @@ impl WebScrapeExecutor {
             Ok(url) => url,
             Err(e) => {
                 if self.egress_config.enabled && self.egress_config.log_blocked {
-                    let event = Self::make_blocked_event(
+                    let event = self.make_blocked_event(
                         FETCH_ID,
                         &params.url,
                         &host_str,
@@ -572,7 +586,7 @@ impl WebScrapeExecutor {
             &self.denied_domains,
         ) {
             if self.egress_config.enabled && self.egress_config.log_blocked {
-                let event = Self::make_blocked_event(
+                let event = self.make_blocked_event(
                     FETCH_ID,
                     &params.url,
                     parsed.host_str().unwrap_or(""),
@@ -589,7 +603,7 @@ impl WebScrapeExecutor {
             Ok(v) => v,
             Err(e) => {
                 if self.egress_config.enabled && self.egress_config.log_blocked {
-                    let event = Self::make_blocked_event(
+                    let event = self.make_blocked_event(
                         FETCH_ID,
                         &params.url,
                         parsed.host_str().unwrap_or(""),
@@ -631,7 +645,7 @@ impl WebScrapeExecutor {
             Ok(url) => url,
             Err(e) => {
                 if self.egress_config.enabled && self.egress_config.log_blocked {
-                    let event = Self::make_blocked_event(
+                    let event = self.make_blocked_event(
                         WEB_SCRAPE_ID,
                         &instruction.url,
                         &host_str,
@@ -651,7 +665,7 @@ impl WebScrapeExecutor {
             &self.denied_domains,
         ) {
             if self.egress_config.enabled && self.egress_config.log_blocked {
-                let event = Self::make_blocked_event(
+                let event = self.make_blocked_event(
                     WEB_SCRAPE_ID,
                     &instruction.url,
                     parsed.host_str().unwrap_or(""),
@@ -668,7 +682,7 @@ impl WebScrapeExecutor {
             Ok(v) => v,
             Err(e) => {
                 if self.egress_config.enabled && self.egress_config.log_blocked {
-                    let event = Self::make_blocked_event(
+                    let event = self.make_blocked_event(
                         WEB_SCRAPE_ID,
                         &instruction.url,
                         parsed.host_str().unwrap_or(""),
@@ -705,6 +719,7 @@ impl WebScrapeExecutor {
     }
 
     fn make_blocked_event(
+        &self,
         tool: &str,
         url: &str,
         host: &str,
@@ -717,7 +732,7 @@ impl WebScrapeExecutor {
             kind: "egress",
             correlation_id: correlation_id.to_owned(),
             tool: tool.into(),
-            url: redact_url_for_log(url),
+            url: self.url_for_log(url),
             host: host.to_owned(),
             method: "GET".to_owned(),
             status: None,
@@ -780,7 +795,7 @@ impl WebScrapeExecutor {
                             kind: "egress",
                             correlation_id: correlation_id.to_owned(),
                             tool: tool.into(),
-                            url: redact_url_for_log(&current_url),
+                            url: self.url_for_log(&current_url),
                             host: current_host.clone(),
                             method: "GET".to_owned(),
                             status: None,
@@ -838,7 +853,7 @@ impl WebScrapeExecutor {
                                 kind: "egress",
                                 correlation_id: correlation_id.to_owned(),
                                 tool: tool.into(),
-                                url: redact_url_for_log(next_url.as_str()),
+                                url: self.url_for_log(next_url.as_str()),
                                 host: next_host,
                                 method: "GET".to_owned(),
                                 status: None,
@@ -871,7 +886,7 @@ impl WebScrapeExecutor {
                                 kind: "egress",
                                 correlation_id: correlation_id.to_owned(),
                                 tool: tool.into(),
-                                url: redact_url_for_log(next_url.as_str()),
+                                url: self.url_for_log(next_url.as_str()),
                                 host: next_host,
                                 method: "GET".to_owned(),
                                 status: None,
@@ -907,7 +922,7 @@ impl WebScrapeExecutor {
                         kind: "egress",
                         correlation_id: correlation_id.to_owned(),
                         tool: tool.into(),
-                        url: redact_url_for_log(&current_url),
+                        url: self.url_for_log(&current_url),
                         host: current_host.clone(),
                         method: "GET".to_owned(),
                         status: Some(status.as_u16()),
@@ -941,7 +956,7 @@ impl WebScrapeExecutor {
                             kind: "egress",
                             correlation_id: correlation_id.to_owned(),
                             tool: tool.into(),
-                            url: redact_url_for_log(&current_url),
+                            url: self.url_for_log(&current_url),
                             host: current_host.clone(),
                             method: "GET".to_owned(),
                             status: Some(status.as_u16()),
@@ -976,7 +991,7 @@ impl WebScrapeExecutor {
                     kind: "egress",
                     correlation_id: correlation_id.to_owned(),
                     tool: tool.into(),
-                    url: redact_url_for_log(&current_url),
+                    url: self.url_for_log(&current_url),
                     host: current_host.clone(),
                     method: "GET".to_owned(),
                     status: Some(status.as_u16()),
@@ -2364,6 +2379,54 @@ mod tests {
         let result = tool_error_to_audit_result(&err);
         assert_matches!(result, AuditResult::Error { message } if message.contains("connection refused")
         );
+    }
+
+    async fn audited_call_on(url: &str, secret: &str) -> String {
+        use zeph_sanitizer::secret_mask::{SecretCategory, SecretMaskRegistry};
+
+        let dir = tempfile::tempdir().unwrap();
+        let (logger, log_path) = make_file_audit_logger(&dir).await;
+        let registry = std::sync::Arc::new(SecretMaskRegistry::new());
+        registry.register("KEY", secret, SecretCategory::Password);
+        logger.attach_secret_mask(registry);
+        let executor = WebScrapeExecutor::new(&ScrapeConfig::default()).with_audit(logger);
+
+        let call = ToolCall {
+            tool_id: ToolName::new(FETCH_ID),
+            params: [("url".to_owned(), serde_json::json!(url))]
+                .into_iter()
+                .collect(),
+            attribution: CallAttribution::default(),
+            context: None,
+            tool_call_id: None,
+        };
+        let _ = executor.execute_tool_call(&call).await;
+        tokio::fs::read_to_string(&log_path).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn audited_url_masks_a_value_before_the_query_is_rebuilt() {
+        let log = audited_call_on(
+            "http://example.com/p?q=QJXWVKZP+MRTNBLGH",
+            "QJXWVKZP+MRTNBLGH",
+        )
+        .await;
+
+        assert!(log.contains("SECRET:"), "placeholder expected: {log}");
+        assert!(!log.contains("QJXW"), "value written rewritten: {log}");
+        assert!(!log.contains("MRTN"), "value written rewritten: {log}");
+    }
+
+    #[tokio::test]
+    async fn audited_url_with_a_placeholder_in_the_host_keeps_no_credentials() {
+        let log = audited_call_on(
+            "http://user:pw-zzzz@qjxwvkzpmrtn.example.com/?token=tok-zzzz",
+            "qjxwvkzpmrtn",
+        )
+        .await;
+
+        assert!(!log.contains("pw-zzzz"), "userinfo written: {log}");
+        assert!(!log.contains("tok-zzzz"), "query written: {log}");
     }
 
     #[tokio::test]

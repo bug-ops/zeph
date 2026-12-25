@@ -496,19 +496,7 @@ where
                 let fut = async move {
                     let _ = handler.execute(&serde_json::Value::Null).await;
                 };
-                let cell = std::sync::Arc::new(parking_lot::Mutex::new(Some(fut)));
-                sup.spawn(zeph_common::TaskDescriptor {
-                    name: "update_check",
-                    restart: zeph_common::RestartPolicy::RunOnce,
-                    factory: move || {
-                        let f = cell.lock().take();
-                        async move {
-                            if let Some(f) = f {
-                                f.await;
-                            }
-                        }
-                    },
-                });
+                sup.spawn_oneshot(std::sync::Arc::from("update_check"), move || fut);
             } else {
                 tokio::spawn(async move {
                     // EXEMPT(#5143): no-supervisor fallback for update_check

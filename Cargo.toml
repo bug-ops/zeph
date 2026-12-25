@@ -419,8 +419,8 @@ zeph-tui = { workspace = true, optional = true }
 zeph-worktree.workspace = true
 zeroize.workspace = true
 
-# signal-hook is only meaningful on Unix targets — the local-trace SIGTERM flush handler
-# (`src/tracing_init.rs::spawn_sigterm_flush_task`) is `#[cfg(unix)]`-gated, same scoping as
+# signal-hook is only meaningful on Unix targets — re-raising a stop signal
+# (`src/exit.rs::StopSignal::end_process`) is `#[cfg(unix)]`-gated, same scoping as
 # zeph-tools' `nix` dependency.
 [target.'cfg(unix)'.dependencies]
 signal-hook.workspace = true
@@ -434,6 +434,7 @@ qdrant-client = { workspace = true, features = ["serde"] }
 serial_test.workspace = true
 sqlx.workspace = true
 tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 tower = { workspace = true, features = ["util"] }
 tracing-test.workspace = true
 wiremock.workspace = true

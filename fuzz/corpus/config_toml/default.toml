@@ -969,8 +969,6 @@ critical_at = 10.0
 alert_threshold = 4.0
 # Consecutive Critical turns before hard auto-reset (FR-CG-010, default: 16)
 auto_recover_after_turns = 16
-# Inheritance factor applied to parent score when spawning a subagent (default: 0.5)
-subagent_inheritance_factor = 0.5
 
 [security.capability_scopes]
 # Strictness for tool-id pattern matching: "Strict", "Permissive", or "ProvisionalForDynamicNamespaces" (default)

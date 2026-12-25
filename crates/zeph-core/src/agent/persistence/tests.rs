@@ -3299,6 +3299,53 @@ mod image_persistence_strip {
         );
     }
 
+    #[tokio::test]
+    async fn memory_write_audit_preview_masks_a_value_across_the_cut() {
+        use zeph_sanitizer::secret_mask::{SecretCategory, SecretMaskRegistry};
+
+        let dir = tempfile::tempdir().unwrap();
+        let audit_path = dir.path().join("audit.jsonl");
+        let audit_config = zeph_tools::AuditConfig {
+            enabled: true,
+            destination: zeph_tools::AuditDestination::File(audit_path.clone()),
+            ..Default::default()
+        };
+        let logger = std::sync::Arc::new(
+            zeph_tools::AuditLogger::from_config(&audit_config, false)
+                .await
+                .unwrap(),
+        );
+        let secrets = std::sync::Arc::new(SecretMaskRegistry::new());
+        secrets.register("KEY", "QJXWVKZPMRTNBLGHDF", SecretCategory::Password);
+
+        let memory = test_memory(&AnyProvider::Mock(zeph_llm::mock::MockProvider::default())).await;
+        let cid = memory.sqlite().create_conversation().await.unwrap();
+        let mut agent = Agent::new(
+            mock_provider(vec![]),
+            MockChannel::new(vec![]),
+            create_test_registry(),
+            None,
+            5,
+            MockToolExecutor::no_tools(),
+        )
+        .with_memory(std::sync::Arc::new(memory), cid, 50, 5, 100)
+        .with_secret_registry(secrets)
+        .with_audit_logger(logger);
+        agent.services.security.consent_gate_config = zeph_config::ConsentGateConfig {
+            audit_all: true,
+            ..zeph_config::ConsentGateConfig::default()
+        };
+
+        let content = format!("{}QJXWVKZPMRTNBLGHDF", "a".repeat(110));
+        agent
+            .persist_message(Role::User, &content, &[], false)
+            .await;
+
+        let log = tokio::fs::read_to_string(&audit_path).await.unwrap();
+        assert!(log.contains("<SECRET:"), "placeholder expected: {log}");
+        assert!(!log.contains("QJXW"), "value written in part: {log}");
+    }
+
     // ── Disclosure-note branch coverage (issue #6557) ──────────────────────────────
     //
     // `persist_message_inner`'s disclosure block (store.rs, ~L250-266) sends an in-turn

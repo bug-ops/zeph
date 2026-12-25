@@ -4,14 +4,17 @@
 //! Trust-level enforcement layer for tool execution.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use zeph_common::{SkillName, ToolName, TurnTrustFloor};
 
 use crate::SkillTrustLevel;
 
+use crate::audit::{AuditEntry, AuditLogger};
 use crate::executor::{ToolCall, ToolError, ToolExecutor, ToolOutput};
 use crate::permissions::{AutonomyLevel, PermissionAction, PermissionPolicy};
 use crate::registry::{McpToolIdsHandle, ToolDef};
+use crate::verifier::PreDispatchBlock;
 
 /// Tools denied when a Quarantined skill is active, and the matching predicate.
 ///
@@ -236,6 +239,25 @@ impl ToolDirectory {
     }
 }
 
+/// Why the gate does not let a call run.
+enum Refusal {
+    /// The turn's trust floor forbids the tool; holds the message shown to the model.
+    Trust(String),
+    /// The permission policy denies the call; holds the call as the model sent it.
+    Denied(String),
+    /// The user has to approve the call first; holds the call as the model sent it.
+    Unconfirmed(String),
+}
+
+impl From<Refusal> for ToolError {
+    fn from(refusal: Refusal) -> Self {
+        match refusal {
+            Refusal::Trust(command) | Refusal::Denied(command) => Self::Blocked { command },
+            Refusal::Unconfirmed(command) => Self::ConfirmationRequired { command },
+        }
+    }
+}
+
 /// Wraps an inner `ToolExecutor` and applies trust-level permission overlays.
 pub struct TrustGateExecutor<T: ToolExecutor> {
     inner: T,
@@ -247,6 +269,7 @@ pub struct TrustGateExecutor<T: ToolExecutor> {
     /// the handle published by the agent's single MCP tool-list writer.
     mcp_tool_ids: Option<McpToolIdsHandle>,
     tool_directory: Option<ToolDirectory>,
+    audit: Option<Arc<AuditLogger>>,
 }
 
 impl<T: ToolExecutor + std::fmt::Debug> std::fmt::Debug for TrustGateExecutor<T> {
@@ -257,6 +280,7 @@ impl<T: ToolExecutor + std::fmt::Debug> std::fmt::Debug for TrustGateExecutor<T>
             .field("effective_trust", &self.effective_trust())
             .field("mcp_tool_ids", &self.mcp_tool_ids)
             .field("tool_directory", &self.tool_directory)
+            .field("audit", &self.audit)
             .finish()
     }
 }
@@ -270,7 +294,35 @@ impl<T: ToolExecutor> TrustGateExecutor<T> {
             effective_trust: TurnTrustFloor::new(SkillTrustLevel::Trusted),
             mcp_tool_ids: None,
             tool_directory: None,
+            audit: None,
         }
+    }
+
+    /// Records every structured tool call the gate refuses in the audit log.
+    ///
+    /// The executors the gate wraps never see a call it refuses, so only the gate can log the
+    /// refusal. A request for confirmation is not a refusal and writes nothing.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::sync::Arc;
+    /// use zeph_tools::{
+    ///     AuditConfig, AuditLogger, PermissionPolicy, ShellConfig, ShellExecutor,
+    ///     TrustGateExecutor,
+    /// };
+    ///
+    /// # async fn demo() -> std::io::Result<()> {
+    /// let audit = Arc::new(AuditLogger::from_config(&AuditConfig::default(), false).await?);
+    /// let shell = ShellExecutor::new(&ShellConfig::default());
+    /// let gate = TrustGateExecutor::new(shell, PermissionPolicy::default()).with_audit(audit);
+    /// # Ok(())
+    /// # }
+    /// ```
+    #[must_use]
+    pub fn with_audit(mut self, audit: Arc<AuditLogger>) -> Self {
+        self.audit = Some(audit);
+        self
     }
 
     /// Matches the path rules of the tools in `directory` against that directory.
@@ -341,24 +393,9 @@ impl<T: ToolExecutor> TrustGateExecutor<T> {
     /// the policy itself is intentionally kept — `active_skills` is used only to make the
     /// denial message name the turn's active skill set instead of misattributing the block to
     /// `tool_id` itself.
-    fn check_trust(&self, call: &ToolCall) -> Result<(), ToolError> {
+    fn check_trust(&self, call: &ToolCall) -> Result<(), Refusal> {
+        self.check_trust_floor(call)?;
         let tool_id = call.tool_id.as_str();
-        let active_skills = &call.attribution.active_skills;
-        match self.effective_trust() {
-            SkillTrustLevel::Blocked => {
-                return Err(ToolError::Blocked {
-                    command: "all tools blocked (trust=blocked)".to_owned(),
-                });
-            }
-            SkillTrustLevel::Quarantined
-                if is_quarantine_denied(tool_id) || self.is_mcp_tool(tool_id) =>
-            {
-                return Err(ToolError::Blocked {
-                    command: quarantine_denial_message(tool_id, active_skills),
-                });
-            }
-            _ => {}
-        }
 
         // PermissionPolicy was designed for the bash tool. In Supervised mode, tools
         // without explicit rules default to Ask, which incorrectly blocks MCP/LSP tools
@@ -390,13 +427,55 @@ impl<T: ToolExecutor> TrustGateExecutor<T> {
         let input = RuleInput::of(tool_id, &call.params, tool_dir);
         match input.decide(&self.policy, tool_id) {
             PermissionAction::Allow => Ok(()),
-            PermissionAction::Ask => Err(ToolError::ConfirmationRequired {
-                command: input.shown,
-            }),
-            _ => Err(ToolError::Blocked {
-                command: input.shown,
-            }),
+            PermissionAction::Ask => Err(Refusal::Unconfirmed(input.shown)),
+            _ => Err(Refusal::Denied(input.shown)),
         }
+    }
+
+    /// The part of [`check_trust`](Self::check_trust) that a user's approval does not lift.
+    fn check_trust_floor(&self, call: &ToolCall) -> Result<(), Refusal> {
+        let tool_id = call.tool_id.as_str();
+        match self.effective_trust() {
+            SkillTrustLevel::Blocked => Err(Refusal::Trust(
+                "all tools blocked (trust=blocked)".to_owned(),
+            )),
+            SkillTrustLevel::Quarantined
+                if is_quarantine_denied(tool_id) || self.is_mcp_tool(tool_id) =>
+            {
+                Err(Refusal::Trust(quarantine_denial_message(
+                    tool_id,
+                    &call.attribution.active_skills,
+                )))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Audits `refusal` and turns it into the error the caller gets.
+    async fn refuse(&self, call: &ToolCall, refusal: Refusal) -> ToolError {
+        let reason = match &refusal {
+            Refusal::Trust(message) => Some(message.clone()),
+            Refusal::Denied(_) => Some("denied by permission policy".to_owned()),
+            Refusal::Unconfirmed(_) => None,
+        };
+        if let (Some(audit), Some(reason)) = (&self.audit, reason) {
+            let block = PreDispatchBlock {
+                tool: call.tool_id.clone(),
+                verifier: "trust_gate",
+                reason,
+                args_json: audit.params_text(&call.params),
+                attribution: call.attribution.clone(),
+            };
+            let entry = AuditEntry {
+                mcp_server_id: self
+                    .mcp_tool_ids
+                    .as_ref()
+                    .and_then(|ids| ids.server_of(call.tool_id.as_str())),
+                ..AuditEntry::pre_execution_block(&block)
+            };
+            audit.log(&entry).await;
+        }
+        refusal.into()
     }
 }
 
@@ -444,7 +523,9 @@ impl<T: ToolExecutor> ToolExecutor for TrustGateExecutor<T> {
     }
 
     async fn execute_tool_call(&self, call: &ToolCall) -> Result<Option<ToolOutput>, ToolError> {
-        self.check_trust(call)?;
+        if let Err(refusal) = self.check_trust(call) {
+            return Err(self.refuse(call, refusal).await);
+        }
         self.inner.execute_tool_call(call).await
     }
 
@@ -452,27 +533,9 @@ impl<T: ToolExecutor> ToolExecutor for TrustGateExecutor<T> {
         &self,
         call: &ToolCall,
     ) -> Result<Option<ToolOutput>, ToolError> {
-        // Bypass check_trust: caller already obtained user approval.
-        // Still enforce Blocked/Quarantined trust level constraints. This match intentionally
-        // mirrors check_trust's Blocked/Quarantined branches above — keep the two in sync.
-        match self.effective_trust() {
-            SkillTrustLevel::Blocked => {
-                return Err(ToolError::Blocked {
-                    command: "all tools blocked (trust=blocked)".to_owned(),
-                });
-            }
-            SkillTrustLevel::Quarantined
-                if is_quarantine_denied(call.tool_id.as_str())
-                    || self.is_mcp_tool(call.tool_id.as_str()) =>
-            {
-                return Err(ToolError::Blocked {
-                    command: quarantine_denial_message(
-                        call.tool_id.as_str(),
-                        &call.attribution.active_skills,
-                    ),
-                });
-            }
-            _ => {}
+        // The caller already obtained user approval, so only the trust floor applies.
+        if let Err(refusal) = self.check_trust_floor(call) {
+            return Err(self.refuse(call, refusal).await);
         }
         self.inner.execute_tool_call_confirmed(call).await
     }
@@ -511,10 +574,7 @@ impl<T: ToolExecutor> ToolExecutor for TrustGateExecutor<T> {
     /// executing the tool. The speculative engine calls this to skip dispatch for tools
     /// that require user approval.
     fn requires_confirmation(&self, call: &crate::executor::ToolCall) -> bool {
-        matches!(
-            self.check_trust(call),
-            Err(ToolError::ConfirmationRequired { .. })
-        )
+        matches!(self.check_trust(call), Err(Refusal::Unconfirmed(_)))
     }
 }
 
@@ -1743,5 +1803,51 @@ mod tests {
         let policy = PermissionPolicy::default().with_autonomy(AutonomyLevel::ReadOnly);
         let result = bash_stdin_through(policy, SkillTrustLevel::Trusted).await;
         assert_matches!(result, Err(ToolError::Blocked { .. }));
+    }
+
+    /// The tool loop resolves secret placeholders before dispatch, so a refused call arrives with
+    /// the values themselves.
+    #[tokio::test]
+    async fn audited_refusals_hold_placeholders_for_registered_secrets() {
+        use zeph_sanitizer::secret_mask::{SecretCategory, SecretMaskRegistry};
+
+        let secret = r#"pa"ss\word-0123456789"#;
+        let registry = Arc::new(SecretMaskRegistry::new());
+        registry.register("KEY", secret, SecretCategory::Password);
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit.jsonl");
+        let config = crate::config::AuditConfig {
+            destination: crate::config::AuditDestination::File(path.clone()),
+            ..Default::default()
+        };
+        let logger = Arc::new(AuditLogger::from_config(&config, false).await.unwrap());
+        logger.attach_secret_mask(Arc::clone(&registry));
+
+        let gate =
+            TrustGateExecutor::new(MockExecutor, PermissionPolicy::default()).with_audit(logger);
+        gate.set_effective_trust(SkillTrustLevel::Blocked);
+        // The second secret straddles the 500-character cut.
+        for command in [
+            format!("login {secret}"),
+            format!("{} {secret}", "a".repeat(480)),
+        ] {
+            let call = make_call_with_cmd("bash", &command);
+            gate.execute_tool_call(&call).await.unwrap_err();
+        }
+
+        let log = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(log.lines().count(), 2);
+        assert!(
+            !log.contains("ss\\"),
+            "part of the secret was written: {log}"
+        );
+        let entry: serde_json::Value = serde_json::from_str(log.lines().next().unwrap()).unwrap();
+        assert!(
+            entry["command"]
+                .as_str()
+                .unwrap()
+                .contains("<SECRET:password:")
+        );
     }
 }

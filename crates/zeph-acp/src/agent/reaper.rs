@@ -23,6 +23,17 @@ const CONNECTION_DRAIN_TIMEOUT: Duration = Duration::from_secs(20);
 /// a kill, the wait for the exit and a release, each bounded by 5 s.
 const TERMINAL_DRAIN_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// Longest a closing connection takes to drain its sessions and the terminal requests of their
+/// commands: the time a server must leave its listener open for the replies of the drain.
+///
+/// # Examples
+///
+/// ```
+/// assert!(zeph_acp::CONNECTION_CLOSE_TIMEOUT > std::time::Duration::from_secs(20));
+/// ```
+pub const CONNECTION_CLOSE_TIMEOUT: Duration =
+    Duration::from_secs(CONNECTION_DRAIN_TIMEOUT.as_secs() + TERMINAL_DRAIN_TIMEOUT.as_secs());
+
 impl ZephAcpAgentState {
     /// Spawn a background task that periodically evicts idle sessions.
     ///

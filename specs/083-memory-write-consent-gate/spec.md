@@ -106,7 +106,7 @@ recorded" (legacy rows, not-yet-migrated writers) — **never** interpreted as t
 The interactive `memory_save` tool requires `Channel::confirm` (via the existing
 `ToolError::ConfirmationRequired`/`handle_confirmation_phase` protocol) when the current turn's
 tool output reached `confirm_threshold` (default `external_untrusted`). Tracked via a
-turn-scoped `MemoryConsentTrustSlot` (`Arc<RwLock<u8>>`, the `ContentTrustLevel` discriminant)
+turn-scoped `MemoryConsentTrustSlot` (`Arc<RwLock<ContentTrustLevel>>`)
 shared between `Agent` and `MemoryToolExecutor` — the latter has no `&Agent` access (the
 `ToolExecutor` trait is deliberately object-safe). The model-supplied `role` field on a
 `memory_save` call is never trusted as a provenance signal.

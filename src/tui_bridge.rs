@@ -2,7 +2,11 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 #[cfg(feature = "tui")]
+use std::ops::ControlFlow;
+#[cfg(feature = "tui")]
 use std::time::Duration;
+#[cfg(feature = "tui")]
+use tokio_util::sync::CancellationToken;
 
 #[cfg(feature = "tui")]
 use crate::bootstrap::warmup_provider;
@@ -97,6 +101,80 @@ pub(crate) async fn run_with_early_tui(
     result
 }
 
+/// Runs `work` unless the early TUI ends first, which drops `work`: quitting a TUI that shows a
+/// startup step must not wait for that step (#7496).
+///
+/// `Break` carries the result of the ended TUI, whose handle leaves the slot so that it is not
+/// awaited a second time.
+#[cfg(feature = "tui")]
+pub(crate) async fn unless_tui_ends<T>(
+    slot: &mut Option<EarlyTuiHandle>,
+    work: impl Future<Output = T>,
+) -> ControlFlow<anyhow::Result<()>, T> {
+    let Some(early) = slot.as_mut() else {
+        return ControlFlow::Continue(work.await);
+    };
+    let ended = tokio::select! {
+        biased;
+        ended = &mut early.tui_done => ended,
+        output = work => return ControlFlow::Continue(output),
+    };
+    *slot = None;
+    ControlFlow::Break(
+        ended.unwrap_or_else(|_| Err(anyhow::anyhow!("TUI thread exited without sending result"))),
+    )
+}
+
+/// Runs `work` unless `/exit` or `/quit` is typed first, which drops `work`: no agent reads the
+/// input yet, so the command would otherwise wait for the step to end (#7496).
+#[cfg(feature = "tui")]
+pub(crate) async fn unless_exit_typed<T>(
+    input: Option<&mut zeph_tui::TuiChannel>,
+    work: impl Future<Output = T>,
+) -> ControlFlow<(), T> {
+    let Some(channel) = input else {
+        return ControlFlow::Continue(work.await);
+    };
+    tokio::select! {
+        biased;
+        () = channel.exit_requested() => ControlFlow::Break(()),
+        output = work => ControlFlow::Continue(output),
+    }
+}
+
+/// Stops the TUI from outside the session that started it, which a stop signal drops.
+#[cfg(feature = "tui")]
+pub(crate) struct TuiStopper {
+    agent_tx: tokio::sync::mpsc::Sender<zeph_tui::AgentEvent>,
+    /// Cancelled when the TUI thread ends, whatever the outcome.
+    exited: CancellationToken,
+}
+
+#[cfg(feature = "tui")]
+impl TuiStopper {
+    pub(crate) fn new(
+        agent_tx: tokio::sync::mpsc::Sender<zeph_tui::AgentEvent>,
+        exited: CancellationToken,
+    ) -> Self {
+        Self { agent_tx, exited }
+    }
+
+    /// Asks the TUI to quit and waits for it to restore the terminal.
+    #[tracing::instrument(name = "exit.tui_stop", skip_all)]
+    pub(crate) async fn stop(self) {
+        let stopped = tokio::time::timeout(TUI_EXIT_TIMEOUT, async {
+            if self.agent_tx.send(AgentEvent::Shutdown).await.is_err() {
+                tracing::debug!("TUI event channel already closed");
+            }
+            self.exited.cancelled().await;
+        })
+        .await;
+        if stopped.is_err() {
+            tracing::warn!("TUI did not exit in time; the terminal may need `reset`");
+        }
+    }
+}
+
 /// Resolve the TUI [`Theme`](zeph_tui::theme::Theme) from the config section `[tui.theme]`.
 ///
 /// Returns the resolved theme, the palette name (for cycle tracking), and the effective colour
@@ -174,7 +252,7 @@ async fn stop_tui(
 pub(crate) fn start_tui_early(
     tui_handle: &mut TuiHandle,
     config: &zeph_core::config::Config,
-) -> EarlyTuiHandle {
+) -> (EarlyTuiHandle, TuiStopper) {
     let (event_tx, event_rx) = tokio::sync::mpsc::channel(256);
     let reader = zeph_tui::EventReader::new(event_tx, Duration::from_millis(100));
     std::thread::spawn(move || reader.run());
@@ -203,9 +281,12 @@ pub(crate) fn start_tui_early(
     let _ = agent_tx.try_send(lane_set(ProducerLane::Bootstrap, "Starting up..."));
 
     let (done_tx, done_rx) = tokio::sync::oneshot::channel::<anyhow::Result<()>>();
+    let exited = CancellationToken::new();
+    let exit_guard = exited.clone().drop_guard();
     std::thread::Builder::new()
         .name("zeph-tui".into())
         .spawn(move || {
+            let _exit_guard = exit_guard;
             let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
@@ -218,10 +299,12 @@ pub(crate) fn start_tui_early(
         })
         .expect("spawn tui thread");
 
-    EarlyTuiHandle {
+    let stopper = TuiStopper::new(agent_tx.clone(), exited);
+    let early = EarlyTuiHandle {
         tui_done: done_rx,
         agent_tx,
-    }
+    };
+    (early, stopper)
 }
 
 /// Warms up the provider, signals readiness, then shows embed backfill status until done.
@@ -549,9 +632,13 @@ async fn deep_link_notification_task(
 pub(crate) async fn forward_status_to_stderr(mut rx: StatusReceiver) {
     while let Some(event) = rx.next_event().await {
         match event {
-            StatusEvent::Update(StatusUpdate::Set(text)) => eprintln!("[status] {text}"),
+            StatusEvent::Update(StatusUpdate::Set(text)) => {
+                zeph_channels::console::err_line(format_args!("[status] {text}"));
+            }
             StatusEvent::Update(StatusUpdate::Clear) => {}
-            StatusEvent::Notice(text) => eprintln!("[notice] {text}"),
+            StatusEvent::Notice(text) => {
+                zeph_channels::console::err_line(format_args!("[notice] {text}"));
+            }
         }
     }
 }
@@ -712,6 +799,83 @@ pub(crate) async fn forward_tool_events_to_tui(
 mod tests {
     use super::*;
     use std::assert_matches;
+
+    fn early_tui() -> (
+        tokio::sync::oneshot::Sender<anyhow::Result<()>>,
+        Option<EarlyTuiHandle>,
+    ) {
+        let (agent_tx, _) = tokio::sync::mpsc::channel(1);
+        let (done_tx, tui_done) = tokio::sync::oneshot::channel();
+        (done_tx, Some(EarlyTuiHandle { tui_done, agent_tx }))
+    }
+
+    /// #7496: a startup step that never ends is dropped when the TUI quits.
+    #[tokio::test]
+    async fn a_tui_that_quits_drops_the_startup_step() {
+        let (done_tx, mut slot) = early_tui();
+        let dropped = tokio_util::sync::CancellationToken::new();
+        let guard = dropped.clone().drop_guard();
+        done_tx.send(Ok(())).unwrap();
+
+        let raced = unless_tui_ends(&mut slot, async move {
+            let _guard = guard;
+            std::future::pending::<()>().await;
+        })
+        .await;
+
+        assert_matches!(raced, ControlFlow::Break(Ok(())));
+        assert!(slot.is_none());
+        assert!(dropped.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn a_startup_step_that_ends_keeps_the_tui() {
+        let (_done_tx, mut slot) = early_tui();
+
+        let raced = unless_tui_ends(&mut slot, async { 7 }).await;
+
+        assert_matches!(raced, ControlFlow::Continue(7));
+        assert!(slot.is_some());
+    }
+
+    fn typed_input(lines: &[&str]) -> (zeph_tui::TuiChannel, tokio::sync::mpsc::Sender<String>) {
+        let (user_tx, user_rx) = tokio::sync::mpsc::channel(4);
+        for line in lines {
+            user_tx.try_send((*line).to_owned()).unwrap();
+        }
+        let (agent_tx, _) = tokio::sync::mpsc::channel(1);
+        (zeph_tui::TuiChannel::new(user_rx, agent_tx), user_tx)
+    }
+
+    /// #7496: `/exit` typed during a startup step drops the step.
+    #[tokio::test]
+    async fn a_typed_exit_drops_the_startup_step() {
+        for command in ["/exit", "/quit "] {
+            let (mut channel, _user_tx) = typed_input(&["hello", command]);
+
+            let raced = unless_exit_typed(Some(&mut channel), std::future::pending::<()>()).await;
+
+            assert_matches!(raced, ControlFlow::Break(()));
+        }
+    }
+
+    #[tokio::test]
+    async fn other_input_typed_during_a_startup_step_stays_ahead_of_later_input() {
+        let (mut channel, user_tx) = typed_input(&["first", "second"]);
+
+        let raced = unless_exit_typed(Some(&mut channel), async {
+            tokio::task::yield_now().await;
+            7
+        })
+        .await;
+        user_tx.try_send("third".to_owned()).unwrap();
+
+        assert_matches!(raced, ControlFlow::Continue(7));
+        let queued: Vec<String> = std::iter::from_fn(|| channel.try_recv())
+            .map(|message| message.text)
+            .collect();
+        assert_eq!(queued, ["first", "second", "third"]);
+    }
 
     #[tokio::test]
     async fn stop_tui_returns_after_the_tui_has_restored_the_terminal() {

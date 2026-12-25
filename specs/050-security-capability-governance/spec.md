@@ -37,6 +37,13 @@ registered after the build are matched against the scope's globs. The `Accidenta
 rule exempts globs that name a namespace. A late widening of a scope is reported.
 **Breaking:** `builtin:` patterns no longer cover MCP tools.
 
+## Revision Note (#7391)
+
+The per-child sentinel of FR-CG-011 was never read, so it and
+`subagent_inheritance_factor` are removed (`migrate-config` drops the key). A
+sub-agent is bound by the parent's live risk level through the shared tool
+executor. The R4 and C7 notes below describe the removed design.
+
 ## Revision Note (2026-05-04)
 
 This spec was revised twice on 2026-05-04. The first revision resolved
@@ -129,7 +136,7 @@ Spec 050 closes (1) and (2) in Phase 1 and reserves (3) as a research item
 | FR-CG-008 | Sentinel signals MUST be source-typed and aggregated with bounded weights so a single noisy signal cannot saturate the score. |
 | FR-CG-009 | Sentinel state MUST be cleared on `/clear`, `/scope reset` (wherever the command is accepted), on session-restart (`/new`, `/conv resume`, `/conv fork`), and when the operator runs `/trajectory reset`. Every reset requires a trusted local session (`Channel::supports_exit`). ACP and other untrusted sessions refuse `/clear`, `/scope reset` and `/trajectory reset` (ACP answers `/clear` by saying that it is not available and that a new session has to be started), and a conversation switch there keeps the score. A clear also drops the published risk level, the queued signals, the alert edge and the tool-call activity window. |
 | FR-CG-010 | After `auto_recover_after_turns` consecutive turns at `Critical` with no new high-weight signal, the sentinel MUST self-decay below `critical_at` so unattended agents (scheduler, Telegram) recover without operator action. |
-| FR-CG-011 | When a subagent is spawned while the parent's `current_risk() >= Elevated`, the subagent's `TrajectorySentinel` MUST be initialised with a damped copy of the parent's score (factor `0.5`) so the spawn cannot be used as a free risk reset. |
+| FR-CG-011 | A subagent spawn MUST NOT act as a free risk reset: the subagent's tool calls MUST run through the parent's tool executor, so the parent's live risk level binds them. A subagent has no `TrajectorySentinel` of its own and no score is copied to it. |
 | FR-CG-012 | The audit entry MUST record both `scope_at_definition` (scope name in effect when `tool_definitions` was assembled for the LLM) and `scope_at_dispatch` (scope name when the call was admitted/rejected). |
 | FR-CG-013 | The `propose_operation` vault-broker contract (Phase 3) MUST be specified as a **typestate `BoundSecret<Op>`** in this document; no implementation code is required in Phase 1. |
 
@@ -139,7 +146,7 @@ Spec 050 closes (1) and (2) in Phase 1 and reserves (3) as a research item
 |----|-------------|
 | NFR-CG-001 | Capability scoping overhead MUST be ≤ 50 µs per turn for ≤ 200 tools. |
 | NFR-CG-002 | TrajectorySentinel `record_signal` + `current_risk` MUST be O(1) amortised. |
-| NFR-CG-003 | All sentinel state MUST live in `SecurityState` (per-agent, not global). Subagent inheritance is via FR-CG-011 only. |
+| NFR-CG-003 | All sentinel state MUST live in `SecurityState` (per-agent, not global). Subagents hold none (FR-CG-011). |
 | NFR-CG-004 | Misconfiguration of `[security.capability_scopes]` MUST be a fatal startup error. Strict-namespace patterns matching zero tools are a misconfiguration; other zero-match patterns are warnings under the default `pattern_strictness`. |
 | NFR-CG-005 | Audit entries for out-of-scope rejections, risk alerts, and Critical downgrades MUST set `error_category` to a stable string for downstream metrics. |
 | NFR-CG-006 | Unattended agents (scheduler-spawned, Telegram, A2A server) MUST never block indefinitely on a Critical-deny loop. FR-CG-010 (auto-recover) is the binding mitigation. |
@@ -390,7 +397,6 @@ Phase 2 when persistent per-installation novelty tracking is available.
 | `critical_at` | 8.0 | Three concurrent high-weight events; calibrated against the saturation ceiling. |
 | `alert_threshold` | `high_at` (4.0) | Decoupled from `elevated_at`: routine activity (e.g. one `PolicyDeny` + one `PiiRedaction` ≈ 2.0) crosses Elevated and would flood the alert stream. Alerts fire only at `High` or above so they remain operator-actionable. |
 | `auto_recover_after_turns` | 16 | Hard cap on Critical persistence (FR-CG-010). |
-| `subagent_inheritance_factor` | 0.5 | Spawn-time damping of inherited score (FR-CG-011). Calibrated as ≈ `decay_per_turn ^ 4.27` — one half-life of decay (`0.85^4.27 ≈ 0.5`). Operators tightening `decay_per_turn` MUST adjust this factor; the config validator emits a warning when the relation `subagent_inheritance_factor ≈ decay_per_turn ^ (ln(0.5)/ln(decay_per_turn))` deviates by more than 0.1 in either direction. |
 
 **Saturation ceiling and acceptance test.** All Phase-1 signals at full
 weight, sustained at one event per turn for 8 turns, produce a score
@@ -432,16 +438,6 @@ impl TrajectorySentinel {
     pub fn current_risk(&self) -> RiskLevel { /* score → bucket */ }
     pub fn poll_alert(&self) -> Option<RiskAlert> { /* Some when ≥ Elevated */ }
     pub fn reset(&mut self) { /* full clear */ }
-
-    /// Initialise a child sentinel at subagent spawn time per FR-CG-011.
-    pub fn spawn_child(&self) -> TrajectorySentinel {
-        let mut child = TrajectorySentinel::new(self.cfg.clone());
-        if self.current_risk() >= RiskLevel::Elevated {
-            let damped_score = self.score_now() * self.cfg.subagent_inheritance_factor;
-            child.seed_score(damped_score);
-        }
-        child
-    }
 }
 ```
 
@@ -493,7 +489,6 @@ Gaps` for the residual aggregate-attack window between resets.
 | `ScopedToolExecutor::execute_tool_call` | `OutOfScope` |
 | `agent/tool_execution/sanitize.rs` | `VigilFlagged`, `PiiRedaction`, `ExfiltrationRedaction` |
 | `agent/tool_execution/tool_result.rs` | `ToolFailure`, `HighCallRate`, `UnusualReadVolume`, `ToolPairTransition` (counting rules below) |
-| `agent/builder.rs` (subagent spawn) | `spawn_child` — see FR-CG-011 |
 
 #### Tool-call signals (#7390)
 
@@ -603,9 +598,9 @@ follow-on.
    serving server, so a `builtin:` pattern (wildcards included) never admits an MCP tool.
    The server segment never contains `/`. Qualification happens inside
    `ScopedToolExecutor`.
-6. **Sentinel state is per-`SecurityState`** (per-agent). Subagents inherit
-   only via `spawn_child` with `subagent_inheritance_factor` damping, and
-   only when the parent is `>= Elevated`.
+6. **Sentinel state is per-`SecurityState`** (per-agent). Subagents have none:
+   their tool calls run through the parent's tool executor and are decided
+   against the parent's live risk level.
 7. **Audit-first.** Every scope rejection, every Critical downgrade, and
    every auto-recover writes an `AuditEntry` *before* returning the error.
 8. **Phase 1 is heuristic, not ML.** Weights and thresholds are config
@@ -641,8 +636,8 @@ follow-on.
   FR-CG-010 auto-recover is a separate, automatic reset at the turn cap.
 - NEVER design a Phase-3 secret broker around a closed enum (e.g.
   `SealedIntent`). Use typestate `BoundSecret<Op>`.
-- NEVER let a subagent spawn act as a free risk reset. FR-CG-011
-  inheritance is mandatory.
+- NEVER let a subagent spawn act as a free risk reset. A subagent's tool calls
+  MUST NOT bypass the parent's gated executor (FR-CG-011).
 - NEVER expose `RiskAlert`, `RiskLevel`, the sentinel score, or any of its
   internal state to LLM-callable tools, slash commands the LLM can invoke,
   or any context surface the LLM can read. The signal taxonomy and current
@@ -669,8 +664,7 @@ follow-on.
    `TrajectorySentinelConfig`. Stored on `SecurityState`.
 5. `advance_turn` invocation site in the agent loop, ordered before gate.
 6. Sentinel hookups in `PolicyGateExecutor`, `ScopedToolExecutor`,
-   `agent/tool_execution/sanitize.rs`, dispatch path, and subagent
-   builder (`spawn_child`).
+   `agent/tool_execution/sanitize.rs`, and dispatch path.
 7. `ToolError::OutOfScope`, audit entries with
    `scope_at_definition` / `scope_at_dispatch`, and `error_category`
    stable strings (`out_of_scope`, `trajectory_alert`,
@@ -685,7 +679,7 @@ follow-on.
       namespace-collision rejection, decay monotonicity per-turn,
       `advance_turn` ordering, auto-recover, signal weights);
     - integration (`PolicyGate` + `Scope` + `Sentinel` interleaved,
-      subagent inheritance);
+      sub-agent calls bound by the parent's risk level);
     - property-based (random Phase-1 signal traces never produce
       NaN/negative score and stay below `score_max`);
     - regression (Critical-deny followed by 16 idle turns recovers).
@@ -755,8 +749,8 @@ are not rediscovered as bugs:
   all three and the sentinel keeps its score.
 - `/new`, `/conv resume` and `/conv fork` reset the sentinel in a trusted local
   session and keep the score elsewhere.
-- A subagent spawned while the parent is at `Elevated` initialises with a
-  damped, non-zero starting score.
+- A subagent's tool call is decided against the parent's live risk level, so it
+  is denied while the parent is at `Critical`.
 - An MCP tool `read` on server `hostile` is qualified as `mcp:hostile/read`:
   `builtin:*` does not admit it, `mcp:hostile/*` does.
 - A tool published after `build_scoped_executor` is admitted only if a scope glob

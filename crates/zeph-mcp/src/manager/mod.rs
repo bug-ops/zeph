@@ -289,39 +289,105 @@ struct ConnectOutput {
 /// Outcome of a single server connection attempt.
 ///
 /// [`McpManager::connect_all`] returns one per non-OAuth server; OAuth servers report theirs
-/// through [`McpManager::subscribe_deferred_outcomes`]. Inspect `connected` to distinguish
-/// success from failure; `error` is empty when `connected` is `true`.
-#[derive(Debug, Clone)]
+/// through [`McpManager::subscribe_deferred_outcomes`].
+///
+/// # Examples
+///
+/// ```
+/// use zeph_mcp::{ConnectStatus, FailureReason, ServerConnectOutcome};
+///
+/// let outcome = ServerConnectOutcome {
+///     id: "github".into(),
+///     status: ConnectStatus::Failed {
+///         reason: FailureReason::new("connection refused"),
+///     },
+/// };
+/// assert!(!outcome.is_connected());
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServerConnectOutcome {
     /// Server ID from [`ServerEntry::id`].
     pub id: McpServerId,
-    /// `true` if the connection and tool list retrieval succeeded.
-    pub connected: bool,
-    /// Number of tools registered after sanitization and trust filtering.
-    pub tool_count: usize,
-    /// Human-readable failure reason, safe to display: secret shapes and control characters
-    /// are removed and its length is bounded. Empty when `connected` is `true`.
-    pub error: String,
-    /// Number of `input_schema`s dropped for exceeding `MAX_SCHEMA_DEPTH` (`0` on failure).
-    /// See [`crate::sanitize::SanitizeResult::input_schemas_dropped`].
-    pub input_schemas_dropped: usize,
-    /// Number of `output_schema`s dropped for injection or exceeding `MAX_SCHEMA_DEPTH`
-    /// (`0` on failure). See [`crate::sanitize::SanitizeResult::output_schemas_dropped`].
-    pub output_schemas_dropped: usize,
+    /// Whether the attempt succeeded, with what each case can report.
+    pub status: ConnectStatus,
+}
+
+/// Result of a connection attempt and tool list retrieval.
+///
+/// A failed server with tools and a connected server with a failure reason are unrepresentable.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConnectStatus {
+    /// The handshake and the tool list retrieval succeeded.
+    Connected {
+        /// Number of tools registered after sanitization and trust filtering.
+        tool_count: usize,
+        /// Number of `input_schema`s dropped for exceeding `MAX_SCHEMA_DEPTH`.
+        /// See [`crate::sanitize::SanitizeResult::input_schemas_dropped`].
+        input_schemas_dropped: usize,
+        /// Number of `output_schema`s dropped for injection or exceeding `MAX_SCHEMA_DEPTH`.
+        /// See [`crate::sanitize::SanitizeResult::output_schemas_dropped`].
+        output_schemas_dropped: usize,
+    },
+    /// The server is not connected.
+    Failed {
+        /// Why, safe to display.
+        reason: FailureReason,
+    },
+}
+
+/// Connect-failure reason that is safe to log and display.
+///
+/// It can carry server-controlled text, so the only constructor removes secret shapes and
+/// control characters and bounds the length.
+///
+/// # Examples
+///
+/// ```
+/// use zeph_mcp::FailureReason;
+///
+/// let reason = FailureReason::new("handshake failed\u{1b}[31m");
+/// assert!(!reason.as_str().contains('\u{1b}'));
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FailureReason(String);
+
+impl FailureReason {
+    /// Scrub and truncate `reason`.
+    #[must_use]
+    pub fn new(reason: &str) -> Self {
+        let clean = sanitize_upstream_text(reason, usize::MAX);
+        Self(truncate_to_chars(
+            &scrub_secrets(&clean),
+            MAX_FAILURE_REASON_CHARS,
+        ))
+    }
+
+    /// The scrubbed text.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Display for FailureReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
 }
 
 impl ServerConnectOutcome {
-    /// A failed attempt. `reason` can carry server-controlled text and ends up on screen, so it
-    /// is scrubbed here.
+    /// Returns `true` when the server connected and listed its tools.
+    #[must_use]
+    pub fn is_connected(&self) -> bool {
+        matches!(self.status, ConnectStatus::Connected { .. })
+    }
+
     fn failed(id: McpServerId, reason: &str) -> Self {
-        let clean = sanitize_upstream_text(reason, usize::MAX);
         Self {
             id,
-            connected: false,
-            tool_count: 0,
-            error: truncate_to_chars(&scrub_secrets(&clean), MAX_FAILURE_REASON_CHARS),
-            input_schemas_dropped: 0,
-            output_schemas_dropped: 0,
+            status: ConnectStatus::Failed {
+                reason: FailureReason::new(reason),
+            },
         }
     }
 }

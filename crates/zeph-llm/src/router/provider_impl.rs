@@ -691,25 +691,8 @@ impl LlmProvider for RouterProvider {
         "router"
     }
 
-    // Names the provider that served the latest response, falling back to the tool path's
-    // `last_active_provider` while no response is recorded. Concurrent dispatch on a shared
-    // slot is last-writer-wins.
     fn effective_model_identifier(&self) -> &str {
-        let Some(name) = self.serving_provider_name() else {
-            return "router";
-        };
-        self.state
-            .providers
-            .iter()
-            .find(|p| p.name() == name)
-            .map(LlmProvider::model_identifier)
-            .or_else(|| {
-                self.coe
-                    .as_ref()
-                    .filter(|c| c.secondary.name() == name)
-                    .map(|c| c.secondary_model.as_str())
-            })
-            .unwrap_or("router")
+        self.serving_model().unwrap_or("router")
     }
 
     fn supports_tool_use(&self) -> bool {

@@ -185,18 +185,8 @@ async fn run_foreground(
             }
             let _ = shutdown_tx.send(true);
         };
-        let cell = std::sync::Arc::new(parking_lot::Mutex::new(Some(signal_fut)));
-        sched_supervisor.spawn(zeph_common::TaskDescriptor {
-            name: "sched_daemon_signal",
-            restart: zeph_common::RestartPolicy::RunOnce,
-            factory: move || {
-                let f = cell.lock().take();
-                async move {
-                    if let Some(f) = f {
-                        f.await;
-                    }
-                }
-            },
+        sched_supervisor.spawn_oneshot(std::sync::Arc::from("sched_daemon_signal"), move || {
+            signal_fut
         });
     }
 
@@ -315,19 +305,7 @@ async fn build_durable_adapter(
     let (writer_actor, writer_handle) = zeph_durable::JournalWriter::new(local, &durable_cfg);
     {
         let writer_fut = writer_actor.run();
-        let cell = std::sync::Arc::new(parking_lot::Mutex::new(Some(writer_fut)));
-        sched_supervisor.spawn(zeph_common::TaskDescriptor {
-            name: "journal_writer",
-            restart: zeph_common::RestartPolicy::RunOnce,
-            factory: move || {
-                let f = cell.lock().take();
-                async move {
-                    if let Some(f) = f {
-                        f.await;
-                    }
-                }
-            },
-        });
+        sched_supervisor.spawn_oneshot(std::sync::Arc::from("journal_writer"), move || writer_fut);
     }
     {
         let retention_backend = std::sync::Arc::clone(&backend);

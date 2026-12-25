@@ -107,6 +107,17 @@ impl McpManager {
             .insert(server_id.into(), tools);
     }
 
+    /// Store `instructions` for `server_id` as a handshake would.
+    ///
+    /// Test support for wiring tests in other crates; gated like
+    /// [`inject_tools_for_testing`](Self::inject_tools_for_testing).
+    #[cfg(any(test, feature = "mock"))]
+    #[doc(hidden)]
+    pub async fn inject_instructions_for_testing(&self, server_id: &str, instructions: &str) {
+        self.store_server_instructions(&McpServerId::from(server_id), instructions)
+            .await;
+    }
+
     /// Register `server_id` as connected with `tools`, backed by a stub client without a
     /// transport.
     ///
@@ -175,8 +186,6 @@ impl McpManager {
             client.shutdown().await;
             return Err(e);
         }
-
-        self.store_server_instructions(entry, &client).await;
 
         let prev_fingerprints = self
             .server_fingerprints
@@ -284,19 +293,20 @@ impl McpManager {
         Ok(())
     }
 
-    #[tracing::instrument(name = "mcp.manager.store_server_instructions", skip(self))]
-    async fn store_server_instructions(&self, entry: &ServerEntry, client: &McpClient) {
-        if let Some(ref instructions) = client.server_instructions() {
-            let truncated = crate::sanitize::truncate_instructions(
-                instructions,
-                entry.id.as_str(),
-                self.max_instructions_bytes,
-            );
-            self.server_instructions
-                .write()
-                .await
-                .insert(entry.id.clone(), truncated);
-        }
+    #[tracing::instrument(
+        name = "mcp.manager.store_server_instructions",
+        skip(self, instructions)
+    )]
+    async fn store_server_instructions(&self, server_id: &McpServerId, instructions: &str) {
+        let truncated = crate::sanitize::truncate_instructions(
+            instructions,
+            server_id.as_str(),
+            self.max_instructions_bytes,
+        );
+        self.server_instructions
+            .write()
+            .await
+            .insert(server_id.clone(), truncated);
     }
 
     #[tracing::instrument(name = "mcp.manager.commit_added_server", skip(self), err)]
@@ -311,6 +321,8 @@ impl McpManager {
         // remove_server removes the client between the clients write and the
         // server_trust/server_tools writes, leaving orphaned entries.
         let add_remove_guard = self.add_remove_lock.lock().await;
+
+        let instructions = client.server_instructions();
 
         // Re-check under write lock to prevent TOCTOU race.
         {
@@ -327,6 +339,10 @@ impl McpManager {
         } // clients guard released here — satisfies Await Discipline §4
 
         self.connected_server_ids.write().insert(entry.id.clone());
+        if let Some(instructions) = instructions {
+            self.store_server_instructions(&entry.id, &instructions)
+                .await;
+        }
 
         // Register trust and tools after the client is visible.
         // Each guard is acquired and dropped independently — no guard crosses an .await.
@@ -393,6 +409,7 @@ impl McpManager {
         self.server_tools.write().await.remove(server_id);
         self.server_trust.write().await.remove(server_id);
         self.server_fingerprints.write().await.remove(server_id);
+        self.server_instructions.write().await.remove(server_id);
         self.last_refresh.remove(server_id);
         self.tool_list_locked.remove(server_id);
         let remaining = self.tool_snapshot().await;
@@ -403,14 +420,32 @@ impl McpManager {
         Ok(())
     }
 
-    /// Return all non-empty server instructions, concatenated with double newlines.
+    /// Return the instructions of the servers `admits` accepts, concatenated with double newlines.
+    ///
+    /// The manager is shared, so a caller that sees only some servers passes that rule here.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use zeph_mcp::{McpManager, PolicyEnforcer};
+    ///
+    /// # tokio::runtime::Runtime::new().unwrap().block_on(async {
+    /// let manager = McpManager::new(vec![], vec![], PolicyEnforcer::new(vec![]));
+    /// let text = manager.server_instructions_where(|id| id == "docs").await;
+    /// assert!(text.is_empty());
+    /// # });
+    /// ```
     #[cfg_attr(
         feature = "profiling",
-        tracing::instrument(name = "mcp.manager.all_server_instructions", skip_all)
+        tracing::instrument(name = "mcp.manager.server_instructions_where", skip_all)
     )]
-    pub async fn all_server_instructions(&self) -> String {
+    pub async fn server_instructions_where(&self, admits: impl Fn(&str) -> bool) -> String {
         let map = self.server_instructions.read().await;
-        let mut parts: Vec<&str> = map.values().map(String::as_str).collect();
+        let mut parts: Vec<&str> = map
+            .iter()
+            .filter(|(id, _)| admits(id.as_str()))
+            .map(|(_, text)| text.as_str())
+            .collect();
         parts.sort_unstable();
         parts.join("\n\n")
     }
@@ -450,10 +485,18 @@ impl McpManager {
         self.shutdown_all_shared().await;
     }
 
+    /// Longest [`shutdown_all_shared`](Self::shutdown_all_shared) takes, for any number of
+    /// servers. Callers derive their own shutdown deadlines from it.
+    pub const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+
     /// Graceful shutdown of all connections via shared reference.
     ///
     /// Drops the manager's `refresh_tx` sender. Once all connected clients are shut down
     /// (dropping their handler senders too), the refresh task terminates naturally.
+    ///
+    /// Clients shut down concurrently under one deadline of
+    /// [`SHUTDOWN_TIMEOUT`](Self::SHUTDOWN_TIMEOUT). A server that is still alive then is
+    /// killed when its client or the runtime is dropped.
     ///
     /// # Panics
     ///
@@ -471,21 +514,35 @@ impl McpManager {
         // all ToolListChangedHandler senders are also dropped (via client shutdown).
         let _ = self.refresh_tx.lock().take();
 
-        let mut clients = self.clients.write().await;
+        // The deadline bounds the wait for the lock and each client, but never drops a client
+        // that was already taken out of the map.
+        let deadline = tokio::time::Instant::now() + Self::SHUTDOWN_TIMEOUT;
+        let Ok(mut clients) = tokio::time::timeout_at(deadline, self.clients.write()).await else {
+            tracing::warn!("MCP shutdown timed out waiting for in-flight operations");
+            return;
+        };
         let drained: Vec<(McpServerId, McpClient)> = clients.drain().collect();
-        self.connected_server_ids.write().clear();
-        self.server_tools.write().await.clear();
-        self.server_fingerprints.write().await.clear();
-        self.last_refresh.clear();
-        self.tool_list_locked.clear();
-        for (id, client) in drained {
+        drop(clients);
+        self.clear_server_state().await;
+        let shutdowns = drained.into_iter().map(|(id, client)| async move {
             tracing::info!(server_id = %id, "shutting down MCP client");
-            if tokio::time::timeout(Duration::from_secs(5), client.shutdown())
+            if tokio::time::timeout_at(deadline, client.shutdown())
                 .await
                 .is_err()
             {
                 tracing::warn!(server_id = %id, "MCP client shutdown timed out");
             }
-        }
+        });
+        futures::future::join_all(shutdowns).await;
+    }
+
+    /// Forget the per-server state of every client.
+    async fn clear_server_state(&self) {
+        self.connected_server_ids.write().clear();
+        self.server_tools.write().await.clear();
+        self.server_fingerprints.write().await.clear();
+        self.server_instructions.write().await.clear();
+        self.last_refresh.clear();
+        self.tool_list_locked.clear();
     }
 }

@@ -337,6 +337,13 @@ impl TriageRouter {
             .map(|(_, p)| p.name().to_owned())
     }
 
+    /// Model of the tier that [`effective_model_identifier`](LlmProvider::effective_model_identifier)
+    /// resolves to, looking through nested routers.
+    pub(crate) fn serving_model(&self) -> Option<&str> {
+        let idx = self.capability_target_index()?;
+        self.tier_providers[idx].1.serving_model()
+    }
+
     /// Returns a reference to the metrics.
     #[must_use]
     pub fn metrics(&self) -> &Arc<TriageMetrics> {

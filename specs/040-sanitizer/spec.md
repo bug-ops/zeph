@@ -169,39 +169,65 @@ pub fn sanitize(&self, content: &str, source: ContentSource) -> SanitizedContent
 
 ## 5. PII Detection & Redaction (Layer 2)
 
-The `PiiFilter` detects and optionally redacts personally identifiable information:
+`PiiFilter` (`zeph_sanitizer::pii`) is a stateless regex scrubber configured by `PiiFilterConfig`
+under `[security.pii_filter]`. It is enabled by default (#6263): filtering is a cheap synchronous
+substitution with no LLM call.
+
+```toml
+[security.pii_filter]
+enabled = true              # master switch
+filter_email = true         # [PII:email]
+filter_phone = true         # [PII:phone], US numbers with at least one delimiter (#5702)
+filter_ssn = true           # [PII:ssn], NNN-NN-NNNN
+filter_credit_card = true   # [PII:credit_card], 16 digits in groups of 4
+filter_names = false        # [PII:name], opt-in heuristic (#5530)
+
+# [[security.pii_filter.custom_patterns]]
+# name = "employee_id"
+# pattern = "EMP-[0-9]{6}"
+# replacement = "[PII:employee_id]"   # default: "[PII:custom]"
+```
+
+- `filter_names` flags two or more consecutive ASCII Titlecase words separated by one space, minus
+  a stoplist. It also flags product terms such as "Pull Request", so it defaults to off.
+- A custom pattern that does not compile (1 MB size limit) is skipped with a `warn`.
 
 ```rust
-pub struct PiiFilter {
-    patterns: HashMap<PiiKind, Regex>,
-}
-
-pub enum PiiKind {
-    Email,
-    Phone,
-    Ssn,
-    CreditCard,
-    IpAddress,
-    HomeAddress,
-}
-
 impl PiiFilter {
-    pub fn detect(&self, content: &str) -> Vec<PiiMatch> {
-        // Returns all detected PII locations and types
-    }
-    
-    pub fn redact(&self, content: &str, kind: PiiKind) -> String {
-        // Replaces PII with [EMAIL], [PHONE], etc.
-    }
+    pub fn new(config: PiiFilterConfig) -> Self;
+    pub fn detect_spans(&self, text: &str) -> Vec<PiiSpan>;       // byte offsets
+    pub fn scrub<'a>(&self, text: &'a str) -> Cow<'a, str>;       // borrowed when unchanged
+    pub fn has_pii(&self, text: &str) -> bool;
+    pub fn is_enabled(&self) -> bool;                             // enabled and has a detector
 }
+
+pub struct PiiSpan { pub label: String, pub start: usize, pub end: usize }
 ```
+
+`merge_spans`, `redact_spans` and `build_char_to_byte_map` combine regex spans with spans from
+another detector. A disabled filter makes `detect_spans`, `scrub` and `has_pii` no-ops.
 
 ### 5.1 Redaction Policy
 
-By default, PII is **not** redacted; detections are logged and the content proceeds.
-This respects user privacy while allowing legitimate use of their own data.
+Detected PII is redacted, not only reported. The filter is applied to:
 
-Optional: Set `[content_isolation] auto_redact_pii = true` to automatically redact.
+- **Tool output in the agent loop**, before `ContentSanitizer::sanitize` wraps it in spotlighting delimiters, so the
+  wrapper is never scanned. The leading `$ …` command echo of `bash`/`shell` output and `ask_user`
+  answers are left as they are. A redaction increments `pii_scrub_count` and queues
+  `RiskSignal::PiiRedaction`.
+- **Debug dumps** of raw tool output and LLM responses, including sub-agent responses.
+- **Sub-agent output** shown to the operator: forwarded transcripts and completion notices.
+
+User messages are not passed through `PiiFilter`.
+
+With the `classifiers` feature and `classifiers.enabled = true`, a NER pass
+(`classifiers.pii_model`) adds its spans to the regex spans on the tool-output path, and the union
+is redacted once. It runs only while `PiiFilter::is_enabled()` is true. A timeout or error falls
+back to the regex spans, and `pii_ner_circuit_breaker` consecutive timeouts disable NER for the
+session. See [[025-classifiers/spec]].
+
+On this span-based path a custom match becomes `[PII:<label>]`, where `<label>` comes from a
+`[PII:<label>]` replacement and is `pii` otherwise. `scrub` inserts `replacement` as written.
 
 ### 5.2 UUID Exemption for Numeric Detectors (#7462)
 
@@ -497,11 +523,12 @@ enabled = true
 trust_system_prompt = true
 max_content_length = 50000          # truncate content over this size
 truncation_message = "... [truncated]"
-auto_redact_pii = false              # if true, redact all detected PII
 quarantine_suspicious = false        # if true, use QuarantinedSummarizer for flagged content
 use_ml_classifier = false            # if true, enable GuardrailFilter (requires classifiers feature)
 max_external_content_size = 25000
 ```
+
+PII redaction is configured separately, under `[security.pii_filter]` (section 5).
 
 ---
 
@@ -538,7 +565,7 @@ max_external_content_size = 25000
 - Memory writes go through `MemoryWriteValidator` before persistence
 
 ### Ask First
-- Enabling `auto_redact_pii = true` (user may want their own data visible)
+- Changing a `[security.pii_filter]` default: disabling the filter or a detector weakens the security posture, enabling `filter_names` adds false positives
 - Disabling `enabled = true` (weakens security posture)
 - Increasing `max_content_length` above 100KB (excessive memory overhead)
 

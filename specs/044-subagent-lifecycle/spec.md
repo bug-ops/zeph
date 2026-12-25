@@ -914,7 +914,9 @@ The sub-agent loop (`handle_tool_step`, `crates/zeph-subagent/src/agent_loop.rs`
 - A foreground `/agent spawn` and `/agent resume` run under a fresh cancel token wired to Ctrl+C before the sub-agent is spawned, so the first command of a session can be interrupted too
 - Cancelling that token cancels the sub-agent itself, dismisses a pending secret prompt or `ask_user` question and reports the run as cancelled. The parent does not wait for the sub-agent to unwind
 - A background sub-agent whose result cannot be collected, for any error, is reported with the scrubbed error text. A cancelled run stays `Canceled`, every other one is `Failed`
-- A foreground run that failed or was cancelled is reaped by the background poll without a second notice. A completed foreground run is still announced there, because the foreground reply carries only a 120-character status snippet
+- A completed foreground run is collected by the foreground wait itself: the reply carries the whole scrubbed result and no later notice follows (#7446). A collect error is reported as a failed run. A run that failed or was cancelled is reaped by the background poll without a second notice
+- `collect` waits at most 30 s for the task of a finished sub-agent to end, then aborts it and reports the failure
+- A run publishes its final state before its task ends. The foreground wait and the background poll collect it only once the task has ended, so neither blocks the agent loop; a cancel during that time leaves the result to the background poll
 
 ### Key Invariants
 

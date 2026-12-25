@@ -6,6 +6,29 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Changed
+
+- `acp`: **BREAKING:** sessions have no local shell, so `[execution]` environments and `[tools.sandbox]` do not apply to `bash` over ACP. (#7501) (#7525)
+- `acp`: **BREAKING:** `bash_stdin` needs `clientCapabilities._meta.terminal_write_stdin: true`; `AcpShellExecutor::new`/`with_timeout` take `StdinSupport`. (#7505) (#7525)
+- `acp`: transport `both` uses one agent runtime, so each MCP server starts once; between-turn messages are delivered. (#7382, #7487) (#7525)
+- `acp`: **BREAKING:** `_agent/mcp/add` and `_agent/mcp/remove` are served on the stdio connection only; HTTP and WebSocket connections receive `invalid request`. (#7525)
+- `acp`: **BREAKING:** connections other than stdio start only the `mcpServers` of `session/new|load|fork|resume` that match an `[acp.ide_mcp.servers.<name>]` grant. (#7525)
+- `mcp`: an ACP session receives the server instructions of the configured servers and of its own servers, and removing a server removes its instructions. **BREAKING:** `McpManager::all_server_instructions` is replaced by `server_instructions_where`. (#7525)
+- `mcp`: **BREAKING:** `ServerConnectOutcome` carries `status: ConnectStatus`; `McpError::OAuthError` is replaced by variants that keep the cause. (#7351, #7353) (#7525)
+- `memory`: **BREAKING:** `MemoryConsentTrustSlot` holds `ContentTrustLevel` instead of a raw `u8`. (#7383) (#7525)
+- `tools`: audit records write registered secrets as placeholders. (#7525)
+- `config`: **BREAKING:** removed the unused `[security.trajectory] subagent_inheritance_factor`, `SpawnContext::seed_trajectory_score` and `TrajectorySentinel::spawn_child`; `migrate-config` drops the key. (#7391) (#7525)
+
+### Fixed
+
+- `SIGTERM`, and `SIGHUP` when stdout is a terminal, release MCP servers, background shells and audit entries before the process ends by that signal; `Ctrl-C` during startup releases them and exits with status 130; output to a closed terminal no longer aborts the process; MCP clients shut down concurrently. (#7495, #7496) (#7525)
+- `acp`: the HTTP server drains its connections before closing the listener and calibrates MCP trust. (#7504, #7502) (#7525)
+- `tools`: refusals by the trust gate are audited; transactional rollback covers files written by `dd of=`. (#7500, #7497) (#7525)
+- `llm`: built-in Gemini prices, so `max_daily_cents` limits Gemini usage; usage records name the serving model instead of the router placeholder. (#7438, #7351) (#7525)
+- `llm`: a Claude entry with `base_url` logs a warning; speculative decoding skips tools that cannot be speculated on. (#7385, #7373) (#7525)
+- `sub-agents`: a completed foreground `/agent spawn` or `resume` replies with the whole result. (#7446) (#7525)
+- `docs`: ACP session limit default and removed terminal streaming section, PII filter spec, testing config prerequisites. (#7481, #7477, #7378) (#7525)
+
 ### Added
 
 - `vault`: new vaults use the post-quantum ML-KEM-768 + X25519 recipient; `zeph vault migrate-pq` and a `vault.key_wrap` doctor check for existing ones. **BREAKING:** older releases cannot read them, and every non-comment key file line must be an age identity. (#7266) (#7317)

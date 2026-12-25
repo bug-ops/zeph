@@ -151,3 +151,26 @@ async fn check_tool_refresh_unseen_initial_value_does_no_work() {
         "no refresh, no metrics"
     );
 }
+
+#[tokio::test]
+async fn scoped_agent_prompt_carries_the_instructions_of_its_own_servers_only() {
+    let manager = std::sync::Arc::new(zeph_mcp::McpManager::new(
+        vec![],
+        vec![],
+        zeph_mcp::PolicyEnforcer::new(vec![]),
+    ));
+    manager
+        .inject_instructions_for_testing("a", "rules of a")
+        .await;
+    manager
+        .inject_instructions_for_testing("b", "rules of b")
+        .await;
+    let (mut agent, _tx, _metrics) = agent_with(scope(&["a"]), vec![]);
+    agent.services.mcp.manager = Some(manager);
+
+    let mut prompt = String::new();
+    agent.append_mcp_prompt("query", &mut prompt).await;
+
+    assert!(prompt.contains("rules of a"), "prompt: {prompt}");
+    assert!(!prompt.contains("rules of b"), "prompt: {prompt}");
+}

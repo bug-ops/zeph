@@ -1,8 +1,19 @@
 # Zeph testing configuration for continuous improvement workflow.
-# This is the canonical reference config. Copy to .local/config/testing.toml before use:
+# Canonical reference config: needs only ZEPH_OPENAI_API_KEY in the age vault. Copy before use:
 #   cp config/testing.toml .local/config/testing.toml
+#   mkdir -p .local/testing/data .local/testing/debug .local/testing/skills
 # Usage: cargo run --features full -- --config .local/config/testing.toml
 #        RUST_LOG=debug cargo run --features full -- --config .local/config/testing.toml 2>.local/testing/debug/session.log
+#
+# Optional integrations: add to the local copy only once the prerequisite is met.
+#   [durable] enabled = true         ZEPH_DURABLE_KEY in the vault
+#   type = "ollama" providers        ollama running with every configured model pulled
+#   [[mcp.servers]] command = "npx"  a mise shim may fail: use the `mise which npx` path and allow it in [mcp] allowed_commands
+#   [tools.adversarial_policy]       policy_file must exist inside the working directory
+# Read-only preflight:
+#   cargo run --features full -- --config .local/config/testing.toml doctor
+#   cargo run --features full -- vault list
+#   ollama list
 
 [agent]
 name = "Zeph-Test"
@@ -30,7 +41,7 @@ language = "auto"
 chain = ["quality"]
 
 # Quality fallback: MoE model (35B params, 3B active)
-# Requires: export ZEPH_COMPATIBLE_QUALITY_API_KEY=unused
+# Requires ZEPH_COMPATIBLE_QUALITY_API_KEY (any value) in the vault
 # [[llm.compatible]]
 # name = "quality"
 # base_url = "http://localhost:11434/v1"

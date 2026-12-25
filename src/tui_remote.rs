@@ -366,19 +366,7 @@ pub(crate) async fn run_tui_remote(
         }
     };
 
-    let sse_cell = std::sync::Arc::new(parking_lot::Mutex::new(Some(sse_fut)));
-    tui_supervisor.spawn(zeph_common::TaskDescriptor {
-        name: "a2a_sse_pump",
-        restart: zeph_common::RestartPolicy::RunOnce,
-        factory: move || {
-            let f = sse_cell.lock().take();
-            async move {
-                if let Some(f) = f {
-                    f.await;
-                }
-            }
-        },
-    });
+    tui_supervisor.spawn_oneshot(std::sync::Arc::from("a2a_sse_pump"), move || sse_fut);
 
     let (event_tx, event_rx) = tokio::sync::mpsc::channel(256);
     let reader = EventReader::new(event_tx, Duration::from_millis(100));

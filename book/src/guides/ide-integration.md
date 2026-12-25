@@ -126,7 +126,8 @@ When the IDE passes `mcpServers` in `session/new`, `session/load`, `session/fork
 
 - Server ids get a per-session suffix, `{ide_id}-{sid8}`, so sessions never share a server.
 - The servers are released when the session ends or the connection closes.
-- IDE-provided servers are `Untrusted` and fail closed: they expose no tools unless a tool allowlist exists. No allowlist source is supplied today, so these servers connect but their tools are not callable yet.
+- IDE-provided servers are `Untrusted` and expose no tools without an `[acp.ide_mcp.servers.<name>]` operator grant.
+- Over HTTP and WebSocket only the granted servers are started. See [Granting tools to IDE-attached servers](../advanced/acp.md#granting-tools-to-ide-attached-servers).
 
 ## Subagent visibility features
 
@@ -135,10 +136,6 @@ When Zeph orchestrates subagents internally, the IDE extension surfaces the exec
 ### Subagent nesting
 
 Every `session_update` message carries a `_meta.claudeCode.parentToolUseId` field that identifies which parent tool call spawned the update. ACP-aware extensions (Zed, VS Code) use this field to nest subagent output under the originating tool call card in the chat panel, giving a clear visual tree of agent activity.
-
-### Live terminal streaming
-
-`AcpShellExecutor` streams bash output in real time. Each chunk is delivered as a `session_update` with a `_meta.terminal_output` payload. The extension appends these chunks to the tool call card as they arrive, so you see command output line by line without waiting for the process to finish.
 
 ### Agent following
 

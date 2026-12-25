@@ -143,7 +143,10 @@ pub(crate) struct SessionIo {
 pub(crate) fn session_channel(capacity: usize) -> (LoopbackChannel, SessionIo) {
     let (channel, handle) = LoopbackChannel::pair(capacity);
     // `[security] unattended_confirmation` covers serve and daemon mode, not ACP sessions.
-    let channel = channel.with_unattended_confirmation(UnattendedConfirmation::Approve);
+    let channel = channel
+        .with_unattended_confirmation(UnattendedConfirmation::Approve)
+        // The session's output router reads for the whole session, turns or not (#7487).
+        .with_between_turn_delivery();
     let (input_tx, input_rx) = mpsc::channel(capacity);
     // An agent that has not asked for input yet runs no turn either.
     let agent_idle = Arc::new(AtomicBool::new(true));
@@ -1819,6 +1822,15 @@ mod inherited_session_config_tests {
     use parking_lot::RwLock;
 
     use super::*;
+
+    #[test]
+    fn session_channel_delivers_between_turns() {
+        use zeph_core::channel::Channel as _;
+
+        let (channel, _io) = session_channel(4);
+
+        assert!(channel.delivers_between_turns());
+    }
 
     /// ACP sessions are outside `[security] unattended_confirmation`, so their channel approves.
     #[tokio::test]

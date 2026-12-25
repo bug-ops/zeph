@@ -126,7 +126,8 @@ async fn make_agent() -> Agent<MockChannel> {
     let memory_executor = MemoryToolExecutor::new(Arc::new(memory), cid);
     // Placeholder slot — immediately overwritten below to share `agent`'s real slot, since
     // `Agent::new` does not accept one and always starts with its own fresh default.
-    let placeholder_slot: MemoryConsentTrustSlot = Arc::new(RwLock::new(0u8));
+    let placeholder_slot: MemoryConsentTrustSlot =
+        Arc::new(RwLock::new(ContentTrustLevel::Trusted));
     let memory_executor = memory_executor.with_consent_gate(
         Arc::clone(&placeholder_slot),
         ContentTrustLevel::ExternalUntrusted,
@@ -180,7 +181,7 @@ async fn memory_save_gated_across_turn_boundary_when_untrusted_content_still_in_
     let _turn = agent.begin_turn(TurnInput::new("turn 2".to_owned(), vec![]));
     assert_eq!(
         *agent.services.security.memory_consent_trust.read(),
-        0,
+        ContentTrustLevel::Trusted,
         "begin_turn still floor-resets the slot — the fix must not depend on removing this"
     );
 
@@ -375,7 +376,8 @@ async fn memory_save_gated_after_process_restart_reload_from_db() {
     );
 
     let memory_arc = Arc::new(memory);
-    let placeholder_slot: MemoryConsentTrustSlot = Arc::new(RwLock::new(0u8));
+    let placeholder_slot: MemoryConsentTrustSlot =
+        Arc::new(RwLock::new(ContentTrustLevel::Trusted));
     let memory_executor = MemoryToolExecutor::new(Arc::clone(&memory_arc), cid).with_consent_gate(
         Arc::clone(&placeholder_slot),
         ContentTrustLevel::ExternalUntrusted,
@@ -503,7 +505,8 @@ async fn memory_save_gated_after_compaction_persist_and_reload() {
     // from the same store, then dispatches a lone memory_save.
     let reloaded = memory_ref.sqlite().load_history(cid, 50).await.unwrap();
 
-    let placeholder_slot: MemoryConsentTrustSlot = Arc::new(RwLock::new(0u8));
+    let placeholder_slot: MemoryConsentTrustSlot =
+        Arc::new(RwLock::new(ContentTrustLevel::Trusted));
     let memory_executor = MemoryToolExecutor::new(Arc::clone(memory_ref), cid).with_consent_gate(
         Arc::clone(&placeholder_slot),
         ContentTrustLevel::ExternalUntrusted,

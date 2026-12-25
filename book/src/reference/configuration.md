@@ -151,7 +151,7 @@ correction_min_similarity = 0.75      # Min cosine similarity for correction rec
 # [llm.summary_provider]
 # type = "claude"                        # claude, openai, compatible, ollama, candle
 # model = "claude-haiku-4-5-20251001"   # model override
-# base_url = "..."                       # endpoint override (ollama / openai only)
+# base_url = "..."                       # endpoint override (ollama / openai / gemini / compatible)
 # embedding_model = "..."               # embedding model override (ollama / openai only)
 # device = "cpu"                         # cpu, cuda, metal (candle only)
 
@@ -962,7 +962,7 @@ Each `[[llm.providers]]` entry supports:
 | `type` | string | Provider backend (`ollama`, `claude`, `openai`, `gemini`, `candle`, `compatible`) |
 | `name` | string? | Identifier for routing; required for `compatible` type. Names are case-insensitive: `Fast` and `fast` in one pool are rejected as duplicates when the config loads |
 | `model` | string? | Chat model |
-| `base_url` | string? | API endpoint (Ollama / Compatible) |
+| `base_url` | string? | API endpoint (Ollama / OpenAI / Gemini / Compatible); ignored with a warning for Claude |
 | `embedding_model` | string? | Embedding model |
 | `embed` | bool | Mark as the embedding provider for skill matching and semantic memory |
 | `default` | bool | Mark as the primary chat provider |

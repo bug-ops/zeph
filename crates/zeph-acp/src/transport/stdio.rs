@@ -27,6 +27,7 @@ use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 use tokio_util::sync::CancellationToken;
 use zeph_memory::store::SqliteStore;
 
+use crate::agent::mcp_ext::McpServerChanges;
 use crate::agent::{AgentSpawner, ZephAcpAgentState, run_agent_until};
 use crate::error::AcpError;
 use crate::transport::departure::Departure;
@@ -81,6 +82,7 @@ pub(crate) async fn build_agent_state(
     spawner: AgentSpawner,
     server_config: AcpServerConfig,
     owner_key: String,
+    mcp_server_changes: McpServerChanges,
 ) -> Arc<ZephAcpAgentState> {
     let mut agent = ZephAcpAgentState::new(
         spawner,
@@ -91,7 +93,8 @@ pub(crate) async fn build_agent_state(
     .with_agent_info(server_config.agent_name, server_config.agent_version)
     .with_title_max_chars(server_config.title_max_chars)
     .with_max_history(server_config.max_history)
-    .with_owner_key(owner_key);
+    .with_owner_key(owner_key)
+    .with_mcp_server_changes(mcp_server_changes);
 
     if let Some(ref path) = server_config.sqlite_path {
         match SqliteStore::new(path).await {
@@ -171,6 +174,7 @@ pub async fn serve_stdio(
         spawner,
         server_config,
         crate::transport::OWNER_KEY_LOCAL.to_owned(),
+        McpServerChanges::Allowed,
     )
     .await;
     let teardown_state = Arc::clone(&state);
@@ -230,6 +234,9 @@ pub async fn serve_stdio(
 /// `owner_key` (#5868) scopes this connection's persisted session list/load/resume — see
 /// `build_agent_state`.
 ///
+/// Unlike [`serve_stdio`], the connection cannot add or remove MCP servers: `_agent/mcp/add`
+/// and `_agent/mcp/remove` answer with an `invalid request` error.
+///
 /// # Errors
 ///
 /// Returns `AcpError::Transport` if the underlying JSON-RPC I/O fails.
@@ -245,7 +252,8 @@ where
     R: futures::AsyncRead + Unpin + Send + 'static,
 {
     let shutdown = server_config.shutdown.clone();
-    let state = build_agent_state(spawner, server_config, owner_key).await;
+    let state =
+        build_agent_state(spawner, server_config, owner_key, McpServerChanges::Refused).await;
     let local = tokio::task::LocalSet::new();
     let client = Departure::default();
     let transport = acp::ByteStreams::new(client.output(writer), client.input(reader));

@@ -1156,7 +1156,7 @@ impl<C: Channel> Agent<C> {
         // keep agent-wide token in sync with per-turn token — TODO(#3498): consolidate in Phase 2
         self.runtime.lifecycle.cancel_token = cancel_token.clone();
         self.services.security.user_provided_urls.write().clear();
-        // Issue #6490 (MemGhost): reset the memory-consent trust tracker to a floor of 0 here.
+        // Issue #6490 (MemGhost): reset the memory-consent trust tracker to its `Trusted` floor here.
         // This reset ALONE is not sufficient for correctness (see #6558) — if untrusted tool
         // output from a prior turn is still present in `self.msg.messages`, it must still gate
         // `memory_save`. The authoritative recompute happens in
@@ -1164,7 +1164,8 @@ impl<C: Channel> Agent<C> {
         // `handle_native_tool_calls` before any tool dispatch, which rebuilds the slot from
         // live context (`context_max_trust_level`) plus this batch's tool-name trust tiers —
         // see `MemoryConsentTrustSlot`'s doc comment for the full picture.
-        *self.services.security.memory_consent_trust.write() = 0;
+        *self.services.security.memory_consent_trust.write() =
+            zeph_sanitizer::ContentTrustLevel::Trusted;
         // Reset per-turn LLM request counter for the notification gate.
         self.runtime.lifecycle.turn_llm_requests = 0;
         // Reset per-turn tool-call dispatch counter (feeds TurnSummary::tool_calls).
@@ -1628,8 +1629,8 @@ impl<C: Channel> Agent<C> {
 
     /// Send agent-initiated output outside a turn, skipping channels that cannot deliver it.
     ///
-    /// Request-paired channels (ACP, A2A, `--json`) would discard the message or take it as the
-    /// answer to the next request (#6923).
+    /// Request-paired channels (A2A, the gateway, serve sessions, `--json`) would discard the message or take it
+    /// as the answer to the next request (#6923).
     async fn send_between_turns(&mut self, msg: &str, what: &'static str) {
         if !self.channel.delivers_between_turns() {
             tracing::debug!(what, "between-turn message skipped: channel cannot deliver");

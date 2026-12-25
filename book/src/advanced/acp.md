@@ -42,6 +42,8 @@ Zeph supports three ACP transports:
 
 The stdio transport is the simplest — the editor manages the process lifecycle, no ports or network configuration needed.
 
+With `[acp] transport = "both"`, one process serves stdio and HTTP with one agent runtime: each MCP server starts once, and both transports offer the same tools. `GET /health` returns `503` until the runtime is ready. When either transport ends, the other stops.
+
 ## Readiness signaling
 
 Zeph exposes an explicit readiness signal for both ACP entrypoints:
@@ -211,9 +213,11 @@ Unknown transport variants are skipped with a `WARN` log line and do not cause t
 
 Zeph reads the server list from each `new_session`, `load_session`, `fork_session` and `resume_session` request and registers the servers with the shared `McpManager` for the duration of the session, under ids scoped to the session.
 
+The stdio connection starts every server of the list. HTTP, WebSocket and other byte-stream connections start only the servers that match an operator grant (see below) and skip the rest with a `WARN`.
+
 ### Granting tools to IDE-attached servers
 
-IDE-attached servers are always `Untrusted`, and an untrusted server without a tool allowlist exposes **zero tools**. The only way to expose tools is an operator grant in `[acp.ide_mcp.servers.<name>]`, where `<name>` is the server name the IDE sends:
+IDE-attached servers are always `Untrusted`, and an untrusted server without a tool allowlist exposes **zero tools** (over HTTP and WebSocket it is not started at all). The only way to expose tools is an operator grant in `[acp.ide_mcp.servers.<name>]`, where `<name>` is the server name the IDE sends:
 
 ```toml
 [acp.ide_mcp]
@@ -230,7 +234,7 @@ url = "https://mcp.example.com/mcp"
 tools = ["search"]
 ```
 
-A grant applies only when **all** of these match; any mismatch logs a `WARN` and the server exposes zero tools:
+A grant applies only when **all** of these match; any mismatch logs a `WARN` and the server is treated as ungranted:
 
 - the server name the IDE sent;
 - the transport: the stdio `command` string and `args` list, or the HTTP/SSE `url`;
@@ -344,7 +348,17 @@ Control characters other than newline and tab are stripped from the text before 
 
 ### IDE terminal capability
 
-Zeph routes `bash` tool calls through the IDE terminal only when the client advertises the `terminal` capability in `initialize`. Without it, Zeph fails closed: the `bash` tool is hidden from the tool definitions and blocked at dispatch, so the agent cannot run shell commands for that session. Zeph does not fall back to its local shell executor, because that would run commands without an IDE permission prompt.
+Zeph routes `bash` tool calls through the IDE terminal only when the client advertises the `terminal` capability in `initialize`. An ACP session has no other shell: without the capability, `bash` is neither offered to the model nor dispatched. Zeph never runs ACP commands in a local shell, because that would run them without an IDE permission prompt. For the same reason `[execution]` environments and `[tools.sandbox]` do not apply to `bash` in ACP sessions: the command runs in the client's terminal.
+
+`bash_stdin` writes to a running command with `terminal/write_stdin`, which is not part of ACP. Zeph offers it only to a client that declares the extension with the literal boolean `true`:
+
+```json
+{ "clientCapabilities": { "terminal": true, "_meta": { "terminal_write_stdin": true } } }
+```
+
+### Messages between turns
+
+Messages the agent sends on its own, such as a finished experiment or an update notification, arrive as agent message chunks outside any prompt. The goal auto-check does not run in ACP sessions.
 
 ## Providers API
 
@@ -822,6 +836,10 @@ Zeph extends the base ACP protocol with custom methods via `ext_method`. All use
 | `_agent/tools` | List available tools for a session |
 | `_agent/working_dir/update` | Change the working directory for a session |
 | `_agent/mcp/list` | List connected MCP servers for a session |
+| `_agent/mcp/add` | Register an MCP server (stdio connection only) |
+| `_agent/mcp/remove` | Remove a running MCP server (stdio connection only) |
+
+HTTP and WebSocket connections receive an `invalid request` error for `_agent/mcp/add` and `_agent/mcp/remove`.
 
 These methods are useful for building custom IDE integrations or debugging session state.
 
@@ -1162,7 +1180,7 @@ Plan updates are emitted by the orchestrator automatically — no configuration 
 
 ## Subagent IDE visibility
 
-When Zeph runs a [sub-agent](sub-agents.md) during an orchestrator turn, the IDE receives structured updates for every tool call made inside that subagent. Three mechanisms work together to give the IDE full visibility: subagent nesting via `parentToolUseId`, live terminal streaming, and file-follow via `ToolCallLocation`.
+When Zeph runs a [sub-agent](sub-agents.md) during an orchestrator turn, the IDE receives structured updates for every tool call made inside that subagent. Two mechanisms work together to give the IDE full visibility: subagent nesting via `parentToolUseId` and file-follow via `ToolCallLocation`.
 
 ### Subagent nesting (parentToolUseId)
 
@@ -1195,54 +1213,6 @@ Every `LoopbackEvent::ToolStart` and `LoopbackEvent::ToolOutput` emitted by the 
 ```
 
 IDEs that understand this field (Zed, VS Code with an ACP extension) nest the subagent's tool call card under the parent tool call card in the conversation view. Top-level (non-subagent) sessions leave `parent_tool_use_id` as `None` and the field is omitted.
-
-### Terminal streaming
-
-Shell commands routed through the IDE terminal emit incremental output chunks to the IDE rather than delivering the full output only when the process exits. The `stream_until_exit` helper polls `terminal_output` every 200 ms and sends a `ToolCallUpdate` for each new chunk:
-
-```jsonc
-// Incremental output chunk — arrives while the command is still running
-{
-  "method": "notifications/session",
-  "params": {
-    "session_id": "...",
-    "update": {
-      "type": "tool_call_update",
-      "tool_call_id": "abc123",
-      "_meta": {
-        "terminal_output": {
-          "terminal_id": "term-7",
-          "data": "running 42 tests...\n"
-        }
-      }
-    }
-  }
-}
-```
-
-When the process exits (or the timeout fires), a final `ToolCallUpdate` carries `_meta.terminal_exit`:
-
-```jsonc
-// Exit notification — arrives once after the process terminates
-{
-  "method": "notifications/session",
-  "params": {
-    "session_id": "...",
-    "update": {
-      "type": "tool_call_update",
-      "tool_call_id": "abc123",
-      "_meta": {
-        "terminal_exit": {
-          "terminal_id": "term-7",
-          "exit_code": 0
-        }
-      }
-    }
-  }
-}
-```
-
-Terminal streaming is automatic when the IDE advertises the `terminal` capability. No configuration is required. The existing `[acp.timeouts] terminal_secs` setting still applies — if a command exceeds the timeout, `kill_terminal` is sent and the exit notification carries exit code `124`.
 
 ### File following (ToolCallLocation)
 

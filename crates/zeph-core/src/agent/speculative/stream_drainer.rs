@@ -78,8 +78,8 @@ pub struct SpeculativeStreamDrainer {
     required: RequiredArgs,
     /// When the request that opened `stream` was sent.
     started: Instant,
-    /// Per-tool-index partial JSON parser.
-    parsers: HashMap<usize, PartialJsonParser>,
+    /// Per-tool-index partial JSON parser; `None` for a call that is never speculated on.
+    parsers: HashMap<usize, Option<PartialJsonParser>>,
 }
 
 impl SpeculativeStreamDrainer {
@@ -118,10 +118,15 @@ impl SpeculativeStreamDrainer {
             return false;
         };
         let parser = self.parsers.entry(index).or_insert_with(|| {
-            let mut parser = PartialJsonParser::new();
-            parser.set_required(required.clone());
-            parser
+            self.engine.is_speculatable(name).then(|| {
+                let mut parser = PartialJsonParser::new();
+                parser.set_required(required.clone());
+                parser
+            })
         });
+        let Some(parser) = parser else {
+            return false;
+        };
         let PrefixState::ValidPrefix {
             known_leaves,
             missing_required,
@@ -254,6 +259,63 @@ impl SpeculativeStreamDrainer {
 mod tests {
     use super::*;
     use std::assert_matches;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use zeph_tools::{ToolCall, ToolError, ToolExecutor, ToolOutput};
+
+    /// Counts how often it is asked whether a tool is speculatable.
+    struct SpyExec {
+        asked: AtomicUsize,
+        speculatable: bool,
+    }
+
+    impl SpyExec {
+        fn new(speculatable: bool) -> Self {
+            Self {
+                asked: AtomicUsize::new(0),
+                speculatable,
+            }
+        }
+    }
+
+    impl ToolExecutor for SpyExec {
+        fn execute(
+            &self,
+            _: &str,
+        ) -> impl std::future::Future<Output = Result<Option<ToolOutput>, ToolError>> + Send
+        {
+            std::future::ready(Ok(None))
+        }
+        fn execute_tool_call(
+            &self,
+            _: &ToolCall,
+        ) -> impl std::future::Future<Output = Result<Option<ToolOutput>, ToolError>> + Send
+        {
+            std::future::ready(Ok(None))
+        }
+        fn is_tool_speculatable(&self, _: &str) -> bool {
+            self.asked.fetch_add(1, Ordering::Relaxed);
+            self.speculatable
+        }
+        fn execute_tool_call_confirmed(
+            &self,
+            call: &ToolCall,
+        ) -> impl std::future::Future<Output = Result<Option<ToolOutput>, ToolError>> + Send
+        {
+            self.execute_tool_call(call)
+        }
+        fn checkpoint_undo(&self, _n: usize) -> zeph_tools::CheckpointActionResult {
+            zeph_tools::CheckpointActionResult::unsupported()
+        }
+        fn checkpoint_redo(&self) -> zeph_tools::CheckpointActionResult {
+            zeph_tools::CheckpointActionResult::unsupported()
+        }
+        fn checkpoint_list(&self) -> zeph_tools::CheckpointListResult {
+            zeph_tools::CheckpointListResult::default()
+        }
+        fn requires_confirmation(&self, _call: &ToolCall) -> bool {
+            false
+        }
+    }
 
     #[tokio::test]
     async fn drainer_new_has_empty_parsers() {
@@ -321,66 +383,14 @@ mod tests {
     #[tokio::test]
     async fn tool_block_start_enables_incremental_dispatch() {
         use std::sync::Arc;
-        use std::sync::atomic::{AtomicUsize, Ordering};
         use zeph_config::tools::{SpeculationMode, SpeculativeConfig};
-        use zeph_tools::{ToolCall, ToolError, ToolExecutor, ToolOutput};
 
-        struct SpyExec {
-            count: Arc<AtomicUsize>,
-        }
-        impl ToolExecutor for SpyExec {
-            fn execute(
-                &self,
-                _: &str,
-            ) -> impl std::future::Future<Output = Result<Option<ToolOutput>, ToolError>> + Send
-            {
-                std::future::ready(Ok(None))
-            }
-            fn execute_tool_call(
-                &self,
-                _: &ToolCall,
-            ) -> impl std::future::Future<Output = Result<Option<ToolOutput>, ToolError>> + Send
-            {
-                std::future::ready(Ok(None))
-            }
-            fn is_tool_speculatable(&self, _: &str) -> bool {
-                self.count.fetch_add(1, Ordering::Relaxed);
-                true
-            }
-            fn execute_tool_call_confirmed(
-                &self,
-                call: &ToolCall,
-            ) -> impl std::future::Future<Output = Result<Option<ToolOutput>, ToolError>> + Send
-            {
-                self.execute_tool_call(call)
-            }
-            fn checkpoint_undo(&self, _n: usize) -> zeph_tools::CheckpointActionResult {
-                zeph_tools::CheckpointActionResult::unsupported()
-            }
-            fn checkpoint_redo(&self) -> zeph_tools::CheckpointActionResult {
-                zeph_tools::CheckpointActionResult::unsupported()
-            }
-            fn checkpoint_list(&self) -> zeph_tools::CheckpointListResult {
-                zeph_tools::CheckpointListResult::default()
-            }
-            fn requires_confirmation(&self, _call: &ToolCall) -> bool {
-                false
-            }
-        }
-
-        // Executor that records how many times is_tool_speculatable returns true.
-        let dispatch_count = Arc::new(AtomicUsize::new(0));
-        let dispatch_count_clone = Arc::clone(&dispatch_count);
-
-        let config = SpeculativeConfig {
-            mode: SpeculationMode::Decoding,
-            ..Default::default()
-        };
         let engine = Arc::new(super::super::SpeculationEngine::new(
-            Arc::new(SpyExec {
-                count: dispatch_count_clone,
-            }),
-            config,
+            Arc::new(SpyExec::new(true)),
+            SpeculativeConfig {
+                mode: SpeculationMode::Decoding,
+                ..Default::default()
+            },
         ));
 
         // Sequence: ToolBlockStart (id+name known) → InputJsonDelta (complete args) → ToolCallComplete.
@@ -405,7 +415,7 @@ mod tests {
 
         let drainer = SpeculativeStreamDrainer::new(
             Box::pin(tokio_stream::iter(events)),
-            engine,
+            Arc::clone(&engine),
             0.0,
             DispatchGate::open(),
             required_args("bash", &["command"]),
@@ -416,11 +426,44 @@ mod tests {
         } = drainer.drive().await.unwrap();
         // Drainer assembled a ToolUse response.
         assert_matches!(result, ChatResponse::ToolUse { .. });
-        // SpyExec.is_tool_speculatable was called at least once (dispatch was attempted).
         assert!(
-            dispatch_count.load(Ordering::Relaxed) > 0,
+            !engine.cache.is_empty(),
             "dispatch should have been attempted"
         );
+    }
+
+    /// #7373: a call that is never speculated on is not parsed, and the executor is asked
+    /// once per tool block.
+    #[tokio::test]
+    async fn partial_parser_runs_only_for_speculatable_tools() {
+        use zeph_config::tools::{SpeculationMode, SpeculativeConfig};
+
+        for speculatable in [false, true] {
+            let executor = Arc::new(SpyExec::new(speculatable));
+            let engine = Arc::new(super::super::SpeculationEngine::new(
+                Arc::clone(&executor) as Arc<dyn zeph_tools::ErasedToolExecutor>,
+                SpeculativeConfig {
+                    mode: SpeculationMode::Decoding,
+                    ..Default::default()
+                },
+            ));
+            let mut drainer = SpeculativeStreamDrainer::new(
+                Box::pin(tokio_stream::empty()),
+                engine,
+                0.0,
+                DispatchGate::open(),
+                required_args("test", &["command"]),
+                std::time::Instant::now(),
+            );
+            for delta in [r#"{"comm"#, r#"and": "l"#] {
+                assert!(!drainer.speculate(0, "test", delta));
+            }
+            assert_eq!(
+                matches!(drainer.parsers.get(&0), Some(Some(_))),
+                speculatable
+            );
+            assert_eq!(executor.asked.load(Ordering::Relaxed), 1);
+        }
     }
 
     #[tokio::test]

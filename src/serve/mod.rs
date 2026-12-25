@@ -222,7 +222,8 @@ async fn serve_listener(
     cancel: CancellationToken,
 ) -> std::io::Result<()> {
     let stop = cancel.clone().cancelled_owned();
-    serve_until(listener, router, cancel, stop).await
+    let drained = std::future::ready(());
+    serve_until(listener, router, cancel, stop, drained, Duration::ZERO).await
 }
 
 /// [`serve_listener`] for the ACP listener, which stays open while its agents drain (#7480).
@@ -233,17 +234,28 @@ async fn serve_acp_listener(
     cancel: CancellationToken,
 ) -> std::io::Result<()> {
     let router = acp_listener_router(state.clone(), &cancel);
-    let stop = crate::shutdown_signal::acp_drained(state, cancel.clone());
-    serve_until(listener, router, cancel, stop).await
+    let drained = CancellationToken::new();
+    let stop = crate::shutdown_signal::acp_drained(state, cancel.clone(), drained.clone());
+    serve_until(
+        listener,
+        router,
+        cancel,
+        stop,
+        drained.cancelled_owned(),
+        zeph_acp::CONNECTION_CLOSE_TIMEOUT,
+    )
+    .await
 }
 
-/// Serve `router`, shutting down gracefully once `stop` completes; `cancel` bounds how long that
-/// may take.
+/// Serve `router`, shutting down gracefully once `stop` completes; `drain_deadline` bounds how
+/// long that may take after `cancel`, leaving `max_drain` for `drained`.
 async fn serve_until(
     listener: tokio::net::TcpListener,
     router: axum::Router,
     cancel: CancellationToken,
     stop: impl Future<Output = ()> + Send + 'static,
+    drained: impl Future<Output = ()>,
+    max_drain: Duration,
 ) -> std::io::Result<()> {
     let server = axum::serve(
         listener,
@@ -252,7 +264,7 @@ async fn serve_until(
     .with_graceful_shutdown(stop);
     let result = tokio::select! {
         result = server => result,
-        () = drain_deadline(&cancel) => Ok(()),
+        () = drain_deadline(&cancel, drained, max_drain) => Ok(()),
     };
     cancel.cancel();
     result
@@ -362,8 +374,7 @@ async fn run_serve_with_acp(
 
     spawn_evict_task(&supervisor, &registry, serve_config.session_idle_ttl_secs);
 
-    let mut acp_deps = acp_deps;
-    let mut acp_server_config = crate::acp::acp_http_server_config(&mut acp_deps);
+    let mut acp_server_config = crate::acp::acp_http_server_config(&acp_deps);
     acp_server_config.shutdown = cancel.clone();
     let spawner = crate::acp::acp_http_ready_spawner(Arc::new(acp_deps)).await;
     let acp_http_state =

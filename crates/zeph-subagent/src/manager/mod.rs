@@ -155,12 +155,6 @@ pub struct SpawnContext {
     /// current tool list. `None` (for example `SpawnContext::default()`) falls back to the live
     /// executor definitions per batch, so a missing handle never classifies MCP output as native.
     pub mcp_tool_ids: Option<zeph_tools::McpToolIdsHandle>,
-    /// Seeded trajectory risk score from the parent sentinel (spec 050 §4).
-    ///
-    /// When `Some`, the subagent's `TrajectorySentinel` starts with this pre-seeded score
-    /// rather than `0.0`, preventing a subagent spawn from acting as a free risk reset.
-    /// The subagent loop applies this via `TrajectorySentinel::seed_score` after build.
-    pub seed_trajectory_score: Option<f32>,
     /// The parent's daily cost limit, checked before every model call of the sub-agent.
     ///
     /// `None` (cost tracking disabled) means no limit.

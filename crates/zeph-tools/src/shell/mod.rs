@@ -24,6 +24,7 @@
 //! Background runs (`background: true`) are audited only: no snapshot, rollback or checkpoint
 //! covers them, whatever the transaction and checkpoint settings say.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -1111,7 +1112,7 @@ impl ShellExecutor {
         abandoned.disarm();
         self.log_audit_with_context(
             command,
-            audit_result_for(status, &out),
+            audit_result_for(status, &out, self.audit_logger.as_deref()),
             duration_ms,
             None,
             Some(exit_code),
@@ -1363,7 +1364,10 @@ impl ShellExecutor {
         termination: BashTermination,
         exit_code: i32,
     ) -> Option<(AuditResult, ToolError)> {
-        let message = || out.lines().take(3).collect::<Vec<_>>().join("; ");
+        let first_lines = |text: &str| text.lines().take(3).collect::<Vec<_>>().join("; ");
+        let message = || first_lines(out);
+        // Mask before the lines are joined: a multi-line value no longer matches afterwards.
+        let audit_message = || first_lines(&audit_output(self.audit_logger.as_deref(), out));
         match termination {
             BashTermination::TimedOut => Some((
                 AuditResult::Timeout,
@@ -1385,7 +1389,9 @@ impl ShellExecutor {
             BashTermination::Exited => {
                 let category = classify_shell_exit(exit_code, out)?;
                 Some((
-                    AuditResult::Error { message: message() },
+                    AuditResult::Error {
+                        message: audit_message(),
+                    },
                     ToolError::Shell {
                         exit_code,
                         category,
@@ -2367,14 +2373,21 @@ impl Drop for BackgroundAudit {
     }
 }
 
-fn background_audit_result(termination: BashTermination, exit_code: i32, out: &str) -> AuditResult {
+fn background_audit_result(
+    termination: BashTermination,
+    exit_code: i32,
+    out: &str,
+    logger: Option<&AuditLogger>,
+) -> AuditResult {
     match termination {
         BashTermination::TimedOut => AuditResult::Timeout,
         BashTermination::Cancelled => AuditResult::Cancelled,
         BashTermination::LaunchFailed => AuditResult::Error {
             message: out.to_owned(),
         },
-        BashTermination::Exited => audit_result_for(ToolStatus::from_exit_code(exit_code), out),
+        BashTermination::Exited => {
+            audit_result_for(ToolStatus::from_exit_code(exit_code), out, logger)
+        }
     }
 }
 
@@ -2412,7 +2425,12 @@ async fn run_background_task_with_env(
         Ok(running) => running,
         Err(run) => {
             background_runs.lock().remove(&run_id);
-            let result = background_audit_result(run.termination, run.envelope.exit_code, &run.out);
+            let result = background_audit_result(
+                run.termination,
+                run.envelope.exit_code,
+                &run.out,
+                audit.logger.as_deref(),
+            );
             audit.finish(result, run.envelope.exit_code, false).await;
             let completion = BackgroundCompletion {
                 run_id,
@@ -2473,7 +2491,7 @@ async fn run_background_task_with_env(
     let output = crate::executor::truncate_tool_output_at(&out, BACKGROUND_OUTPUT_LIMIT);
 
     background_runs.lock().remove(&run_id);
-    let result = background_audit_result(termination, exit_code, &out);
+    let result = background_audit_result(termination, exit_code, &out, audit.logger.as_deref());
     audit
         .finish(result, exit_code, out.len() > BACKGROUND_OUTPUT_LIMIT)
         .await;
@@ -3165,11 +3183,27 @@ async fn run_bash_command(
     )
 }
 
+/// `out` as an audit entry carries it.
+///
+/// The stderr prefix splits a multi-line value, so it is dropped when `out` holds one.
+fn audit_output<'a>(logger: Option<&AuditLogger>, out: &'a str) -> Cow<'a, str> {
+    let Some(logger) = logger else {
+        return Cow::Borrowed(out);
+    };
+    let plain = out.replace(STDERR_PREFIX, "");
+    let masked = logger.mask_text(&plain);
+    if masked == plain {
+        Cow::Borrowed(out)
+    } else {
+        Cow::Owned(masked)
+    }
+}
+
 /// Audit result for a completed (not timed-out, not launch-failed) shell run.
-fn audit_result_for(status: ToolStatus, out: &str) -> AuditResult {
+fn audit_result_for(status: ToolStatus, out: &str, logger: Option<&AuditLogger>) -> AuditResult {
     if status.is_failure() {
         AuditResult::Error {
-            message: out.to_owned(),
+            message: audit_output(logger, out).into_owned(),
         }
     } else {
         AuditResult::Success
@@ -3385,6 +3419,9 @@ fn spawn_output_readers(
     (line_rx, readers)
 }
 
+/// Marks each stderr line in the combined output.
+const STDERR_PREFIX: &str = "[stderr] ";
+
 async fn forward_lines(
     stream: impl tokio::io::AsyncRead + Unpin,
     is_stderr: bool,
@@ -3430,7 +3467,7 @@ async fn run_bash_stream(
     let run_to_exit = async {
         while let Some((is_stderr, chunk)) = line_rx.recv().await {
             let interleaved = if is_stderr {
-                format!("[stderr] {chunk}")
+                format!("{STDERR_PREFIX}{chunk}")
             } else {
                 chunk.clone()
             };

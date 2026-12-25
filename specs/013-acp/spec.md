@@ -8,7 +8,7 @@ tags:
   - protocol
   - acp
 created: 2026-04-08
-updated: 2026-12-24
+updated: 2026-12-25
 status: approved
 related:
   - "[[MOC-specs]]"
@@ -48,6 +48,7 @@ related:
 | 1.19 | 2026-12-24 | developer | Connection close drains open sessions (#7450); a prompt ends only on its own turn's flush (#7444); cancel covers prompts still being prepared (#7448); model switches carry provider and model names (#7443); `max_turn_requests` only on an exhausted tool loop (#7442). |
 | 1.20 | 2026-12-24 | developer | Cancelled terminal commands are killed and run concurrently (#7458); the agent output is read for the whole session life (#7452); server modes drain on SIGTERM and Ctrl-C through `AcpServerConfig::shutdown` (#7453); `/model` keeps the temperature preset (#7464); finished terminals are released (#7469); a closing connection takes no new session; every `bash_stdin` grant is bound to its data. |
 | 1.21 | 2026-12-24 | developer | Over HTTP the event streams stay open until their agent has drained (#7480); an ended agent closes its WebSocket (#7479); a session whose agent runs its own turn is busy (#7488); a drained agent's output is discarded, not refused (#7485); `bash_stdin` runs with its batch, takes an optional `terminal_id` and fails when the data was not taken; quarantine denies it (#7486). |
+| 1.22 | 2026-12-25 | developer | `both` serves one set of agent dependencies, so each MCP server starts once (#7382); the HTTP transport calibrates MCP trust (#7502); the HTTP listener outlasts the connection drain (#7504); sessions have no local shell (#7501); `bash_stdin` needs a client capability (#7505); between-turn messages are delivered (#7487); the session limit default is 4 (#7481); `_agent/mcp/add` and `_agent/mcp/remove` are served on stdio only; other connections start granted IDE MCP servers only. |
 
 > [!note] 2026-07 stale-body audit — resolved in v1.10
 > A 2026-07 audit found the top summary (line 22) and changelog table were updated for the 1.8
@@ -100,7 +101,7 @@ related:
 ```
 AcpSessionManager
 ├── sessions: LruCache<SessionId, AcpSession>  — bounded by max_sessions
-├── max_sessions: usize                         — default 10
+├── max_sessions: usize                         — default 4
 └── eviction: LRU policy
 ```
 
@@ -215,7 +216,8 @@ prompt.
 - Terminal forwarding: tool output streams back to IDE terminal
 - `bash` runs only in the IDE terminal, and is not offered when the IDE has none. `[execution]`
   environments (`default_env` included) do not apply to it: its working directory is the one the
-  call names or the IDE chooses (#7483)
+  call names or the IDE chooses (#7483). An ACP session has no local shell, so `[tools.sandbox]`
+  does not apply either (#7501)
 - File tools: read/write/list within session working directory
 - MCP passthrough: MCP tools are forwarded to ACP client via `mcp_passthrough` capability
 
@@ -327,21 +329,34 @@ string for diagnostics (e.g., `"user_initiated"`, `"timeout"`, `"error"`).
 - `--acp`, `--acp-http`, ACP autostart and `serve-sessions --acp` cancel the shutdown token on `SIGTERM` and `Ctrl-C`; the process exits after the connections have drained their sessions
 - The output of a removed session is read and discarded until its agent ends, so a normal stop logs no closed-channel errors (#7485)
 - A client that leaves (end or failure of its input, or a failed write) does not end its connection at once (`transport/departure.rs`): the sessions drain while the connection still reads their output and writes to the client, and a write the client no longer takes is discarded (#7485). After 1 s the connection is told of the end of the input, which fails the requests still waiting for an answer; a terminal command is sent `terminal/kill` before that, and its `terminal/release` may not reach the client. Leaving is not a transport error. After the drain the connection has at most 5 s to write out what it accepted, and a stop signal ends that wait, so a client that keeps its reading end open without reading cannot hold the process
-- `serve_stdio` and `serve_connection` end their connection when `AcpServerConfig::shutdown` is cancelled; clones of the config share the token. The connection is served until the sessions have drained, so a running terminal command is killed and released first. The HTTP server refuses new agent connections (503) and waits for every running one (`AcpHttpState::shutdown_connections`), also when it stopped because of a server error. It keeps serving requests while they drain, so the client can answer, but for at most 5 s: that limit wins over a longer drain
-- An HTTP event stream ends when its agent connection has ended, not at the stop, and carries the terminal requests of the drain (#7480), up to the 5 s limit below
+- `serve_stdio` and `serve_connection` end their connection when `AcpServerConfig::shutdown` is cancelled; clones of the config share the token. The connection is served until the sessions have drained, so a running terminal command is killed and released first. The HTTP server refuses new agent connections (503) and waits for every running one (`AcpHttpState::shutdown_connections`), also when it stopped because of a server error. It keeps serving requests while they drain, so the client can answer (#7504)
+- An HTTP event stream ends when its agent connection has ended, not at the stop, and carries the terminal requests of the drain (#7480), up to the limit below
 - A WebSocket is sent a Close frame when its agent connection ends (#7479)
 - Once a connection is closing, `session/new`, `load`, `fork` and `resume` are refused, also a request that was still being served when the close began, and a `session/prompt` finds no session
-- A stopped HTTP server gives its open requests, event streams included, 5 s, then closes anyway: neither a request that never completes nor a slow drain keeps the listener open. The process still waits for the running agent connections, which can no longer reach their client. This covers the ACP and `serve-sessions` listeners
+- A stopped HTTP server waits for its agent connections to drain, for at most `CONNECTION_CLOSE_TIMEOUT` (35 s, the sum of the connection-close limits), then gives its open requests, event streams included, 5 s and closes anyway. A listener without agent connections (plain `serve-sessions`) closes 5 s after the stop. Neither a request that never completes nor a slow drain keeps a listener open
 - A second `SIGTERM` or `Ctrl-C` exits at once with status 1, after flushing the log and trace writers, without waiting for the sessions
-- Autostart with `transport = "both"`: either server ending stops the other, and both drain
+- Autostart with `transport = "both"`: either server ending stops the other, both drain, and the process releases its resources once, after both (#7382)
 - A signal that arrives before the dependencies are built stops the server at once: no session exists yet
 - The tracing `SIGTERM` flush task (#6683, #6693) is not installed in any ACP server mode; the log and trace writers are flushed by the normal return from `main`
+
+#### MCP server management
+
+- `_agent/mcp/add` and `_agent/mcp/remove` are served on the stdio connection only (`serve_stdio`). HTTP and WebSocket connections, and every connection opened with `serve_connection`, receive `invalid_request`
+- `_agent/mcp/list` is served on every connection
+- NEVER offer `add` or `remove` on a connection other than stdio without an explicit architectural decision
+
+#### One agent runtime for `both` (#7382, #7502)
+
+- `transport = "both"` builds one application, one `McpManager` and one set of agent dependencies for the stdio and HTTP transports, so each MCP server starts once and both offer the same tools, OAuth servers included
+- The HTTP listener is bound before the dependencies are built; `GET /health` answers 503 until they are ready
+- The HTTP and `both` transports calibrate MCP trust over the SQLite pool, as stdio does
 
 #### One cancel token per prompt (#7433)
 
 - Every `session/prompt` carries its own token to the agent's input channel. `session/cancel` cancels the tokens of the session's unanswered prompts, `$/cancel_request` only the token of its own request
 - A cancelled prompt that the agent has not taken yet never runs
 - `bash_stdin` runs while the `bash` call of the same batch runs (#7486). `terminal_id` is optional: without it the write goes to the one running command, after its terminal is created, and fails when none or several are running. A `bash` result is returned only when its command has ended, so the model cannot name the terminal of a running one. It succeeds only when the client has acknowledged `terminal/write_stdin` (bounded to 5 s), and fails for a released terminal
+- `bash_stdin` is offered and dispatched only when `initialize` carried `clientCapabilities._meta.terminal_write_stdin: true` (the literal boolean) and the session has a permission gate (#7505), because `terminal/write_stdin` is not part of ACP
 - `TrustGateExecutor` asks no confirmation for `bash_stdin` in Supervised mode unless an explicit rule names it; Blocked and Quarantined trust and ReadOnly mode deny it like `bash`. Invariant: the `bash_stdin` executor asks through its own permission gate on every call and refuses without one
 - A cancelled `bash` call running in an IDE terminal is killed (#7458). A queued one that is cancelled creates no terminal. Commands run concurrently, so one never waits for another; kill and release requests are bounded to 5 s
 - Every terminal is released exactly once, by the terminal handler, as soon as it has the output or the command is abandoned (#7469). Release never depends on the result reaching the client, so results dropped by a cancelled batch, a sub-agent or a plan task keep no terminal
@@ -356,6 +371,8 @@ string for diagnostics (e.g., `"user_initiated"`, `"timeout"`, `"error"`).
 - `max_turn_requests` is reported only when the tool loop used all its iterations, not on cancel, shutdown or a doom loop (#7442)
 
 #### Output is read for the whole session (#7452)
+
+- ACP sessions deliver messages the agent sends between turns (update notification, experiment completion): the session channel opts in with `LoopbackChannel::with_between_turn_delivery` (#7487). No `Flush` follows such a message; the agent sends it before any later `PromptStarted`, so it is never attributed to a prompt. The goal auto-check does not run under ACP, where goal accounting is not wired ([[089-per-turn-goal-self-evaluation/spec]])
 
 - One router task per session (`agent/output.rs`) owns the agent's output channel from `session/new`, `load`, `fork` or `resume` until the session is removed, so the agent never blocks on a full channel between prompts
 - The router sends every event to the client and records its usage. A prompt never holds output: it subscribes before it is queued and is told only its turn's stop reason and usage, and when the whole turn has been sent. A prompt that gives up therefore takes nothing with it
@@ -522,7 +539,7 @@ implementation; this entry corrects the spec to match `discovery.rs`, not vice v
 - `sessionCapabilities.systemPrompt` is advertised in `append` mode only. `session/new`, `session/load`, `session/fork` and `session/resume` accept a `system_prompt` (`ClientSystemPrompt::from_request`, `crates/zeph-acp/src/client_prompt.rs`): text blocks only, non-empty, at most 16 KiB (`MAX_CLIENT_SYSTEM_PROMPT_BYTES`); control characters other than `\n` and `\t`, bidi-control, zero-width and Unicode Tag characters are stripped, and the HTML comment delimiters `<!--` and `-->` are neutralized (`&lt;!--`, `--&gt;`) so the text cannot forge the `<!-- cache:* -->` and `<!-- instructions: -->` markers of the assembled system prompt. Any other mode (`override`), a non-text block, empty content or an oversized prompt is rejected with `invalid_params`.
 - The validated text is stored in `AcpContext.client_system_prompt` and applied in `src/acp.rs` as an instruction block through `with_instruction_blocks`. It is not isolated from the other instruction blocks and no secret masking is applied to it.
 - `session/load` and `session/resume` for a session that is already loaded in memory return `invalid_params` when a `system_prompt` is supplied (`reject_prompt_for_live_session`): the prompt cannot be applied to a running session.
-- The IDE shell executor is built (and its handler spawned) only when the client advertises `terminal` (`NegotiatedCaps::from_client`); otherwise `shell_executor` is `None` and `compose_ide_shell` in `src/acp.rs` wraps the tool executor in a `ToolFilter` that withholds the local `bash` tool from both tool definitions and dispatch, including the legacy text path (`execute`/`execute_confirmed`: a response in which `extract_fenced_blocks` finds a closed fence for the `InvocationHint::FencedBlock` tag of a suppressed tool yields `Ok(None)`, #7250; the check reuses the inner executors' own matcher, so it accepts the same fence forms; not covered: tags the executor does not advertise and parsers looser than `extract_fenced_blocks`) (fail-closed: the local `ShellExecutor` would run without an IDE permission prompt).
+- The IDE shell executor is built (and its handler spawned) only when the client advertises `terminal` (`NegotiatedCaps::from_client`); otherwise `shell_executor` is `None` and `compose_ide_shell` in `src/acp.rs` returns the tool executor unchanged. An ACP session has no local shell, so `bash` is then neither offered nor dispatched (#7501).
 
 #### Current Model in SessionInfoUpdate
 
@@ -979,7 +996,7 @@ Upgrade Note (1.2.0 → 2.0.0)".
 | I9 | Shell timeout hardcoded | 10+ sites in `terminal.rs` with 120s | `[acp.timeouts]` config section | P3 |
 | I10 | Logout method | **Stable** — degated in 0.14.0 bump | ✓ Done | — |
 | I11 | Agent telemetry export | Local tracing only | Follow upstream RFD (not yet in schema) | P4 |
-| I12 | IDE-provided MCP servers | **Implemented** — one helper `attach_ide_mcp_servers` on all four session paths (`new`, `load`, `fork`, `resume`); servers get a session-scoped `McpServerId` (`{ide_id}-{first 8 chars of the session id}`) and each session owns its `McpToolList` and `McpToolExecutor` (#7073, #4444). A loopback, private or link-local http grant (IP literal or `localhost`) is rejected at config load (`UnreachableUrl`, #7114); hostnames that need DNS stay unchecked. A drop guard `IdeMcpLease` releases the servers through a supervised drain task on close, delete, idle reap and LRU eviction; the drain removes a server only while its `LeaseId` is still the registered owner, so a re-attach of the same scoped id after close is never undone; recovery from `ServerAlreadyConnected` removes only an id this connection's owner map already held. On HTTP/WS and stdio, `close_connection` drops every session's lease as soon as the connection closes and waits at most 10 s for the queued releases before the per-connection runtime drops (#7450, see Connection close). **Tools are exposed only through an operator grant (#7081):** IDE servers are converted as `Untrusted` and keep `allow_untrusted_without_allowlist = false`, so without a grant they expose zero tools. `[acp.ide_mcp.servers.<name>]` (`AcpIdeMcpGrant`, private fields, built only by the fallible `AcpIdeMcpGrant::new` or deserialization so an empty-tools or empty-target grant is unrepresentable (#7112): `AcpIdeMcpTarget::Stdio { command, args, env_keys }` or `Http { url }`, plus `tools`; exactly one of `command`/`url`, `args`/`env_keys` only with `command`, `tools` non-empty, all load errors otherwise) sets `tool_allowlist` only when the raw IDE name matches **and** the transport matches exactly (stdio `command` + `args`, or `url`; stdio env keys left after the bridge blocklist must be a subset of `env_keys`, values are not pinned). A mismatch logs a WARN and stays fail-closed. `_meta` never grants and there is no all-tools mode. Operators must never list interpreter/package-manager control keys (`NODE_OPTIONS`, `JAVA_TOOL_OPTIONS`, `PERL5OPT`, `npm_config_*`) in `env_keys`. The untrusted SSRF policy is not relaxed (decision Q1), which is why such a grant is rejected at config load instead of failing at connect time. **Per-session cap (#7082):** `[acp.ide_mcp].max_servers_per_session` (default 10, 0 disables) keeps the first N servers after de-duplication and logs a WARN with the dropped count. **Refresh scope (#7083):** each session subscribes to `tools/list_changed` with `McpToolScope::Servers(static config ids + attached IDE ids)`, so it never sees another session's IDE tools; the ACP entry point spawns the refresh task and each session is seeded from the live scope-filtered `McpManager::tool_snapshot()` after subscribing | ✓ Done | — |
+| I12 | IDE-provided MCP servers | **Implemented** — one helper `attach_ide_mcp_servers` on all four session paths (`new`, `load`, `fork`, `resume`); servers get a session-scoped `McpServerId` (`{ide_id}-{first 8 chars of the session id}`) and each session owns its `McpToolList` and `McpToolExecutor` (#7073, #4444). A loopback, private or link-local http grant (IP literal or `localhost`) is rejected at config load (`UnreachableUrl`, #7114); hostnames that need DNS stay unchecked. A drop guard `IdeMcpLease` releases the servers through a supervised drain task on close, delete, idle reap and LRU eviction; the drain removes a server only while its `LeaseId` is still the registered owner, so a re-attach of the same scoped id after close is never undone; recovery from `ServerAlreadyConnected` removes only an id this connection's owner map already held. On HTTP/WS and stdio, `close_connection` drops every session's lease as soon as the connection closes and waits at most 10 s for the queued releases before the per-connection runtime drops (#7450, see Connection close). **Tools are exposed only through an operator grant (#7081):** IDE servers are converted as `Untrusted` and keep `allow_untrusted_without_allowlist = false`, so without a grant they expose zero tools. The stdio connection registers every server of a request; every other connection registers granted servers only, and an ungranted one is dropped with a WARN before the per-session cap and before anything is connected or spawned. `[acp.ide_mcp.servers.<name>]` (`AcpIdeMcpGrant`, private fields, built only by the fallible `AcpIdeMcpGrant::new` or deserialization so an empty-tools or empty-target grant is unrepresentable (#7112): `AcpIdeMcpTarget::Stdio { command, args, env_keys }` or `Http { url }`, plus `tools`; exactly one of `command`/`url`, `args`/`env_keys` only with `command`, `tools` non-empty, all load errors otherwise) sets `tool_allowlist` only when the raw IDE name matches **and** the transport matches exactly (stdio `command` + `args`, or `url`; stdio env keys left after the bridge blocklist must be a subset of `env_keys`, values are not pinned). A mismatch logs a WARN and stays fail-closed. `_meta` never grants and there is no all-tools mode. Operators must never list interpreter/package-manager control keys (`NODE_OPTIONS`, `JAVA_TOOL_OPTIONS`, `PERL5OPT`, `npm_config_*`) in `env_keys`. The untrusted SSRF policy is not relaxed (decision Q1), which is why such a grant is rejected at config load instead of failing at connect time. **Per-session cap (#7082):** `[acp.ide_mcp].max_servers_per_session` (default 10, 0 disables) keeps the first N servers after de-duplication and logs a WARN with the dropped count. **Refresh scope (#7083):** each session subscribes to `tools/list_changed` with `McpToolScope::Servers(static config ids + attached IDE ids)`, so it never sees another session's IDE tools; the ACP entry point spawns the refresh task and each session is seeded from the live scope-filtered `McpManager::tool_snapshot()` after subscribing | ✓ Done | — |
 | I13 | Blocking awaits in handlers | **Fixed** — bounded with configurable timeouts (#4538) | ✓ Done | — |
 | I14 | SDK upgrade 0.12.1 → 0.14.0 | **Implemented** | ✓ Done | — |
 | I15 | Remove `session/set_model` handler | **Implemented** | ✓ Done | — |

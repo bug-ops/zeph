@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Andrei G <bug-ops>
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+use rmcp::transport::auth::AuthError;
 use zeph_common::ToolName;
 
 /// Typed error code for MCP tool call retry and recovery classification.
@@ -36,6 +37,104 @@ impl McpErrorCode {
             Self::Transient | Self::RateLimited | Self::ServerError
         )
     }
+}
+
+/// Step of the OAuth 2.1 flow that the OAuth library failed at.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OAuthStep {
+    /// Creating the authorization manager.
+    Initialize,
+    /// Discovering the authorization server metadata.
+    Discovery,
+    /// Restoring the configured client for a cached session.
+    ConfigureClient,
+    /// Registering the client and building the authorization URL.
+    StartAuthorization,
+    /// Exchanging the authorization code for tokens.
+    TokenExchange,
+}
+
+impl std::fmt::Display for OAuthStep {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Initialize => "client initialization",
+            Self::Discovery => "metadata discovery",
+            Self::ConfigureClient => "client configuration",
+            Self::StartAuthorization => "authorization start",
+            Self::TokenExchange => "token exchange",
+        })
+    }
+}
+
+/// I/O step of the loopback listener that receives the authorization callback.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CallbackStep {
+    /// Accepting the browser connection.
+    Accept,
+    /// Reading the redirect request.
+    Read,
+}
+
+impl std::fmt::Display for CallbackStep {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Accept => "accept",
+            Self::Read => "read",
+        })
+    }
+}
+
+/// Authorization server endpoint named by discovered metadata.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OAuthEndpoint {
+    /// `token_endpoint`.
+    Token,
+    /// `registration_endpoint`.
+    Registration,
+    /// `authorization_endpoint`.
+    Authorization,
+    /// `jwks_uri`.
+    Jwks,
+}
+
+impl std::fmt::Display for OAuthEndpoint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Token => "token_endpoint",
+            Self::Registration => "registration_endpoint",
+            Self::Authorization => "authorization_endpoint",
+            Self::Jwks => "jwks_uri",
+        })
+    }
+}
+
+/// Why Zeph itself refused to go on with an OAuth flow; there is no underlying error.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum OAuthRejection {
+    /// The redirect carries no authorization code.
+    #[error("OAuth callback missing 'code' parameter")]
+    MissingCode,
+    /// The redirect carries no CSRF state.
+    #[error("OAuth callback missing 'state' parameter")]
+    MissingState,
+    /// A discovered endpoint does not pass the SSRF check.
+    #[error("SSRF: {endpoint} '{url}' resolves to private IP")]
+    PrivateEndpoint {
+        /// Which metadata field named the URL.
+        endpoint: OAuthEndpoint,
+        /// The rejected URL.
+        url: String,
+    },
+    /// The authorization session is gone after the callback was handled.
+    #[error("unexpected state after handle_callback")]
+    SessionLost,
+    /// OAuth servers are only connected by the deferred OAuth path.
+    #[error("OAuth transport cannot be used via connect_entry")]
+    DirectConnect,
 }
 
 /// Crate-wide error type for all MCP operations.
@@ -118,8 +217,38 @@ pub enum McpError {
     #[error("policy violation: {0}")]
     PolicyViolation(String),
 
-    #[error("OAuth error for server '{server_id}': {message}")]
-    OAuthError { server_id: String, message: String },
+    /// The OAuth library failed. The cause is in [`source`](std::error::Error::source).
+    #[error("OAuth {step} failed for server '{server_id}'")]
+    OAuth {
+        server_id: String,
+        step: OAuthStep,
+        #[source]
+        source: Box<AuthError>,
+    },
+
+    /// The loopback listener for the authorization callback could not be bound.
+    #[error("OAuth callback server bind failed for server '{server_id}'")]
+    OAuthCallbackBind {
+        server_id: String,
+        #[source]
+        source: std::io::Error,
+    },
+
+    /// The loopback listener failed while waiting for the authorization callback.
+    #[error("OAuth callback server {step} failed for server '{server_id}'")]
+    OAuthCallbackIo {
+        server_id: String,
+        step: CallbackStep,
+        #[source]
+        source: std::io::Error,
+    },
+
+    /// Zeph refused to go on with the OAuth flow.
+    #[error("OAuth error for server '{server_id}': {reason}")]
+    OAuthRejected {
+        server_id: String,
+        reason: OAuthRejection,
+    },
 
     /// The vault key named by `client_secret_key` does not exist. The server is not connected;
     /// there is no fallback to dynamic registration.
@@ -193,6 +322,40 @@ pub enum McpError {
 }
 
 impl McpError {
+    /// Wrap a failure of the OAuth library, keeping it as the cause.
+    pub(crate) fn oauth(server_id: &str, step: OAuthStep, source: AuthError) -> Self {
+        Self::OAuth {
+            server_id: server_id.to_owned(),
+            step,
+            source: Box::new(source),
+        }
+    }
+
+    pub(crate) fn oauth_rejected(server_id: &str, reason: OAuthRejection) -> Self {
+        Self::OAuthRejected {
+            server_id: server_id.to_owned(),
+            reason,
+        }
+    }
+
+    /// The message followed by every cause, for logs and failure reasons.
+    ///
+    /// The result can echo server-controlled text: scrub it before it is logged or shown.
+    pub(crate) fn chain_message(&self) -> String {
+        std::iter::successors(std::error::Error::source(self), |cause| cause.source()).fold(
+            self.to_string(),
+            |mut text, cause| {
+                let cause = cause.to_string();
+                // Some variants already print their cause.
+                if !text.ends_with(&cause) {
+                    text.push_str(": ");
+                    text.push_str(&cause);
+                }
+                text
+            },
+        )
+    }
+
     /// Return the typed error code for this error variant.
     #[must_use]
     pub fn code(&self) -> Option<McpErrorCode> {
@@ -204,7 +367,10 @@ impl McpError {
             | Self::SsrfBlocked { .. }
             | Self::CommandNotAllowed { .. }
             | Self::EnvVarBlocked { .. } => Some(McpErrorCode::PolicyBlocked),
-            Self::OAuthError { .. }
+            Self::OAuth { .. }
+            | Self::OAuthCallbackBind { .. }
+            | Self::OAuthCallbackIo { .. }
+            | Self::OAuthRejected { .. }
             | Self::OAuthClientSecretMissing { .. }
             | Self::OAuthIssuerMismatch { .. }
             | Self::OAuthInsecureTokenEndpoint { .. }
@@ -283,6 +449,33 @@ mod tests {
 
         let policy = McpError::PolicyViolation("denied".into());
         assert_eq!(policy.code(), Some(McpErrorCode::PolicyBlocked));
+    }
+
+    #[test]
+    fn chain_message_appends_each_cause_once() {
+        let bind = McpError::OAuthCallbackBind {
+            server_id: "github".into(),
+            source: std::io::Error::other("address already in use"),
+        };
+        assert_eq!(
+            bind.chain_message(),
+            "OAuth callback server bind failed for server 'github': address already in use"
+        );
+
+        let exchange = McpError::oauth(
+            "github",
+            OAuthStep::TokenExchange,
+            AuthError::TokenExchangeFailed("invalid_grant".into()),
+        );
+        assert_eq!(exchange.code(), Some(McpErrorCode::AuthFailure));
+        assert_eq!(
+            exchange.chain_message(),
+            "OAuth token exchange failed for server 'github': OAuth token exchange failed: \
+             invalid_grant"
+        );
+
+        let json = McpError::from(serde_json::from_str::<u8>("x").unwrap_err());
+        assert_eq!(json.chain_message(), json.to_string());
     }
 
     #[test]

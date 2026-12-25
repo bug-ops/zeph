@@ -8,6 +8,7 @@ use crate::channel::create_channel_inner;
 #[cfg(feature = "tui")]
 use crate::channel::{AppChannel, create_channel_with_tui};
 use crate::cli::Cli;
+use crate::exit::{ExitResources, RunEnd, StopPublisher, StopSignal};
 #[cfg(feature = "scheduler")]
 use crate::scheduler::bootstrap_scheduler;
 use crate::tracing_init::init_tracing;
@@ -32,7 +33,9 @@ use parking_lot::RwLock;
 use tokio_util::sync::CancellationToken;
 use zeph_channels::AnyChannel;
 use zeph_common::deep_link::parse_deep_link;
-use zeph_common::{RestartPolicy, SessionId, TaskDescriptor, TaskSupervisor};
+#[cfg(feature = "tui")]
+use zeph_common::{RestartPolicy, TaskDescriptor};
+use zeph_common::{SessionId, TaskSupervisor};
 use zeph_config::{ThinkingConfig, ThinkingEffort};
 use zeph_core::DurableKeyMaterial;
 use zeph_core::agent::Agent;
@@ -418,10 +421,6 @@ fn configured_acp_autostart_transport(config: &Config, cli: &Cli) -> Option<AcpT
 }
 
 #[cfg(feature = "acp")]
-#[expect(
-    clippy::too_many_lines,
-    reason = "run_configured_acp_autostart keeps ordered steps together because they share state and control flow"
-)]
 async fn run_configured_acp_autostart(
     cli: &Cli,
     transport: AcpTransport,
@@ -461,62 +460,22 @@ async fn run_configured_acp_autostart(
                 None,
                 safe_mode,
                 no_mcp_media,
-                crate::agent_setup::OAuthStartup::Connect,
                 shutdown,
             ))
             .await
         }
         #[cfg(feature = "acp-http")]
         AcpTransport::Both => {
-            let migration = crate::acp::migrate_before_transports(
+            Box::pin(crate::acp::run_acp_both(
                 config_path.as_deref(),
                 vault_backend.as_deref(),
                 vault_key.as_deref(),
                 vault_path.as_deref(),
-            );
-            let Some(migrated) = shutdown.run_until_cancelled(Box::pin(migration)).await else {
-                return Ok(());
-            };
-            migrated?;
-            // Either server ending stops the other, and both are awaited so that both save their
-            // sessions.
-            let (stdio, http) = tokio::join!(
-                async {
-                    let result = Box::pin(run_acp_server(
-                        config_path.as_deref(),
-                        vault_backend.as_deref(),
-                        vault_key.as_deref(),
-                        vault_path.as_deref(),
-                        Vec::new(),
-                        Vec::new(),
-                        None,
-                        safe_mode,
-                        no_mcp_media,
-                        shutdown.clone(),
-                    ))
-                    .await;
-                    shutdown.cancel();
-                    result
-                },
-                async {
-                    let result = Box::pin(run_acp_http_server(
-                        config_path.as_deref(),
-                        vault_backend.as_deref(),
-                        vault_key.as_deref(),
-                        vault_path.as_deref(),
-                        None,
-                        None,
-                        safe_mode,
-                        no_mcp_media,
-                        crate::agent_setup::OAuthStartup::LeaveToSibling,
-                        shutdown.clone(),
-                    ))
-                    .await;
-                    shutdown.cancel();
-                    result
-                },
-            );
-            stdio.and(http)
+                safe_mode,
+                no_mcp_media,
+                shutdown,
+            ))
+            .await
         }
         #[cfg(not(feature = "acp-http"))]
         AcpTransport::Http | AcpTransport::Both => {
@@ -863,18 +822,25 @@ fn configure_history_integrity(key_path: &std::path::Path, vault_path: &std::pat
 
 /// Run the agent session selected by `cli`.
 ///
+/// A stop signal drops the session. In every case, what it started has been released by the time
+/// this returns (see [`crate::exit::run_until_stopped`]).
+///
 /// # Errors
 ///
 /// Returns the startup or runtime error of the session. With `--tui`, the terminal has been
 /// restored by then, so the error can be printed on the normal screen.
-pub(crate) async fn run(cli: Cli) -> anyhow::Result<()> {
-    #[cfg(feature = "tui")]
-    return crate::tui_bridge::run_with_early_tui(async move |early_tui| {
-        Box::pin(run_session(cli, early_tui)).await
+pub(crate) async fn run(cli: Cli) -> anyhow::Result<RunEnd> {
+    let (stop, listener) = crate::exit::stop_channel();
+    crate::exit::run_until_stopped(listener, async move |resources| {
+        #[cfg(feature = "tui")]
+        return crate::tui_bridge::run_with_early_tui(async move |early_tui| {
+            Box::pin(run_session(cli, early_tui, resources, stop)).await
+        })
+        .await;
+        #[cfg(not(feature = "tui"))]
+        Box::pin(run_session(cli, resources, stop)).await
     })
-    .await;
-    #[cfg(not(feature = "tui"))]
-    Box::pin(run_session(cli)).await
+    .await
 }
 
 #[expect(
@@ -885,6 +851,8 @@ pub(crate) async fn run(cli: Cli) -> anyhow::Result<()> {
 async fn run_session(
     mut cli: Cli,
     #[cfg(feature = "tui")] early_tui_slot: &mut Option<crate::tui_bridge::EarlyTuiHandle>,
+    resources: &mut ExitResources,
+    stop: StopPublisher,
 ) -> anyhow::Result<()> {
     // Early-exit flags that do not require config loading.
     if cli.dump_config_defaults {
@@ -926,10 +894,9 @@ async fn run_session(
     let json_mode_early = cli.json || base_config.cli.json;
 
     // Whether some other code path reached by this invocation will install its own SIGTERM
-    // handler and own graceful shutdown once dispatch proceeds below — `init_tracing`'s SIGTERM
-    // flush task (file-log writer unconditionally, plus the local trace writer when `profiling`
-    // is enabled) must not compete with those for the same signal (critic finding C1, #6683: a
-    // naive `!daemon_mode` gate let the flush task's hard exit race and beat
+    // handler and own graceful shutdown once dispatch proceeds below — `init_tracing`'s stop
+    // watcher must not compete with those for the same signal (critic finding C1, #6683: a
+    // naive `!daemon_mode` gate let its hard exit race and beat
     // `serve-sessions`'/`scheduler serve`'s graceful drain; the same hazard applies to the
     // file-log writer, #6693). `cli.command` is already fully parsed at this point, decidable
     // without executing any of the async dispatch logic below.
@@ -959,10 +926,12 @@ async fn run_session(
         telemetry_config,
         redact_secrets,
         json_mode_early,
-        owns_sigterm_elsewhere,
+        (!owns_sigterm_elsewhere).then(|| stop.clone()),
         #[cfg(feature = "profiling")]
         Some(std::sync::Arc::clone(&metrics_collector_arc)),
     );
+    let writers = tracing_guards.writers();
+    resources.hold_tracing(tracing_guards);
 
     // One-time startup migration for session directories still sitting at the pre-#5981 layout
     // (`<data_dir>/sessions/<id>/`) — must run before any entry point below opens a session log,
@@ -1131,9 +1100,7 @@ async fn run_session(
             );
             return tokio::select! {
                 result = serve => result,
-                () = crate::shutdown_signal::signal_after(&stopping) => {
-                    crate::tracing_init::exit_with_flush(tracing_guards, 1)
-                }
+                () = crate::shutdown_signal::signal_after(&stopping) => resources.exit(1),
             };
         }
         Some(Command::Agents {
@@ -1153,10 +1120,9 @@ async fn run_session(
         }
         Some(Command::Classifiers { command: clf_cmd }) => {
             let config_path = resolve_config_path(cli.config.as_deref());
-            // A parse failure here returns `Err` and propagates via `?`, which drops (and
-            // flushes) `tracing_guards` through ordinary stack unwind — no explicit
-            // `exit_with_flush` call needed, since only a bare `std::process::exit` (which
-            // this deliberately avoids) would skip that drop (#6709).
+            // A parse failure here returns `Err`, after which `run` flushes the tracing writers;
+            // only a bare `std::process::exit` (which this deliberately avoids) would skip that
+            // (#6709).
             let config = load_config_or_default(&config_path)?;
             return handle_classifiers_command(&clf_cmd, &config);
         }
@@ -1183,8 +1149,8 @@ async fn run_session(
         Some(Command::Bench { command: bench_cmd }) => {
             // `handle_bench_command`'s early-exit paths (unknown dataset, missing data file,
             // unparseable config, ...) all report failure via `anyhow::bail!`/`?` rather than
-            // calling `std::process::exit` directly, so an ordinary `Err` return here already
-            // drops (and flushes) `tracing_guards` through normal stack unwind (#6709).
+            // calling `std::process::exit` directly, so `run` flushes the tracing writers after an
+            // ordinary `Err` return (#6709).
             return crate::commands::bench::handle_bench_command(
                 &bench_cmd,
                 cli.config.as_deref(),
@@ -1243,7 +1209,7 @@ async fn run_session(
                 fix,
             )
             .await?;
-            crate::tracing_init::exit_with_flush(tracing_guards, exit_code);
+            resources.exit(exit_code);
         }
         #[cfg(feature = "gonka")]
         Some(Command::Gonka {
@@ -1259,7 +1225,7 @@ async fn run_session(
                 cli.vault_path.as_deref(),
             )
             .await?;
-            crate::tracing_init::exit_with_flush(tracing_guards, exit_code);
+            resources.exit(exit_code);
         }
         Some(Command::Cocoon {
             command: crate::cli::CocoonCommand::Doctor { json, timeout_secs },
@@ -1274,7 +1240,7 @@ async fn run_session(
                 cli.vault_path.as_deref(),
             )
             .await?;
-            crate::tracing_init::exit_with_flush(tracing_guards, exit_code);
+            resources.exit(exit_code);
         }
         Some(Command::Notify {
             command: crate::cli::NotifyCommand::Test,
@@ -1288,7 +1254,7 @@ async fn run_session(
                 }
                 Err(e) => {
                     eprintln!("Notification test failed: {e}");
-                    crate::tracing_init::exit_with_flush(tracing_guards, 1);
+                    resources.exit(1);
                 }
             }
             return Ok(());
@@ -1332,7 +1298,7 @@ async fn run_session(
                 UrlSchemeCommand::Status { check } => {
                     let stale = register::handle_url_scheme_status();
                     if check && stale {
-                        crate::tracing_init::exit_with_flush(tracing_guards, 1);
+                        resources.exit(1);
                     }
                     Ok(())
                 }
@@ -1345,11 +1311,10 @@ async fn run_session(
             let config_path_owned = cli.config.clone();
             cli.command = None;
             // `handle_url_open` returns `Some(code)` instead of calling `std::process::exit`
-            // itself, since `tracing_guards` lives on this function's stack, not its own —
-            // exiting directly there would bypass `TracingGuards::drop`'s flush (#6698).
+            // itself, which would bypass `TracingGuards::drop`'s flush (#6698).
             // `None` falls through to the normal agent bootstrap path below.
             if let Some(code) = handle_url_open(uri_owned, config_path_owned.as_deref(), &mut cli) {
-                crate::tracing_init::exit_with_flush(tracing_guards, code);
+                resources.exit(code);
             }
         }
         None => {}
@@ -1398,7 +1363,7 @@ async fn run_session(
             ))
         })
         .await;
-        return outcome.unwrap_or_else(|| crate::tracing_init::exit_with_flush(tracing_guards, 1));
+        return outcome.unwrap_or_else(|| resources.exit(1));
     }
 
     #[cfg(feature = "acp-http")]
@@ -1413,12 +1378,11 @@ async fn run_session(
                 cli.acp_auth_token,
                 crate::execution_mode::resolve_safe_mode_flag(cli.safe_mode),
                 cli.no_mcp_media,
-                crate::agent_setup::OAuthStartup::Connect,
                 shutdown,
             ))
         })
         .await;
-        return outcome.unwrap_or_else(|| crate::tracing_init::exit_with_flush(tracing_guards, 1));
+        return outcome.unwrap_or_else(|| resources.exit(1));
     }
 
     #[cfg(all(feature = "tui", feature = "a2a"))]
@@ -1464,7 +1428,7 @@ async fn run_session(
             Box::pin(run_configured_acp_autostart(&cli, transport, shutdown))
         })
         .await;
-        return outcome.unwrap_or_else(|| crate::tracing_init::exit_with_flush(tracing_guards, 1));
+        return outcome.unwrap_or_else(|| resources.exit(1));
     }
 
     #[cfg(not(feature = "acp"))]
@@ -1666,6 +1630,7 @@ async fn run_session(
     // shutdown_rx → mem_cancel is installed later, after build_shutdown().
     let mem_cancel = tokio_util::sync::CancellationToken::new();
     let supervisor = std::sync::Arc::new(TaskSupervisor::new(mem_cancel.clone()));
+    resources.hold_supervisor((*supervisor).clone());
 
     let watchers = if exec_mode.bare {
         crate::bootstrap::WatcherBundle::empty()
@@ -1725,7 +1690,11 @@ async fn run_session(
             cli_signals.clone(),
         )
         .await?;
-        *early_tui_slot = th.as_mut().map(|h| start_tui_early(h, app.config()));
+        if let Some(handle) = th.as_mut() {
+            let (early, stopper) = start_tui_early(handle, app.config());
+            resources.hold_tui(stopper);
+            *early_tui_slot = Some(early);
+        }
         channel_opt = Some(ch);
         tui_handle = th;
     }
@@ -1787,34 +1756,23 @@ async fn run_session(
         };
     }
 
-    // Macro to set a TUI status for the duration of an async block, clearing it on completion.
-    // Status is cleared even if the block returns an error.
-    #[cfg(feature = "tui")]
-    macro_rules! tui_status_scope {
-        ($msg:expr, $body:expr) => {{
-            tui_status!($msg);
-            let __result = $body;
-            tui_status_clear!();
-            __result
-        }};
-    }
-
-    // Bootstrap signal handler that flushes pending log/trace writers and exits(130) —
-    // conceptually pre-supervisor. Clones of the guard cells (not `tracing_guards` itself) are
-    // moved into the task so `tracing_guards` stays alive on `run()`'s stack for the normal
-    // drop path (#6696).
-    let ctrlc_log_guard_cell = tracing_guards.log_guard.clone();
-    #[cfg(feature = "profiling")]
-    let ctrlc_chrome_guard_cell = tracing_guards.chrome_guard.clone();
+    // Ctrl-C during startup stops the session like SIGTERM does (#6696) —
+    // conceptually pre-supervisor.
+    let ctrlc_stop = stop.clone();
     let early_ctrlc = tokio::spawn(async move {
-        // EXEMPT(#5143): aborted at runner.rs:4051; spawned before supervisor exists
-        let _ = tokio::signal::ctrl_c().await;
-        crate::tracing_init::flush_and_exit_on_ctrlc(
-            ctrlc_log_guard_cell.as_ref(),
-            #[cfg(feature = "profiling")]
-            ctrlc_chrome_guard_cell.as_ref(),
-            130,
-        );
+        // EXEMPT(#5143): aborted once the session's own handler is installed; spawned before
+        // the supervisor exists
+        if let Err(e) = tokio::signal::ctrl_c().await {
+            tracing::warn!("cannot listen for Ctrl-C during startup: {e}");
+            return;
+        }
+        let second = async {
+            if tokio::signal::ctrl_c().await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        };
+        crate::tracing_init::stop_or_end(&ctrlc_stop, StopSignal::Interrupt, second, &writers)
+            .await;
     });
 
     #[cfg(feature = "tui")]
@@ -1845,8 +1803,9 @@ async fn run_session(
     let trajectory_signal_queue: zeph_tools::RiskSignalQueue =
         std::sync::Arc::new(parking_lot::Mutex::new(Vec::new()));
     #[cfg(feature = "tui")]
-    let mut tool_setup = tui_status_scope!("Connecting tools...", {
-        agent_setup::build_tool_setup(
+    let mut tool_setup = {
+        tui_status!("Connecting tools...");
+        let connecting = agent_setup::build_tool_setup(
             config,
             permission_policy.clone(),
             with_tool_events,
@@ -1860,9 +1819,22 @@ async fn run_session(
             &provider,
             Some(&*supervisor),
             std::sync::Arc::clone(&trajectory_signal_queue),
-        )
-        .await?
-    });
+        );
+        // Quitting the TUI must not wait for MCP servers that are still connecting (#7496).
+        let input = match channel_opt.as_mut() {
+            Some(AppChannel::Tui(channel)) => Some(channel),
+            _ => None,
+        };
+        let connecting = crate::tui_bridge::unless_exit_typed(input, connecting);
+        let setup = match crate::tui_bridge::unless_tui_ends(early_tui_slot, connecting).await {
+            std::ops::ControlFlow::Continue(std::ops::ControlFlow::Continue(setup)) => setup?,
+            // The early TUI is still in its slot, so the caller stops it.
+            std::ops::ControlFlow::Continue(std::ops::ControlFlow::Break(())) => return Ok(()),
+            std::ops::ControlFlow::Break(tui_result) => return tui_result,
+        };
+        tui_status_clear!();
+        setup
+    };
     #[cfg(not(feature = "tui"))]
     let mut tool_setup = agent_setup::build_tool_setup(
         config,
@@ -1880,6 +1852,10 @@ async fn run_session(
         std::sync::Arc::clone(&trajectory_signal_queue),
     )
     .await?;
+    resources.hold_tools(
+        std::sync::Arc::clone(&tool_setup.mcp_manager),
+        tool_setup.audit_logger.clone(),
+    );
 
     let registry = std::sync::Arc::new(RwLock::new(registry));
     let all_meta_owned: Vec<zeph_skills::loader::SkillMeta> =
@@ -2045,7 +2021,7 @@ async fn run_session(
             safe_mode: exec_mode.safe_mode,
         });
     } else if is_cli {
-        println!("zeph v{}", env!("CARGO_PKG_VERSION"));
+        zeph_channels::console::out_line(format_args!("zeph v{}", env!("CARGO_PKG_VERSION")));
     }
     // FR-008 (#6031): clear startup log line + CLI banner distinguishing safe mode from
     // `--bare` (NFR-001) — a user running a "clean agent" test must not mistake the result
@@ -2057,7 +2033,9 @@ async fn run_session(
              registry test mode)"
         );
         if is_cli && json_sink.is_none() {
-            println!("Safe mode: customizations disabled (ZEPH.md, plugins, skills, hooks, MCP)");
+            zeph_channels::console::out_line(format_args!(
+                "Safe mode: customizations disabled (ZEPH.md, plugins, skills, hooks, MCP)"
+            ));
         }
     }
 
@@ -2357,7 +2335,7 @@ async fn run_session(
             .as_ref()
             .and_then(zeph_core::session_resume::SessionResumeInfo::banner_text)
     {
-        println!("{banner}");
+        zeph_channels::console::out_line(format_args!("{banner}"));
     }
 
     let config = app.config();
@@ -2384,19 +2362,7 @@ async fn run_session(
             let _ = rx.changed().await;
             cancel.cancel();
         };
-        let cell = std::sync::Arc::new(parking_lot::Mutex::new(Some(fut)));
-        supervisor.spawn(TaskDescriptor {
-            name: "shutdown_bridge",
-            restart: RestartPolicy::RunOnce,
-            factory: move || {
-                let f = cell.lock().take();
-                async move {
-                    if let Some(f) = f {
-                        f.await;
-                    }
-                }
-            },
-        });
+        supervisor.spawn_oneshot(std::sync::Arc::from("shutdown_bridge"), move || fut);
     }
 
     // Spawn deferred OAuth connections now that the UI channel is ready and can display the
@@ -2420,6 +2386,9 @@ async fn run_session(
     } else {
         None
     };
+    if let Some(ref task) = oauth_deferred_handle {
+        resources.hold_oauth_task(task.abort_handle());
+    }
 
     #[cfg(feature = "profiling")]
     let _sysinfo_handle = zeph_core::system_metrics::spawn_system_metrics_task(
@@ -2438,19 +2407,7 @@ async fn run_session(
                 Err(e) => tracing::warn!("overflow cleanup failed: {e}"),
             }
         };
-        let cell = std::sync::Arc::new(parking_lot::Mutex::new(Some(fut)));
-        supervisor.spawn(TaskDescriptor {
-            name: "overflow_cleanup",
-            restart: RestartPolicy::RunOnce,
-            factory: move || {
-                let f = cell.lock().take();
-                async move {
-                    if let Some(f) = f {
-                        f.await;
-                    }
-                }
-            },
-        });
+        supervisor.spawn_oneshot(std::sync::Arc::from("overflow_cleanup"), move || fut);
     }
 
     let fleet_session_id = uuid::Uuid::new_v4().to_string();
@@ -2531,7 +2488,9 @@ async fn run_session(
     // sanitize_tool_output` ratchets it up per tool call, `MemoryToolExecutor` reads it to
     // decide whether `memory_save` needs confirmation.
     let memory_consent_trust_slot: zeph_core::memory_tools::MemoryConsentTrustSlot =
-        std::sync::Arc::new(parking_lot::RwLock::new(0u8));
+        std::sync::Arc::new(parking_lot::RwLock::new(
+            zeph_common::trust_level::TurnContextTrust::Trusted,
+        ));
     let memory_executor = {
         let mut e = zeph_core::memory_tools::MemoryToolExecutor::with_validator(
             std::sync::Arc::clone(&memory),
@@ -2596,6 +2555,7 @@ async fn run_session(
         &permission_policy,
         turn_trust_floor.clone(),
         mcp_ids_handle.clone(),
+        tool_setup.audit_logger.as_ref(),
     );
     let policy_gate_pieces =
         crate::agent_setup::build_policy_gate_pieces(config, &provider, &app.usage_queue()).await;
@@ -2907,7 +2867,6 @@ async fn run_session(
         agent
     };
 
-    let exit_audit_logger = tool_setup.audit_logger.clone();
     let agent = if let Some(logger) = tool_setup.audit_logger {
         agent.with_audit_logger(logger)
     } else {
@@ -2963,7 +2922,7 @@ async fn run_session(
     let agent = agent_setup::apply_security_pipeline(
         agent,
         agent_setup::SecurityWiringInputs {
-            risk_chain_accumulator: tool_setup.risk_chain_accumulator,
+            risk_chain_accumulator: Some(tool_setup.risk_chain_accumulator),
             mage_accumulator_config: config.memory.shadow_memory.clone(),
             typed_pages_state,
             trajectory_risk_slot,
@@ -3203,19 +3162,7 @@ async fn run_session(
     #[cfg(feature = "tui")]
     if let (Some(early), Some(rx)) = (early_tui_slot.as_ref(), index_progress_rx.clone()) {
         let fut = forward_index_progress_to_tui(rx, early.agent_tx.clone());
-        let cell = std::sync::Arc::new(parking_lot::Mutex::new(Some(fut)));
-        supervisor.spawn(TaskDescriptor {
-            name: "index_progress_fwd",
-            restart: RestartPolicy::RunOnce,
-            factory: move || {
-                let f = cell.lock().take();
-                async move {
-                    if let Some(f) = f {
-                        f.await;
-                    }
-                }
-            },
-        });
+        supervisor.spawn_oneshot(std::sync::Arc::from("index_progress_fwd"), move || fut);
     }
     #[cfg(not(feature = "tui"))]
     let _ = index_progress_rx;
@@ -3880,19 +3827,7 @@ async fn run_session(
     // Spawn egress telemetry drain now that metrics_tx is available.
     if let Some(rx) = egress_rx {
         let fut = agent_setup::drain_egress_events(rx, Some(metrics_tx.clone()));
-        let cell = std::sync::Arc::new(parking_lot::Mutex::new(Some(fut)));
-        supervisor.spawn(TaskDescriptor {
-            name: "egress_drain",
-            restart: RestartPolicy::RunOnce,
-            factory: move || {
-                let f = cell.lock().take();
-                async move {
-                    if let Some(f) = f {
-                        f.await;
-                    }
-                }
-            },
-        });
+        supervisor.spawn_oneshot(std::sync::Arc::from("egress_drain"), move || fut);
     }
     // Clone metrics_rx for Prometheus sync task before it is consumed by TUI or dropped.
     #[cfg(feature = "prometheus")]
@@ -4273,19 +4208,9 @@ async fn run_session(
             },
         ))
         .await;
-        if let Some(h) = oauth_deferred_handle {
-            h.abort();
-        }
         if let Some(h) = cache_cleanup_handle {
             h.abort();
         }
-        crate::exit::release(
-            Some(&shutdown_mcp_manager),
-            Some(&supervisor),
-            std::time::Duration::from_secs(10),
-            exit_audit_logger.as_ref(),
-        )
-        .await;
         return result;
     }
     // TUI feature compiled but running in CLI mode — backfill_rx not needed.
@@ -4303,19 +4228,7 @@ async fn run_session(
         .expect("status_rx must be Some in CLI mode: early forwarder only runs on TUI path");
     {
         let fut = forward_status_to_stderr(status_rx);
-        let cell = std::sync::Arc::new(parking_lot::Mutex::new(Some(fut)));
-        supervisor.spawn(TaskDescriptor {
-            name: "status_stderr_fwd",
-            restart: RestartPolicy::RunOnce,
-            factory: move || {
-                let f = cell.lock().take();
-                async move {
-                    if let Some(f) = f {
-                        f.await;
-                    }
-                }
-            },
-        });
+        supervisor.spawn_oneshot(std::sync::Arc::from("status_stderr_fwd"), move || fut);
     }
     let result = Box::pin(agent.run()).await;
     {
@@ -4337,13 +4250,6 @@ async fn run_session(
     if let Some(h) = cache_cleanup_handle {
         h.abort();
     }
-    crate::exit::release(
-        None,
-        Some(&supervisor),
-        std::time::Duration::from_secs(10),
-        exit_audit_logger.as_ref(),
-    )
-    .await;
     Ok(result?)
 }
 
@@ -4537,19 +4443,7 @@ async fn run_experiment_session(
             let _ = tokio::signal::ctrl_c().await;
             token.cancel();
         };
-        let cell = std::sync::Arc::new(parking_lot::Mutex::new(Some(exp_ctrlc_fut)));
-        exp_supervisor.spawn(TaskDescriptor {
-            name: "exp_ctrlc",
-            restart: RestartPolicy::RunOnce,
-            factory: move || {
-                let f = cell.lock().take();
-                async move {
-                    if let Some(f) = f {
-                        f.await;
-                    }
-                }
-            },
-        });
+        exp_supervisor.spawn_oneshot(std::sync::Arc::from("exp_ctrlc"), move || exp_ctrlc_fut);
     }
 
     println!("Starting experiment session...");
@@ -4642,8 +4536,8 @@ fn parse_plugin_url_arg(raw: &str) -> (&str, Option<&str>) {
 /// On success, `cli.command` is set to `None` so the normal agent bootstrap path runs and
 /// `None` is returned. On any fatal validation error (including `set_current_dir` failing),
 /// `Some(1)` is returned so the caller can exit with code 1 (matching `url-open` UX contract) —
-/// this function does not call `std::process::exit` itself because the caller's `tracing_guards`
-/// value is not in scope here, and exiting directly would bypass `TracingGuards::drop`'s flush
+/// this function does not call `std::process::exit` itself because the tracing writers are not
+/// in scope here, and exiting directly would bypass `TracingGuards::drop`'s flush
 /// logic (#6698). All validation failures are reported to the caller through this return value
 /// rather than `Err`, since none of them are unexpected I/O errors.
 fn handle_url_open(
@@ -5662,7 +5556,7 @@ mod tests {
         assert!(cli_requested_any_acp_mode(&cli));
     }
 
-    /// #7453: the SIGTERM flush task exits the process, so it must not run beside an ACP server.
+    /// #7453: the stop watcher ends the process, so it must not run beside an ACP server.
     #[cfg(feature = "acp")]
     #[test]
     fn every_acp_server_mode_owns_sigterm() {

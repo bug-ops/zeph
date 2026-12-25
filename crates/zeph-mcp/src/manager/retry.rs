@@ -63,7 +63,10 @@ pub(super) fn is_retryable_connect_error(err: &McpError) -> bool {
         | McpError::SsrfBlocked { .. }
         | McpError::InvalidUrl { .. }
         | McpError::PolicyViolation(_)
-        | McpError::OAuthError { .. }
+        | McpError::OAuth { .. }
+        | McpError::OAuthCallbackBind { .. }
+        | McpError::OAuthCallbackIo { .. }
+        | McpError::OAuthRejected { .. }
         | McpError::OAuthClientSecretMissing { .. }
         | McpError::OAuthIssuerMismatch { .. }
         | McpError::OAuthInsecureTokenEndpoint { .. }
@@ -271,10 +274,10 @@ pub(super) async fn connect_entry(
         }
         McpTransport::OAuth { .. } => {
             // OAuth connections are handled separately in connect_oauth_deferred().
-            Err(McpError::OAuthError {
-                server_id: entry.id.to_string(),
-                message: "OAuth transport cannot be used via connect_entry".into(),
-            })
+            Err(McpError::oauth_rejected(
+                entry.id.as_str(),
+                crate::error::OAuthRejection::DirectConnect,
+            ))
         }
     }
 }

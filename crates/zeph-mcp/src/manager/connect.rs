@@ -25,8 +25,9 @@ use zeph_common::types::McpServerId;
 use super::ingest::{apply_injection_penalties, ingest_tools};
 use super::retry::connect_with_retry;
 use super::{
-    ConnectOutput, IngestConfig, IngestLimits, McpManager, McpTransport, McpTrustLevel,
-    ServerConnectOutcome, ServerEntry, ServerTrust, StatusSender, tools_in_server_order,
+    ConnectOutput, ConnectStatus, IngestConfig, IngestLimits, McpManager, McpTransport,
+    McpTrustLevel, ServerConnectOutcome, ServerEntry, ServerTrust, StatusSender,
+    tools_in_server_order,
 };
 
 impl McpManager {
@@ -621,11 +622,11 @@ impl McpManager {
                         fingerprints: new_fingerprints.map(|fp| (server_id.clone(), fp)),
                         outcome: ServerConnectOutcome {
                             id: server_id,
-                            connected: true,
-                            tool_count,
-                            error: String::new(),
-                            input_schemas_dropped: sanitize_result.input_schemas_dropped,
-                            output_schemas_dropped: sanitize_result.output_schemas_dropped,
+                            status: ConnectStatus::Connected {
+                                tool_count,
+                                input_schemas_dropped: sanitize_result.input_schemas_dropped,
+                                output_schemas_dropped: sanitize_result.output_schemas_dropped,
+                            },
                         },
                     }
                 }
@@ -739,7 +740,7 @@ async fn run_oauth_handshake(
                     server_id.as_str(),
                 )
                 .await
-                .map_err(|e| format!("{e:#}")),
+                .map_err(|e| e.chain_message()),
                 None => Err("callback listener is missing".to_owned()),
             };
             match callback {
@@ -749,7 +750,7 @@ async fn run_oauth_handshake(
                     }
                     McpClient::complete_oauth(pending, &callback)
                         .await
-                        .map_err(|e| format!("OAuth token exchange failed: {e:#}"))
+                        .map_err(|e| e.chain_message())
                 }
                 Err(e) => {
                     if let Some(ref stx) = status_tx {
@@ -759,7 +760,7 @@ async fn run_oauth_handshake(
                 }
             }
         }
-        Err(e) => Err(format!("{e:#}")),
+        Err(e) => Err(e.chain_message()),
     };
 
     // The only place the failure is logged: the raw error may echo the client secret.

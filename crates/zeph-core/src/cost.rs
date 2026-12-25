@@ -105,7 +105,8 @@ pub struct ProviderUsage {
 pub struct ModelPricing {
     pub prompt_cents_per_1k: CentsPer1k,
     pub completion_cents_per_1k: CentsPer1k,
-    /// Cache read (cache hit) price. Claude: 10% of prompt; `OpenAI`: 50%; others: 0%.
+    /// Cache read (cache hit) price. Claude: 10% of prompt or less; `OpenAI`: 50%; Gemini: the
+    /// listed rate.
     pub cache_read_cents_per_1k: CentsPer1k,
     /// Cache write (cache creation) price. Claude: 125% of prompt; others: 0%.
     pub cache_write_cents_per_1k: CentsPer1k,
@@ -259,6 +260,73 @@ fn openai_pricing(prompt: f64, completion: f64) -> ModelPricing {
     }
 }
 
+/// Gemini pricing with the listed cache-read rate; there is no cache write charge.
+fn gemini_pricing(prompt: f64, completion: f64, cache_read: f64) -> ModelPricing {
+    ModelPricing {
+        prompt_cents_per_1k: CentsPer1k::new(prompt),
+        completion_cents_per_1k: CentsPer1k::new(completion),
+        cache_read_cents_per_1k: CentsPer1k::new(cache_read),
+        cache_write_cents_per_1k: CentsPer1k::new(0.0),
+    }
+}
+
+/// Standard-tier text prices from <https://ai.google.dev/gemini-api/docs/pricing>.
+fn insert_gemini_pricing(m: &mut HashMap<String, ModelPricing>) {
+    // Where the price depends on date or prompt size, the higher rate is used, so the daily
+    // budget never under-counts.
+    let rows: [(&[&str], f64, f64, f64); 9] = [
+        // `gemini-4-argon` is rerouted to 4 Carbon.
+        (&["gemini-4-carbon", "gemini-4-argon"], 0.4, 2.0, 0.02),
+        (&["gemini-4-neon"], 0.3, 1.5, 0.015),
+        (&["gemini-helium", "gemini-4-hydrogen"], 0.15, 0.75, 0.0075),
+        // 3.7 Flash, 3.5 Flash and 2.5 Pro are rerouted by Google and billed at these rates.
+        (
+            &[
+                "gemini-3.8-flash",
+                "gemini-3.6-flash",
+                "gemini-3.7-flash",
+                "gemini-3.5-flash",
+                "gemini-2.5-pro",
+            ],
+            0.15,
+            0.75,
+            0.015,
+        ),
+        // 2.5 Flash is rerouted to 3.5 Flash-Lite.
+        (
+            &["gemini-3.5-flash-lite", "gemini-2.5-flash"],
+            0.03,
+            0.25,
+            0.003,
+        ),
+        (&["gemini-3.1-flash-lite"], 0.025, 0.15, 0.0025),
+        (
+            &[
+                "gemini-3.1-pro-preview",
+                "gemini-3.1-pro-preview-customtools",
+            ],
+            0.4,
+            1.8,
+            0.04,
+        ),
+        (&["gemini-3-flash-preview"], 0.05, 0.3, 0.005),
+        (&["gemini-2.5-flash-lite"], 0.01, 0.04, 0.001),
+    ];
+    for (models, prompt, completion, cache_read) in rows {
+        for &model in models {
+            m.insert(model.into(), gemini_pricing(prompt, completion, cache_read));
+        }
+    }
+    // Embeddings, input only. `gemini-embedding-2-preview` is rerouted to `gemini-embedding-2`.
+    for (model, prompt) in [
+        ("gemini-embedding-001", 0.015),
+        ("gemini-embedding-2", 0.02),
+        ("gemini-embedding-2-preview", 0.02),
+    ] {
+        m.insert(model.into(), gemini_pricing(prompt, 0.0, 0.0));
+    }
+}
+
 fn default_pricing() -> HashMap<String, ModelPricing> {
     let mut m = HashMap::new();
     // Claude 4 to 4.5: each dated snapshot shares its price with the Anthropic alias.
@@ -329,6 +397,7 @@ fn default_pricing() -> HashMap<String, ModelPricing> {
     m.insert("text-embedding-3-small".into(), openai_pricing(0.002, 0.0));
     m.insert("text-embedding-3-large".into(), openai_pricing(0.013, 0.0));
     m.insert("text-embedding-ada-002".into(), openai_pricing(0.01, 0.0));
+    insert_gemini_pricing(&mut m);
     m
 }
 
@@ -657,6 +726,21 @@ impl CostTracker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rerouted_gemini_ids_are_billed_at_the_target_rate() {
+        let pricing = default_pricing();
+        for (rerouted, target) in [
+            ("gemini-4-argon", "gemini-4-carbon"),
+            ("gemini-embedding-2-preview", "gemini-embedding-2"),
+        ] {
+            let (got, want) = (&pricing[rerouted], &pricing[target]);
+            assert_eq!(got.prompt_cents_per_1k, want.prompt_cents_per_1k);
+            assert_eq!(got.completion_cents_per_1k, want.completion_cents_per_1k);
+            assert_eq!(got.cache_read_cents_per_1k, want.cache_read_cents_per_1k);
+            assert!(got.prompt_cents_per_1k.cost(1000) > Cents::ZERO);
+        }
+    }
 
     #[test]
     fn nan_limit_is_always_exhausted() {

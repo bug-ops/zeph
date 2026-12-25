@@ -528,10 +528,10 @@ impl<C: Channel> Agent<C> {
                 self.runtime.config.active_provider_name.clone()
             }
         });
-        let model = match self.provider.effective_model_identifier() {
-            "" | "router" => self.runtime.config.model_name.clone(),
-            model => model.to_owned(),
-        };
+        let model = self
+            .provider
+            .serving_model()
+            .map_or_else(|| self.runtime.config.model_name.clone(), str::to_owned);
         (name, model)
     }
 

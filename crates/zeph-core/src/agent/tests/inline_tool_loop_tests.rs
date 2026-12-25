@@ -1079,7 +1079,7 @@ fn recorded_tool_result(recorded: &RecordedRequests) -> String {
 
 #[tokio::test]
 async fn inline_registered_mcp_result_and_error_are_external() {
-    let external = zeph_sanitizer::ContentTrustLevel::ExternalUntrusted as u8;
+    let external = zeph_sanitizer::ContentTrustLevel::ExternalUntrusted;
     for outcome in [
         Ok(Some(ok_output("created"))),
         Err(ToolError::InvalidParams {

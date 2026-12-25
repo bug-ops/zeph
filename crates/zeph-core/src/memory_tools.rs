@@ -18,8 +18,8 @@ use zeph_sanitizer::memory_validation::MemoryWriteValidator;
 /// Shared maximum content-trust-tier slot (issue #6490, `MemGhost`; TOCTOU-hardened by
 /// #6558/#6569).
 ///
-/// Stores the `u8` discriminant of [`ContentTrustLevel`]. `MemoryToolExecutor` reads it to
-/// decide whether the interactive `memory_save` tool call needs user confirmation before
+/// Holds a [`ContentTrustLevel`], ordered from most to least trusted, so writers ratchet it with
+/// `Ord::max`. `MemoryToolExecutor` reads it to decide whether the interactive `memory_save` tool call needs user confirmation before
 /// content derived from untrusted tool output is persisted.
 ///
 /// Three writers keep this correct despite `MemoryToolExecutor` having no access to `Agent`'s
@@ -37,10 +37,10 @@ use zeph_sanitizer::memory_validation::MemoryWriteValidator;
 /// - `Agent::sanitize_tool_output` — still ratchets up as each tool's output is classified,
 ///   as a defense-in-depth duplicate of (a) above (a no-op in practice since both derive the
 ///   same trust tier from the same tool name).
-/// - `begin_turn`/`/clear` reset it to `0` as a floor; this is safe (not a re-introduction of
+/// - `begin_turn`/`/clear` reset it to `Trusted` as a floor; this is safe (not a re-introduction of
 ///   #6558) only because `ratchet_memory_consent_trust_for_dispatch` unconditionally recomputes
 ///   the correct value from live context before any subsequent tool dispatch.
-pub type MemoryConsentTrustSlot = Arc<RwLock<u8>>;
+pub type MemoryConsentTrustSlot = Arc<RwLock<ContentTrustLevel>>;
 
 /// Write-time consent-gate parameters attached via [`MemoryToolExecutor::with_consent_gate`].
 struct ConsentGate {
@@ -235,9 +235,7 @@ impl MemoryToolExecutor {
     fn current_trust_level(&self) -> ContentTrustLevel {
         self.consent_gate
             .as_ref()
-            .map_or(ContentTrustLevel::Trusted, |gate| {
-                ContentTrustLevel::from_u8_or_untrusted(*gate.trust_slot.read())
-            })
+            .map_or(ContentTrustLevel::Trusted, |gate| *gate.trust_slot.read())
     }
 
     /// Perform the actual `memory_save` write, bypassing the consent-gate confirmation check.
@@ -288,7 +286,12 @@ impl MemoryToolExecutor {
         if self.audit_all
             && let Some(logger) = &self.audit_logger
         {
-            let preview: String = params.content.chars().take(120).collect();
+            // Mask before the cut: a split secret no longer matches.
+            let preview: String = logger
+                .mask_text(&params.content)
+                .chars()
+                .take(120)
+                .collect();
             let entry = zeph_tools::AuditEntry::memory_write(
                 Self::SAVE_TOOL_NAME,
                 format!("save: {preview}"),
@@ -735,14 +738,14 @@ mod tests {
         let memory = make_memory().await;
         let sqlite = memory.sqlite().clone();
         let cid = sqlite.create_conversation().await.unwrap();
-        let trust_slot: MemoryConsentTrustSlot = Arc::new(RwLock::new(0u8));
+        let trust_slot: MemoryConsentTrustSlot = Arc::new(RwLock::new(ContentTrustLevel::Trusted));
         let executor = MemoryToolExecutor::new(Arc::new(memory), cid).with_consent_gate(
             Arc::clone(&trust_slot),
             ContentTrustLevel::ExternalUntrusted,
         );
 
         // Simulate sanitize_tool_output having ratcheted the slot up this turn.
-        *trust_slot.write() = ContentTrustLevel::ExternalUntrusted as u8;
+        *trust_slot.write() = ContentTrustLevel::ExternalUntrusted;
 
         let call = memory_save_call("derived from untrusted web content");
         let result = executor.execute_tool_call(&call).await;
@@ -759,14 +762,14 @@ mod tests {
         let memory = make_memory().await;
         let sqlite = memory.sqlite().clone();
         let cid = sqlite.create_conversation().await.unwrap();
-        let trust_slot: MemoryConsentTrustSlot = Arc::new(RwLock::new(0u8));
+        let trust_slot: MemoryConsentTrustSlot = Arc::new(RwLock::new(ContentTrustLevel::Trusted));
         let executor = MemoryToolExecutor::new(Arc::new(memory), cid).with_consent_gate(
             Arc::clone(&trust_slot),
             ContentTrustLevel::ExternalUntrusted,
         );
 
         // Only LocalUntrusted this turn — below the ExternalUntrusted confirm threshold.
-        *trust_slot.write() = ContentTrustLevel::LocalUntrusted as u8;
+        *trust_slot.write() = ContentTrustLevel::LocalUntrusted;
 
         let call = memory_save_call("derived from a local shell command");
         let result = executor.execute_tool_call(&call).await;
@@ -778,12 +781,12 @@ mod tests {
         let memory = make_memory().await;
         let sqlite = memory.sqlite().clone();
         let cid = sqlite.create_conversation().await.unwrap();
-        let trust_slot: MemoryConsentTrustSlot = Arc::new(RwLock::new(0u8));
+        let trust_slot: MemoryConsentTrustSlot = Arc::new(RwLock::new(ContentTrustLevel::Trusted));
         let executor = MemoryToolExecutor::new(Arc::new(memory), cid).with_consent_gate(
             Arc::clone(&trust_slot),
             ContentTrustLevel::ExternalUntrusted,
         );
-        *trust_slot.write() = ContentTrustLevel::ExternalUntrusted as u8;
+        *trust_slot.write() = ContentTrustLevel::ExternalUntrusted;
 
         let call = memory_save_call("approved after confirmation");
         // First attempt is gated.
@@ -861,6 +864,36 @@ mod tests {
             content.is_empty(),
             "audit_all=false must suppress the interactive memory_save audit entry, got: {content}"
         );
+    }
+
+    #[tokio::test]
+    async fn memory_save_audit_preview_masks_a_secret_that_spans_the_cut() {
+        let memory = make_memory().await;
+        let cid = memory.sqlite().create_conversation().await.unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let log_path = dir.path().join("audit.jsonl");
+        let logger = make_file_logger(&log_path).await;
+        let registry = Arc::new(zeph_sanitizer::secret_mask::SecretMaskRegistry::new());
+        registry.register(
+            "KEY",
+            "QJXWVKZPMRTNBLGHDF",
+            zeph_sanitizer::SecretCategory::Password,
+        );
+        logger.attach_secret_mask(registry);
+
+        let executor = MemoryToolExecutor::new(Arc::new(memory), cid)
+            .with_audit(logger)
+            .with_audit_all(true);
+
+        let content = format!("{}QJXWVKZPMRTNBLGHDF", "a".repeat(110));
+        executor
+            .execute_tool_call(&memory_save_call(&content))
+            .await
+            .unwrap();
+
+        let log = tokio::fs::read_to_string(&log_path).await.unwrap();
+        assert!(log.contains("<SECRET:"), "placeholder expected: {log}");
+        assert!(!log.contains("QJXW"), "value written in part: {log}");
     }
 
     /// `memory_search` description must mention user-provided facts so the model

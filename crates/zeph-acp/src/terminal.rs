@@ -5,7 +5,9 @@
 //!
 //! When the IDE advertises `terminal` capability, the agent routes `bash` tool
 //! calls through the IDE's integrated terminal instead of spawning a local process.
-//! This keeps the terminal visible in the IDE UI and allows live output streaming.
+//! This keeps the terminal visible in the IDE UI. Writing to a running command needs
+//! `terminal/write_stdin`, which is not part of ACP, so `bash_stdin` is offered only to a
+//! client that declares it (see [`StdinSupport`]).
 //!
 //! # Security
 //!
@@ -191,6 +193,18 @@ enum TerminalMessage {
     WriteStdin(StdinWriteRequest),
 }
 
+/// Whether the client of a session accepts `terminal/write_stdin`.
+///
+/// The request is an extension of ACP, so a client declares it with
+/// `clientCapabilities._meta.terminal_write_stdin: true` in `initialize`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StdinSupport {
+    /// The client declared the capability: `bash_stdin` is offered.
+    Offered,
+    /// `bash_stdin` is neither offered nor dispatched.
+    Withheld,
+}
+
 /// IDE-proxied shell executor.
 ///
 /// Routes `bash` tool calls to the IDE terminal via ACP `terminal/*` methods.
@@ -201,6 +215,7 @@ pub struct AcpShellExecutor {
     request_tx: mpsc::Sender<TerminalMessage>,
     permission_gate: Option<AcpPermissionGate>,
     timeout: Duration,
+    stdin: StdinSupport,
 }
 
 impl AcpShellExecutor {
@@ -208,18 +223,20 @@ impl AcpShellExecutor {
     ///
     /// Spawn the returned future with `tokio::spawn`; it drives terminal
     /// create/execute requests forwarded from the `bash` and
-    /// `bash_stdin` tools.
+    /// `bash_stdin` tools. `bash_stdin` also needs a `permission_gate`.
     pub fn new(
         conn: Arc<acp::v1::ConnectionTo<acp::Client>>,
         session_id: acp::v1::schema::SessionId,
         permission_gate: Option<AcpPermissionGate>,
         timeout_secs: u64,
+        stdin: StdinSupport,
     ) -> (Self, impl std::future::Future<Output = ()>) {
         Self::with_timeout(
             conn,
             session_id,
             permission_gate,
             Duration::from_secs(timeout_secs),
+            stdin,
         )
     }
 
@@ -229,6 +246,7 @@ impl AcpShellExecutor {
         session_id: acp::v1::schema::SessionId,
         permission_gate: Option<AcpPermissionGate>,
         timeout: Duration,
+        stdin: StdinSupport,
     ) -> (Self, impl std::future::Future<Output = ()>) {
         let (tx, rx) = mpsc::channel::<TerminalMessage>(TERMINAL_CHANNEL_CAPACITY);
         let handler = async move { run_terminal_handler(conn, rx).await };
@@ -238,6 +256,7 @@ impl AcpShellExecutor {
                 request_tx: tx,
                 permission_gate,
                 timeout,
+                stdin,
             },
             handler,
         )
@@ -387,7 +406,7 @@ impl zeph_tools::ToolExecutor for AcpShellExecutor {
             server_id: None,
         }];
         // REQ-P23-2: bash_stdin only available when a permission gate is present.
-        if self.permission_gate.is_some() {
+        if self.permission_gate.is_some() && self.stdin == StdinSupport::Offered {
             defs.push(ToolDef {
                 id: "bash_stdin".into(),
                 description: "Write data to stdin of a running terminal process. A bash call returns only once its command has ended, so send the input in the same response, after the bash call that reads it.\n\nParameters: data (string, required) - stdin data; terminal_id (string, optional) - terminal to write to, omit it for the command that is running\nReturns: confirmation\nErrors: no single command is running; terminal process exited\nExample: {\"data\": \"yes\\n\"}".into(),
@@ -401,7 +420,7 @@ impl zeph_tools::ToolExecutor for AcpShellExecutor {
     }
 
     async fn execute_tool_call(&self, call: &ToolCall) -> Result<Option<ToolOutput>, ToolError> {
-        if call.tool_id == "bash_stdin" {
+        if call.tool_id == "bash_stdin" && self.stdin == StdinSupport::Offered {
             return self.handle_bash_stdin(call).await;
         }
         if call.tool_id != "bash" {
@@ -1296,6 +1315,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn withheld_stdin_is_neither_offered_nor_dispatched() {
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async {
+                let conn = make_conn_capturing("allow_once", Arc::default()).await;
+                let (_tmp, perm_path) = temp_perm_path();
+                let (gate, gate_handler) = AcpPermissionGate::new(conn.clone(), Some(perm_path));
+                tokio::task::spawn_local(gate_handler);
+
+                let (executor, term_handler) = AcpShellExecutor::new(
+                    conn,
+                    acp::v1::schema::SessionId::new("s1"),
+                    Some(gate),
+                    30,
+                    StdinSupport::Withheld,
+                );
+                tokio::task::spawn_local(term_handler);
+
+                let offered = executor.tool_definitions();
+                assert!(offered.iter().all(|def| def.id != "bash_stdin"));
+                let result = executor
+                    .execute_tool_call(&bash_stdin_call("term-1", "yes"))
+                    .await;
+                assert!(matches!(result, Ok(None)), "{result:?}");
+            })
+            .await;
+    }
+
+    #[tokio::test]
     async fn handle_bash_surfaces_shell_interpreter_warning() {
         let local = tokio::task::LocalSet::new();
         local
@@ -1311,6 +1359,7 @@ mod tests {
                     acp::v1::schema::SessionId::new("s1"),
                     Some(gate),
                     30,
+                    StdinSupport::Offered,
                 );
                 tokio::task::spawn_local(term_handler);
 
@@ -1351,6 +1400,7 @@ mod tests {
                     acp::v1::schema::SessionId::new("s1"),
                     Some(gate),
                     30,
+                    StdinSupport::Offered,
                 );
                 tokio::task::spawn_local(term_handler);
 
@@ -1386,6 +1436,7 @@ mod tests {
                     acp::v1::schema::SessionId::new("s1"),
                     Some(gate),
                     30,
+                    StdinSupport::Offered,
                 );
                 tokio::task::spawn_local(term_handler);
 
@@ -1418,6 +1469,7 @@ mod tests {
                     acp::v1::schema::SessionId::new("s1"),
                     Some(gate),
                     30,
+                    StdinSupport::Offered,
                 );
                 tokio::task::spawn_local(term_handler);
 
@@ -1467,6 +1519,7 @@ mod tests {
                     acp::v1::schema::SessionId::new("s1"),
                     Some(gate),
                     30,
+                    StdinSupport::Offered,
                 );
                 tokio::task::spawn_local(term_handler);
 
@@ -1507,6 +1560,7 @@ mod tests {
                     acp::v1::schema::SessionId::new("s1"),
                     Some(gate),
                     30,
+                    StdinSupport::Offered,
                 );
                 tokio::task::spawn_local(term_handler);
 
@@ -1538,6 +1592,7 @@ mod tests {
                     acp::v1::schema::SessionId::new("s1"),
                     Some(gate),
                     30,
+                    StdinSupport::Offered,
                 );
                 tokio::task::spawn_local(term_handler);
 
@@ -1987,8 +2042,13 @@ mod tests {
         tokio::task::LocalSet::new()
             .run_until(async {
                 let (conn, mut log) = make_terminal_conn().await;
-                let (executor, handler) =
-                    AcpShellExecutor::new(conn, acp::v1::schema::SessionId::new("s1"), None, 60);
+                let (executor, handler) = AcpShellExecutor::new(
+                    conn,
+                    acp::v1::schema::SessionId::new("s1"),
+                    None,
+                    60,
+                    StdinSupport::Offered,
+                );
                 tokio::task::spawn_local(handler);
 
                 let running = tokio::task::spawn_local({
@@ -2023,8 +2083,13 @@ mod tests {
         tokio::task::LocalSet::new()
             .run_until(async {
                 let (conn, mut log) = make_terminal_conn().await;
-                let (executor, handler) =
-                    AcpShellExecutor::new(conn, acp::v1::schema::SessionId::new("s1"), None, 60);
+                let (executor, handler) = AcpShellExecutor::new(
+                    conn,
+                    acp::v1::schema::SessionId::new("s1"),
+                    None,
+                    60,
+                    StdinSupport::Offered,
+                );
 
                 // One poll queues the request; the future is dropped before the handler runs.
                 let call = bash_call("sleep 44");
@@ -2046,8 +2111,13 @@ mod tests {
         tokio::task::LocalSet::new()
             .run_until(async {
                 let (conn, mut log) = make_terminal_conn().await;
-                let (executor, handler) =
-                    AcpShellExecutor::new(conn, acp::v1::schema::SessionId::new("s1"), None, 60);
+                let (executor, handler) = AcpShellExecutor::new(
+                    conn,
+                    acp::v1::schema::SessionId::new("s1"),
+                    None,
+                    60,
+                    StdinSupport::Offered,
+                );
                 tokio::task::spawn_local(handler);
 
                 let result = executor.execute_tool_call(&bash_call("broken")).await;
@@ -2066,8 +2136,13 @@ mod tests {
         tokio::task::LocalSet::new()
             .run_until(async {
                 let (conn, mut log) = make_terminal_conn().await;
-                let (executor, handler) =
-                    AcpShellExecutor::new(conn, acp::v1::schema::SessionId::new("s1"), None, 60);
+                let (executor, handler) = AcpShellExecutor::new(
+                    conn,
+                    acp::v1::schema::SessionId::new("s1"),
+                    None,
+                    60,
+                    StdinSupport::Offered,
+                );
                 tokio::task::spawn_local(handler);
 
                 executor
@@ -2086,8 +2161,13 @@ mod tests {
         tokio::task::LocalSet::new()
             .run_until(async {
                 let (conn, mut log) = make_terminal_conn().await;
-                let (executor, handler) =
-                    AcpShellExecutor::new(conn, acp::v1::schema::SessionId::new("s1"), None, 60);
+                let (executor, handler) = AcpShellExecutor::new(
+                    conn,
+                    acp::v1::schema::SessionId::new("s1"),
+                    None,
+                    60,
+                    StdinSupport::Offered,
+                );
                 tokio::task::spawn_local(handler);
 
                 let running = tokio::task::spawn_local(async move {
@@ -2120,6 +2200,7 @@ mod tests {
                     acp::v1::schema::SessionId::new("s1"),
                     Some(gate),
                     60,
+                    StdinSupport::Offered,
                 );
                 tokio::task::spawn_local(handler);
                 let mut write = bash_stdin_call("", "ping\n");
@@ -2173,6 +2254,7 @@ mod tests {
                     acp::v1::schema::SessionId::new("s1"),
                     Some(gate),
                     60,
+                    StdinSupport::Offered,
                 );
                 tokio::task::spawn_local(handler);
                 let running = tokio::task::spawn_local({
@@ -2221,6 +2303,7 @@ mod tests {
                     acp::v1::schema::SessionId::new("s1"),
                     Some(gate),
                     60,
+                    StdinSupport::Offered,
                 );
                 tokio::task::spawn_local(handler);
 

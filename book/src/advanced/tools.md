@@ -626,7 +626,6 @@ high_at = 4.0                    # must be above elevated_at
 critical_at = 8.0                # must be above high_at
 alert_threshold = 4.0            # score from which the notice is considered
 auto_recover_after_turns = 16    # minimum 4
-subagent_inheritance_factor = 0.5  # share of the score a sub-agent starts with
 high_call_rate_threshold = 12    # tool calls within 3 turns
 unusual_read_threshold = 24      # distinct paths within window_turns
 # tool_pairs: see Tool-pair transitions above

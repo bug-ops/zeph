@@ -23,6 +23,7 @@ use zeph_memory::store::SqliteStore;
 use crate::lsp::DiagnosticsCache;
 use crate::transport::SharedAvailableModels;
 
+use super::mcp_ext::McpServerChanges;
 use super::{AgentSpawner, ProviderFactory, ZephAcpAgentState};
 
 impl ZephAcpAgentState {
@@ -54,6 +55,7 @@ impl ZephAcpAgentState {
             provider_factory: None,
             available_models: Arc::new(RwLock::new(Vec::new())),
             mcp_manager: None,
+            mcp_server_changes: McpServerChanges::Refused,
             ide_mcp: Arc::new(super::ide_mcp::IdeMcpRegistry::new()),
             project_rules: Vec::new(),
             title_max_chars: 60,
@@ -188,6 +190,12 @@ impl ZephAcpAgentState {
     #[must_use]
     pub fn with_mcp_manager(mut self, manager: Arc<McpManager>) -> Self {
         self.mcp_manager = Some(manager);
+        self
+    }
+
+    #[must_use]
+    pub(crate) fn with_mcp_server_changes(mut self, changes: McpServerChanges) -> Self {
+        self.mcp_server_changes = changes;
         self
     }
 

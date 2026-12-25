@@ -1631,6 +1631,9 @@ impl<C: Channel> Agent<C> {
             .take()
             .map(|p| p.masked(masker));
 
+        if let Some(logger) = &self.tool_orchestrator.audit_logger {
+            logger.attach_secret_mask(std::sync::Arc::clone(&registry));
+        }
         self.services.security.secret_registry = Some(registry);
         self.update_metrics(|m| {
             m.secret_masking_enabled = true;
@@ -1640,8 +1643,14 @@ impl<C: Channel> Agent<C> {
     }
 
     /// Attach an audit logger for pre-execution verifier blocks.
+    ///
+    /// The logger records the secrets of the agent's registry as their placeholders, whichever of
+    /// this and [`with_secret_registry`](Self::with_secret_registry) is called first.
     #[must_use]
     pub fn with_audit_logger(mut self, logger: std::sync::Arc<zeph_tools::AuditLogger>) -> Self {
+        if let Some(registry) = &self.services.security.secret_registry {
+            logger.attach_secret_mask(std::sync::Arc::clone(registry));
+        }
         self.tool_orchestrator.audit_logger = Some(logger);
         self
     }
@@ -4460,5 +4469,53 @@ mod tests {
             100_000
         ));
         assert!(!compaction_trigger_above_stop_line(trigger(150_000), 0));
+    }
+
+    #[tokio::test]
+    async fn audit_log_records_placeholders_whatever_the_attach_order() {
+        use zeph_sanitizer::secret_mask::{SecretCategory, SecretMaskRegistry};
+
+        for registry_first in [true, false] {
+            let registry = std::sync::Arc::new(SecretMaskRegistry::new());
+            registry.register("KEY", "value-0123456789", SecretCategory::Password);
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("audit.jsonl");
+            let config = zeph_tools::AuditConfig {
+                destination: zeph_config::AuditDestination::File(path.clone()),
+                ..Default::default()
+            };
+            let logger = std::sync::Arc::new(
+                zeph_tools::AuditLogger::from_config(&config, false)
+                    .await
+                    .unwrap(),
+            );
+
+            let agent = if registry_first {
+                make_agent()
+                    .with_secret_registry(registry)
+                    .with_audit_logger(std::sync::Arc::clone(&logger))
+            } else {
+                make_agent()
+                    .with_audit_logger(std::sync::Arc::clone(&logger))
+                    .with_secret_registry(registry)
+            };
+            logger
+                .log(&zeph_tools::AuditEntry {
+                    command: "login value-0123456789".to_owned(),
+                    ..zeph_tools::AuditEntry::new(
+                        zeph_common::ToolName::new("bash"),
+                        zeph_tools::AuditResult::Success,
+                        zeph_tools::CallAttribution::default(),
+                    )
+                })
+                .await;
+            drop(agent);
+
+            let log = std::fs::read_to_string(&path).unwrap();
+            assert!(
+                log.contains("<SECRET:password:") && !log.contains("value-0123456789"),
+                "registry_first={registry_first}: {log}"
+            );
+        }
     }
 }
