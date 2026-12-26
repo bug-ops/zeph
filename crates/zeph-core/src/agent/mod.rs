@@ -1396,8 +1396,13 @@ impl<C: Channel> Agent<C> {
         // Capture current-turn intent for VIGIL gate (FR-007). Truncated to 1024 chars.
         // Must be set BEFORE any tool call; cleared at end_turn (FR-008).
         if self.services.security.vigil.is_some() {
-            self.services.session.current_turn_intent =
-                Some(zeph_common::text::truncate_to_bytes_ref(trimmed, 1024).to_owned());
+            self.services.session.current_turn_intent = Some(
+                zeph_common::text::truncate_to_bytes_ref(
+                    trimmed,
+                    zeph_common::text::ByteLimit::new(1024),
+                )
+                .to_owned(),
+            );
         }
 
         if let Some(result) = self.dispatch_slash_command(trimmed).await {
@@ -1414,6 +1419,8 @@ impl<C: Channel> Agent<C> {
         if self.pre_process_security(trimmed).await? {
             return Ok(());
         }
+
+        self.refresh_active_goal().await;
 
         // Prune stale tool outputs before (and outside) the backoff- and timeout-guarded context
         // preparation so it always runs, once per turn, never inside the tool loop.
@@ -1736,6 +1743,26 @@ impl<C: Channel> Agent<C> {
         }
     }
 
+    /// Re-read the active goal before the turn builds its prompt, so that a goal created, paused
+    /// or cleared by any process or session applies to this turn (#7523).
+    ///
+    /// A failed or slow read keeps the last known goal.
+    #[tracing::instrument(name = "core.goal.refresh_turn", skip_all, level = "debug")]
+    async fn refresh_active_goal(&mut self) {
+        let Some(accounting) = self.services.goal_accounting.clone() else {
+            return;
+        };
+        let lookup = tokio::time::timeout(
+            goal_selfcheck::ACTIVE_GOAL_LOOKUP_TIMEOUT,
+            accounting.refresh(),
+        );
+        match lookup.await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => tracing::warn!(error = %e, "goals: active-goal load failed"),
+            Err(_) => tracing::warn!("goals: active-goal load timed out"),
+        }
+    }
+
     /// Publish the active goal snapshot to `MetricsSnapshot` and fire `on_turn_complete`
     /// accounting as a tracked background task.
     fn flush_goal_accounting(&mut self, tokens_before: u64) {
@@ -2007,7 +2034,7 @@ impl<C: Channel> Agent<C> {
                     agent_supervisor::TaskClass::Telemetry,
                     "experience-sweep",
                     async move {
-                        match exp.evolution_sweep(graph.as_ref(), threshold).await {
+                        match exp.evolution_sweep(graph.as_ref(), threshold.get()).await {
                             Ok(stats) => tracing::info!(
                                 turn,
                                 self_loops = stats.pruned_self_loops,
@@ -2308,7 +2335,10 @@ fn truncate_shell_command(cmd: &str) -> String {
     if cmd.len() <= 80 {
         return cmd.to_owned();
     }
-    format!("{}…", zeph_common::text::truncate_to_bytes_ref(cmd, 79))
+    format!(
+        "{}…",
+        zeph_common::text::truncate_to_bytes_ref(cmd, zeph_common::text::ByteLimit::new(79))
+    )
 }
 
 /// Take the first 8 characters of a run-id hex string for compact TUI display.

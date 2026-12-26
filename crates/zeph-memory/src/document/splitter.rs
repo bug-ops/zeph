@@ -73,30 +73,27 @@ fn split_sentences(text: &str) -> Vec<String> {
     let mut sentences = Vec::new();
     let mut current = String::new();
 
-    let chars: Vec<char> = text.chars().collect();
-    let mut i = 0;
+    let mut chars = text.chars().peekable();
 
-    while i < chars.len() {
-        current.push(chars[i]);
+    while let Some(c) = chars.next() {
+        current.push(c);
 
         // Split on paragraph breaks
-        if chars[i] == '\n' && i + 1 < chars.len() && chars[i + 1] == '\n' {
-            current.push(chars[i + 1]);
-            i += 1;
+        if c == '\n'
+            && let Some(newline) = chars.next_if_eq(&'\n')
+        {
+            current.push(newline);
             if !current.trim().is_empty() {
                 sentences.push(std::mem::take(&mut current));
             }
         }
         // Split on sentence endings followed by space
-        else if (chars[i] == '.' || chars[i] == '?' || chars[i] == '!')
-            && i + 1 < chars.len()
-            && chars[i + 1] == ' '
+        else if matches!(c, '.' | '?' | '!')
+            && chars.peek() == Some(&' ')
             && !current.trim().is_empty()
         {
             sentences.push(std::mem::take(&mut current));
         }
-
-        i += 1;
     }
 
     if !current.trim().is_empty() {
@@ -121,14 +118,20 @@ fn merge_sentences(sentences: &[String], chunk_size: usize, chunk_overlap: usize
             current.clear();
             let mut overlap_len = 0;
             let mut overlap_start = idx;
-            for i in (window_start..idx).rev() {
-                if overlap_len + sentences[i].len() > chunk_overlap {
+            for (i, previous) in sentences
+                .iter()
+                .enumerate()
+                .take(idx)
+                .skip(window_start)
+                .rev()
+            {
+                if overlap_len + previous.len() > chunk_overlap {
                     break;
                 }
-                overlap_len += sentences[i].len();
+                overlap_len += previous.len();
                 overlap_start = i;
             }
-            for s in &sentences[overlap_start..idx] {
+            for s in sentences.iter().take(idx).skip(overlap_start) {
                 current.push_str(s);
             }
             window_start = overlap_start;
@@ -151,8 +154,7 @@ fn split_chars(text: &str, chunk_size: usize, overlap: usize) -> Vec<String> {
     let mut start = 0;
 
     while start < chars.len() {
-        let end = (start + chunk_size).min(chars.len());
-        chunks.push(chars[start..end].iter().collect());
+        chunks.push(chars.iter().skip(start).take(chunk_size).collect());
         start += step;
     }
 

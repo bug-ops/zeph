@@ -229,6 +229,10 @@ pedantic = "warn"
 await_holding_lock = "warn"
 allow_attributes = "warn"
 allow_attributes_without_reason = "warn"
+# #7298: panic paths in production code; `clippy.toml` exempts test code.
+unwrap_used = "warn"
+expect_used = "warn"
+indexing_slicing = "warn"
 
 [package]
 name = "zeph"
@@ -423,9 +427,11 @@ zeroize.workspace = true
 # (`src/exit.rs::StopSignal::end_process`) is `#[cfg(unix)]`-gated, same scoping as
 # zeph-tools' `nix` dependency.
 [target.'cfg(unix)'.dependencies]
+rustix = { workspace = true, features = ["process", "std", "termios"] }
 signal-hook.workspace = true
 
 [dev-dependencies]
+age = { workspace = true, features = ["legacy"] }
 agent-client-protocol.workspace = true
 bytes.workspace = true
 http-body-util.workspace = true

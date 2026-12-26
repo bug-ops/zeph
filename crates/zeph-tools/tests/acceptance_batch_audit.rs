@@ -1,7 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Andrei G <bug-ops>
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Acceptance tests for #7349: the audit base constructor and typed error labels.
-#![expect(clippy::unwrap_used, reason = "fixture failures fail the test")]
 
 use zeph_tools::executor::CallAttribution;
 use zeph_tools::{

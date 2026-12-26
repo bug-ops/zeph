@@ -246,7 +246,10 @@ fn sanitize_params(params: &serde_json::Map<String, serde_json::Value>) -> Strin
     if json.len() > 2000 {
         format!(
             "{}… [truncated]",
-            zeph_common::text::truncate_to_bytes_ref(&json, 1997)
+            zeph_common::text::truncate_to_bytes_ref(
+                &json,
+                zeph_common::text::ByteLimit::new(1997)
+            )
         )
     } else {
         json
@@ -269,7 +272,7 @@ fn truncate_value(value: &serde_json::Value) -> serde_json::Value {
     match value {
         serde_json::Value::String(s) if s.len() > 500 => serde_json::Value::String(format!(
             "{}…",
-            zeph_common::text::truncate_to_bytes_ref(s, 497)
+            zeph_common::text::truncate_to_bytes_ref(s, zeph_common::text::ByteLimit::new(497))
         )),
         other => other.clone(),
     }

@@ -17,6 +17,10 @@ fn ollama_embed_model() -> String {
 }
 
 // Cold Ollama model starts can take 30+ seconds on first embed call.
+#[expect(
+    clippy::expect_used,
+    reason = "integration test setup: a failure aborts the test"
+)]
 async fn setup_cache_with_ollama() -> (ResponseCache, OllamaProvider) {
     let store = SqliteStore::new(":memory:")
         .await

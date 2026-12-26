@@ -920,7 +920,8 @@ fn idem_key_hex8(key: IdempotencyKey) -> String {
     out
 }
 
-#[cfg(all(test, feature = "sqlite"))]
+#[cfg(test)]
+#[cfg(feature = "sqlite")]
 mod tests {
     use std::assert_matches;
 

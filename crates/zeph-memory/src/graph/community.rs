@@ -47,7 +47,10 @@ fn truncate_prompt(prompt: String, max_bytes: usize) -> String {
     }
     format!(
         "{}...",
-        zeph_common::text::truncate_to_bytes_ref(&prompt, max_bytes)
+        zeph_common::text::truncate_to_bytes_ref(
+            &prompt,
+            zeph_common::text::ByteLimit::new(max_bytes)
+        )
     )
 }
 
@@ -148,10 +151,10 @@ async fn build_entity_graph_and_maps(
         let mut last_id = EdgeId::new(0);
         loop {
             let chunk = store.edges_after_id(last_id, limit).await?;
-            if chunk.is_empty() {
+            let Some(last) = chunk.last() else {
                 break;
-            }
-            last_id = chunk.last().expect("non-empty chunk has a last element").id;
+            };
+            last_id = last.id;
             for edge in &chunk {
                 fold_edge(
                     edge,
@@ -167,6 +170,10 @@ async fn build_entity_graph_and_maps(
     Ok((graph, edge_facts_map, edge_id_map))
 }
 
+#[expect(
+    clippy::indexing_slicing,
+    reason = "labels has one entry per node and every index comes from this graph"
+)]
 fn run_label_propagation(graph: &UndirectedGraph) -> HashMap<usize, Vec<EntityId>> {
     let mut labels: Vec<usize> = (0..graph.node_count()).collect();
 
@@ -297,6 +304,10 @@ async fn summarize_and_upsert_communities(
         let sem = Arc::clone(&semaphore);
         let max_bytes = community_summary_max_prompt_bytes;
         join_set.spawn(async move {
+            #[expect(
+                clippy::expect_used,
+                reason = "the semaphore is local to this function and never closed"
+            )]
             let _permit = sem.acquire().await.expect("semaphore is never closed");
             let summary = match generate_community_summary(
                 &provider,

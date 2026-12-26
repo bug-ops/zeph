@@ -14,7 +14,7 @@
 //!
 //! All code paths inside the locked region are pure `Vec::push` / `Vec::clone` — they
 //! cannot panic without a programming bug. A poisoned mutex therefore indicates a bug
-//! elsewhere; we propagate panic via `.expect("trace mutex poisoned")`. We do NOT use
+//! elsewhere; we propagate the panic (see `lock`). We do NOT use
 //! `.unwrap_or_else(|p| p.into_inner())` — silent recovery hides bugs.
 //!
 //! # No await while locked
@@ -23,11 +23,50 @@
 //! the deny below.
 #![deny(clippy::await_holding_lock)]
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 
 pub mod airline;
 pub mod retail;
 pub mod tools;
+
+/// Locks `mutex`, propagating a poisoned lock as a panic (see the module's poison policy).
+#[expect(
+    clippy::expect_used,
+    reason = "poison means a holder already panicked on a bug; silent recovery would hide it"
+)]
+pub(super) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().expect("mutex poisoned")
+}
+
+/// Evaluates a space-separated `number op number ...` expression left to right, without
+/// precedence, for the `calculate` tool of both domains.
+pub(super) fn eval_expr(expr: &str) -> String {
+    let tokens: Vec<&str> = expr.split_whitespace().collect();
+    let Some((first, operations)) = tokens.split_first() else {
+        return "NaN".into();
+    };
+    let Ok(mut result) = first.parse::<f64>() else {
+        return "NaN".into();
+    };
+    for &[op, right] in operations.as_chunks::<2>().0 {
+        let Ok(right) = right.parse::<f64>() else {
+            return "NaN".into();
+        };
+        match op {
+            "+" => result += right,
+            "-" => result -= right,
+            "*" => result *= right,
+            "/" => {
+                if right == 0.0 {
+                    return "division by zero".into();
+                }
+                result /= right;
+            }
+            _ => return format!("unknown op: {op}"),
+        }
+    }
+    format!("{result}")
+}
 
 /// Implemented by environments that can serialize their current state to JSON.
 ///

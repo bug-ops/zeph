@@ -146,7 +146,7 @@ impl PartialJsonParser {
         // On the first call, consume the opening '{'.
         let mut i = if self.scan_watermark == 0 {
             let start = skip_ws(bytes, 0);
-            if start >= len || bytes[start] != b'{' {
+            if bytes.get(start) != Some(&b'{') {
                 return if self.buf.trim().is_empty() {
                     PrefixState::Incomplete
                 } else {
@@ -163,12 +163,12 @@ impl PartialJsonParser {
 
         loop {
             i = skip_ws(bytes, i);
-            if i >= len {
+            let Some(&(mut next)) = bytes.get(i) else {
                 break; // still incomplete
-            }
+            };
 
             // End of object
-            if bytes[i] == b'}' {
+            if next == b'}' {
                 self.closed = true;
                 self.scan_watermark = i + 1;
                 let missing = self.missing(&known);
@@ -180,16 +180,16 @@ impl PartialJsonParser {
             }
 
             // Comma between pairs
-            if bytes[i] == b',' {
-                i += 1;
-                i = skip_ws(bytes, i);
-                if i >= len {
+            if next == b',' {
+                i = skip_ws(bytes, i + 1);
+                let Some(&after_comma) = bytes.get(i) else {
                     break;
-                }
+                };
+                next = after_comma;
             }
 
             // Key string
-            if bytes[i] != b'"' {
+            if next != b'"' {
                 return PrefixState::Malformed;
             }
             let Some((key, after_key)) = read_string(bytes, i) else {
@@ -198,14 +198,11 @@ impl PartialJsonParser {
             i = after_key;
             i = skip_ws(bytes, i);
 
-            if i >= len {
-                break;
+            match bytes.get(i) {
+                None => break,
+                Some(b':') => i = skip_ws(bytes, i + 1),
+                Some(_) => return PrefixState::Malformed,
             }
-            if bytes[i] != b':' {
-                return PrefixState::Malformed;
-            }
-            i += 1; // consume ':'
-            i = skip_ws(bytes, i);
 
             if i >= len {
                 break; // value not yet arrived
@@ -251,7 +248,7 @@ impl Default for PartialJsonParser {
 // --- Internal helpers -------------------------------------------------------
 
 fn skip_ws(bytes: &[u8], mut i: usize) -> usize {
-    while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b'\r' | b'\n') {
+    while matches!(bytes.get(i), Some(b' ' | b'\t' | b'\r' | b'\n')) {
         i += 1;
     }
     i
@@ -263,21 +260,21 @@ fn skip_ws(bytes: &[u8], mut i: usize) -> usize {
 /// Operates on raw bytes to avoid the Latin-1 `b as char` cast that corrupts non-ASCII.
 /// The closed string slice is validated as UTF-8 and decoded at object boundary.
 fn read_string(bytes: &[u8], start: usize) -> Option<(String, usize)> {
-    debug_assert_eq!(bytes[start], b'"');
+    debug_assert_eq!(bytes.get(start), Some(&b'"'));
     let mut i = start + 1;
     let mut escape = false;
-    while i < bytes.len() {
-        let b = bytes[i];
+    while let Some(&b) = bytes.get(i) {
         if escape {
             escape = false;
         } else if b == b'\\' {
             escape = true;
         } else if b == b'"' {
             // Decode the full slice [start+1..i] as UTF-8 in one shot.
-            let content = std::str::from_utf8(&bytes[start + 1..i]).ok()?;
+            let raw = bytes.get(start + 1..i)?;
+            let content = std::str::from_utf8(raw).ok()?;
             // Re-process escape sequences by delegating to serde_json, which handles
             // \uXXXX, \n, \t, etc. correctly without re-implementing the JSON string spec.
-            let json_str = [b"\"", &bytes[start + 1..i], b"\""].concat();
+            let json_str = [b"\"", raw, b"\""].concat();
             let decoded: String =
                 serde_json::from_slice(&json_str).unwrap_or_else(|_| content.to_owned());
             return Some((decoded, i + 1));
@@ -295,10 +292,10 @@ enum ReadValue {
 
 /// Attempt to read a fully closed JSON value starting at `i`.
 fn read_value(bytes: &[u8], i: usize) -> ReadValue {
-    if i >= bytes.len() {
+    let Some(&first) = bytes.get(i) else {
         return ReadValue::Incomplete;
-    }
-    match bytes[i] {
+    };
+    match first {
         b'"' => match read_string(bytes, i) {
             Some((s, end)) => ReadValue::Complete(serde_json::Value::String(s), end),
             None => ReadValue::Incomplete,
@@ -313,10 +310,10 @@ fn read_value(bytes: &[u8], i: usize) -> ReadValue {
 }
 
 fn read_literal(bytes: &[u8], i: usize, lit: &[u8], val: serde_json::Value) -> ReadValue {
-    if bytes.len() < i + lit.len() {
+    let Some(found) = bytes.get(i..i + lit.len()) else {
         return ReadValue::Incomplete;
-    }
-    if &bytes[i..i + lit.len()] == lit {
+    };
+    if found == lit {
         ReadValue::Complete(val, i + lit.len())
     } else {
         ReadValue::Malformed
@@ -325,19 +322,22 @@ fn read_literal(bytes: &[u8], i: usize, lit: &[u8], val: serde_json::Value) -> R
 
 fn read_number(bytes: &[u8], mut i: usize) -> ReadValue {
     let start = i;
-    if i < bytes.len() && bytes[i] == b'-' {
+    if bytes.get(i) == Some(&b'-') {
         i += 1;
     }
-    while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'.') {
+    while bytes
+        .get(i)
+        .is_some_and(|b| b.is_ascii_digit() || *b == b'.')
+    {
         i += 1;
     }
     // Exponent
-    if i < bytes.len() && matches!(bytes[i], b'e' | b'E') {
+    if matches!(bytes.get(i), Some(b'e' | b'E')) {
         i += 1;
-        if i < bytes.len() && matches!(bytes[i], b'+' | b'-') {
+        if matches!(bytes.get(i), Some(b'+' | b'-')) {
             i += 1;
         }
-        while i < bytes.len() && bytes[i].is_ascii_digit() {
+        while bytes.get(i).is_some_and(u8::is_ascii_digit) {
             i += 1;
         }
     }
@@ -345,10 +345,16 @@ fn read_number(bytes: &[u8], mut i: usize) -> ReadValue {
         return ReadValue::Malformed;
     }
     // Only a following structural char ends a number: at the end of the buffer more digits may come.
-    if i >= bytes.len() || !matches!(bytes[i], b',' | b'}' | b']' | b' ' | b'\t' | b'\r' | b'\n') {
+    if !matches!(
+        bytes.get(i),
+        Some(b',' | b'}' | b']' | b' ' | b'\t' | b'\r' | b'\n')
+    ) {
         return ReadValue::Incomplete;
     }
-    let s = std::str::from_utf8(&bytes[start..i]).unwrap_or("");
+    let s = bytes
+        .get(start..i)
+        .and_then(|raw| std::str::from_utf8(raw).ok())
+        .unwrap_or("");
     match serde_json::from_str::<serde_json::Value>(s) {
         Ok(v) => ReadValue::Complete(v, i),
         Err(_) => ReadValue::Malformed,
@@ -357,15 +363,16 @@ fn read_number(bytes: &[u8], mut i: usize) -> ReadValue {
 
 /// Read a nested `{...}` or `[...]`, tracking depth and string escapes.
 fn read_nested(bytes: &[u8], start: usize) -> ReadValue {
-    let open = bytes[start];
+    let Some(&open) = bytes.get(start) else {
+        return ReadValue::Incomplete;
+    };
     let close = if open == b'{' { b'}' } else { b']' };
     let mut depth = 1u32;
     let mut i = start + 1;
     let mut in_string = false;
     let mut escape = false;
 
-    while i < bytes.len() {
-        let b = bytes[i];
+    while let Some(&b) = bytes.get(i) {
         if escape {
             escape = false;
         } else if in_string {
@@ -382,8 +389,9 @@ fn read_nested(bytes: &[u8], start: usize) -> ReadValue {
             depth -= 1;
             if depth == 0 {
                 // Re-parse just the slice [start..=i] as JSON
-                let parsed = std::str::from_utf8(&bytes[start..=i])
-                    .ok()
+                let parsed = bytes
+                    .get(start..=i)
+                    .and_then(|raw| std::str::from_utf8(raw).ok())
                     .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok());
                 return match parsed {
                     Some(v) => ReadValue::Complete(v, i + 1),

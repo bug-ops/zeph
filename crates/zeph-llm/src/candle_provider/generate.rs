@@ -141,7 +141,7 @@ fn apply_repeat_penalty(
         return Ok(logits.clone());
     }
     let start = tokens.len().saturating_sub(last_n);
-    let recent = &tokens[start..];
+    let (_, recent) = tokens.split_at(start);
     candle_transformers::utils::apply_repeat_penalty(logits, penalty, recent)
         .map_err(LlmError::Candle)
 }

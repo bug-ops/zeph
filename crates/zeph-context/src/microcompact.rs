@@ -40,7 +40,7 @@ pub const CLEARED_SENTINEL_PREFIX: &str = "[cleared";
 /// Walks backward from `result_idx - 1` looking for a `ToolUse` variant.
 #[must_use]
 pub fn find_preceding_tool_use_name(parts: &[MessagePart], result_idx: usize) -> Option<&str> {
-    for part in parts[..result_idx].iter().rev() {
+    for part in parts.get(..result_idx)?.iter().rev() {
         if let MessagePart::ToolUse { name, .. } = part {
             return Some(name.as_str());
         }
@@ -54,7 +54,8 @@ pub fn find_preceding_tool_use_name(parts: &[MessagePart], result_idx: usize) ->
 /// `tool_use_id` of their own.
 #[must_use]
 pub fn find_preceding_tool_use_id(parts: &[MessagePart], result_idx: usize) -> Option<&str> {
-    parts[..result_idx]
+    parts
+        .get(..result_idx)?
         .iter()
         .rev()
         .find_map(|part| match part {
@@ -138,20 +139,23 @@ pub fn sweep_stale_tool_outputs(
         return 0;
     }
 
-    for (msg_idx, target) in &compactable[..clear_count] {
-        let msg = &mut messages[*msg_idx];
+    for (msg_idx, target) in compactable.iter().take(clear_count) {
+        let Some(msg) = messages.get_mut(*msg_idx) else {
+            continue;
+        };
         match target {
             CompactTarget::Output(part_idx) => {
-                if let MessagePart::ToolOutput {
+                if let Some(MessagePart::ToolOutput {
                     body, compacted_at, ..
-                } = &mut msg.parts[*part_idx]
+                }) = msg.parts.get_mut(*part_idx)
                 {
                     body.clone_from(&sentinel.to_string());
                     *compacted_at = Some(now_ts);
                 }
             }
             CompactTarget::Result(part_idx) => {
-                if let MessagePart::ToolResult { content, .. } = &mut msg.parts[*part_idx] {
+                if let Some(MessagePart::ToolResult { content, .. }) = msg.parts.get_mut(*part_idx)
+                {
                     content.clone_from(&sentinel.to_string());
                 }
             }

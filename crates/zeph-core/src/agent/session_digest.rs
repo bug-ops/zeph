@@ -19,19 +19,14 @@ use zeph_memory::TokenCounter;
 fn sanitize_digest(text: &str) -> String {
     static INJECTION_PATTERNS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
         vec![
-            Regex::new(r"<[^>]{1,100}>").expect("BUG: static HTML-tag pattern is invalid"),
-            Regex::new(r"(?i)\[/?INST\]|\[/?SYS\]")
-                .expect("BUG: static INST/SYS pattern is invalid"),
-            Regex::new(r"<\|[^|]{1,30}\|>")
-                .expect("BUG: static pipe-delimited token pattern is invalid"),
-            Regex::new(r"(?im)^(system|assistant|user)\s*:\s*")
-                .expect("BUG: static role-prefix pattern is invalid"),
+            literal_regex(r"<[^>]{1,100}>"),
+            literal_regex(r"(?i)\[/?INST\]|\[/?SYS\]"),
+            literal_regex(r"<\|[^|]{1,30}\|>"),
+            literal_regex(r"(?im)^(system|assistant|user)\s*:\s*"),
         ]
     });
-    static INJECTION_LINE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?i)ignore\s+.{0,30}(instruction|above|previous|system)")
-            .expect("BUG: static injection-line pattern is invalid")
-    });
+    static INJECTION_LINE: LazyLock<Regex> =
+        LazyLock::new(|| literal_regex(r"(?i)ignore\s+.{0,30}(instruction|above|previous|system)"));
 
     let mut result = text.to_string();
     for pattern in INJECTION_PATTERNS.iter() {
@@ -59,14 +54,14 @@ fn truncate_digest(text: &str, max_tokens: usize, tc: &TokenCounter) -> String {
     let mut hi = chars.len();
     while lo < hi {
         let mid = (lo + hi).div_ceil(2);
-        let candidate: String = chars[..mid].iter().collect();
+        let candidate: String = chars.iter().take(mid).collect();
         if tc.count_tokens(&candidate) <= max_tokens {
             lo = mid;
         } else {
             hi = mid - 1;
         }
     }
-    let candidate: String = chars[..lo].iter().collect();
+    let candidate: String = chars.iter().take(lo).collect();
     if let Some(pos) = candidate.rfind('\n') {
         candidate[..pos].to_string()
     } else {
@@ -78,6 +73,7 @@ use std::borrow::Cow;
 
 use crate::channel::Channel;
 use crate::redact::scrub_content;
+use crate::util::{last_n, literal_regex};
 
 use super::Agent;
 
@@ -215,11 +211,7 @@ pub(super) async fn generate_and_store_digest(
     let max_input = digest_config.max_input_messages;
     let max_tokens = digest_config.max_tokens;
 
-    let slice = if messages.len() > max_input {
-        &messages[messages.len() - max_input..]
-    } else {
-        messages
-    };
+    let slice = last_n(messages, max_input);
 
     let refs: Vec<&Message> = slice.iter().collect();
 
@@ -289,11 +281,7 @@ impl<C: Channel> Agent<C> {
         if non_system.is_empty() {
             return;
         }
-        let slice = if non_system.len() > max_input {
-            &non_system[non_system.len() - max_input..]
-        } else {
-            &non_system[..]
-        };
+        let slice = last_n(&non_system, max_input);
 
         self.channel
             .send_status_best_effort("Generating session digest...")
@@ -453,11 +441,7 @@ impl<C: Channel> Agent<C> {
             return Ok("No messages to recap.".to_string());
         }
 
-        let slice = if non_system.len() > max_input {
-            &non_system[non_system.len() - max_input..]
-        } else {
-            &non_system[..]
-        };
+        let slice = last_n(&non_system, max_input);
 
         let conv_text = format_and_sanitize_conversation(slice, &self.services.security.sanitizer);
 

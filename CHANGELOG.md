@@ -8,6 +8,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- `vault`: **BREAKING:** unmigrated x25519 vaults are read-only; OAuth login and refresh, `durable rotate-key` and `seal-integrity` fail until `zeph vault migrate-pq`; `AgeVaultProvider::remove_secret_mut` returns `Result<bool, _>`. (#7290)
+- `classifiers`: **BREAKING:** `pii_enabled = false` now turns NER off (default `true`); `migrate-config` removes a wizard-written `false` once, so set it again afterwards to keep NER off. (#7516)
+- `config`: **BREAKING:** float settings that are NaN, infinite or out of range fail at load and public fields use bounded types; an invalid float environment override is ignored with a warning. (#7255)
+- `config`: **BREAKING:** `classifiers.pii_ner_max_chars` is renamed to `pii_ner_max_bytes` (`migrate-config`); `zeph-common` text helpers take `ByteLimit`/`CharLimit`. (#7053)
+- `llm`: Claude requests are built from the `anthropic` SDK types; request bodies are unchanged. (#7280)
 - `acp`: **BREAKING:** sessions have no local shell, so `[execution]` environments and `[tools.sandbox]` do not apply to `bash` over ACP. (#7501) (#7525)
 - `acp`: **BREAKING:** `bash_stdin` needs `clientCapabilities._meta.terminal_write_stdin: true`; `AcpShellExecutor::new`/`with_timeout` take `StdinSupport`. (#7505) (#7525)
 - `acp`: transport `both` uses one agent runtime, so each MCP server starts once; between-turn messages are delivered. (#7382, #7487) (#7525)
@@ -21,6 +26,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- `classifiers`: `pii_ner_allowlist` and `pii_model_sha256` apply to NER detection of tool output; NER spans use character offsets. (#7516)
+- `goals`: **BREAKING:** ACP and `serve` turns count toward the active goal and its budget, and its text enters their prompts. (#7523)
+- CLI and TUI save agent state for up to 5 s when stopped by `SIGTERM`/`SIGHUP`; `zeph init` restores the terminal when stopped at a prompt and continues past a read-only vault. (#7513, #7522)
+- `tools`: **BREAKING:** transactional rollback follows a `cd` inside the command and covers a safe `..`; `transaction_scope` matches the resolved path, and written files it cannot restore are reported, or refused with `snapshot_required` (writes through globs or variables are still not seen). (#7521)
+- `llm`: **BREAKING:** the default Gemini model is `gemini-3.6-flash` (different price); tool calls replay `thoughtSignature` and call ids. (#7511)
+- Code paths that could panic on an unchecked `unwrap` or index now return errors or skip the item; the three lints are enabled workspace-wide. (#7298)
+- Durable encryption docs use the new `vault set --stdin`; file watcher tests no longer time out under a full test run. (#7518, #7514)
 - `SIGTERM`, and `SIGHUP` when stdout is a terminal, release MCP servers, background shells and audit entries before the process ends by that signal; `Ctrl-C` during startup releases them and exits with status 130; output to a closed terminal no longer aborts the process; MCP clients shut down concurrently. (#7495, #7496) (#7525)
 - `acp`: the HTTP server drains its connections before closing the listener and calibrates MCP trust. (#7504, #7502) (#7525)
 - `tools`: refusals by the trust gate are audited; transactional rollback covers files written by `dd of=`. (#7500, #7497) (#7525)
@@ -31,6 +43,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- `vault set KEY --stdin`. (#7518)
+- `zeph bench skill-state`, an A/B harness for skill execution state. (#6879)
 - `vault`: new vaults use the post-quantum ML-KEM-768 + X25519 recipient; `zeph vault migrate-pq` and a `vault.key_wrap` doctor check for existing ones. **BREAKING:** older releases cannot read them, and every non-comment key file line must be an age identity. (#7266) (#7317)
 - `sub-agents`: `effort` in definitions and `/agent spawn|bg --model/--effort` overrides. **BREAKING:** new fields on `SubAgentDef`, `TranscriptMeta` and `AgentCommand::{Spawn,Background}`; `def_name_for_resume` became `resume_target`. (#6917) (#7317)
 - `mcp`: OAuth with a pre-registered client or a client ID metadata document (`[mcp.servers.oauth.client]`); a client secret requires `issuer`. **BREAKING:** new config and transport fields and `McpError` variants. (#6914) (#7317)
@@ -178,6 +192,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `tools`: **BREAKING:** an adversarial policy file that fails to load denies tool calls unless `fail_open`; an empty policy list no longer calls the LLM. (#7365) (#7404)
 - `plugins`: the archive size cap also applies without `Content-Length`. (#7277) (#7285)
 - `llm`: the Claude SDK client follows no redirects, SDK request and response bodies are never logged, proxy credentials are redacted from debug output, and ACP `ResourceLink` fetches ignore proxies. (#7277) (#7285)
+
+### Removed
+
+- `sanitizer`: **BREAKING:** `PiiDetector`, `CandlePiiClassifier`, `ContentSanitizer::detect_pii` and related builders; `with_pii_ner_classifier` takes the allowlist. (#7516)
 
 ## [0.25.0] - 2026-11-24
 

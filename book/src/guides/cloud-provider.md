@@ -82,10 +82,10 @@ Or in config:
 [llm]
 [[llm.providers]]
 type = "gemini"
-model = "gemini-2.0-flash"    # or "gemini-2.5-pro" for extended thinking
+model = "gemini-3.6-flash"    # default; or "gemini-3.8-flash"
 max_tokens = 8192
 # embedding_model = "text-embedding-004"  # enable Gemini-native embeddings
-# thinking_level = "medium"              # Gemini 2.5+ only: minimal, low, medium, high
+# thinking_level = "medium"              # Gemini 3+: minimal, low, medium, high
 ```
 
 Gemini supports embeddings natively when `embedding_model` is set — no separate Ollama instance required. See [LLM Providers — Gemini](../concepts/providers.md#gemini) for the full feature matrix.

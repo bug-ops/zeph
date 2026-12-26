@@ -816,6 +816,10 @@ impl TaskSupervisor {
         // Wrap the blocking spawn in an async task that first acquires a semaphore
         // permit, bounding the number of concurrently running blocking tasks to 8.
         let outer = tokio::spawn(async move {
+            #[expect(
+                clippy::expect_used,
+                reason = "the supervisor owns the semaphore and never closes it"
+            )]
             let _permit = semaphore
                 .acquire_owned()
                 .await

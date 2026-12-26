@@ -400,7 +400,7 @@ impl Evaluator {
                     .map_err(|e| EvalError::Semaphore(e.to_string()))?;
                 let timeout = std::time::Duration::from_secs(timeout_secs);
                 match tokio::time::timeout(timeout, subject_clone.chat(&messages)).await {
-                    Ok(Ok(r)) => Ok((i, r)),
+                    Ok(Ok(r)) => Ok((i, case, r)),
                     Ok(Err(e)) => Err(EvalError::Llm(e)),
                     Err(_elapsed) => {
                         tracing::warn!(
@@ -420,12 +420,12 @@ impl Evaluator {
 
         // Collect subject responses. When `tolerate_subject_errors` is false (default) any
         // error aborts the run immediately. When true, failed cases are excluded from Phase 2.
-        let mut indexed_responses: Vec<(usize, String)> =
+        let mut subject_responses: Vec<(usize, &BenchmarkCase, String)> =
             Vec::with_capacity(self.benchmark.cases.len());
         let mut subject_error_count = 0usize;
         while let Some(result) = subject_futures.next().await {
             match result {
-                Ok(pair) => indexed_responses.push(pair),
+                Ok(response) => subject_responses.push(response),
                 Err(e) if self.tolerate_subject_errors => {
                     tracing::warn!(
                         error = %e,
@@ -437,12 +437,7 @@ impl Evaluator {
             }
         }
         // Restore deterministic order for Phase 2 (FuturesUnordered yields in completion order).
-        indexed_responses.sort_unstable_by_key(|(i, _)| *i);
-
-        let subject_responses = indexed_responses
-            .into_iter()
-            .map(|(i, response)| (i, &self.benchmark.cases[i], response))
-            .collect();
+        subject_responses.sort_unstable_by_key(|(i, _, _)| *i);
 
         Ok((subject_responses, subject_error_count))
     }
@@ -731,6 +726,10 @@ fn compute_percentiles(scores: &[CaseScore]) -> (u64, u64) {
     let mut latencies: Vec<u64> = scores.iter().map(|s| s.latency_ms).collect();
     latencies.sort_unstable();
     let n = latencies.len();
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "n > 0 after the empty check, so (n - 1) / 2 < n"
+    )]
     let p50 = latencies[(n - 1) / 2];
     // Use ceiling index for p95 to avoid underestimating worst-case latency.
     // The ceiling of (n * 0.95) fits in usize: n is already usize, and the result ≤ n.
@@ -743,6 +742,10 @@ fn compute_percentiles(scores: &[CaseScore]) -> (u64, u64) {
     let p95_idx = ((n as f64 * 0.95).ceil() as usize)
         .saturating_sub(1)
         .min(n - 1);
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "p95_idx is capped at n - 1 by the min() above"
+    )]
     let p95 = latencies[p95_idx];
     (p50, p95)
 }

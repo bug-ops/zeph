@@ -119,15 +119,16 @@ use super::{
     migrate_orchestration_idle_timeout, migrate_orchestration_orchestrator_provider,
     migrate_orchestration_persistence, migrate_orchestration_whole_plan_verifier_timeout,
     migrate_otel_filter, migrate_overflow_max_per_call_override, migrate_pii_filter_names,
-    migrate_planner_max_tokens_default, migrate_planner_model_to_provider,
-    migrate_plugins_reputation_config, migrate_policy_provider_and_utility_window,
-    migrate_provider_max_concurrent, migrate_qdrant_api_key, migrate_qdrant_timeout_secs,
-    migrate_quality_config, migrate_rate_limit_advisory, migrate_retired_claude_sonnet_model,
-    migrate_sandbox_config, migrate_sandbox_egress_filter, migrate_scheduler_daemon_config,
-    migrate_search_config, migrate_secret_masking_config, migrate_security_provider_refs,
-    migrate_serve_config, migrate_session_persist_provider_overrides,
-    migrate_session_persistence_config, migrate_session_provider_persistence,
-    migrate_session_recap_config, migrate_session_resume_config, migrate_shadow_sentinel_config,
+    migrate_pii_ner_max_bytes, migrate_pii_wizard_opt_out, migrate_planner_max_tokens_default,
+    migrate_planner_model_to_provider, migrate_plugins_reputation_config,
+    migrate_policy_provider_and_utility_window, migrate_provider_max_concurrent,
+    migrate_qdrant_api_key, migrate_qdrant_timeout_secs, migrate_quality_config,
+    migrate_rate_limit_advisory, migrate_retired_claude_sonnet_model, migrate_sandbox_config,
+    migrate_sandbox_egress_filter, migrate_scheduler_daemon_config, migrate_search_config,
+    migrate_secret_masking_config, migrate_security_provider_refs, migrate_serve_config,
+    migrate_session_persist_provider_overrides, migrate_session_persistence_config,
+    migrate_session_provider_persistence, migrate_session_recap_config,
+    migrate_session_resume_config, migrate_shadow_sentinel_config,
     migrate_shell_checkpoints_config, migrate_shell_risk_chain_window_turns,
     migrate_shell_transactional, migrate_skill_state_config, migrate_skill_trust_require_check,
     migrate_skills_registry, migrate_stt_to_provider, migrate_supervisor_config,
@@ -1638,5 +1639,30 @@ impl Migration for MigrateTrajectoryInheritanceFactor {
 
     fn apply(&self, toml_src: &str) -> Result<MigrationResult, MigrateError> {
         migrate_trajectory_inheritance_factor(toml_src)
+    }
+}
+
+/// Step 128 — remove the wizard-written `[classifiers] pii_enabled = false` (#7516). Must run
+/// before step 129, which renames the key this step recognises such a config by.
+pub(super) struct MigratePiiWizardOptOut;
+impl Migration for MigratePiiWizardOptOut {
+    fn name(&self) -> &'static str {
+        "migrate_pii_wizard_opt_out"
+    }
+
+    fn apply(&self, toml_src: &str) -> Result<MigrationResult, MigrateError> {
+        migrate_pii_wizard_opt_out(toml_src)
+    }
+}
+
+/// Step 129 — rename `[classifiers] pii_ner_max_chars` to `pii_ner_max_bytes` (#7053).
+pub(super) struct MigratePiiNerMaxBytes;
+impl Migration for MigratePiiNerMaxBytes {
+    fn name(&self) -> &'static str {
+        "migrate_pii_ner_max_bytes"
+    }
+
+    fn apply(&self, toml_src: &str) -> Result<MigrationResult, MigrateError> {
+        migrate_pii_ner_max_bytes(toml_src)
     }
 }

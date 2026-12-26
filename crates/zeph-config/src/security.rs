@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Andrei G <bug-ops>
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+use crate::NonNegativeF32;
 use std::collections::HashMap;
 use std::path::PathBuf;
 
@@ -167,17 +168,17 @@ fn default_decay_per_turn() -> UnitUpperClosed {
 fn default_window_turns() -> u32 {
     8
 }
-fn default_elevated_at() -> f32 {
-    2.0
+fn default_elevated_at() -> NonNegativeF32 {
+    const { NonNegativeF32::literal(2.0) }
 }
-fn default_high_at() -> f32 {
-    4.0
+fn default_high_at() -> NonNegativeF32 {
+    const { NonNegativeF32::literal(4.0) }
 }
-fn default_critical_at() -> f32 {
-    8.0
+fn default_critical_at() -> NonNegativeF32 {
+    const { NonNegativeF32::literal(8.0) }
 }
-fn default_alert_threshold() -> f32 {
-    4.0
+fn default_alert_threshold() -> NonNegativeF32 {
+    const { NonNegativeF32::literal(4.0) }
 }
 fn default_auto_recover_after_turns() -> u32 {
     16
@@ -305,18 +306,18 @@ pub struct TrajectorySentinelConfig {
     pub window_turns: u32,
     /// Score threshold for transitioning from `Calm` to `Elevated`. Default 2.0.
     #[serde(default = "default_elevated_at")]
-    pub elevated_at: f32,
+    pub elevated_at: NonNegativeF32,
     /// Score threshold for transitioning from `Elevated` to `High`. Default 4.0.
     #[serde(default = "default_high_at")]
-    pub high_at: f32,
+    pub high_at: NonNegativeF32,
     /// Score threshold for transitioning from `High` to `Critical`. Default 8.0.
     #[serde(default = "default_critical_at")]
-    pub critical_at: f32,
+    pub critical_at: NonNegativeF32,
     /// Score at which `PolicyGateExecutor` is notified via `RiskAlert`. Default 4.0.
     ///
     /// Decoupled from `elevated_at` to prevent alert noise for routine minor events.
     #[serde(default = "default_alert_threshold")]
-    pub alert_threshold: f32,
+    pub alert_threshold: NonNegativeF32,
     /// Consecutive `Critical` turns before a hard auto-recover reset. Minimum 4. Default 16.
     #[serde(default = "default_auto_recover_after_turns")]
     pub auto_recover_after_turns: u32,

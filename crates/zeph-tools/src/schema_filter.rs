@@ -331,13 +331,12 @@ fn detect_cycles(deps: &HashMap<String, ToolDependency>) -> HashSet<String> {
                 .get(node)
                 .map_or(&[] as &[String], |d| d.requires.as_slice());
 
-            if *child_idx >= requires.len() {
+            let Some(child) = requires.get(*child_idx) else {
                 state.insert(node, State::Done);
                 stack.pop();
                 continue;
-            }
-
-            let child = requires[*child_idx].as_str();
+            };
+            let child = child.as_str();
             *child_idx += 1;
 
             match state.get(child).copied().unwrap_or(State::Unvisited) {
@@ -347,7 +346,7 @@ fn detect_cycles(deps: &HashMap<String, ToolDependency>) -> HashSet<String> {
                     // Ancestors above the cycle entry are NOT part of the cycle.
                     let cycle_start = stack.iter().position(|(n, _)| *n == child);
                     if let Some(start) = cycle_start {
-                        for (path_node, _) in &stack[start..] {
+                        for (path_node, _) in stack.iter().skip(start) {
                             cycled.insert((*path_node).to_owned());
                         }
                     }
@@ -519,10 +518,6 @@ impl ToolSchemaFilter {
 /// Uses word-boundary checking: the character before and after the match must not be
 /// alphanumeric or underscore. This prevents false positives like "read" matching "thread".
 #[must_use]
-#[expect(
-    clippy::string_slice,
-    reason = "start comes from ceil_char_boundary and pos from find on the same string"
-)]
 pub fn find_mentioned_tool_ids(query: &str, all_tool_ids: &[&str]) -> Vec<String> {
     let query_lower = query.to_lowercase();
     all_tool_ids
@@ -530,15 +525,20 @@ pub fn find_mentioned_tool_ids(query: &str, all_tool_ids: &[&str]) -> Vec<String
         .filter(|id| {
             let id_lower = id.to_lowercase();
             let mut start = 0;
-            while let Some(pos) = query_lower[start..].find(&id_lower) {
+            while let Some(pos) = query_lower
+                .get(start..)
+                .and_then(|rest| rest.find(&id_lower))
+            {
                 let abs_pos = start + pos;
                 let end_pos = abs_pos + id_lower.len();
-                let before_ok = abs_pos == 0
-                    || !query_lower.as_bytes()[abs_pos - 1].is_ascii_alphanumeric()
-                        && query_lower.as_bytes()[abs_pos - 1] != b'_';
-                let after_ok = end_pos >= query_lower.len()
-                    || !query_lower.as_bytes()[end_pos].is_ascii_alphanumeric()
-                        && query_lower.as_bytes()[end_pos] != b'_';
+                let is_boundary = |at: usize| {
+                    query_lower
+                        .as_bytes()
+                        .get(at)
+                        .is_none_or(|&byte| !byte.is_ascii_alphanumeric() && byte != b'_')
+                };
+                let before_ok = abs_pos.checked_sub(1).is_none_or(is_boundary);
+                let after_ok = is_boundary(end_pos);
                 if before_ok && after_ok {
                     return true;
                 }

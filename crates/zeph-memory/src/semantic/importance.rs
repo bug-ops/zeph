@@ -37,10 +37,12 @@ fn marker_score(content: &str) -> f64 {
     ];
 
     let content_lower = content.to_lowercase();
-    let searchable = zeph_common::text::truncate_chars(&content_lower, 500);
+    let searchable =
+        zeph_common::text::truncate_chars(&content_lower, zeph_common::text::CharLimit::new(500));
 
     // Check start of content (first 200 chars)
-    let start_section = zeph_common::text::truncate_chars(searchable, 200);
+    let start_section =
+        zeph_common::text::truncate_chars(searchable, zeph_common::text::CharLimit::new(200));
     for marker in &markers {
         if start_section.starts_with(marker) || start_section.trim_start().starts_with(marker) {
             return 1.0;

@@ -14,6 +14,7 @@ use zeph_mcp::McpCaller;
 use zeph_memory::TokenCounter;
 
 use crate::config::LspConfig;
+use crate::util::literal_regex;
 use zeph_sanitizer::{ContentSanitizer, ContentSource, ContentSourceKind};
 
 use super::{LspHookRunner, LspNote};
@@ -23,8 +24,7 @@ const MAX_CONCURRENT_HOVER_CALLS: usize = 3;
 
 /// Matches Rust top-level definition lines: `fn`, `struct`, `enum`, `trait`, `impl`, `type`.
 static SYMBOL_LINE_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?(?:fn|struct|enum|trait|impl|type)\s+\w")
-        .expect("valid regex")
+    literal_regex(r"^(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?(?:fn|struct|enum|trait|impl|type)\s+\w")
 });
 
 /// Strip cat-n prefix from content and return `(clean_source, line_number_map)`.

@@ -7,9 +7,16 @@
 //! A signal travels up to `main`, which drops the runtime and only then ends the process, so that
 //! every child process still alive is killed by its owner's `Drop` (#7495). A watcher task that
 //! receives the signal ends the process itself only when `run` cannot or does not do so in time.
+//!
+//! A session whose agent runs is not dropped at once: it first drops the agent loop and saves the
+//! agent's state (#7513).
 
 use std::fmt::Arguments;
-use std::sync::Arc;
+#[cfg(unix)]
+use std::io::{IsTerminal as _, Write as _};
+#[cfg(unix)]
+use std::os::fd::{AsFd as _, BorrowedFd};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use tokio::sync::watch;
@@ -31,9 +38,17 @@ const TASK_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
 /// steps.
 const RELEASE_MARGIN: Duration = Duration::from_secs(5);
 
+/// The terminal control sequence that makes the cursor visible.
+#[cfg(unix)]
+const SHOW_CURSOR: &[u8] = b"\x1b[?25h";
+
+/// How long a stopped agent may take to save its state.
+const AGENT_SAVE_BUDGET: Duration = Duration::from_secs(5);
+
 /// The longest a stop waits for an acknowledged release before the process is ended without it.
 const RELEASE_DEADLINE: Duration = Duration::from_secs(
-    McpManager::SHUTDOWN_TIMEOUT.as_secs()
+    AGENT_SAVE_BUDGET.as_secs()
+        + McpManager::SHUTDOWN_TIMEOUT.as_secs()
         + TASK_SHUTDOWN_TIMEOUT.as_secs()
         + AUDIT_FLUSH_TIMEOUT.as_secs()
         + RELEASE_MARGIN.as_secs(),
@@ -83,12 +98,74 @@ fn reraise(signal: i32) -> i32 {
     128 + signal
 }
 
+/// The terminal attributes from before the first prompt of `zeph init`.
+#[cfg(unix)]
+static PROMPT_TERMINAL: OnceLock<rustix::termios::Termios> = OnceLock::new();
+
+/// Records the terminal mode before prompts that change it, so that a stop signal received at a
+/// prompt hands the terminal back as it was (#7522). Does nothing without a terminal.
+pub(crate) fn record_terminal_mode() {
+    #[cfg(unix)]
+    match with_prompt_terminal(|tty| rustix::termios::tcgetattr(tty)) {
+        Ok(Ok(mode)) => {
+            let _first_record_wins = PROMPT_TERMINAL.set(mode);
+        }
+        Ok(Err(e)) => tracing::debug!(error = %e, "terminal mode not recorded"),
+        Err(e) => tracing::debug!(error = %e, "no terminal to record"),
+    }
+}
+
+/// Runs `f` on the terminal the prompts read from: stdin, or else the controlling terminal, as
+/// the prompt library chooses it.
+#[cfg(unix)]
+fn with_prompt_terminal<T>(f: impl FnOnce(BorrowedFd<'_>) -> T) -> std::io::Result<T> {
+    let stdin = std::io::stdin();
+    if stdin.is_terminal() {
+        return Ok(f(stdin.as_fd()));
+    }
+    let tty = std::fs::File::options()
+        .read(true)
+        .write(true)
+        .open("/dev/tty")?;
+    Ok(f(tty.as_fd()))
+}
+
+/// Restores the mode recorded by [`record_terminal_mode`] and shows the cursor a prompt hid.
+///
+/// Does nothing in a background process: the terminal is the shell's then, and setting it would
+/// stop the process with `SIGTTOU` instead of letting it end.
+#[cfg(unix)]
+fn restore_prompt_terminal() -> std::io::Result<()> {
+    let Some(mode) = PROMPT_TERMINAL.get() else {
+        return Ok(());
+    };
+    let restored = with_prompt_terminal(|tty| {
+        // An error means `tty` is not the controlling terminal, which sends no `SIGTTOU`.
+        let in_background = rustix::termios::tcgetpgrp(tty)
+            .is_ok_and(|foreground| foreground != rustix::process::getpgrp());
+        if in_background {
+            return Ok(false);
+        }
+        rustix::termios::tcsetattr(tty, rustix::termios::OptionalActions::Now, mode).map(|()| true)
+    })??;
+    let mut stderr = std::io::stderr();
+    if restored && stderr.is_terminal() {
+        stderr.write_all(SHOW_CURSOR)?;
+        stderr.flush()?;
+    }
+    Ok(())
+}
+
 /// Ending a process by hand runs no destructors, so the raw mode and alternate screen are left
 /// here.
 fn restore_terminal() {
     #[cfg(feature = "tui")]
     zeph_tui::restore_terminal_on_exit();
     if let Err(e) = zeph_channels::restore_terminal_mode() {
+        warn_to_stderr(format_args!("failed to restore the terminal: {e}"));
+    }
+    #[cfg(unix)]
+    if let Err(e) = restore_prompt_terminal() {
         warn_to_stderr(format_args!("failed to restore the terminal: {e}"));
     }
 }
@@ -207,9 +284,20 @@ pub(crate) struct ExitResources {
     oauth: Option<tokio::task::AbortHandle>,
     #[cfg(feature = "tui")]
     tui: Option<TuiStopper>,
+    /// Set once the agent loop starts; the token stops it.
+    agent_phase: Arc<OnceLock<CancellationToken>>,
 }
 
 impl ExitResources {
+    /// Marks that the agent loop starts.
+    ///
+    /// The returned token is cancelled when a signal stops the process. The session then has
+    /// [`AGENT_SAVE_BUDGET`] to drop the loop, save the agent's state and return; a session that
+    /// never calls this is dropped at once.
+    pub(crate) fn enter_agent_phase(&mut self) -> CancellationToken {
+        self.agent_phase.get_or_init(CancellationToken::new).clone()
+    }
+
     /// Keeps the tracing writers alive until after the release, so that it is logged.
     pub(crate) fn hold_tracing(&mut self, guards: TracingGuards) {
         self.tracing = Some(guards);
@@ -267,8 +355,9 @@ impl ExitResources {
     }
 }
 
-/// Runs `session` until it ends by itself or a stop is requested, which drops it. Whatever the
-/// outcome, what it registered is released and the tracing writers are flushed.
+/// Runs `session` until it ends by itself or a stop is requested, which drops it, after the save
+/// of a running agent (see [`ExitResources::enter_agent_phase`]). Whatever the outcome, what it
+/// registered is released and the tracing writers are flushed.
 ///
 /// A stop wins over the session's own result, also when the session ended first: a closed
 /// terminal ends the input as well as sending `SIGHUP`.
@@ -281,13 +370,29 @@ pub(crate) async fn run_until_stopped(
     session: impl AsyncFnOnce(&mut ExitResources) -> anyhow::Result<()>,
 ) -> anyhow::Result<RunEnd> {
     let mut resources = ExitResources::default();
+    let agent_phase = Arc::clone(&resources.agent_phase);
     let outcome = {
         let mut session = Box::pin(session(&mut resources));
-        tokio::select! {
+        let outcome = tokio::select! {
             biased;
             signal = stop.requested() => Err(signal),
             outcome = &mut session => Ok(outcome),
+        };
+        if outcome.is_err()
+            && let Some(agent) = agent_phase.get()
+        {
+            // Acknowledged first: the save may outlast the acknowledgement timeout.
+            stop.acknowledged.cancel();
+            agent.cancel();
+            match tokio::time::timeout(AGENT_SAVE_BUDGET, &mut session).await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => warn_to_stderr(format_args!("the session failed to stop: {e:#}")),
+                Err(_) => warn_to_stderr(format_args!(
+                    "the agent did not save its state in time; the state may be incomplete"
+                )),
+            }
         }
+        outcome
     };
     // The release is under way from here on, so a stop that arrives during it waits for it.
     stop.acknowledged.cancel();
@@ -440,6 +545,66 @@ mod tests {
         }
 
         assert!(released.is_cancelled());
+    }
+
+    /// #7513: a running agent saves before its session is dropped.
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_lets_the_agent_phase_save_before_the_release() {
+        let (publisher, listener) = stop_channel();
+        let (supervisor, released) = busy_supervisor();
+        let entered = CancellationToken::new();
+        let in_phase = entered.clone();
+        let saved = CancellationToken::new();
+        let save = saved.clone();
+
+        let run = run_until_stopped(listener, async move |resources| {
+            resources.hold_supervisor(supervisor);
+            let stop = resources.enter_agent_phase();
+            in_phase.cancel();
+            stop.cancelled().await;
+            tokio::time::sleep(STOP_ACK_TIMEOUT + Duration::from_secs(1)).await;
+            assert!(!released.is_cancelled(), "released during the save");
+            save.cancel();
+            Ok(())
+        });
+        let stop = async {
+            entered.cancelled().await;
+            publisher
+                .escalate(StopSignal::Terminate, std::future::pending())
+                .await
+        };
+        tokio::select! {
+            ended = run => assert_eq!(ended.unwrap(), RunEnd::Signalled(StopSignal::Terminate)),
+            why = stop => panic!("the process was given up: {why:?}"),
+        }
+
+        assert!(saved.is_cancelled());
+    }
+
+    /// #7513: a save that does not end is given up after its budget.
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn a_stuck_agent_save_is_given_up() {
+        let (publisher, listener) = stop_channel();
+        publisher.signal.send_replace(Some(StopSignal::Terminate));
+        let started = tokio::time::Instant::now();
+
+        // The stop is published before the session starts, so it wins before the first poll.
+        let ended = run_until_stopped(listener, async |_| std::future::pending().await).await;
+        assert_eq!(ended.unwrap(), RunEnd::Signalled(StopSignal::Terminate));
+        assert_eq!(started.elapsed(), Duration::ZERO, "nothing to save");
+
+        let (publisher, listener) = stop_channel();
+        let ended = run_until_stopped(listener, async |resources| {
+            let _stop = resources.enter_agent_phase();
+            publisher.signal.send_replace(Some(StopSignal::Terminate));
+            std::future::pending().await
+        })
+        .await;
+
+        assert_eq!(ended.unwrap(), RunEnd::Signalled(StopSignal::Terminate));
+        assert_eq!(started.elapsed(), AGENT_SAVE_BUDGET);
     }
 
     #[tokio::test]

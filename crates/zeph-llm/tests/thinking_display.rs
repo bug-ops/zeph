@@ -3,7 +3,6 @@
 //! Acceptance tests for #7287: thinking summaries of a text reply reach the caller.
 //! Requires the `testing` feature.
 #![cfg(feature = "testing")]
-#![expect(clippy::unwrap_used, reason = "fixture failures fail the test")]
 
 #[expect(dead_code, reason = "not every shared fixture is used here")]
 mod common;

@@ -6,6 +6,7 @@
 //! Hosts [`MemoryConfig`] — the central `[memory]` table aggregating every memory
 //! subsystem — and the [`VectorBackend`] selector for the embedding store.
 
+use crate::NonNegativeF32;
 use crate::defaults::{default_sqlite_path_field, default_true};
 use crate::fraction::{UnitOpen, UnitUpperClosed};
 use crate::providers::ProviderName;
@@ -35,8 +36,8 @@ fn default_tool_call_cutoff() -> usize {
     6
 }
 
-fn default_token_safety_margin() -> f32 {
-    1.0
+fn default_token_safety_margin() -> NonNegativeF32 {
+    const { NonNegativeF32::literal(1.0) }
 }
 
 fn default_redact_credentials() -> bool {
@@ -92,8 +93,8 @@ fn default_prune_protect_tokens() -> usize {
     40_000
 }
 
-fn default_cross_session_score_threshold() -> f32 {
-    0.35
+fn default_cross_session_score_threshold() -> NonNegativeF32 {
+    const { NonNegativeF32::literal(0.35) }
 }
 
 fn default_shutdown_summary() -> bool {
@@ -211,11 +212,11 @@ pub struct MemoryConfig {
     #[serde(default = "default_prune_protect_tokens")]
     pub prune_protect_tokens: usize,
     #[serde(default = "default_cross_session_score_threshold")]
-    pub cross_session_score_threshold: f32,
+    pub cross_session_score_threshold: NonNegativeF32,
     #[serde(default)]
     pub vector_backend: VectorBackend,
     #[serde(default = "default_token_safety_margin")]
-    pub token_safety_margin: f32,
+    pub token_safety_margin: NonNegativeF32,
     #[serde(default = "default_redact_credentials")]
     pub redact_credentials: bool,
     #[serde(default = "default_true")]
@@ -315,7 +316,7 @@ pub struct MemoryConfig {
     /// Per-turn context cap in the `append` layout, as a share of the context budget.
     /// Must be in `(0.0, 0.25]`. Default: `0.05`.
     #[serde(default = "default_turn_context_budget_ratio")]
-    pub turn_context_budget_ratio: f32,
+    pub turn_context_budget_ratio: UnitUpperClosed,
     /// Share of the history slot a trim brings history down to in the `append` layout.
     /// Must be in `(0.0, 1.0]`. Default: `0.75`.
     #[serde(default = "default_history_trim_watermark")]
@@ -384,7 +385,7 @@ pub struct MemoryConfig {
     /// considered a near-duplicate and skipped.  Set to a value greater than `1.0` (e.g.
     /// `2.0`) to disable dedup entirely.  Default: `0.95`.
     #[serde(default = "default_key_facts_dedup_threshold")]
-    pub key_facts_dedup_threshold: f32,
+    pub key_facts_dedup_threshold: NonNegativeF32,
     /// Experience compression spectrum (#3305).
     ///
     /// Controls three-tier retrieval policy and background skill-promotion engine.
@@ -570,8 +571,8 @@ pub struct MemoryConfig {
     pub consent_gate: ConsentGateConfig,
 }
 
-fn default_turn_context_budget_ratio() -> f32 {
-    0.05
+fn default_turn_context_budget_ratio() -> UnitUpperClosed {
+    const { UnitUpperClosed::literal(0.05) }
 }
 
 fn default_history_trim_watermark() -> UnitUpperClosed {
@@ -582,6 +583,6 @@ fn default_crossover_turn_threshold() -> u32 {
     20
 }
 
-fn default_key_facts_dedup_threshold() -> f32 {
-    0.95
+fn default_key_facts_dedup_threshold() -> NonNegativeF32 {
+    const { NonNegativeF32::literal(0.95) }
 }

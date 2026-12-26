@@ -2,7 +2,9 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+
+use parking_lot::Mutex;
 
 use zeph_common::memory::EdgeType;
 
@@ -15,7 +17,7 @@ use crate::types::{EntityId, MessageId};
 /// candidate entity. BFS is bounded by `max_depth` to satisfy NFR-003. Results are cached
 /// per goal entity id to avoid re-traversal within the same turn.
 ///
-/// The cache is guarded by a `std::sync::Mutex` (held only for synchronous reads/writes),
+/// The cache is guarded by a `parking_lot::Mutex` (held only for synchronous reads/writes),
 /// so `compute` takes `&self` and the BFS query runs without any lock held, preventing
 /// serialization of concurrent recall operations (#5107).
 pub struct CausalDistanceComputer {
@@ -53,11 +55,6 @@ impl CausalDistanceComputer {
     /// the goal entity changes. The cache lock is held only during synchronous operations;
     /// the BFS I/O runs lock-free to avoid serializing concurrent recall calls (#5107).
     ///
-    /// # Panics
-    ///
-    /// Panics if the internal cache mutex is poisoned (another thread panicked while
-    /// holding the lock — unrecoverable state).
-    ///
     /// # Errors
     ///
     /// Returns an error if the graph BFS query fails.
@@ -81,7 +78,7 @@ impl CausalDistanceComputer {
 
         // Phase 1: check cache (sync, lock acquired and released immediately).
         let cached = {
-            let guard = self.cache.lock().expect("causal cache lock poisoned");
+            let guard = self.cache.lock();
             guard.as_ref().and_then(|(id, map)| {
                 if *id == goal_id {
                     Some(
@@ -108,7 +105,7 @@ impl CausalDistanceComputer {
 
         // Phase 3: store result and build output (sync, lock acquired and released immediately).
         let result = {
-            let mut guard = self.cache.lock().expect("causal cache lock poisoned");
+            let mut guard = self.cache.lock();
             let result = entity_ids
                 .iter()
                 .map(|&eid| (eid, depth_map.get(&eid).copied().unwrap_or(neutral)))
@@ -174,12 +171,8 @@ impl CausalDistanceComputer {
     }
 
     /// Invalidate the BFS cache. Call at turn boundaries when the goal entity may change.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the internal cache mutex is poisoned.
     pub fn invalidate_cache(&self) {
-        let mut guard = self.cache.lock().expect("causal cache lock poisoned");
+        let mut guard = self.cache.lock();
         *guard = None;
     }
 }

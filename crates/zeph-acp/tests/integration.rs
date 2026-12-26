@@ -109,6 +109,7 @@ fn text_chunks_spawner(chunks: Vec<&'static str>) -> AgentSpawner {
 ///
 /// The gate's decision is forwarded on `decision_tx` so tests can assert on it directly
 /// without depending on `PromptResponse` carrying assembled chunk text.
+#[expect(clippy::expect_used, reason = "test helper: a failure fails the test")]
 fn permission_gated_spawner(decision_tx: tokio::sync::mpsc::UnboundedSender<bool>) -> AgentSpawner {
     Arc::new(move |mut channel, ctx, session| {
         let decision_tx = decision_tx.clone();
@@ -203,6 +204,7 @@ fn duplex_pair() -> (
 }
 
 /// Creates a temporary working directory for tests that need a real filesystem path.
+#[expect(clippy::expect_used, reason = "test helper: a failure fails the test")]
 fn temp_workdir() -> TempDir {
     tempfile::tempdir().expect("failed to create temp dir")
 }
@@ -366,6 +368,7 @@ async fn client_system_prompt_is_advertised_and_validated() {
 }
 
 /// Spawner that reports what the session context carries (#7202, #7198).
+#[expect(clippy::expect_used, reason = "test helper: a failure fails the test")]
 fn probe_spawner(tx: tokio::sync::mpsc::UnboundedSender<(bool, Option<String>)>) -> AgentSpawner {
     Arc::new(move |channel, ctx, _session| {
         let tx = tx.clone();
@@ -380,6 +383,7 @@ fn probe_spawner(tx: tokio::sync::mpsc::UnboundedSender<(bool, Option<String>)>)
     })
 }
 
+#[expect(clippy::expect_used, reason = "test helper: a failure fails the test")]
 async fn probe_session(
     init: acp::v1::schema::InitializeRequest,
     prompt: Option<acp::v1::schema::SystemPrompt>,
@@ -2446,6 +2450,7 @@ async fn cancel_request_during_prompt_cancels() {
 /// Creates a fresh connection with the given `owner`, issues `session/new`, and disconnects.
 /// Helper for the cross-owner tests below — a shared `sqlite_path` means the resulting session
 /// persists with `owner` stamped as its `owner_key`.
+#[expect(clippy::expect_used, reason = "test helper: a failure fails the test")]
 async fn create_owned_session(
     sqlite_path: &str,
     owner: &str,
@@ -3155,6 +3160,7 @@ fn slow_drain_spawner(
     })
 }
 
+#[expect(clippy::expect_used, reason = "test helper: a failure fails the test")]
 fn ext_session_delete(session_id: &str) -> acp::v1::schema::ClientRequest {
     let params = serde_json::json!({ "session_id": session_id }).to_string();
     let params = Arc::from(serde_json::value::RawValue::from_string(params).expect("json"));

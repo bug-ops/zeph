@@ -11,7 +11,10 @@ use std::fmt::Write as _;
 use std::sync::Arc;
 use std::time::Duration;
 
-use zeph_common::{OutputSanitizer, text::truncate_chars};
+use zeph_common::{
+    OutputSanitizer,
+    text::{CharLimit, truncate_chars},
+};
 use zeph_config::OrchestrationConfig;
 use zeph_llm::provider::{LlmProvider, Message, Role};
 
@@ -182,7 +185,7 @@ impl<P: LlmProvider + Send + Sync> Aggregator for LlmAggregator<P> {
         for task in &completed {
             let raw_output = task.result.as_ref().map_or("", |r| r.output.as_str());
 
-            let truncated = truncate_chars(raw_output, per_task);
+            let truncated = truncate_chars(raw_output, CharLimit::new(per_task));
             let safe = self.sanitizer.sanitize_task_output(truncated);
 
             let _ = write!(task_sections, "### Task: {}\n{}\n\n", task.title, safe);
@@ -260,7 +263,7 @@ fn build_fallback(
     for task in &graph.tasks {
         if task.status == TaskStatus::Completed {
             if let Some(ref result) = task.result {
-                let truncated = truncate_chars(&result.output, per_task_chars);
+                let truncated = truncate_chars(&result.output, CharLimit::new(per_task_chars));
                 let cleaned = sanitizer.sanitize_for_display(truncated);
                 let _ = write!(out, "## {}\n{}\n\n", task.title, cleaned);
             }
@@ -305,29 +308,29 @@ mod tests {
 
     #[test]
     fn test_truncate_empty() {
-        assert_eq!(truncate_chars("", 10), "");
+        assert_eq!(truncate_chars("", CharLimit::new(10)), "");
     }
 
     #[test]
     fn test_truncate_zero_budget() {
-        assert_eq!(truncate_chars("hello", 0), "");
+        assert_eq!(truncate_chars("hello", CharLimit::new(0)), "");
     }
 
     #[test]
     fn test_truncate_within_budget() {
-        assert_eq!(truncate_chars("hello", 10), "hello");
+        assert_eq!(truncate_chars("hello", CharLimit::new(10)), "hello");
     }
 
     #[test]
     fn test_truncate_at_limit() {
-        assert_eq!(truncate_chars("hello world", 5), "hello");
+        assert_eq!(truncate_chars("hello world", CharLimit::new(5)), "hello");
     }
 
     #[test]
     fn test_truncate_multibyte() {
         // "привет" is 6 chars, 12 bytes in UTF-8
         let s = "привет мир";
-        let truncated = truncate_chars(s, 6);
+        let truncated = truncate_chars(s, CharLimit::new(6));
         assert_eq!(truncated, "привет");
     }
 

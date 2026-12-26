@@ -143,8 +143,11 @@ impl SemanticMemory {
         let summary_text = &structured.summary;
 
         let token_estimate = i64::try_from(self.token_counter.count_tokens(summary_text))?;
-        let first_message_id = messages[0].0;
-        let last_message_id = messages[messages.len() - 1].0;
+        let (Some(&(first_message_id, ..)), Some(&(last_message_id, ..))) =
+            (messages.first(), messages.last())
+        else {
+            return Ok(None);
+        };
 
         let summary_id = self
             .sqlite
@@ -316,7 +319,7 @@ impl SemanticMemory {
         )
         .await;
 
-        for fact in filtered[1..].iter().copied() {
+        for fact in filtered.iter().copied().skip(1) {
             match tokio::time::timeout(
                 self.embed_timeout,
                 self.effective_embed_provider().embed(fact),
@@ -374,12 +377,11 @@ impl SemanticMemory {
             .search_collection(KEY_FACTS_COLLECTION, &vector, 1, dedup_filter)
             .await
         {
-            Ok(hits) if hits.first().is_some_and(|h| h.score >= threshold) => {
-                tracing::debug!(
-                    score = hits[0].score,
-                    threshold,
-                    "key-facts: skipping near-duplicate fact"
-                );
+            Ok(hits)
+                if let Some(score) = hits.first().map(|h| h.score)
+                    && score >= threshold =>
+            {
+                tracing::debug!(score, threshold, "key-facts: skipping near-duplicate fact");
                 return;
             }
             Ok(_) => {}

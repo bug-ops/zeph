@@ -134,13 +134,13 @@ impl DelimiterTag {
 /// Longest [`DelimiterTag::name`], derived so a new tag can never outgrow the matcher window.
 const MAX_TAG_NAME_LEN: usize = {
     let mut max = 0;
-    let mut i = 0;
-    while i < DelimiterTag::ALL.len() {
-        let len = DelimiterTag::ALL[i].name().len();
+    let mut rest: &[DelimiterTag] = &DelimiterTag::ALL;
+    while let [tag, tail @ ..] = rest {
+        let len = tag.name().len();
         if len > max {
             max = len;
         }
-        i += 1;
+        rest = tail;
     }
     max
 };
@@ -212,8 +212,8 @@ impl Folded {
     }
 
     fn push(&mut self, c: char) {
-        if self.len < FOLD_LIMIT {
-            self.buf[self.len] = u8::try_from(c)
+        if let Some(slot) = self.buf.get_mut(self.len) {
+            *slot = u8::try_from(c)
                 .ok()
                 .filter(u8::is_ascii)
                 .unwrap_or(Self::NON_ASCII);
@@ -226,6 +226,10 @@ impl Folded {
     }
 
     fn body(&self) -> &[u8] {
+        #[expect(
+            clippy::indexing_slicing,
+            reason = "`push` advances `len` only after writing inside `buf`"
+        )]
         let bytes = &self.buf[..self.len];
         bytes.trim_prefix(b"/")
     }

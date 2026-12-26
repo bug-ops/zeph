@@ -102,10 +102,10 @@ impl ConfidenceCalibration {
         {
             return Err(CalibrationError::OutOfRange(i));
         }
-        if points[0][0] != 0.0 {
+        if points.first().is_none_or(|&[raw, _]| raw != 0.0) {
             return Err(CalibrationError::MissingStart);
         }
-        if points[points.len() - 1][0] != 1.0 {
+        if points.last().is_none_or(|&[raw, _]| raw != 1.0) {
             return Err(CalibrationError::MissingEnd);
         }
         for (i, &[prev, next]) in points.array_windows().enumerate() {
@@ -142,8 +142,11 @@ impl ConfidenceCalibration {
             .0
             .partition_point(|p| p[0] <= raw)
             .min(self.0.len() - 1);
-        let [x1, y1] = self.0[upper];
-        let [x0, y0] = self.0[upper.saturating_sub(1)];
+        #[expect(
+            clippy::indexing_slicing,
+            reason = "the curve is non-empty here and `upper` is clamped to its last index"
+        )]
+        let ([x1, y1], [x0, y0]) = (self.0[upper], self.0[upper.saturating_sub(1)]);
         // Strictly increasing raw values guarantee x1 > x0 once upper >= 1.
         y0 + (y1 - y0) * ((raw - x0) / (x1 - x0))
     }

@@ -173,8 +173,10 @@ impl DagScheduler {
                 } else {
                     let (preferred, deferred): (Vec<_>, Vec<_>) =
                         raw_ready.into_iter().partition(|id| {
-                            let is_sequential = self.graph.tasks[id.index()].execution_mode
-                                == ExecutionMode::Sequential;
+                            let is_sequential = self
+                                .graph
+                                .task(*id)
+                                .is_some_and(|t| t.execution_mode == ExecutionMode::Sequential);
                             is_sequential || !deprioritized.contains(id)
                         });
                     preferred.into_iter().chain(deferred).collect()
@@ -213,17 +215,20 @@ impl DagScheduler {
         let mut slots = self.max_parallel.saturating_sub(self.running.len());
 
         let mut sequential_spawned_this_tick = false;
-        let has_running_sequential = self
-            .running
-            .keys()
-            .any(|tid| self.graph.tasks[tid.index()].execution_mode == ExecutionMode::Sequential);
+        let has_running_sequential = self.running.keys().any(|tid| {
+            self.graph
+                .task(*tid)
+                .is_some_and(|t| t.execution_mode == ExecutionMode::Sequential)
+        });
 
         for task_id in ready {
             if slots == 0 {
                 break;
             }
 
-            let task = &self.graph.tasks[task_id.index()];
+            let Some(task) = self.graph.task(task_id) else {
+                continue;
+            };
 
             // LevelBarrier: only dispatch tasks at the current level. Exception (D4,
             // spec-075 FR-D-01): a just-activated Mode-2 fallback (`Ready` with
@@ -264,7 +269,7 @@ impl DagScheduler {
                     "no agent available, routing task to main agent inline"
                 );
                 let prompt = self.build_task_prompt(task);
-                self.graph.tasks[task_id.index()].status = TaskStatus::Running;
+                self.graph.set_status(task_id, TaskStatus::Running);
                 actions.push(SchedulerAction::RunInline { task_id, prompt });
                 slots -= 1;
                 continue;
@@ -300,7 +305,7 @@ impl DagScheduler {
             let prompt = self.build_task_prompt(task);
 
             // Mark task as Running optimistically (before record_spawn is called).
-            self.graph.tasks[task_id.index()].status = TaskStatus::Running;
+            self.graph.set_status(task_id, TaskStatus::Running);
 
             actions.push(SchedulerAction::Spawn {
                 task_id,
@@ -422,7 +427,11 @@ impl DagScheduler {
         last_progress_at: Option<Arc<AtomicU64>>,
     ) {
         self.consecutive_spawn_failures = 0;
-        self.graph.tasks[task_id.index()].assigned_agent = Some(agent_handle_id.clone());
+        let Some(task) = self.graph.task_mut(task_id) else {
+            tracing::error!(task_id = %task_id, "spawn recorded for a task not in the graph");
+            return;
+        };
+        task.assigned_agent = Some(agent_handle_id.clone());
         let admission_permit = self.pending_permits.remove(&task_id);
         self.running.insert(
             task_id,
@@ -467,7 +476,7 @@ impl DagScheduler {
                 next_backoff_ms = self.current_deferral_backoff().as_millis(),
                 "concurrency limit reached, deferring task to next tick"
             );
-            self.graph.tasks[task_id.index()].status = TaskStatus::Ready;
+            self.graph.set_status(task_id, TaskStatus::Ready);
             return Vec::new();
         }
 
@@ -478,14 +487,18 @@ impl DagScheduler {
             error = %error_excerpt,
             "spawn failed, marking task failed"
         );
+        let Some(task) = self.graph.task_mut(task_id) else {
+            tracing::error!(task_id = %task_id, "spawn failure for a task not in the graph");
+            return Vec::new();
+        };
         self.graph_dirty = true;
-        self.graph.tasks[task_id.index()].status = TaskStatus::Failed;
+        task.status = TaskStatus::Failed;
         // Populate `.result` with the spawn error so Mode-2 `routed_from` prompt injection
         // (router.rs's `build_task_prompt`) has real content to surface, and so
         // `finalize_plan_failed`'s error-message formatting doesn't fall back to
         // "unknown error". No agent was ever spawned, so `agent_id`/`agent_def`/`duration_ms`
         // stay at their zero values.
-        self.graph.tasks[task_id.index()].result = Some(TaskResult {
+        task.result = Some(TaskResult {
             output: error_excerpt,
             artifacts: Vec::new(),
             duration_ms: 0,
@@ -544,7 +557,7 @@ impl DagScheduler {
         let mut actions: Vec<SchedulerAction> = running
             .into_iter()
             .map(|(task_id, r)| {
-                self.graph.tasks[task_id.index()].status = TaskStatus::Canceled;
+                self.graph.set_status(task_id, TaskStatus::Canceled);
                 SchedulerAction::Cancel {
                     agent_handle_id: r.agent_handle_id,
                 }
@@ -703,9 +716,12 @@ impl DagScheduler {
             return self.handle_failed_outcome(task_id, &error);
         }
 
+        let Some(task) = self.graph.task_mut(task_id) else {
+            return Vec::new();
+        };
         self.graph_dirty = true;
-        self.graph.tasks[task_id.index()].status = TaskStatus::Completed;
-        self.graph.tasks[task_id.index()].result = Some(TaskResult {
+        task.status = TaskStatus::Completed;
+        task.result = Some(TaskResult {
             output: output.clone(),
             artifacts,
             duration_ms,
@@ -715,7 +731,7 @@ impl DagScheduler {
 
         // MVP budget check: warn-only. Hard enforcement requires per-task CostTracker
         // scoping (future work). We use duration_ms as a rough cost signal.
-        let effective_budget = self.graph.tasks[task_id.index()]
+        let effective_budget = task
             .token_budget_cents
             .unwrap_or(self.default_task_budget_cents);
         if effective_budget > Cents::ZERO {
@@ -745,8 +761,8 @@ impl DagScheduler {
         // Downstream tasks are unblocked immediately — verification does not gate dispatch.
         let newly_ready = dag::ready_tasks(&self.graph);
         for ready_id in newly_ready {
-            if self.graph.tasks[ready_id.index()].status == TaskStatus::Pending {
-                self.graph.tasks[ready_id.index()].status = TaskStatus::Ready;
+            if self.graph.status_of(ready_id) == Some(TaskStatus::Pending) {
+                self.graph.set_status(ready_id, TaskStatus::Ready);
             }
         }
 
@@ -943,9 +959,12 @@ impl DagScheduler {
             return self.handle_failed_outcome(task_id, &error);
         }
 
+        let Some(task) = self.graph.task_mut(task_id) else {
+            return Vec::new();
+        };
         self.graph_dirty = true;
-        self.graph.tasks[task_id.index()].status = TaskStatus::Completed;
-        self.graph.tasks[task_id.index()].result = Some(TaskResult {
+        task.status = TaskStatus::Completed;
+        task.result = Some(TaskResult {
             output: output.clone(),
             artifacts: Vec::new(),
             duration_ms,
@@ -971,7 +990,9 @@ impl DagScheduler {
                 // Loud, not silent (critic C1): error-level log + a graph-visible,
                 // persisted field. See this method's doc comment for why the
                 // already-written store `update` is not rolled back.
-                self.graph.tasks[task_id.index()].handoff_rejected = Some(error.to_string());
+                if let Some(task) = self.graph.task_mut(task_id) {
+                    task.handoff_rejected = Some(error.to_string());
+                }
                 tracing::error!(
                     task_id = %task_id,
                     %error,
@@ -986,8 +1007,8 @@ impl DagScheduler {
         // dependent of task_id that does not participate in the handoff at all.
         let newly_ready = dag::ready_tasks(&self.graph);
         for ready_id in newly_ready {
-            if self.graph.tasks[ready_id.index()].status == TaskStatus::Pending {
-                self.graph.tasks[ready_id.index()].status = TaskStatus::Ready;
+            if self.graph.status_of(ready_id) == Some(TaskStatus::Pending) {
+                self.graph.set_status(ready_id, TaskStatus::Ready);
             }
         }
 
@@ -1098,7 +1119,9 @@ impl DagScheduler {
     /// re-running/invalidating those tasks, a materially larger and separately risky change
     /// than restoring propagation parity for not-yet-started work.
     pub fn propagate_corrected_task_failure(&mut self, task_id: TaskId) -> Vec<SchedulerAction> {
-        let task = &self.graph.tasks[task_id.index()];
+        let Some(task) = self.graph.task(task_id) else {
+            return Vec::new();
+        };
         let effective_strategy = task
             .failure_strategy
             .unwrap_or(self.graph.default_failure_strategy);
@@ -1165,19 +1188,23 @@ impl DagScheduler {
             error = %error_excerpt,
             "task failed"
         );
-        self.graph.tasks[task_id.index()].status = TaskStatus::Failed;
+        let Some(task) = self.graph.task_mut(task_id) else {
+            return Vec::new();
+        };
+        task.status = TaskStatus::Failed;
         // Populate `.result` with the failure error so Mode-2 `routed_from` prompt injection
         // (router.rs's `build_task_prompt`) has real content to surface, and so
         // `finalize_plan_failed`'s error-message formatting doesn't fall back to
         // "unknown error". `agent_id`/`agent_def`/`duration_ms` are left at their zero
         // values -- this is failure diagnostics, not a completed-task provenance record.
-        self.graph.tasks[task_id.index()].result = Some(TaskResult {
+        task.result = Some(TaskResult {
             output: error_excerpt,
             artifacts: Vec::new(),
             duration_ms: 0,
             agent_id: None,
             agent_def: None,
         });
+        let deps: Vec<TaskId> = task.depends_on.clone();
 
         if let Some(ref mut detector) = self.cascade_detector {
             detector.record_outcome(task_id, false, &self.graph);
@@ -1185,7 +1212,6 @@ impl DagScheduler {
 
         // Build error lineage chain from parent chains (S4 side-table).
         // BEFORE propagate_failure so we can read the graph topology.
-        let deps: Vec<TaskId> = self.graph.tasks[task_id.index()].depends_on.clone();
         let mut chain = ErrorLineage::default();
         for parent_id in &deps {
             if let Some(parent_chain) = self.lineage_chains.get(parent_id) {
@@ -1302,9 +1328,9 @@ impl DagScheduler {
     /// `TaskNode.timeout.run_timeout_secs` override when set, else the graph-global
     /// `self.task_timeout` default.
     fn effective_run_timeout(&self, task_id: TaskId) -> Duration {
-        self.graph.tasks[task_id.index()]
-            .timeout
-            .as_ref()
+        self.graph
+            .task(task_id)
+            .and_then(|t| t.timeout.as_ref())
             .and_then(|t| t.run_timeout_secs)
             .map_or(self.task_timeout, Duration::from_secs)
     }
@@ -1314,9 +1340,9 @@ impl DagScheduler {
     /// `self.default_idle_timeout` default. Returns `None` when neither is set — idle
     /// enforcement is opt-in, unlike `effective_run_timeout` which always has a value.
     fn effective_idle_timeout(&self, task_id: TaskId) -> Option<Duration> {
-        self.graph.tasks[task_id.index()]
-            .timeout
-            .as_ref()
+        self.graph
+            .task(task_id)
+            .and_then(|t| t.timeout.as_ref())
             .and_then(|t| t.idle_timeout_secs)
             .map(Duration::from_secs)
             .or(self.default_idle_timeout)
@@ -1382,7 +1408,7 @@ impl DagScheduler {
             self.graph_dirty = true;
 
             let removed = self.running.remove(&task_id);
-            self.graph.tasks[task_id.index()].status = TaskStatus::Failed;
+            self.graph.set_status(task_id, TaskStatus::Failed);
             // `.result` is populated below (cause-aware) so Mode-2 `routed_from` prompt
             // injection (router.rs's `build_task_prompt`) has real content to surface, and so
             // `finalize_plan_failed`'s error-message formatting doesn't fall back to
@@ -1392,7 +1418,7 @@ impl DagScheduler {
                 u64::try_from(r.started_at.elapsed().as_millis()).unwrap_or(u64::MAX)
             });
             let agent_def_name = removed.map(|r| r.agent_def_name);
-            self.graph.tasks[task_id.index()].result = Some(TaskResult {
+            let result = Some(TaskResult {
                 output: match cause {
                     TimeoutCause::Run => {
                         format!("task exceeded run timeout ({}s)", limit.as_secs())
@@ -1407,6 +1433,9 @@ impl DagScheduler {
                 agent_id: Some(agent_handle_id.clone()),
                 agent_def: agent_def_name,
             });
+            if let Some(task) = self.graph.task_mut(task_id) {
+                task.result = result;
+            }
 
             actions.push(SchedulerAction::Cancel { agent_handle_id });
 

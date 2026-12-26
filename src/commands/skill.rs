@@ -388,7 +388,7 @@ pub(crate) async fn handle_skill_command(
             let candidates: Vec<(String, i64)> = if let Some(ref name) = skill {
                 // Single skill: load count directly.
                 let texts = store
-                    .load_heuristic_texts_for_promotion(name, erl_min_confidence)
+                    .load_heuristic_texts_for_promotion(name, erl_min_confidence.get())
                     .await
                     .map_err(|e| anyhow::anyhow!("{e}"))?;
                 let count = u32::try_from(texts.len()).unwrap_or(u32::MAX);
@@ -402,7 +402,7 @@ pub(crate) async fn handle_skill_command(
                 vec![(name.clone(), i64::try_from(texts.len()).unwrap_or(i64::MAX))]
             } else {
                 store
-                    .count_heuristics_by_skill(erl_min_confidence, threshold)
+                    .count_heuristics_by_skill(erl_min_confidence.get(), threshold)
                     .await
                     .map_err(|e| anyhow::anyhow!("{e}"))?
             };
@@ -415,7 +415,7 @@ pub(crate) async fn handle_skill_command(
             println!("Qualifying skills: {}", candidates.len());
             for (skill_name, count) in &candidates {
                 let heuristics = store
-                    .load_heuristic_texts_for_promotion(skill_name, erl_min_confidence)
+                    .load_heuristic_texts_for_promotion(skill_name, erl_min_confidence.get())
                     .await
                     .map_err(|e| anyhow::anyhow!("{e}"))?;
                 let batch_hash = compute_batch_hash(&heuristics);
@@ -444,7 +444,10 @@ pub(crate) async fn handle_skill_command(
                 let prompt = build_promotion_prompt(&parent_body, &heuristics);
                 println!(
                     "  {skill_name}: {count} heuristics, batch_hash={batch_hash:.8}…\n  Prompt preview (first 200 chars): {}…",
-                    zeph_common::text::truncate_to_bytes_ref(&prompt, 200)
+                    zeph_common::text::truncate_to_bytes_ref(
+                        &prompt,
+                        zeph_common::text::ByteLimit::new(200)
+                    )
                 );
 
                 // Dry-run: show what would be evaluated. A live LLM call requires

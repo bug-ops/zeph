@@ -19,6 +19,7 @@ impl<C: Channel> Agent<C> {
         args: &str,
     ) -> Result<String, super::super::error::AgentError> {
         let parts: Vec<&str> = args.split_whitespace().collect();
+        let rest = parts.get(1..).unwrap_or_default();
         match parts.first().copied() {
             Some("stats") => self.handle_skill_stats_as_string().await,
             Some("state") => Ok(self.skill_state_report(parts.get(1).copied())),
@@ -38,7 +39,7 @@ impl<C: Channel> Agent<C> {
                 self.handle_skill_reset_as_string(parts.get(1).copied())
                     .await
             }
-            Some("trust") => self.handle_skill_trust_command_as_string(&parts[1..]).await,
+            Some("trust") => self.handle_skill_trust_command_as_string(rest).await,
             Some("block") => {
                 self.handle_skill_block_as_string(parts.get(1).copied())
                     .await
@@ -56,12 +57,12 @@ impl<C: Channel> Agent<C> {
                     .await
             }
             Some("create") => {
-                let description = parts[1..].join(" ");
+                let description = rest.join(" ");
                 self.handle_skill_create_as_string(&description).await
             }
             Some("scan") => Ok(self.handle_skill_scan_as_string()),
             Some("reject") => {
-                let tail = if parts.len() > 2 { &parts[2..] } else { &[] };
+                let tail = rest.get(1..).unwrap_or_default();
                 self.handle_skill_reject_as_string(parts.get(1).copied(), tail)
                     .await
             }
@@ -288,7 +289,8 @@ impl<C: Channel> Agent<C> {
             return Ok("Usage: /skill reject <name> <reason>".to_owned());
         }
         // SEC-PH1-002: cap reason length to prevent oversized LLM prompts
-        let reason = zeph_common::text::truncate_to_bytes(&reason, 500);
+        let reason =
+            zeph_common::text::truncate_to_bytes(&reason, zeph_common::text::ByteLimit::new(500));
         // Clone Arc before .await to avoid holding &self across suspension points.
         let memory = self.services.memory.persistence.memory.clone();
         let Some(memory) = memory else {

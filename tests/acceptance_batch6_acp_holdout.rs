@@ -3,7 +3,6 @@
 //! Holdout for #7505: a direct call of an undeclared `bash_stdin` is refused too.
 
 #![cfg(all(unix, feature = "acp-http"))]
-#![expect(clippy::unwrap_used, reason = "fixture failures fail the test")]
 
 use std::io::{BufRead as _, BufReader, Write as _};
 use std::path::Path;

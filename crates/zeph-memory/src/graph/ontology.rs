@@ -107,7 +107,7 @@ impl std::fmt::Debug for OntologyTable {
 
 impl OntologyTable {
     fn new_with_state(state: OntologyState, cache_max: usize) -> Self {
-        let cap = NonZeroUsize::new(cache_max.max(1)).expect("cache_max >= 1");
+        let cap = NonZeroUsize::new(cache_max).unwrap_or(NonZeroUsize::MIN);
         Self {
             state: ArcSwap::new(Arc::new(state)),
             cache: Mutex::new(LruCache::new(cap)),

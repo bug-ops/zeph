@@ -54,8 +54,7 @@ fn validate_timestamp(s: &str) -> Result<(), MemoryError> {
             "invalid timestamp format (too short): {s:?}"
         )));
     }
-    let sep = bytes[10];
-    if sep != b' ' && sep != b'T' {
+    if !matches!(bytes.get(10), Some(b' ' | b'T')) {
         return Err(MemoryError::InvalidInput(format!(
             "invalid timestamp format (expected space or T at position 10): {s:?}"
         )));
@@ -65,21 +64,21 @@ fn validate_timestamp(s: &str) -> Result<(), MemoryError> {
     let dashes_at = [4, 7];
     let colons_at = [13, 16];
     for i in digits_at {
-        if !bytes[i].is_ascii_digit() {
+        if !bytes.get(i).is_some_and(u8::is_ascii_digit) {
             return Err(MemoryError::InvalidInput(format!(
                 "invalid timestamp format (expected digit at {i}): {s:?}"
             )));
         }
     }
     for i in dashes_at {
-        if bytes[i] != b'-' {
+        if bytes.get(i) != Some(&b'-') {
             return Err(MemoryError::InvalidInput(format!(
                 "invalid timestamp format (expected '-' at {i}): {s:?}"
             )));
         }
     }
     for i in colons_at {
-        if bytes[i] != b':' {
+        if bytes.get(i) != Some(&b':') {
             return Err(MemoryError::InvalidInput(format!(
                 "invalid timestamp format (expected ':' at {i}): {s:?}"
             )));

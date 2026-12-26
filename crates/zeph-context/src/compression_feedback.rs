@@ -14,6 +14,10 @@ use regex::Regex;
 /// Explicit uncertainty phrases — signals the agent is unaware of something.
 ///
 /// Pattern set 1: must match for detection to fire.
+#[expect(
+    clippy::unwrap_used,
+    reason = "every pattern is a literal that the detection tests compile"
+)]
 static UNCERTAINTY_PATTERNS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
     vec![
         Regex::new(
@@ -37,6 +41,10 @@ static UNCERTAINTY_PATTERNS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
 /// should have been in the compressed context.
 ///
 /// Pattern set 2: must ALSO match for detection to fire.
+#[expect(
+    clippy::unwrap_used,
+    reason = "every pattern is a literal that the detection tests compile"
+)]
 static PRIOR_CONTEXT_PATTERNS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
     vec![
         Regex::new(

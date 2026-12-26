@@ -40,6 +40,10 @@ fn result_part(id: &str, content: &str) -> MessagePart {
     }
 }
 
+#[expect(
+    clippy::indexing_slicing,
+    reason = "test helper: a failure must fail the test"
+)]
 async fn sent_messages(history: Vec<Message>) -> Vec<Value> {
     let server = MockServer::start().await;
     Mock::given(method("POST"))

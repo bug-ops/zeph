@@ -42,8 +42,8 @@ fn make_tool_use_request(id: &str, name: &str) -> ToolUseRequest {
 fn escalation_band_config() -> TrajectoryRiskAccumulatorConfig {
     TrajectoryRiskAccumulatorConfig {
         enabled: true,
-        risk_threshold: 0.75,
-        escalation_threshold: 0.50,
+        risk_threshold: const { zeph_config::UnitClosed64::literal(0.75) },
+        escalation_threshold: const { zeph_config::UnitClosed64::literal(0.50) },
         risk_halflife_turns: 10,
         signal_history_cap: 200,
         tui_show_risk_gauge: true,
@@ -204,8 +204,8 @@ async fn hard_block_takes_precedence_over_escalation() {
     // case.
     let mut agent = make_agent_with_confirmations(vec![true]);
     let mut tight_config = escalation_band_config();
-    tight_config.escalation_threshold = 0.15;
-    tight_config.risk_threshold = 0.30;
+    tight_config.escalation_threshold = const { zeph_config::UnitClosed64::literal(0.15) };
+    tight_config.risk_threshold = const { zeph_config::UnitClosed64::literal(0.30) };
     let mut acc = TrajectoryRiskAccumulator::new(tight_config);
     acc.advance_turn();
     // PolicyViolation Medium = 0.30 * 1.0 = 0.30, exactly equal to risk_threshold above.

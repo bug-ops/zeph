@@ -44,8 +44,8 @@ fn trim_budget_scan(c: &mut Criterion) {
             b.iter(|| {
                 let mut total = 0usize;
                 let mut keep_from = msgs.len();
-                for i in (0..msgs.len()).rev() {
-                    let tokens = counter.count_tokens(&msgs[i]);
+                for (i, msg) in msgs.iter().enumerate().rev() {
+                    let tokens = counter.count_tokens(msg);
                     if total + tokens > budget {
                         break;
                     }

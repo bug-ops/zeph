@@ -605,14 +605,17 @@ pub(crate) async fn fetch_graph_facts(
         return Ok(None);
     };
     let recall_limit = memory.graph_config.recall_limit;
-    let temporal_decay_rate = memory.graph_config.temporal_decay_rate;
+    let temporal_decay_rate = memory.graph_config.temporal_decay_rate.get();
     let sa_config = &memory.graph_config.spreading_activation;
 
     // Fuse MemCoT semantic state into the recall query (spec §A8: state ≤ 2 × query.len()).
     let fused_query;
     let effective_query = if let Some(ref state) = memory.memcot_state {
         let max_state_bytes = 2 * query.len();
-        let state_slice = zeph_common::text::truncate_to_bytes_ref(state, max_state_bytes);
+        let state_slice = zeph_common::text::truncate_to_bytes_ref(
+            state,
+            zeph_common::text::ByteLimit::new(max_state_bytes),
+        );
         fused_query = format!("[state] {state_slice}\n{query}");
         &fused_query as &str
     } else {
@@ -632,8 +635,8 @@ pub(crate) async fn fetch_graph_facts(
     let sa_params = Some(SpreadingActivationParams {
         decay_lambda: sa_config.decay_lambda.get(),
         max_hops: sa_config.max_hops,
-        activation_threshold: sa_config.activation_threshold,
-        inhibition_threshold: sa_config.inhibition_threshold,
+        activation_threshold: sa_config.activation_threshold.get(),
+        inhibition_threshold: sa_config.inhibition_threshold.get(),
         max_activated_nodes: sa_config.max_activated_nodes,
         temporal_decay_rate,
         seed_structural_weight: sa_config.seed_structural_weight.get(),
@@ -852,8 +855,11 @@ pub(crate) async fn fetch_persona_facts(
     };
 
     let min_confidence = memory.persona_config.min_confidence;
-    let facts =
-        fetch_with_timeout("persona facts load", mem.load_persona_facts(min_confidence)).await?;
+    let facts = fetch_with_timeout(
+        "persona facts load",
+        mem.load_persona_facts(min_confidence.get()),
+    )
+    .await?;
 
     if facts.is_empty() {
         return Ok(None);
@@ -903,7 +909,7 @@ pub(crate) async fn fetch_trajectory_hints(
 
     let lines = entries
         .iter()
-        .filter(|e| e.confidence >= min_conf)
+        .filter(|e| e.confidence >= min_conf.get())
         .take(top_k)
         .map(|entry| format!("- {}: {}\n", entry.intent, entry.outcome));
     Ok(append_budgeted_lines(
@@ -2300,7 +2306,7 @@ mod tests {
         let mut view = mock_view(mock);
         view.trajectory_config.enabled = true;
         view.trajectory_config.context_budget_tokens = 1000;
-        view.trajectory_config.min_confidence = 0.5;
+        view.trajectory_config.min_confidence = const { zeph_config::UnitClosed64::literal(0.5) };
         let tc = NaiveTokenCounter;
         let result = fetch_trajectory_hints(&view, 1000, &tc).await.unwrap();
         assert!(result.is_some());
@@ -2331,7 +2337,7 @@ mod tests {
         let mut view = mock_view(mock);
         view.trajectory_config.enabled = true;
         view.trajectory_config.context_budget_tokens = 1000;
-        view.trajectory_config.min_confidence = 0.5;
+        view.trajectory_config.min_confidence = const { zeph_config::UnitClosed64::literal(0.5) };
         let tc = NaiveTokenCounter;
         let result = fetch_trajectory_hints(&view, 1000, &tc).await.unwrap();
         assert!(result.is_some(), "expected Some message");

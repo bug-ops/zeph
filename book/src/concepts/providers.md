@@ -72,6 +72,8 @@ The `GeminiProvider` translates Zeph's internal message format to Gemini's `gene
 - The `assistant` role is mapped to `"model"` (Gemini's terminology for the model turn).
 - Consecutive messages with the same role are automatically merged — Gemini requires strict user/model alternation.
 - If the conversation starts with a model turn, a synthetic empty user message is prepended to satisfy the API contract.
+- Except for `gemini-1.*`, `gemini-2.0*` and `gemini-2.5-flash-lite*`, a trailing model turn is dropped, because Gemini 3 (which also serves `gemini-2.5-pro` and `gemini-2.5-flash`) rejects a request that ends with one. A request with no user content left fails before it is sent.
+- The `thoughtSignature` of each tool call is kept in memory and sent back with that call. When it is not known (a restart, or history from another provider), the first call of a step carries the documented `skip_thought_signature_validator` value.
 - Tool definitions are converted to Gemini `functionDeclarations` with JSON schema normalization (`$ref` inlining, `anyOf`/`oneOf` → `nullable`, type name uppercasing).
 - Vision inputs are sent as `inlineData` parts with base64-encoded image data.
 
@@ -83,11 +85,11 @@ Streaming uses `streamGenerateContent?alt=sse`. Thinking parts (returned with `t
 [llm]
 [[llm.providers]]
 type = "gemini"
-model = "gemini-2.0-flash"           # default; use "gemini-2.5-pro" for extended thinking
+model = "gemini-3.6-flash"           # default
 max_tokens = 8192
 # embedding_model = "text-embedding-004"  # enable Gemini embeddings (optional)
-# thinking_level = "medium"              # minimal, low, medium, high (Gemini 2.5+)
-# thinking_budget = 8192                 # token budget for thinking; -1 = dynamic, 0 = off
+# thinking_level = "medium"              # minimal, low, medium, high (Gemini 3+)
+# thinking_budget = 8192                 # token budget (Gemini 2.5); -1 = dynamic, 0 = off
 # include_thoughts = true                # surface thinking chunks in TUI
 # base_url = "https://generativelanguage.googleapis.com/v1beta"  # default
 ```
@@ -108,15 +110,15 @@ Run `zeph init` and choose Gemini as the provider to have the wizard generate a 
 
 ### Capabilities
 
-| Feature | Gemini 2.0 Flash | Gemini 2.5 Pro |
-|---------|-----------------|----------------|
+| Feature | Gemini 3.6 Flash | Gemini 3.8 Flash |
+|---------|------------------|------------------|
 | Chat | Yes | Yes |
 | Streaming (SSE) | Yes | Yes |
 | Tool use | Yes | Yes |
 | Streaming tool use | Yes | Yes |
 | Vision | Yes | Yes |
 | Embeddings | Yes (`text-embedding-004`) | Yes (`text-embedding-004`) |
-| Extended thinking | No | Yes (`thinking_level` / `thinking_budget`) |
+| Extended thinking | Yes (`thinking_level`) | Yes (`thinking_level`) |
 | Remote model discovery | Yes | Yes |
 
 ### Embeddings
@@ -126,7 +128,7 @@ Set `embedding_model` in the Gemini `[[llm.providers]]` entry to enable Gemini e
 ```toml
 [[llm.providers]]
 type = "gemini"
-model = "gemini-2.0-flash"
+model = "gemini-3.6-flash"
 embedding_model = "text-embedding-004"
 ```
 
@@ -140,7 +142,7 @@ Configure thinking via `thinking_level` (categorical) or `thinking_budget` (toke
 
 Gemini delivers `functionCall` parts as complete objects within a single SSE event (not incrementally chunked). The SSE parser collects all `functionCall` parts from the event's `parts` array and emits a single `StreamChunk::ToolUse` with all tool calls. When an event contains both text and function call parts, tool calls take priority and any text in that event is dropped (matching the non-streaming behavior).
 
-Streaming tool use is available on all Gemini models that support function calling, including Gemini 2.0 Flash.
+Streaming tool use is available on all Gemini models that support function calling, including Gemini 3.6 Flash.
 
 ## Switching Providers
 

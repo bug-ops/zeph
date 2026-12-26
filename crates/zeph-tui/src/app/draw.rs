@@ -263,17 +263,17 @@ impl App {
             // when no compaction has occurred, shifting `resources::render`'s own content
             // down by one and desyncing sizing from rendering (#6675).
             let badge_h = widgets::compaction_badge::desired_height(&self.metrics);
-            let splits = Layout::default()
+            let [gauge_area, badge_area, body_area] = Layout::default()
                 .direction(Direction::Vertical)
                 .constraints([
                     Constraint::Length(1),
                     Constraint::Length(badge_h),
                     Constraint::Min(0),
                 ])
-                .split(resources_area);
-            widgets::context_gauge::render(&self.metrics, frame, splits[0], &self.theme);
-            widgets::compaction_badge::render(&self.metrics, frame, splits[1], &self.theme);
-            widgets::resources::render(&self.metrics, frame, splits[2], &self.theme);
+                .areas(resources_area);
+            widgets::context_gauge::render(&self.metrics, frame, gauge_area, &self.theme);
+            widgets::compaction_badge::render(&self.metrics, frame, badge_area, &self.theme);
+            widgets::resources::render(&self.metrics, frame, body_area, &self.theme);
         }
 
         let tick = self.throbber_state.index().cast_unsigned();

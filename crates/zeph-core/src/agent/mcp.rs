@@ -170,26 +170,25 @@ impl<C: Channel> Agent<C> {
         args: &str,
     ) -> Result<String, super::error::AgentError> {
         let parts: Vec<&str> = args.split_whitespace().collect();
-        match parts.first().copied() {
-            Some("add") => self.handle_mcp_add(&parts[1..]).await,
-            Some("list") => self.handle_mcp_list().await,
-            Some("tools") => Ok(self.handle_mcp_tools(parts.get(1).copied())),
-            Some("remove") => self.handle_mcp_remove(parts.get(1).copied()).await,
+        match parts.as_slice() {
+            ["add", rest @ ..] => self.handle_mcp_add(rest).await,
+            ["list", ..] => self.handle_mcp_list().await,
+            ["tools", rest @ ..] => Ok(self.handle_mcp_tools(rest.first().copied())),
+            ["remove", rest @ ..] => self.handle_mcp_remove(rest.first().copied()).await,
             _ => Ok("Usage: /mcp add|list|tools|remove".to_owned()),
         }
     }
 
     async fn handle_mcp_add(&mut self, args: &[&str]) -> Result<String, super::error::AgentError> {
-        if args.len() < 2 {
+        let &[id, target, ref rest @ ..] = args else {
             return Ok("Usage: /mcp add <id> <command> [args...] | /mcp add <id> <url>".to_owned());
-        }
+        };
 
         // Clone the Arc so no borrow of self.services.mcp.manager is held across .await.
         let Some(manager) = self.services.mcp.manager.clone() else {
             return Ok("MCP is not enabled.".to_owned());
         };
 
-        let target = args[1];
         if let Some(err) = validate_mcp_command(target, &self.services.mcp.allowed_commands) {
             return Ok(err);
         }
@@ -203,7 +202,7 @@ impl<C: Channel> Agent<C> {
             ));
         }
 
-        let entry = build_server_entry(args[0], target, &args[2..]);
+        let entry = build_server_entry(id, target, rest);
 
         match manager.add_server(&entry).await {
             Ok(tools) => {

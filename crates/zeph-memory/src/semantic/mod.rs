@@ -397,7 +397,7 @@ pub struct SemanticMemory {
     /// the next spawn. Call [`SemanticMemory::cancel_graph_extraction`] to signal
     /// cooperative cancellation to every tracked task before hard-aborting via the
     /// supervisor.
-    pub(crate) graph_cancel: Mutex<Vec<tokio_util::sync::CancellationToken>>,
+    pub(crate) graph_cancel: parking_lot::Mutex<Vec<tokio_util::sync::CancellationToken>>,
 }
 
 impl SemanticMemory {
@@ -459,7 +459,7 @@ impl SemanticMemory {
             query_sensitive_cost: false,
             five_signal: None,
             embed_timeout: std::time::Duration::from_secs(5),
-            graph_cancel: Mutex::new(Vec::new()),
+            graph_cancel: parking_lot::Mutex::new(Vec::new()),
         }
     }
 
@@ -766,18 +766,18 @@ impl SemanticMemory {
     /// Configure query-bias correction (MM-F3, #3341).
     ///
     /// When `correction` is [`QueryBiasCorrection::Enabled`], first-person queries are biased
-    /// towards the user profile centroid. `profile_weight` controls the blend strength and is
-    /// clamped to `[0.0, 1.0]`. `centroid_ttl_secs` controls how long the centroid cache stays
+    /// towards the user profile centroid. `profile_weight` controls the blend strength.
+    /// `centroid_ttl_secs` controls how long the centroid cache stays
     /// valid.
     #[must_use]
     pub fn with_query_bias(
         mut self,
         correction: QueryBiasCorrection,
-        profile_weight: f32,
+        profile_weight: zeph_config::UnitClosed,
         centroid_ttl_secs: u64,
     ) -> Self {
         self.query_bias_correction = correction;
-        self.query_bias_profile_weight = profile_weight.clamp(0.0, 1.0);
+        self.query_bias_profile_weight = profile_weight.get();
         self.profile_centroid_ttl_secs = centroid_ttl_secs;
         self
     }
@@ -797,8 +797,12 @@ impl SemanticMemory {
     /// When `reinforcement` is [`HebbianReinforcement::Enabled`], `lr` is added to the `weight`
     /// column of each traversed edge after every recall. `lr = 0.0` with `Enabled` logs a WARN.
     #[must_use]
-    pub fn with_hebbian(mut self, reinforcement: HebbianReinforcement, lr: f32) -> Self {
-        let lr = lr.max(0.0);
+    pub fn with_hebbian(
+        mut self,
+        reinforcement: HebbianReinforcement,
+        lr: zeph_config::NonNegativeF32,
+    ) -> Self {
+        let lr = lr.get();
         if reinforcement.is_enabled() && lr == 0.0 {
             tracing::warn!("hebbian enabled with lr=0.0 — no reinforcement will occur");
         }
@@ -970,10 +974,7 @@ impl SemanticMemory {
                 }
             }
         }
-        if embeddings.is_empty() {
-            return None;
-        }
-        let dim = embeddings[0].len();
+        let dim = embeddings.first()?.len();
         let mut centroid = vec![0.0f32; dim];
         for emb in &embeddings {
             if emb.len() != dim {

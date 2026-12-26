@@ -42,7 +42,10 @@ impl SecurityEvent {
         let detail = if detail.len() > 128 {
             format!(
                 "{}…",
-                zeph_common::text::truncate_to_bytes_ref(&detail, 127)
+                zeph_common::text::truncate_to_bytes_ref(
+                    &detail,
+                    zeph_common::text::ByteLimit::new(127)
+                )
             )
         } else {
             detail
@@ -770,7 +773,10 @@ fn strip_ctrl(s: &str) -> String {
 fn strip_and_truncate_80(s: &str) -> String {
     let s = strip_ctrl(s);
     if s.len() > 80 {
-        format!("{}…", zeph_common::text::truncate_to_bytes_ref(&s, 79))
+        format!(
+            "{}…",
+            zeph_common::text::truncate_to_bytes_ref(&s, zeph_common::text::ByteLimit::new(79))
+        )
     } else {
         s
     }

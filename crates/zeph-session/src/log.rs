@@ -622,7 +622,9 @@ impl<'a> SessionChainTracker<'a> {
             ))
         })?;
 
-        if self.verifier.is_none() {
+        let verifier = if let Some(verifier) = &mut self.verifier {
+            verifier
+        } else {
             let ring = self.ring.ok_or_else(|| {
                 SessionError::Integrity(format!(
                     "session log '{}' carries chain metadata but no history-integrity key is \
@@ -630,20 +632,17 @@ impl<'a> SessionChainTracker<'a> {
                     self.path.display()
                 ))
             })?;
-            self.verifier = Some(ChainStreamVerifier::new(
+            self.verifier.insert(ChainStreamVerifier::new(
                 ring,
                 CHAIN_DOMAIN,
                 self.file_identity.to_vec(),
-            ));
-        }
+            ))
+        };
 
         let mut stripped = event.clone();
         stripped.chain = None;
         let content = serde_json::to_vec(&stripped)?;
-        // `verifier` was just ensured `Some` above.
-        self.verifier
-            .as_mut()
-            .expect("verifier initialized above")
+        verifier
             .verify_next(&content, &stored)
             .map_err(|e| describe_chain_error(self.path, &e))?;
 

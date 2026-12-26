@@ -96,7 +96,7 @@ pub struct GoalGateConfig {
     /// LLM provider for borderline refinement (similarity within 0.1 of threshold).
     pub provider: Option<AnyProvider>,
     /// Weight of the `goal_utility` factor in the composite score.
-    pub weight: f32,
+    pub weight: zeph_config::UnitClosed,
 }
 
 /// A-MAC adaptive memory admission controller (#2317).
@@ -178,7 +178,7 @@ impl AdmissionControl {
     #[must_use]
     pub fn with_goal_gate(mut self, config: GoalGateConfig) -> Self {
         // Redistribute goal_utility weight from future_utility.
-        let gu = config.weight.clamp(0.0, 1.0);
+        let gu = config.weight.get();
         let mut weights = self.weights;
         weights.goal_utility = gu;
         // Reduce future_utility by the same amount (soft redistribution).
@@ -812,7 +812,7 @@ mod tests {
         };
         let ctrl = AdmissionControl::new(0.40, 0.15, weights);
         let config = GoalGateConfig {
-            weight: 0.20,
+            weight: const { zeph_config::UnitClosed::literal(0.20) },
             threshold: 0.5,
             provider: None,
         };
@@ -847,7 +847,7 @@ mod tests {
         };
         let ctrl = AdmissionControl::new(0.40, 0.15, weights);
         let config = GoalGateConfig {
-            weight: 0.0,
+            weight: const { zeph_config::UnitClosed::literal(0.0) },
             threshold: 0.5,
             provider: None,
         };
@@ -884,7 +884,7 @@ mod tests {
             .with_embedding(vec![0.0; 4]);
         let provider = zeph_llm::any::AnyProvider::Mock(mock);
         let gate = GoalGateConfig {
-            weight: 0.5,
+            weight: const { zeph_config::UnitClosed::literal(0.5) },
             threshold: 0.5,
             provider: None,
         };

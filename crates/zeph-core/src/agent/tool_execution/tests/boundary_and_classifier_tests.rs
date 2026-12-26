@@ -779,7 +779,7 @@ async fn utility_gate_blocks_call_and_produces_skipped_output() {
         .tool_orchestrator
         .set_utility_config(zeph_tools::UtilityScoringConfig {
             enabled: true,
-            threshold: 1.0,
+            threshold: const { zeph_config::NonNegativeF32::literal(1.0) },
             ..zeph_tools::UtilityScoringConfig::default()
         });
 
@@ -1126,7 +1126,7 @@ mod pii_ner_circuit_breaker {
         });
         agent.services.security.pii_ner_backend = Some(backend);
         agent.services.security.pii_ner_timeout_ms = timeout_ms;
-        agent.services.security.pii_ner_max_chars = 8192;
+        agent.services.security.pii_ner_max_bytes = zeph_common::text::ByteLimit::new(8192);
         agent.services.security.pii_ner_circuit_breaker_threshold = circuit_breaker_threshold;
         agent.services.security.pii_ner_consecutive_timeouts = 0;
         agent.services.security.pii_ner_tripped = false;
@@ -1748,7 +1748,7 @@ async fn utility_window_exhaustion_signals_hard_break() {
         .tool_orchestrator
         .set_utility_config(zeph_tools::UtilityScoringConfig {
             enabled: true,
-            threshold: 1.0,
+            threshold: const { zeph_config::NonNegativeF32::literal(1.0) },
             utility_window: 2,
             ..zeph_tools::UtilityScoringConfig::default()
         });
@@ -1832,7 +1832,7 @@ async fn utility_window_exempt_tool_does_not_trigger_break() {
         .tool_orchestrator
         .set_utility_config(zeph_tools::UtilityScoringConfig {
             enabled: true,
-            threshold: 1.0,
+            threshold: const { zeph_config::NonNegativeF32::literal(1.0) },
             utility_window: 1,
             ..zeph_tools::UtilityScoringConfig::default()
         });

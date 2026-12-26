@@ -53,9 +53,13 @@ When built with the `classifiers` feature, Zeph uses Candle to run DeBERTa-based
 
 Long inputs are split into overlapping chunks (448 tokens each, 64-token overlap). The final score is the maximum across all chunks.
 
-### PII Detection (`CandlePiiClassifier`)
+### PII Detection (`CandleNerClassifier`)
 
-`CandlePiiClassifier` runs `iiiorg/piiranha-v1-detect-personal-information` (NER token classification) to detect personal information in messages. Detected spans are merged with the existing regex-based PII filter — the union of both result sets is used.
+`CandleNerClassifier` runs `iiiorg/piiranha-v1-detect-personal-information` (NER token classification) to detect personal information in tool output. Detected spans are merged with the existing regex-based PII filter — the union of both result sets is used.
+
+NER runs only when `classifiers.enabled`, `classifiers.pii_enabled` and `security.pii_filter.enabled` are all `true`. With `pii_enabled = false` the regex filter stays active and startup logs a warning. Earlier versions of `zeph init` wrote `pii_enabled = false` by default; `zeph migrate-config --in-place` removes that line once. If you want NER off, set `pii_enabled = false` again after that first migration; it is then kept. A config that is not migrated, or one without the old `pii_ner_max_chars` key, keeps `false` and logs the warning.
+
+A NER match whose whole text equals a `pii_ner_allowlist` entry (ignoring case) is not redacted. Matches of the regex filter are never dropped.
 
 Per-token confidence below `pii_threshold` is treated as O (no entity). Entity types include: `GIVENNAME`, `EMAIL`, `PHONE`, `DRIVERLICENSE`, `PASSPORT`, `IBAN`, and others as defined by the model.
 
@@ -68,13 +72,14 @@ timeout_ms = 5000                                        # Per-inference timeout
 injection_model = "protectai/deberta-v3-small-prompt-injection-v2"
 injection_threshold = 0.8                                # Minimum score to classify as injection (default: 0.8)
 # injection_model_sha256 = "abc123..."                   # Optional: verify model file integrity at load
-pii_enabled = true                                       # Enable NER PII detection (default: false)
+pii_enabled = true                                       # NER PII detection (default: true)
 pii_model = "iiiorg/piiranha-v1-detect-personal-information"
 pii_threshold = 0.75                                     # Minimum per-token confidence (default: 0.75)
 # pii_model_sha256 = "def456..."                         # Optional: verify model file integrity at load
+pii_ner_allowlist = ["Zeph", "Rust", "OpenAI", "Ollama", "Claude"]  # NER matches never redacted
 ```
 
-**SHA-256 verification:** Set `injection_model_sha256` or `pii_model_sha256` to the hex digest of the model's safetensors file. Zeph verifies the file before loading and aborts startup on mismatch. Use this in security-sensitive deployments to detect corruption or tampering.
+**SHA-256 verification:** Set `injection_model_sha256` or `pii_model_sha256` to the hex digest of the model's safetensors file. Zeph verifies the file before loading it and never loads a file with another digest: the classifier then reports an error and Zeph falls back to regex-based detection. Use this in security-sensitive deployments to detect corruption or tampering.
 
 **Timeout fallback:** When an inference call exceeds `timeout_ms`, Zeph falls back to the existing regex-based detection. Classifiers never block the agent — degraded mode is always available.
 

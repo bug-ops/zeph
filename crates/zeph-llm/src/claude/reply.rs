@@ -15,18 +15,37 @@ use anthropic::types::beta::messages::{
 };
 use zeph_common::ToolCallId;
 
-use super::types::{
-    AnthropicContentBlock, ApiUsage, IterationKind, ResponseSpeed, StreamUsage, UsageIteration,
-};
+use super::types::{ApiUsage, IterationKind, ResponseSpeed, StreamUsage, UsageIteration};
 use crate::error::{LlmError, StopDetails};
 use crate::thinking_replay::ThinkingReplay;
 
 const STOP_REASON_TOOL_USE: &str = "tool_use";
 
+/// A validated content block of a reply, as far as this provider consumes it.
+#[derive(Debug, Clone)]
+pub(super) enum ReplyBlock {
+    Text(String),
+    ToolUse {
+        id: ToolCallId,
+        name: String,
+        input: serde_json::Value,
+    },
+    Thinking {
+        thinking: String,
+        signature: String,
+    },
+    RedactedThinking {
+        data: String,
+    },
+    Compaction {
+        content: Option<String>,
+    },
+}
+
 /// A decoded Messages API reply in the shape the provider consumes.
 #[derive(Debug)]
 pub(super) struct ClaudeReply {
-    pub content: Vec<AnthropicContentBlock>,
+    pub content: Vec<ReplyBlock>,
     pub stop_reason: Option<String>,
     pub stop_details: Option<StopDetails>,
     pub usage: Option<ApiUsage>,
@@ -81,7 +100,7 @@ impl ClaudeReply {
             .content
             .iter()
             .filter_map(|block| match block {
-                AnthropicContentBlock::Text { text, .. } => Some(text.as_str()),
+                ReplyBlock::Text(text) => Some(text.as_str()),
                 _ => None,
             })
             .collect();
@@ -92,7 +111,7 @@ impl ClaudeReply {
 fn decode_blocks(
     raw: &Unvalidated<BetaMessage>,
     provider: &str,
-) -> Result<(Vec<AnthropicContentBlock>, bool), LlmError> {
+) -> Result<(Vec<ReplyBlock>, bool), LlmError> {
     let blocks = raw.content().map_err(|e| LlmError::InvalidResponse {
         provider: provider.to_owned(),
         message: format!("reply has no readable content: {e}"),
@@ -121,35 +140,29 @@ fn decode_blocks(
         content.retain(|block| {
             !matches!(
                 block,
-                AnthropicContentBlock::Thinking { .. }
-                    | AnthropicContentBlock::RedactedThinking { .. }
+                ReplyBlock::Thinking { .. } | ReplyBlock::RedactedThinking { .. }
             )
         });
     }
     Ok((content, dropped_tool_use))
 }
 
-fn convert_block(block: BetaContentBlock) -> Option<AnthropicContentBlock> {
+fn convert_block(block: BetaContentBlock) -> Option<ReplyBlock> {
     match block {
-        BetaContentBlock::Text(b) => Some(AnthropicContentBlock::Text {
-            text: b.text,
-            cache_control: None,
-        }),
-        BetaContentBlock::Thinking(b) => Some(AnthropicContentBlock::Thinking {
+        BetaContentBlock::Text(b) => Some(ReplyBlock::Text(b.text)),
+        BetaContentBlock::Thinking(b) => Some(ReplyBlock::Thinking {
             thinking: b.thinking,
             signature: b.signature,
         }),
         BetaContentBlock::RedactedThinking(b) => {
-            Some(AnthropicContentBlock::RedactedThinking { data: b.data })
+            Some(ReplyBlock::RedactedThinking { data: b.data })
         }
-        BetaContentBlock::ToolUse(b) => Some(AnthropicContentBlock::ToolUse {
+        BetaContentBlock::ToolUse(b) => Some(ReplyBlock::ToolUse {
             id: ToolCallId::new(b.id),
             name: b.name,
             input: b.input,
         }),
-        BetaContentBlock::Compaction(b) => {
-            Some(AnthropicContentBlock::Compaction { content: b.content })
-        }
+        BetaContentBlock::Compaction(b) => Some(ReplyBlock::Compaction { content: b.content }),
         other => {
             tracing::debug!(kind = other.kind(), "claude reply block ignored");
             None

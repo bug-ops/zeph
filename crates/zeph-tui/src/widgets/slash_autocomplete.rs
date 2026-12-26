@@ -169,9 +169,11 @@ pub fn render(state: &SlashAutocompleteState, frame: &mut Frame, input_area: Rec
         vertical: 1,
     });
 
-    let end = (state.scroll_offset + MAX_VISIBLE).min(state.filtered.len());
-    let items: Vec<ListItem> = state.filtered[state.scroll_offset..end]
+    let items: Vec<ListItem> = state
+        .filtered
         .iter()
+        .skip(state.scroll_offset)
+        .take(MAX_VISIBLE)
         .enumerate()
         .map(|(i, entry)| {
             let abs_i = i + state.scroll_offset;

@@ -10,6 +10,7 @@ use zeph_skills::resource::{
     load_skill_resource,
 };
 
+#[expect(clippy::expect_used, reason = "fixture failures fail the test")]
 fn skill_dir() -> tempfile::TempDir {
     let dir = tempfile::tempdir().expect("tempdir");
     fs::create_dir(dir.path().join("references")).expect("mkdir");

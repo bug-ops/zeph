@@ -26,7 +26,7 @@ use zeph_common::net::{is_loopback_host, resolve_and_validate};
 use zeph_common::sanitize::strip_control_chars;
 use zeph_common::secret::Secret;
 use zeph_common::secret_redact::sanitize_upstream_text;
-use zeph_common::text::truncate_to_chars;
+use zeph_common::text::{CharLimit, truncate_to_chars};
 use zeph_config::{
     ClientMetadataUrl, McpOAuthClient, OAuthClientId, OAuthIssuer, PreRegisteredAuth,
 };
@@ -321,7 +321,7 @@ fn may_receive_secret(endpoint: &str, trusted: bool) -> bool {
 /// Bound a server-supplied value before it reaches an error message.
 fn printable(value: &str) -> String {
     let visible: String = value.chars().filter(|c| !c.is_control()).collect();
-    truncate_to_chars(&visible, 200)
+    truncate_to_chars(&visible, CharLimit::new(200))
 }
 
 /// Timeout applied to an OAuth HTTP request when rmcp does not specify one.
@@ -693,7 +693,8 @@ pub async fn await_oauth_callback(
             if n == 0 {
                 break;
             }
-            buf.extend_from_slice(&chunk[..n]);
+            let (read, _) = chunk.split_at(n);
+            buf.extend_from_slice(read);
             if buf.array_windows::<4>().any(|w| w == b"\r\n\r\n") || buf.len() >= cap {
                 break;
             }
@@ -756,19 +757,21 @@ fn urlencoding_decode(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let bytes = s.as_bytes();
     let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let (Some(h), Some(l)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+    while let Some(&byte) = bytes.get(i) {
+        if byte == b'%'
+            && let Some(&[high, low]) = bytes.get(i + 1..i + 3)
+        {
+            if let (Some(h), Some(l)) = (hex_val(high), hex_val(low)) {
                 out.push(char::from(h * 16 + l));
                 i += 3;
                 continue;
             }
-        } else if bytes[i] == b'+' {
+        } else if byte == b'+' {
             out.push(' ');
             i += 1;
             continue;
         }
-        out.push(char::from(bytes[i]));
+        out.push(char::from(byte));
         i += 1;
     }
     out

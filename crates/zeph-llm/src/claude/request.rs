@@ -6,6 +6,13 @@
 use std::collections::HashSet;
 use zeph_common::ToolCallId;
 
+use anthropic::types::beta::messages::{
+    BetaBase64ImageSource, BetaBase64ImageSourceMediaType, BetaCompactionBlockParam,
+    BetaContentBlockParam, BetaImageBlockParam, BetaMessageContentParam, BetaMessageParam,
+    BetaRedactedThinkingBlockParam, BetaSystemMessageParamContent, BetaTextBlockParam,
+    BetaThinkingBlockParam, BetaToolResultBlockParam, BetaToolResultBlockParamContent,
+    BetaToolUseBlockParam,
+};
 use base64::{Engine, engine::general_purpose::STANDARD};
 
 use crate::provider::{
@@ -19,10 +26,7 @@ use crate::tool_pairing::{
 };
 
 use super::cache::apply_cache_breakpoint;
-use super::reply::ClaudeReply;
-use super::types::{
-    AnthropicContentBlock, ApiMessage, ImageSource, StructuredApiMessage, StructuredContent,
-};
+use super::reply::{ClaudeReply, ReplyBlock};
 use crate::CacheTtl;
 
 /// Raw message split, with no no-prefill gating applied.
@@ -33,15 +37,15 @@ use crate::CacheTtl;
 ///
 /// Visibility is `pub(in crate::claude)` rather than plain `pub(super)` as a self-documenting
 /// anchor to the intended boundary. The actual compile-time guarantee against skipping the
-/// no-prefill strip lives one level up: `RequestBody`'s `messages` field requires
-/// `&GatedPlainHistory` (a newtype constructible only via its module-private `Self::new`,
-/// called by `ClaudeProvider::plain_history` on the production path), not `&[ApiMessage]`, so a
-/// request-construction path that calls this function directly and tries to feed its raw `Vec`
-/// to a request body fails to compile with a type mismatch (#6158, resolving the gap left open
-/// by #6155/#6156).
+/// no-prefill strip lives one level up: `ClaudeProvider::message_params` takes a
+/// `GatedHistory` (implemented only by newtypes constructible through their module-private
+/// `Self::new`, called by `ClaudeProvider::plain_history` on the production path), not a `Vec`,
+/// so a request-construction path that calls this function directly and tries to send its raw
+/// `Vec` fails to compile with a type mismatch (#6158, resolving the gap left open by
+/// #6155/#6156).
 pub(in crate::claude) fn split_messages(
     messages: &[Message],
-) -> (Option<String>, Vec<ApiMessage<'_>>) {
+) -> (Option<String>, Vec<BetaMessageParam>) {
     let mut system_parts = Vec::new();
     let mut chat = Vec::new();
 
@@ -51,12 +55,12 @@ pub(in crate::claude) fn split_messages(
             Role::User | Role::Assistant => {
                 let content = msg.to_request_text();
                 if !content.trim().is_empty() {
-                    let role = if msg.role == Role::User {
-                        "user"
+                    let content = vec![BetaTextBlockParam::new(content.into_owned())];
+                    chat.push(if msg.role == Role::User {
+                        BetaMessageParam::user(content)
                     } else {
-                        "assistant"
-                    };
-                    chat.push(ApiMessage { role, content });
+                        BetaMessageParam::assistant(content)
+                    });
                 }
             }
         }
@@ -98,7 +102,7 @@ pub(in crate::claude) struct SplitOptions {
 /// methods that keep them aligned.
 #[derive(Debug, Default)]
 pub(in crate::claude) struct WireHistory {
-    chat: Vec<StructuredApiMessage>,
+    chat: Vec<BetaMessageParam>,
     history_index: Vec<usize>,
 }
 
@@ -109,16 +113,16 @@ impl serde::Serialize for WireHistory {
 }
 
 impl WireHistory {
-    fn push(&mut self, message: StructuredApiMessage, history_index: usize) {
+    fn push(&mut self, message: BetaMessageParam, history_index: usize) {
         self.chat.push(message);
         self.history_index.push(history_index);
     }
 
-    pub(in crate::claude) fn messages(&self) -> &[StructuredApiMessage] {
+    pub(in crate::claude) fn messages(&self) -> &[BetaMessageParam] {
         &self.chat
     }
 
-    pub(in crate::claude) fn messages_mut(&mut self) -> &mut [StructuredApiMessage] {
+    pub(in crate::claude) fn messages_mut(&mut self) -> &mut [BetaMessageParam] {
         &mut self.chat
     }
 
@@ -136,7 +140,7 @@ impl WireHistory {
 
     /// Wrap plain wire messages with an identity mapping.
     #[cfg(test)]
-    pub(in crate::claude) fn from_messages(chat: Vec<StructuredApiMessage>) -> Self {
+    pub(in crate::claude) fn from_messages(chat: Vec<BetaMessageParam>) -> Self {
         let history_index = (0..chat.len()).collect();
         Self {
             chat,
@@ -146,19 +150,13 @@ impl WireHistory {
 
     /// Insert a placeholder `user` entry in front. It maps to history index 0.
     pub(in crate::claude) fn insert_front_user(&mut self, text: &str) {
-        self.chat.insert(
-            0,
-            StructuredApiMessage {
-                role: "user".to_owned(),
-                content: StructuredContent::Text(text.to_owned()),
-            },
-        );
+        self.chat.insert(0, BetaMessageParam::user(text));
         self.history_index.insert(0, 0);
     }
 
     /// Drop trailing `assistant` entries (prefill is rejected by some models).
     pub(in crate::claude) fn strip_trailing_assistant(&mut self) {
-        while self.chat.last().is_some_and(|m| m.role == "assistant") {
+        while matches!(self.chat.last(), Some(BetaMessageParam::Assistant(_))) {
             self.chat.pop();
             self.history_index.pop();
         }
@@ -171,19 +169,17 @@ impl WireHistory {
     /// separate blocks of one turn. Block order is preserved, so thinking stays ahead of the
     /// blocks that followed it. `system` entries are never merged.
     fn coalesce_same_role(&mut self) {
-        let mut chat: Vec<StructuredApiMessage> = Vec::with_capacity(self.chat.len());
+        let mut chat: Vec<BetaMessageParam> = Vec::with_capacity(self.chat.len());
         let mut index: Vec<usize> = Vec::with_capacity(self.chat.len());
         for (msg, hist) in self.chat.drain(..).zip(self.history_index.drain(..)) {
-            match chat.last_mut() {
-                Some(prev) if prev.role == msg.role && msg.role != WIRE_SYSTEM_ROLE => {
-                    let mut blocks = into_blocks(std::mem::replace(
-                        &mut prev.content,
-                        StructuredContent::Blocks(Vec::new()),
-                    ));
-                    blocks.extend(into_blocks(msg.content));
-                    prev.content = StructuredContent::Blocks(blocks);
+            match (chat.last_mut(), msg) {
+                (Some(BetaMessageParam::User(prev)), BetaMessageParam::User(next)) => {
+                    append_content(&mut prev.content, next.content);
                 }
-                _ => {
+                (Some(BetaMessageParam::Assistant(prev)), BetaMessageParam::Assistant(next)) => {
+                    append_content(&mut prev.content, next.content);
+                }
+                (_, msg) => {
                     chat.push(msg);
                     index.push(hist);
                 }
@@ -199,16 +195,16 @@ impl WireHistory {
     pub(in crate::claude) fn drop_thinking_from(&mut self, from: usize) -> bool {
         let mut removed = false;
         for msg in self.chat.iter_mut().skip(from) {
-            if msg.role != "assistant" {
+            let BetaMessageParam::Assistant(assistant) = msg else {
                 continue;
-            }
-            if let StructuredContent::Blocks(blocks) = &mut msg.content {
+            };
+            if let BetaMessageContentParam::Blocks(blocks) = &mut assistant.content {
                 let before = blocks.len();
                 blocks.retain(|b| {
                     !matches!(
                         b,
-                        AnthropicContentBlock::Thinking { .. }
-                            | AnthropicContentBlock::RedactedThinking { .. }
+                        BetaContentBlockParam::Thinking(_)
+                            | BetaContentBlockParam::RedactedThinking(_)
                     )
                 });
                 removed |= blocks.len() != before;
@@ -218,7 +214,12 @@ impl WireHistory {
             let keep: Vec<bool> = self
                 .chat
                 .iter()
-                .map(|m| !matches!(&m.content, StructuredContent::Blocks(b) if b.is_empty()))
+                .map(|m| {
+                    !matches!(
+                        m.content().as_deref(),
+                        Some(BetaMessageContentParam::Blocks(b)) if b.is_empty()
+                    )
+                })
                 .collect();
             let mut flags = keep.iter();
             self.chat.retain(|_| *flags.next().unwrap_or(&true));
@@ -242,12 +243,18 @@ impl WireHistory {
         for i in 0..self.chat.len() {
             let after_user = i
                 .checked_sub(1)
-                .and_then(|p| self.chat.get(p))
-                .is_some_and(|m| m.role == "user");
-            let before_assistant_or_end =
-                self.chat.get(i + 1).is_none_or(|n| n.role == "assistant");
-            if self.chat[i].role == WIRE_SYSTEM_ROLE && !(after_user && before_assistant_or_end) {
-                "user".clone_into(&mut self.chat[i].role);
+                .is_some_and(|p| matches!(self.chat.get(p), Some(BetaMessageParam::User(_))));
+            let before_assistant_or_end = self
+                .chat
+                .get(i + 1)
+                .is_none_or(|n| matches!(n, BetaMessageParam::Assistant(_)));
+            if !(after_user && before_assistant_or_end)
+                && let Some(entry) = self.chat.get_mut(i)
+                && let BetaMessageParam::System(system) = entry
+                && let Some(BetaSystemMessageParamContent::Text(text)) = &system.content
+            {
+                let text = BetaMessageContentParam::Text(text.clone());
+                *entry = BetaMessageParam::user(text);
                 demoted = true;
             }
         }
@@ -257,8 +264,16 @@ impl WireHistory {
     }
 }
 
-/// Wire role of a mid-conversation system message.
-pub(in crate::claude) const WIRE_SYSTEM_ROLE: &str = "system";
+/// The content of a `user` or `assistant` entry; `system` entries are left alone.
+pub(in crate::claude) fn content_mut(
+    message: &mut BetaMessageParam,
+) -> Option<&mut BetaMessageContentParam> {
+    match message {
+        BetaMessageParam::User(user) => Some(&mut user.content),
+        BetaMessageParam::Assistant(assistant) => Some(&mut assistant.content),
+        _ => None,
+    }
+}
 
 /// The system prompt and the wire history built from `messages`.
 pub(in crate::claude) struct SplitHistory {
@@ -278,7 +293,7 @@ pub(in crate::claude) fn split_messages_structured(
     messages: &[Message],
     cache_user_messages: bool,
     ttl: Option<CacheTtl>,
-) -> (Option<String>, Vec<StructuredApiMessage>) {
+) -> (Option<String>, Vec<BetaMessageParam>) {
     let SplitHistory { system, wire } = split_messages_structured_scoped(
         messages,
         SplitOptions {
@@ -304,11 +319,8 @@ fn directive_system_slot(visible: &[(usize, &Message)], pos: usize) -> bool {
         .is_none_or(|(_, next)| next.role == Role::Assistant)
 }
 
-fn text_block(text: &str) -> AnthropicContentBlock {
-    AnthropicContentBlock::Text {
-        text: text.to_owned(),
-        cache_control: None,
-    }
+fn text_block(text: impl Into<String>) -> BetaContentBlockParam {
+    BetaContentBlockParam::Text(BetaTextBlockParam::new(text))
 }
 
 /// Append the wire entries of the visible message at `pos`: the message itself and, when its
@@ -320,9 +332,17 @@ fn push_visible_message(
     turn_start: Option<usize>,
     directive_rendering: DirectiveRendering,
 ) {
-    let (history_idx, msg) = visible[pos];
+    let Some(&(history_idx, msg)) = visible.get(pos) else {
+        return;
+    };
     let is_assistant = msg.role == Role::Assistant;
-    let role = if is_assistant { "assistant" } else { "user" };
+    let entry = |content: BetaMessageContentParam| {
+        if is_assistant {
+            BetaMessageParam::assistant(content)
+        } else {
+            BetaMessageParam::user(content)
+        }
+    };
     let retrieved: Vec<&str> = msg.turn_context_texts(TurnContextKind::Retrieved).collect();
     let directives: Vec<&str> = msg
         .turn_context_texts(TurnContextKind::Directives)
@@ -372,9 +392,9 @@ fn push_visible_message(
                 .map(|&(_, m)| m);
             unmatched_tool_result_ids(msg, prev)
         };
-        let mut blocks: Vec<AnthropicContentBlock> = Vec::new();
+        let mut blocks: Vec<BetaContentBlockParam> = Vec::new();
         if !is_assistant {
-            blocks.extend(retrieved.iter().map(|t| text_block(t)));
+            blocks.extend(retrieved.iter().map(|&t| text_block(t)));
         }
         blocks.extend(convert_parts_to_blocks(
             &msg.parts,
@@ -384,39 +404,25 @@ fn push_visible_message(
             &orphaned_tool_result,
         ));
         if !is_assistant && !directive_message {
-            blocks.extend(directives.iter().map(|t| text_block(t)));
+            blocks.extend(directives.iter().map(|&t| text_block(t)));
         }
-        // D4 (mandatory): never emit a StructuredApiMessage with an empty block
+        // D4 (mandatory): never emit a wire message with an empty block
         // list — Anthropic rejects an empty content array. Consistent with the
         // non-structured branch below, which already skips whitespace-only text.
         if !blocks.is_empty() {
-            wire.push(
-                StructuredApiMessage {
-                    role: role.to_owned(),
-                    content: StructuredContent::Blocks(blocks),
-                },
-                history_idx,
-            );
+            wire.push(entry(BetaMessageContentParam::Blocks(blocks)), history_idx);
         }
     } else {
         let text = msg.to_request_text();
         if !text.trim().is_empty() {
-            wire.push(
-                StructuredApiMessage {
-                    role: role.to_owned(),
-                    content: StructuredContent::Text(text.into_owned()),
-                },
-                history_idx,
-            );
+            let content = BetaMessageContentParam::Text(text.into_owned());
+            wire.push(entry(content), history_idx);
         }
     }
 
     if directive_message {
         wire.push(
-            StructuredApiMessage {
-                role: WIRE_SYSTEM_ROLE.to_owned(),
-                content: StructuredContent::Text(directives.join("\n\n")),
-            },
+            BetaMessageParam::system(directives.join("\n\n")),
             history_idx,
         );
     }
@@ -472,14 +478,23 @@ pub(in crate::claude) fn split_messages_structured_scoped(
     SplitHistory { system, wire }
 }
 
-fn into_blocks(content: StructuredContent) -> Vec<AnthropicContentBlock> {
+fn into_blocks(content: BetaMessageContentParam) -> Vec<BetaContentBlockParam> {
     match content {
-        StructuredContent::Blocks(blocks) => blocks,
-        StructuredContent::Text(text) => vec![AnthropicContentBlock::Text {
-            text,
-            cache_control: None,
-        }],
+        BetaMessageContentParam::Blocks(blocks) => blocks,
+        BetaMessageContentParam::Text(text) => vec![text_block(text)],
+        // Every entry built here holds `Text` or `Blocks`.
+        _ => Vec::new(),
     }
+}
+
+/// Append the blocks of `next` to `prev`, so both travel as one turn.
+fn append_content(prev: &mut BetaMessageContentParam, next: BetaMessageContentParam) {
+    let mut blocks = into_blocks(std::mem::replace(
+        prev,
+        BetaMessageContentParam::Blocks(Vec::new()),
+    ));
+    blocks.extend(into_blocks(next));
+    *prev = BetaMessageContentParam::Blocks(blocks);
 }
 
 /// Convert an API response into a [`ChatResponse`], carrying any server compaction summary.
@@ -495,21 +510,21 @@ pub(super) fn parse_tool_response(resp: ClaudeReply) -> ChatResponse {
 
     for block in resp.content {
         match block {
-            AnthropicContentBlock::Text { text, .. } => {
+            ReplyBlock::Text(text) => {
                 if text.is_empty() {
                     continue;
                 }
                 text_parts.push(text.clone());
                 blocks.push(AssistantBlock::Text(text));
             }
-            AnthropicContentBlock::ToolUse { id, name, input } => {
+            ReplyBlock::ToolUse { id, name, input } => {
                 blocks.push(AssistantBlock::ToolUse(ToolUseRequest {
                     id,
                     name: name.into(),
                     input,
                 }));
             }
-            AnthropicContentBlock::Thinking {
+            ReplyBlock::Thinking {
                 thinking,
                 signature,
             } => {
@@ -519,11 +534,11 @@ pub(super) fn parse_tool_response(resp: ClaudeReply) -> ChatResponse {
                     signature,
                 }));
             }
-            AnthropicContentBlock::RedactedThinking { data } => {
+            ReplyBlock::RedactedThinking { data } => {
                 tracing::debug!("Claude redacted_thinking block received");
                 blocks.push(AssistantBlock::Thinking(ThinkingBlock::Redacted { data }));
             }
-            AnthropicContentBlock::Compaction { content } => {
+            ReplyBlock::Compaction { content } => {
                 let summary = content.filter(|c| !c.is_empty());
                 tracing::info!(
                     summary_len = summary.as_deref().map_or(0, str::len),
@@ -531,7 +546,6 @@ pub(super) fn parse_tool_response(resp: ClaudeReply) -> ChatResponse {
                 );
                 compaction_summary = summary;
             }
-            AnthropicContentBlock::ToolResult { .. } | AnthropicContentBlock::Image { .. } => {}
         }
     }
 
@@ -590,7 +604,7 @@ pub(super) fn parse_tool_response(resp: ClaudeReply) -> ChatResponse {
 }
 
 fn push_tool_use_block(
-    blocks: &mut Vec<AnthropicContentBlock>,
+    blocks: &mut Vec<BetaContentBlockParam>,
     id: &ToolCallId,
     name: &str,
     input: &serde_json::Value,
@@ -602,21 +616,19 @@ fn push_tool_use_block(
             tool_name = %name,
             "downgrading unmatched tool_use to text in API request"
         );
-        blocks.push(AnthropicContentBlock::Text {
-            text: downgraded_tool_use_text(name, input),
-            cache_control: None,
-        });
+        blocks.push(text_block(downgraded_tool_use_text(name, input)));
     } else {
-        blocks.push(AnthropicContentBlock::ToolUse {
-            id: id.clone(),
-            name: name.to_owned(),
-            input: input.clone(),
-        });
+        let block = BetaToolUseBlockParam::builder()
+            .id(id.as_str())
+            .input(input.clone())
+            .name(name)
+            .build();
+        blocks.push(BetaContentBlockParam::ToolUse(block));
     }
 }
 
 fn push_tool_result_block(
-    blocks: &mut Vec<AnthropicContentBlock>,
+    blocks: &mut Vec<BetaContentBlockParam>,
     tool_use_id: &ToolCallId,
     content: &str,
     is_error: bool,
@@ -630,21 +642,23 @@ fn push_tool_result_block(
         // D4 (mandatory): guarantee non-empty text even when `content` is empty, so this
         // message survives as the window's leading `user` anchor rather than being dropped
         // entirely by the empty-blocks guard.
-        blocks.push(AnthropicContentBlock::Text {
-            text: downgraded_tool_result_text(tool_use_id.as_str(), content),
-            cache_control: None,
-        });
+        blocks.push(text_block(downgraded_tool_result_text(
+            tool_use_id.as_str(),
+            content,
+        )));
     } else {
-        blocks.push(AnthropicContentBlock::ToolResult {
-            tool_use_id: tool_use_id.clone(),
-            content: content.to_owned(),
-            is_error,
-            cache_control: None,
-        });
+        let block = BetaToolResultBlockParam::new(tool_use_id.as_str())
+            .content(BetaToolResultBlockParamContent::Text(content.to_owned()));
+        let block = if is_error {
+            block.is_error(true)
+        } else {
+            block
+        };
+        blocks.push(BetaContentBlockParam::ToolResult(block));
     }
 }
 
-/// Convert message parts into `AnthropicContentBlock`s, respecting tool-use/result pairing rules.
+/// Convert message parts into wire content blocks, respecting tool-use/result pairing rules.
 ///
 /// - `is_assistant`: whether the message is from the assistant role
 /// - `keep_thinking`: whether thinking blocks of this (assistant) message are forwarded
@@ -659,7 +673,7 @@ pub(super) fn convert_parts_to_blocks(
     keep_thinking: bool,
     orphaned_tool_use_ids: &HashSet<&str>,
     orphaned_tool_result_ids: &HashSet<&str>,
-) -> Vec<AnthropicContentBlock> {
+) -> Vec<BetaContentBlockParam> {
     let mut blocks = Vec::new();
     for part in parts {
         match part {
@@ -669,19 +683,13 @@ pub(super) fn convert_parts_to_blocks(
             | MessagePart::Summary { text }
             | MessagePart::CrossSession { text } => {
                 if !text.trim().is_empty() {
-                    blocks.push(AnthropicContentBlock::Text {
-                        text: text.clone(),
-                        cache_control: None,
-                    });
+                    blocks.push(text_block(text.clone()));
                 }
             }
             MessagePart::ToolOutput {
                 tool_name, body, ..
             } => {
-                blocks.push(AnthropicContentBlock::Text {
-                    text: format!("[tool output: {tool_name}]\n{body}"),
-                    cache_control: None,
-                });
+                blocks.push(text_block(format!("[tool output: {tool_name}]\n{body}")));
             }
             MessagePart::ToolUse { id, name, input } if is_assistant => {
                 // Downgrade to text if the tool_use ID is not matched by the
@@ -689,10 +697,7 @@ pub(super) fn convert_parts_to_blocks(
                 push_tool_use_block(&mut blocks, id, name, input, orphaned_tool_use_ids);
             }
             MessagePart::ToolUse { name, input, .. } => {
-                blocks.push(AnthropicContentBlock::Text {
-                    text: downgraded_tool_use_text(name, input),
-                    cache_control: None,
-                });
+                blocks.push(text_block(downgraded_tool_use_text(name, input)));
             }
             MessagePart::ToolResult {
                 tool_use_id,
@@ -711,47 +716,43 @@ pub(super) fn convert_parts_to_blocks(
             }
             MessagePart::ToolResult { content, .. } => {
                 if !content.trim().is_empty() {
-                    blocks.push(AnthropicContentBlock::Text {
-                        text: content.clone(),
-                        cache_control: None,
-                    });
+                    blocks.push(text_block(content.clone()));
                 }
             }
             MessagePart::Image(img) => {
-                blocks.push(AnthropicContentBlock::Image {
-                    source: ImageSource {
-                        source_type: "base64".to_owned(),
-                        media_type: img.mime_type.clone(),
-                        data: STANDARD.encode(&img.data),
-                    },
-                });
+                let source = BetaBase64ImageSource::builder()
+                    .data(STANDARD.encode(&img.data))
+                    .media_type(BetaBase64ImageSourceMediaType::from_raw(&img.mime_type))
+                    .build();
+                blocks.push(BetaContentBlockParam::Image(BetaImageBlockParam::new(
+                    source,
+                )));
             }
             MessagePart::ThinkingBlock {
                 thinking,
                 signature,
             } if is_assistant && keep_thinking => {
-                blocks.push(AnthropicContentBlock::Thinking {
-                    thinking: thinking.clone(),
-                    signature: signature.clone(),
-                });
+                let block = BetaThinkingBlockParam::builder()
+                    .signature(signature.clone())
+                    .thinking(thinking.clone())
+                    .build();
+                blocks.push(BetaContentBlockParam::Thinking(block));
             }
             MessagePart::RedactedThinkingBlock { data } if is_assistant && keep_thinking => {
-                blocks.push(AnthropicContentBlock::RedactedThinking { data: data.clone() });
+                blocks.push(BetaContentBlockParam::RedactedThinking(
+                    BetaRedactedThinkingBlockParam::new(data.clone()),
+                ));
             }
             // Compaction blocks must be sent back verbatim in subsequent turns
             // so the Claude API can prune prior history correctly.
             MessagePart::Compaction { summary } if is_assistant => {
-                blocks.push(AnthropicContentBlock::Compaction {
-                    content: Some(summary.clone()),
-                });
+                let block = BetaCompactionBlockParam::new().content(summary.clone());
+                blocks.push(BetaContentBlockParam::Compaction(block));
             }
             // Runtime notes ride on the tail tool-result `user` message, after its
             // `tool_result` blocks, so the cached prefix is never touched.
             MessagePart::RuntimeNote { text } if !is_assistant => {
-                blocks.push(AnthropicContentBlock::Text {
-                    text: text.clone(),
-                    cache_control: None,
-                });
+                blocks.push(text_block(text.clone()));
             }
             // Compaction blocks in user messages, thinking blocks, and notes on assistant
             // messages are silently dropped. Turn context is placed by the caller, around the
@@ -771,6 +772,14 @@ mod tests {
     use super::*;
     use crate::provider::{ImageData, MessageMetadata};
     use std::assert_matches;
+
+    fn content(message: &BetaMessageParam) -> &BetaMessageContentParam {
+        match message {
+            BetaMessageParam::User(user) => &user.content,
+            BetaMessageParam::Assistant(assistant) => &assistant.content,
+            other => panic!("no content on a {} entry", other.kind()),
+        }
+    }
 
     #[test]
     fn split_messages_extracts_system() {
@@ -792,7 +801,7 @@ mod tests {
         let (system, chat) = split_messages(&messages);
         assert_eq!(system.unwrap(), "You are helpful.");
         assert_eq!(chat.len(), 1);
-        assert_eq!(chat[0].role, "user");
+        assert_eq!(chat[0].kind(), "user");
     }
 
     #[test]
@@ -836,6 +845,14 @@ mod tests {
         assert_eq!(system.unwrap(), "Part 1\n\nPart 2");
     }
 
+    fn role_and_text(message: &BetaMessageParam) -> (&str, String) {
+        let json = serde_json::to_value(message).unwrap();
+        (
+            message.kind(),
+            json["content"][0]["text"].as_str().unwrap().to_owned(),
+        )
+    }
+
     #[test]
     fn split_messages_all_roles() {
         let messages = vec![
@@ -867,19 +884,19 @@ mod tests {
         let (system, chat) = split_messages(&messages);
         assert_eq!(system.unwrap(), "system prompt");
         assert_eq!(chat.len(), 3);
-        assert_eq!(chat[0].role, "user");
-        assert_eq!(chat[0].content, "user msg");
-        assert_eq!(chat[1].role, "assistant");
-        assert_eq!(chat[1].content, "assistant reply");
-        assert_eq!(chat[2].role, "user");
-        assert_eq!(chat[2].content, "followup");
+        assert_eq!(role_and_text(&chat[0]), ("user", "user msg".to_owned()));
+        assert_eq!(
+            role_and_text(&chat[1]),
+            ("assistant", "assistant reply".to_owned())
+        );
+        assert_eq!(role_and_text(&chat[2]), ("user", "followup".to_owned()));
     }
 
     #[test]
     fn split_messages_empty() {
         let (system, chat) = split_messages(&[]);
         assert!(system.is_none());
-        assert!(chat.is_empty());
+        assert_eq!(chat.len(), 0);
     }
 
     #[test]
@@ -892,7 +909,7 @@ mod tests {
         }];
         let (system, chat) = split_messages(&messages);
         assert_eq!(system.unwrap(), "instruction");
-        assert!(chat.is_empty());
+        assert_eq!(chat.len(), 0);
     }
 
     #[test]
@@ -906,7 +923,7 @@ mod tests {
         let (system, chat) = split_messages(&messages);
         assert!(system.is_none());
         assert_eq!(chat.len(), 1);
-        assert_eq!(chat[0].role, "assistant");
+        assert_eq!(chat[0].kind(), "assistant");
     }
 
     #[test]
@@ -1229,8 +1246,8 @@ mod tests {
             "chat must contain exactly assistant + user messages (no system), got {}",
             chat.len()
         );
-        assert_eq!(chat[0].role, "assistant");
-        assert_eq!(chat[1].role, "user");
+        assert_eq!(chat[0].kind(), "assistant");
+        assert_eq!(chat[1].kind(), "user");
 
         // The ToolUse must NOT be downgraded — system messages must not break the +1 peek.
         let assistant_json = serde_json::to_string(&chat[0]).unwrap();
@@ -1269,24 +1286,25 @@ mod tests {
         let (system, chat) = split_messages_structured(&[msg], true, None);
         assert!(system.is_none());
         assert_eq!(chat.len(), 1);
-        assert_eq!(chat[0].role, "user");
-        match &chat[0].content {
-            StructuredContent::Blocks(blocks) => {
+        assert_eq!(chat[0].kind(), "user");
+        match content(&chat[0]) {
+            BetaMessageContentParam::Blocks(blocks) => {
                 assert_eq!(blocks.len(), 2);
                 match &blocks[0] {
-                    AnthropicContentBlock::Text { text, .. } => assert_eq!(text, "look at this"),
+                    BetaContentBlockParam::Text(block) => assert_eq!(block.text, "look at this"),
                     _ => panic!("expected Text block first"),
                 }
                 match &blocks[1] {
-                    AnthropicContentBlock::Image { source } => {
-                        assert_eq!(source.source_type, "base64");
-                        assert_eq!(source.media_type, "image/jpeg");
-                        assert_eq!(source.data, STANDARD.encode(&data));
+                    BetaContentBlockParam::Image(image) => {
+                        let source = &serde_json::to_value(image).unwrap()["source"];
+                        assert_eq!(source["type"], "base64");
+                        assert_eq!(source["media_type"], "image/jpeg");
+                        assert_eq!(source["data"], STANDARD.encode(&data));
                     }
                     _ => panic!("expected Image block second"),
                 }
             }
-            StructuredContent::Text(_) => panic!("expected Blocks content"),
+            _ => panic!("expected Blocks content"),
         }
     }
 
@@ -1348,7 +1366,7 @@ mod tests {
         );
     }
 
-    fn marked_indices(chat: &[StructuredApiMessage]) -> Vec<usize> {
+    fn marked_indices(chat: &[BetaMessageParam]) -> Vec<usize> {
         chat.iter()
             .enumerate()
             .filter(|(_, m)| serde_json::to_string(m).unwrap().contains("cache_control"))
@@ -1401,15 +1419,12 @@ mod tests {
             ),
         ];
         let (_, chat) = split_messages_structured(&messages, true, None);
-        let StructuredContent::Blocks(blocks) = &chat[1].content else {
+        let BetaMessageContentParam::Blocks(blocks) = content(&chat[1]) else {
             panic!("expected blocks");
         };
         assert_matches!(
             &blocks[0],
-            AnthropicContentBlock::Text {
-                cache_control: Some(_),
-                ..
-            }
+            BetaContentBlockParam::Text(block) if block.cache_control.is_some()
         );
     }
 
@@ -1424,18 +1439,15 @@ mod tests {
         assert_eq!(chat.len(), 3);
         // Breakpoint targets the user message at max(0, total-20) = 0, which is chat[0].
         let has_cache = chat.iter().any(|m| {
-            m.role == "user"
-                && match &m.content {
-                    StructuredContent::Blocks(blocks) => blocks.iter().any(|b| {
+            m.kind() == "user"
+                && match content(m) {
+                    BetaMessageContentParam::Blocks(blocks) => blocks.iter().any(|b| {
                         matches!(
                             b,
-                            AnthropicContentBlock::Text {
-                                cache_control: Some(_),
-                                ..
-                            }
+                            BetaContentBlockParam::Text(block) if block.cache_control.is_some()
                         )
                     }),
-                    StructuredContent::Text(_) => false,
+                    _ => false,
                 }
         });
         assert!(
@@ -1455,8 +1467,8 @@ mod tests {
         assert_eq!(chat.len(), 3);
         // With cache disabled, last user message stays as plain Text.
         assert_matches!(
-            &chat[2].content,
-            StructuredContent::Text(_),
+            content(&chat[2]),
+            BetaMessageContentParam::Text(_),
             "last user message must remain Text when cache disabled"
         );
     }
@@ -1464,7 +1476,7 @@ mod tests {
     #[test]
     fn split_messages_structured_compaction_round_trip() {
         // Compaction in an assistant message must be emitted verbatim as an
-        // AnthropicContentBlock::Compaction so the API can prune history correctly.
+        // compaction block so the API can prune history correctly.
         // A Compaction in a user message must be silently dropped.
         let messages = vec![
             Message::from_parts(
@@ -1495,10 +1507,10 @@ mod tests {
         assert_eq!(chat.len(), 2);
 
         // Assistant message: must contain a Compaction block with the original summary.
-        if let StructuredContent::Blocks(blocks) = &chat[0].content {
+        if let BetaMessageContentParam::Blocks(blocks) = content(&chat[0]) {
             let has_compaction = blocks.iter().any(|b| {
-                matches!(b, AnthropicContentBlock::Compaction { content: Some(c) }
-                    if c == "History was compacted here.")
+                matches!(b, BetaContentBlockParam::Compaction(c) if c.content.as_option().map(String::as_str)
+                    == Some("History was compacted here."))
             });
             assert!(
                 has_compaction,
@@ -1516,7 +1528,7 @@ mod tests {
         );
     }
 
-    /// D4: an orphaned `ToolResult` with empty `content` must not yield a `StructuredApiMessage`
+    /// D4: an orphaned `ToolResult` with empty `content` must not yield a wire message
     /// with an empty block array (Anthropic rejects an empty content array). The kept marker
     /// guarantees non-empty text, so the message survives as the leading `user` anchor instead
     /// of being skipped by the empty-blocks guard.
@@ -1536,12 +1548,12 @@ mod tests {
             1,
             "the orphan-only message must survive, not be skipped"
         );
-        assert_eq!(chat[0].role, "user");
-        match &chat[0].content {
-            StructuredContent::Blocks(blocks) => {
+        assert_eq!(chat[0].kind(), "user");
+        match content(&chat[0]) {
+            BetaMessageContentParam::Blocks(blocks) => {
                 assert!(!blocks.is_empty(), "no empty block array may be emitted");
             }
-            StructuredContent::Text(_) => panic!("expected Blocks content"),
+            _ => panic!("expected Blocks content"),
         }
     }
 
@@ -1569,7 +1581,8 @@ mod tests {
         let (_, chat) = split_messages_structured(&messages, false, None);
         assert_eq!(chat.len(), 1, "the empty-blocks message must be skipped");
         assert_eq!(
-            chat[0].role, "assistant",
+            chat[0].kind(),
+            "assistant",
             "the skip can promote a leading Assistant message to chat[0]; the history gate \
              normalizes it — see the doc comment above"
         );
@@ -1593,8 +1606,8 @@ mod tests {
             Message::from_legacy(Role::Assistant, "reply"),
         ];
         let (_, chat) = split_messages_structured(&messages, false, None);
-        assert_eq!(chat[0].role, "user");
-        assert_matches!(&chat[0].content, StructuredContent::Text(t) if t == "real question");
+        assert_eq!(chat[0].kind(), "user");
+        assert_matches!(content(&chat[0]), BetaMessageContentParam::Text(t) if t == "real question");
     }
 
     /// New (v2 test strategy item 7): adjacency is stricter than the old threaded
@@ -1654,13 +1667,13 @@ mod tests {
         ];
         let (_, chat) = split_messages_structured(&messages, false, None);
         assert_eq!(chat.len(), 2);
-        assert_eq!(chat[0].role, "assistant");
-        let StructuredContent::Blocks(blocks) = &chat[0].content else {
+        assert_eq!(chat[0].kind(), "assistant");
+        let BetaMessageContentParam::Blocks(blocks) = content(&chat[0]) else {
             panic!("expected Blocks for coalesced assistant turn");
         };
-        assert_matches!(blocks[0], AnthropicContentBlock::Compaction { .. });
-        assert_matches!(blocks[1], AnthropicContentBlock::Text { .. });
-        assert_eq!(chat[1].role, "user");
+        assert_matches!(blocks[0], BetaContentBlockParam::Compaction(_));
+        assert_matches!(blocks[1], BetaContentBlockParam::Text(_));
+        assert_eq!(chat[1].kind(), "user");
     }
 
     #[test]
@@ -1679,8 +1692,8 @@ mod tests {
         let (system, chat) = split_messages_structured(&messages, false, None);
         assert_eq!(system.as_deref(), Some("system prompt\n\nrecall"));
         assert_eq!(chat.len(), 2);
-        assert_eq!(chat[0].role, "assistant");
-        assert_eq!(chat[1].role, "user");
+        assert_eq!(chat[0].kind(), "assistant");
+        assert_eq!(chat[1].kind(), "user");
     }
 
     fn tail_with_note() -> Vec<Message> {
@@ -1710,11 +1723,11 @@ mod tests {
     #[test]
     fn runtime_note_is_a_text_block_after_the_tool_result_blocks() {
         let (_, chat) = split_messages_structured(&tail_with_note(), false, None);
-        let StructuredContent::Blocks(blocks) = &chat[2].content else {
+        let BetaMessageContentParam::Blocks(blocks) = content(&chat[2]) else {
             panic!("tail must be structured");
         };
-        assert_matches!(blocks[0], AnthropicContentBlock::ToolResult { .. });
-        assert_matches!(&blocks[1], AnthropicContentBlock::Text { text, .. } if text.contains("NOTE")
+        assert_matches!(blocks[0], BetaContentBlockParam::ToolResult(_));
+        assert_matches!(&blocks[1], BetaContentBlockParam::Text(block) if block.text.contains("NOTE")
         );
         assert_eq!(blocks.len(), 2);
     }
@@ -1736,6 +1749,7 @@ mod tests {
     fn plain_history_carries_the_runtime_note_through_to_request_text() {
         let messages = tail_with_note();
         let (_, chat) = split_messages(&messages);
-        assert!(chat[2].content.contains("NOTE"));
+        let json = serde_json::to_string(&chat[2]).unwrap();
+        assert!(json.contains("NOTE"));
     }
 }

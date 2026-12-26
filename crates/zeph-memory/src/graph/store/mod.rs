@@ -331,7 +331,8 @@ impl GraphStore {
         // prevents syntax errors when user input contains them as literal search terms
         // (e.g., "graph OR unrelated" must not produce "graph* OR* unrelated*").
         const FTS5_OPERATORS: &[&str] = &["AND", "OR", "NOT", "NEAR"];
-        let query = zeph_common::text::truncate_to_bytes_ref(query, 512);
+        let query =
+            zeph_common::text::truncate_to_bytes_ref(query, zeph_common::text::ByteLimit::new(512));
         // Sanitize input: split on non-alphanumeric characters, filter empty tokens,
         // append '*' to each token for FTS5 prefix matching ("graph" -> "graph*").
         let sanitized = sanitize_fts_query(query);
@@ -1324,7 +1325,8 @@ impl GraphStore {
         query: &str,
         limit: usize,
     ) -> Result<Vec<(Entity, f32)>, MemoryError> {
-        let query = zeph_common::text::truncate_to_bytes_ref(query, 512);
+        let query =
+            zeph_common::text::truncate_to_bytes_ref(query, zeph_common::text::ByteLimit::new(512));
         let Some(fts_query) = build_fts_query(query) else {
             return Ok(vec![]);
         };

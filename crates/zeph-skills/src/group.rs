@@ -100,9 +100,9 @@ pub fn group_skills<F>(
 where
     F: Fn(usize) -> Option<Vec<f32>>,
 {
-    if skills.len() < 2 {
+    let Some((entry_point, rest @ [_, ..])) = skills.split_first() else {
         return GroupResult::Flat(skills.to_vec());
-    }
+    };
 
     let entry_idx = skill_indices.first().copied().unwrap_or(0);
     let Some(entry_embed) = get_embedding(entry_idx) else {
@@ -111,9 +111,9 @@ where
 
     let mut support = Vec::new();
     let mut role_labels = HashMap::new();
-    role_labels.insert(skills[0].name().to_string(), SkillRole::EntryPoint);
+    role_labels.insert(entry_point.name().to_string(), SkillRole::EntryPoint);
 
-    for (pos, skill) in skills[1..].iter().enumerate() {
+    for (pos, skill) in rest.iter().enumerate() {
         let Some(&idx) = skill_indices.get(pos + 1) else {
             continue;
         };
@@ -131,7 +131,7 @@ where
         GroupResult::Flat(skills.to_vec())
     } else {
         GroupResult::Grouped(Box::new(SkillGroup {
-            entry_point: skills[0].clone(),
+            entry_point: entry_point.clone(),
             support,
             role_labels,
             requirements: Vec::new(),

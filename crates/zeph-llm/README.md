@@ -254,7 +254,7 @@ speed = "fast"   # "standard" (default) or "fast"
 provider = "gemini"
 
 [llm.gemini]
-model = "gemini-2.0-flash"   # or "gemini-2.5-pro" for extended thinking
+model = "gemini-3.6-flash"   # default; or "gemini-3.8-flash"
 max_tokens = 8192
 # base_url = "https://generativelanguage.googleapis.com/v1beta"
 ```

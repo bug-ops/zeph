@@ -130,9 +130,10 @@ pub fn render(metrics: &MetricsSnapshot, frame: &mut Frame, area: Rect, theme: &
     let skills_demand = u16::try_from(skills_content.len()).unwrap_or(u16::MAX);
     let mcp_demand = u16::try_from(mcp_lines.len()).unwrap_or(u16::MAX);
     let skills_h = split_two_sections(skills_demand, mcp_demand, area.height);
-    let chunks = Layout::vertical([Constraint::Length(skills_h), Constraint::Min(0)]).split(area);
-    panel::render_lines(frame, chunks[0], skills_content, theme);
-    panel::render_lines(frame, chunks[1], mcp_lines, theme);
+    let [skills_area, mcp_area] =
+        Layout::vertical([Constraint::Length(skills_h), Constraint::Min(0)]).areas(area);
+    panel::render_lines(frame, skills_area, skills_content, theme);
+    panel::render_lines(frame, mcp_area, mcp_lines, theme);
 }
 
 /// Split `available` rows between two stacked sections so that, unless space is critically

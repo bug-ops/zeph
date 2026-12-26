@@ -163,7 +163,7 @@ pub struct NliConfig {
 
     /// Entailment score threshold above which content is flagged (default: 0.75).
     #[serde(default = "default_nli_threshold")]
-    pub threshold: f32,
+    pub threshold: UnitClosed,
 
     /// Maximum milliseconds to wait for the NLI provider response (default: 5000).
     #[serde(default = "default_nli_timeout_ms")]
@@ -175,8 +175,8 @@ pub struct NliConfig {
     pub max_content_len: usize,
 }
 
-fn default_nli_threshold() -> f32 {
-    0.75
+fn default_nli_threshold() -> UnitClosed {
+    const { UnitClosed::literal(0.75) }
 }
 
 fn default_nli_timeout_ms() -> u64 {

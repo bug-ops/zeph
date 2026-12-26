@@ -148,15 +148,15 @@ pub fn build_skill_evaluator(
     };
 
     let weights = zeph_skills::evaluator::EvaluationWeights {
-        correctness: eval_cfg.weight_correctness,
-        reusability: eval_cfg.weight_reusability,
-        specificity: eval_cfg.weight_specificity,
+        correctness: eval_cfg.weight_correctness.get(),
+        reusability: eval_cfg.weight_reusability.get(),
+        specificity: eval_cfg.weight_specificity.get(),
     };
 
     Some(Arc::new(zeph_skills::evaluator::SkillEvaluator::new(
         meter(critic),
         weights,
-        eval_cfg.quality_threshold,
+        eval_cfg.quality_threshold.get(),
         eval_cfg.fail_open_on_error,
         eval_cfg.timeout_ms,
     )))
@@ -208,7 +208,10 @@ impl zeph_memory::compression::promotion::SkillWriter for GeneratorSkillWriter {
             // Use the signature as idempotency key: skip write if skill dir already exists.
             let skill_dir = self.output_dir.join(format!(
                 "promoted-pattern-{}",
-                zeph_common::text::truncate_to_bytes_ref(&signature, 12)
+                zeph_common::text::truncate_to_bytes_ref(
+                    &signature,
+                    zeph_common::text::ByteLimit::new(12)
+                )
             ));
             if skill_dir.exists() {
                 return Ok(());

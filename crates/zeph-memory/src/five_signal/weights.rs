@@ -45,7 +45,11 @@ impl FiveSignalWeights {
     pub fn normalized(cfg: &FiveSignalConfig) -> Self {
         let _span = tracing::info_span!("memory.five_signal.weights.normalize").entered();
 
-        let sum = cfg.w_recency + cfg.w_relevance + cfg.w_frequency + cfg.w_causal + cfg.w_novelty;
+        let sum = cfg.w_recency.get()
+            + cfg.w_relevance.get()
+            + cfg.w_frequency.get()
+            + cfg.w_causal.get()
+            + cfg.w_novelty.get();
 
         if sum.abs() < 1e-12 {
             tracing::warn!(
@@ -73,11 +77,11 @@ impl FiveSignalWeights {
         }
 
         Self {
-            w_recency: cfg.w_recency / sum,
-            w_relevance: cfg.w_relevance / sum,
-            w_frequency: cfg.w_frequency / sum,
-            w_causal: cfg.w_causal / sum,
-            w_novelty: cfg.w_novelty / sum,
+            w_recency: cfg.w_recency.get() / sum,
+            w_relevance: cfg.w_relevance.get() / sum,
+            w_frequency: cfg.w_frequency.get() / sum,
+            w_causal: cfg.w_causal.get() / sum,
+            w_novelty: cfg.w_novelty.get() / sum,
         }
     }
 
@@ -112,11 +116,11 @@ mod tests {
     #[test]
     fn already_normalized_stays_unchanged() {
         let cfg = FiveSignalConfig {
-            w_recency: 0.35,
-            w_relevance: 0.35,
-            w_frequency: 0.15,
-            w_causal: 0.10,
-            w_novelty: 0.05,
+            w_recency: const { zeph_config::NonNegativeF64::literal(0.35) },
+            w_relevance: const { zeph_config::NonNegativeF64::literal(0.35) },
+            w_frequency: const { zeph_config::NonNegativeF64::literal(0.15) },
+            w_causal: const { zeph_config::NonNegativeF64::literal(0.10) },
+            w_novelty: const { zeph_config::NonNegativeF64::literal(0.05) },
             ..FiveSignalConfig::default()
         };
         let w = FiveSignalWeights::normalized(&cfg);
@@ -128,8 +132,8 @@ mod tests {
     #[test]
     fn zero_sum_falls_back_to_fifty_fifty() {
         let cfg = FiveSignalConfig {
-            w_recency: 0.0,
-            w_relevance: 0.0,
+            w_recency: const { zeph_config::NonNegativeF64::literal(0.0) },
+            w_relevance: const { zeph_config::NonNegativeF64::literal(0.0) },
             ..FiveSignalConfig::default()
         };
         let w = FiveSignalWeights::normalized(&cfg);
@@ -141,8 +145,8 @@ mod tests {
     #[test]
     fn unnormalized_weights_emit_warn() {
         let cfg = FiveSignalConfig {
-            w_recency: 2.0,
-            w_relevance: 3.0,
+            w_recency: const { zeph_config::NonNegativeF64::literal(2.0) },
+            w_relevance: const { zeph_config::NonNegativeF64::literal(3.0) },
             ..FiveSignalConfig::default()
         };
         // sum = 5.0, not 1.0 → WARN must be emitted
@@ -154,8 +158,8 @@ mod tests {
     #[test]
     fn zero_sum_emits_warn() {
         let cfg = FiveSignalConfig {
-            w_recency: 0.0,
-            w_relevance: 0.0,
+            w_recency: const { zeph_config::NonNegativeF64::literal(0.0) },
+            w_relevance: const { zeph_config::NonNegativeF64::literal(0.0) },
             ..FiveSignalConfig::default()
         };
         let _w = FiveSignalWeights::normalized(&cfg);
@@ -165,11 +169,11 @@ mod tests {
     #[test]
     fn unnormalized_weights_are_scaled() {
         let cfg = FiveSignalConfig {
-            w_recency: 2.0,
-            w_relevance: 2.0,
-            w_frequency: 1.0,
-            w_causal: 0.0,
-            w_novelty: 0.0,
+            w_recency: const { zeph_config::NonNegativeF64::literal(2.0) },
+            w_relevance: const { zeph_config::NonNegativeF64::literal(2.0) },
+            w_frequency: const { zeph_config::NonNegativeF64::literal(1.0) },
+            w_causal: const { zeph_config::NonNegativeF64::literal(0.0) },
+            w_novelty: const { zeph_config::NonNegativeF64::literal(0.0) },
             ..FiveSignalConfig::default()
         };
         // sum = 5.0 → w_recency = 0.4, w_relevance = 0.4, w_frequency = 0.2

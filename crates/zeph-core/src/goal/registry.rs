@@ -130,7 +130,10 @@ impl AutonomousRegistry {
                 let short = if e.goal_text.len() > 80 {
                     format!(
                         "{}…",
-                        zeph_common::text::truncate_to_bytes_ref(&e.goal_text, 80)
+                        zeph_common::text::truncate_to_bytes_ref(
+                            &e.goal_text,
+                            zeph_common::text::ByteLimit::new(80)
+                        )
                     )
                 } else {
                     e.goal_text.clone()

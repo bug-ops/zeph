@@ -40,14 +40,6 @@ impl SettingsTab {
         SettingsTab::Agents,
     ];
 
-    fn index(self) -> usize {
-        match self {
-            SettingsTab::Providers => 0,
-            SettingsTab::Mcp => 1,
-            SettingsTab::Agents => 2,
-        }
-    }
-
     fn label(self) -> &'static str {
         match self {
             SettingsTab::Providers => "Providers",
@@ -59,13 +51,21 @@ impl SettingsTab {
     /// Cycle to the next tab, wrapping around.
     #[must_use]
     pub fn next(self) -> Self {
-        Self::ALL[(self.index() + 1) % Self::ALL.len()]
+        match self {
+            SettingsTab::Providers => SettingsTab::Mcp,
+            SettingsTab::Mcp => SettingsTab::Agents,
+            SettingsTab::Agents => SettingsTab::Providers,
+        }
     }
 
     /// Cycle to the previous tab, wrapping around.
     #[must_use]
     pub fn previous(self) -> Self {
-        Self::ALL[(self.index() + Self::ALL.len() - 1) % Self::ALL.len()]
+        match self {
+            SettingsTab::Providers => SettingsTab::Agents,
+            SettingsTab::Mcp => SettingsTab::Providers,
+            SettingsTab::Agents => SettingsTab::Mcp,
+        }
     }
 }
 
@@ -75,8 +75,7 @@ impl SettingsTab {
 pub struct SettingsViewState {
     /// Currently active tab.
     pub tab: SettingsTab,
-    /// Selected row index per tab, indexed by [`SettingsTab::index`] (0=Providers,
-    /// 1=Mcp, 2=Agents).
+    /// Selected row index per tab, in `[Providers, Mcp, Agents]` order.
     selected: [usize; 3],
 }
 
@@ -118,23 +117,37 @@ impl SettingsViewState {
         if count == 0 {
             return;
         }
-        let idx = self.tab.index();
-        self.selected[idx] = (self.selected[idx] + 1).min(count - 1);
+        let selected = self.selected_mut();
+        *selected = (*selected + 1).min(count - 1);
     }
 
     /// Move the active tab's selection up by one, clamped to `0`.
     pub fn select_previous(&mut self, count: usize) {
-        let idx = self.tab.index();
-        self.selected[idx] = self.selected[idx].saturating_sub(1);
+        let selected = self.selected_mut();
+        *selected = selected.saturating_sub(1);
         if count == 0 {
-            self.selected[idx] = 0;
+            *selected = 0;
         }
     }
 
     /// Returns the selected row index for the currently active tab.
     #[must_use]
     pub fn selected_index(&self) -> usize {
-        self.selected[self.tab.index()]
+        let [providers, mcp, agents] = self.selected;
+        match self.tab {
+            SettingsTab::Providers => providers,
+            SettingsTab::Mcp => mcp,
+            SettingsTab::Agents => agents,
+        }
+    }
+
+    fn selected_mut(&mut self) -> &mut usize {
+        let [providers, mcp, agents] = &mut self.selected;
+        match self.tab {
+            SettingsTab::Providers => providers,
+            SettingsTab::Mcp => mcp,
+            SettingsTab::Agents => agents,
+        }
     }
 }
 
@@ -153,14 +166,13 @@ pub fn render(
     }
     frame.render_widget(Clear, area);
 
-    let chunks = Layout::default()
+    let [header_area, body] = Layout::default()
         .direction(Direction::Vertical)
         .constraints([Constraint::Length(1), Constraint::Min(0)])
-        .split(area);
+        .areas(area);
 
-    render_tab_header(state.tab, frame, chunks[0], theme);
+    render_tab_header(state.tab, frame, header_area, theme);
 
-    let body = chunks[1];
     match state.tab {
         SettingsTab::Providers => render_providers(&metrics.providers, state, frame, body, theme),
         SettingsTab::Mcp => render_mcp(&metrics.mcp_servers, state, frame, body, theme),
@@ -192,11 +204,11 @@ fn split_body(area: Rect) -> (Rect, Rect) {
     if area.height <= DETAIL_HEIGHT {
         return (area, Rect::default());
     }
-    let chunks = Layout::default()
+    let [list_area, detail_area] = Layout::default()
         .direction(Direction::Vertical)
         .constraints([Constraint::Min(1), Constraint::Length(DETAIL_HEIGHT)])
-        .split(area);
-    (chunks[0], chunks[1])
+        .areas(area);
+    (list_area, detail_area)
 }
 
 fn render_empty(message: &str, frame: &mut Frame, area: Rect) {

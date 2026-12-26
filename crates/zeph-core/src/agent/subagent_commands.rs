@@ -190,7 +190,13 @@ impl<C: Channel> Agent<C> {
                 continue;
             }
             let name = mgr.agents_def(&task_id).map_or_else(
-                || zeph_common::text::truncate_to_bytes_ref(&task_id, 8).to_owned(),
+                || {
+                    zeph_common::text::truncate_to_bytes_ref(
+                        &task_id,
+                        zeph_common::text::ByteLimit::new(8),
+                    )
+                    .to_owned()
+                },
                 |d| d.name.clone(),
             );
             match mgr.collect(&task_id).await {
@@ -225,7 +231,13 @@ impl<C: Channel> Agent<C> {
                 let def = mgr.agents_def(&id);
                 crate::metrics::SubAgentMetrics {
                     name: def.map_or_else(
-                        || zeph_common::text::truncate_to_bytes_ref(&id, 8).to_owned(),
+                        || {
+                            zeph_common::text::truncate_to_bytes_ref(
+                                &id,
+                                zeph_common::text::ByteLimit::new(8),
+                            )
+                            .to_owned()
+                        },
                         |d| d.name.clone(),
                     ),
                     id: id.clone(),
@@ -366,7 +378,10 @@ impl<C: Channel> Agent<C> {
             // (SEC-P1-02), so it is safe to embed in the prompt string.
             let confirm_prompt = format!(
                 "Sub-agent requests secret '{}'. Allow?",
-                crate::text::truncate_to_chars(&req.secret_key, 100)
+                crate::text::truncate_to_chars(
+                    &req.secret_key,
+                    zeph_common::text::CharLimit::new(100)
+                )
             );
             let cancel = self.runtime.lifecycle.cancel_token.clone();
             let answer = cancel
@@ -610,7 +625,10 @@ impl<C: Channel> Agent<C> {
             let _ = writeln!(
                 out,
                 "  [{short}] {state}  turns={t}  elapsed={elapsed}s  {msg}",
-                short = zeph_common::text::truncate_to_bytes_ref(id, 8),
+                short = zeph_common::text::truncate_to_bytes_ref(
+                    id,
+                    zeph_common::text::ByteLimit::new(8)
+                ),
                 t = s.turns_used,
                 msg = scrub_subagent_text(
                     s.last_message.as_deref().unwrap_or(""),
@@ -851,7 +869,10 @@ impl<C: Channel> Agent<C> {
         {
             DurableSpawnGate::Fresh(seat) => spawn_ctx.durable_resolver = Some(seat),
             DurableSpawnGate::Replayed { result, .. } => {
-                let short = zeph_common::text::truncate_to_bytes_ref(&result.task_id, 8);
+                let short = zeph_common::text::truncate_to_bytes_ref(
+                    &result.task_id,
+                    zeph_common::text::ByteLimit::new(8),
+                );
                 return Some(if result.output.is_empty() {
                     format!(
                         "[sub-agent {short}] completed (no output, replayed from durable journal)"
@@ -884,7 +905,10 @@ impl<C: Channel> Agent<C> {
         {
             Ok(id) => Some(format!(
                 "Sub-agent '{name}' started in background (id: {short})",
-                short = zeph_common::text::truncate_to_bytes_ref(&id, 8)
+                short = zeph_common::text::truncate_to_bytes_ref(
+                    &id,
+                    zeph_common::text::ByteLimit::new(8)
+                )
             )),
             Err(e) => Some(format!("Failed to spawn sub-agent: {e}")),
         }
@@ -1008,7 +1032,11 @@ impl<C: Channel> Agent<C> {
             Ok(id) => id,
             Err(e) => return Some(format!("Failed to spawn sub-agent: {e}")),
         };
-        let short = zeph_common::text::truncate_to_bytes_ref(&task_id, 8).to_owned();
+        let short = zeph_common::text::truncate_to_bytes_ref(
+            &task_id,
+            zeph_common::text::ByteLimit::new(8),
+        )
+        .to_owned();
         let _ = self
             .channel
             .send(&format!("Sub-agent '{name}' running... (id: {short})"))
@@ -1104,7 +1132,11 @@ impl<C: Channel> Agent<C> {
             Ok(pair) => pair,
             Err(e) => return Some(format!("Failed to resume sub-agent: {e}")),
         };
-        let short = zeph_common::text::truncate_to_bytes_ref(&task_id, 8).to_owned();
+        let short = zeph_common::text::truncate_to_bytes_ref(
+            &task_id,
+            zeph_common::text::ByteLimit::new(8),
+        )
+        .to_owned();
         let _ = self
             .channel
             .send(&format!("Resuming sub-agent '{id}'... (new id: {short})"))
@@ -1721,8 +1753,7 @@ impl<C: Channel> Agent<C> {
             .context_window_turns
             .saturating_mul(2)
             .min(config.max_parent_messages);
-        let start = non_system.len().saturating_sub(take_count);
-        let mut msgs = non_system[start..].to_vec();
+        let mut msgs = crate::util::last_n(&non_system, take_count).to_vec();
 
         // Cap at 25% of model context window and prune orphaned tool pairs.
         let max_chars = 128_000usize / 4;
@@ -1803,7 +1834,8 @@ enum DurableSpawnGate {
 /// The notice for a background sub-agent that reached `state`; a cancelled or failed run is
 /// never reported as completed (#7380).
 fn completion_notice(task_id: &str, state: zeph_subagent::SubAgentState, result: &str) -> String {
-    let id = zeph_common::text::truncate_to_bytes_ref(task_id, 8);
+    let id =
+        zeph_common::text::truncate_to_bytes_ref(task_id, zeph_common::text::ByteLimit::new(8));
     match state {
         zeph_subagent::SubAgentState::Canceled => format!("[sub-agent {id}] canceled"),
         zeph_subagent::SubAgentState::Completed if result.is_empty() => {

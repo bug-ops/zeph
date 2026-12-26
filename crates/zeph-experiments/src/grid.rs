@@ -88,8 +88,7 @@ impl VariationGenerator for GridStep {
         _baseline: &ConfigSnapshot,
         visited: &HashSet<Variation>,
     ) -> Option<Variation> {
-        while self.current_param < self.search_space.parameters.len() {
-            let range = &self.search_space.parameters[self.current_param];
+        while let Some(range) = self.search_space.parameters.get(self.current_param) {
             let step = range.effective_step();
             if step <= 0.0 {
                 self.current_param += 1;

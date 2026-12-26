@@ -238,10 +238,10 @@ impl UtilityScorer {
         )]
         let uncertainty = (1.0_f32 - ctx.tool_calls_this_turn as f32 / 10.0).clamp(0.0, 1.0);
 
-        let total = self.config.gain_weight * gain
-            - self.config.cost_weight * cost
-            - self.config.redundancy_weight * redundancy
-            + self.config.uncertainty_bonus * uncertainty;
+        let total = self.config.gain_weight.get() * gain
+            - self.config.cost_weight.get() * cost
+            - self.config.redundancy_weight.get() * redundancy
+            + self.config.uncertainty_bonus.get() * uncertainty;
 
         let score = UtilityScore {
             gain,
@@ -302,7 +302,7 @@ impl UtilityScorer {
             return UtilityAction::Respond;
         }
         // High-gain tool call above threshold.
-        if s.gain >= 0.7 && s.total >= self.config.threshold {
+        if s.gain >= 0.7 && s.total >= self.config.threshold.get() {
             return UtilityAction::ToolCall;
         }
         // Uncertain — gather more context first.
@@ -310,11 +310,11 @@ impl UtilityScorer {
             return UtilityAction::Retrieve;
         }
         // Below threshold but prior results exist — verify before proceeding.
-        if s.total < self.config.threshold && ctx.tool_calls_this_turn > 0 {
+        if s.total < self.config.threshold.get() && ctx.tool_calls_this_turn > 0 {
             return UtilityAction::Verify;
         }
         // Above threshold (low-gain but low-cost / low-redundancy).
-        if s.total >= self.config.threshold {
+        if s.total >= self.config.threshold.get() {
             return UtilityAction::ToolCall;
         }
         UtilityAction::Respond
@@ -413,7 +413,7 @@ impl UtilityScorer {
     /// The configured threshold.
     #[must_use]
     pub fn threshold(&self) -> f32 {
-        self.config.threshold
+        self.config.threshold.get()
     }
 
     /// The configured consecutive-low-utility window size. 0 means disabled.
@@ -616,28 +616,13 @@ mod tests {
     }
 
     #[test]
-    fn validate_rejects_negative_weights() {
-        let cfg = UtilityScoringConfig {
-            enabled: true,
-            gain_weight: -1.0,
-            ..UtilityScoringConfig::default()
-        };
-        assert!(cfg.validate().is_err());
-    }
-
-    #[test]
-    fn validate_rejects_nan_weights() {
-        let cfg = UtilityScoringConfig {
-            enabled: true,
-            threshold: f32::NAN,
-            ..UtilityScoringConfig::default()
-        };
-        assert!(cfg.validate().is_err());
-    }
-
-    #[test]
-    fn validate_accepts_default() {
-        assert!(UtilityScoringConfig::default().validate().is_ok());
+    fn deserialization_rejects_negative_and_nan_weights() {
+        for bad in ["gain_weight = -1.0", "cost_weight = inf", "threshold = nan"] {
+            assert!(
+                toml::from_str::<UtilityScoringConfig>(bad).is_err(),
+                "{bad}"
+            );
+        }
     }
 
     #[test]
@@ -645,7 +630,7 @@ mod tests {
         // threshold=0.0: every call with a non-negative total should execute.
         let scorer = UtilityScorer::new(UtilityScoringConfig {
             enabled: true,
-            threshold: 0.0,
+            threshold: const { zeph_config::NonNegativeF32::literal(0.0) },
             ..UtilityScoringConfig::default()
         });
         let call = make_call("bash", json!({}));
@@ -669,7 +654,7 @@ mod tests {
         // threshold=1.0: realistic scores never reach 1.0, so every call is blocked.
         let scorer = UtilityScorer::new(UtilityScoringConfig {
             enabled: true,
-            threshold: 1.0,
+            threshold: const { zeph_config::NonNegativeF32::literal(1.0) },
             ..UtilityScoringConfig::default()
         });
         let call = make_call("bash", json!({}));

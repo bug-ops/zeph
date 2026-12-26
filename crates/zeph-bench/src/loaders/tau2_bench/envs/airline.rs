@@ -20,7 +20,7 @@ use zeph_tools::registry::ToolDef;
 use crate::error::BenchError;
 use crate::loaders::tau2_bench::data::Action;
 
-use super::{ActionTrace, RecordedToolCall, SnapshotableEnv};
+use super::{ActionTrace, RecordedToolCall, SnapshotableEnv, eval_expr, lock};
 
 // ─── State types ────────────────────────────────────────────────────────────
 
@@ -159,7 +159,7 @@ impl AirlineEnv {
 
 impl SnapshotableEnv for AirlineEnv {
     fn state_snapshot(&self) -> serde_json::Value {
-        let state = self.state.lock().expect("state mutex poisoned").clone();
+        let state = lock(&self.state).clone();
         serde_json::to_value(&state).unwrap_or(serde_json::Value::Null)
     }
 }
@@ -209,7 +209,7 @@ impl ToolExecutor for AirlineEnv {
     #[instrument(skip_all, name = "bench.tau2.airline.execute_tool_call")]
     async fn execute_tool_call(&self, call: &ToolCall) -> Result<Option<ToolOutput>, ToolError> {
         {
-            let mut t = self.trace.lock().expect("trace mutex poisoned");
+            let mut t = lock(&self.trace);
             t.push(RecordedToolCall::from_tool_call(call));
         }
 
@@ -318,10 +318,7 @@ impl AirlineEnv {
         let insurance = params_str(params, "insurance").unwrap_or("no");
 
         // Generate a simple reservation id.
-        let reservation_id = format!(
-            "RES{:06}",
-            self.state.lock().expect("poisoned").reservations.len() + 1
-        );
+        let reservation_id = format!("RES{:06}", lock(&self.state).reservations.len() + 1);
         let res = Reservation {
             reservation_id: reservation_id.clone(),
             user_id: user_id.to_owned(),
@@ -339,9 +336,7 @@ impl AirlineEnv {
             insurance: insurance.to_owned(),
             _rest: serde_json::Map::new(),
         };
-        self.state
-            .lock()
-            .expect("state mutex poisoned")
+        lock(&self.state)
             .reservations
             .insert(reservation_id.clone(), res);
         Ok(format!(
@@ -354,7 +349,7 @@ impl AirlineEnv {
         params: &serde_json::Map<String, serde_json::Value>,
     ) -> Result<String, ToolError> {
         let reservation_id = params_str(params, "reservation_id")?;
-        let mut state = self.state.lock().expect("state mutex poisoned");
+        let mut state = lock(&self.state);
         state
             .reservations
             .remove(reservation_id)
@@ -371,7 +366,7 @@ impl AirlineEnv {
         params: &serde_json::Map<String, serde_json::Value>,
     ) -> Result<String, ToolError> {
         let reservation_id = params_str(params, "reservation_id")?;
-        let state = self.state.lock().expect("state mutex poisoned");
+        let state = lock(&self.state);
         let res =
             state
                 .reservations
@@ -388,7 +383,7 @@ impl AirlineEnv {
         params: &serde_json::Map<String, serde_json::Value>,
     ) -> Result<String, ToolError> {
         let user_id = params_str(params, "user_id")?;
-        let state = self.state.lock().expect("state mutex poisoned");
+        let state = lock(&self.state);
         let user = state
             .users
             .get(user_id)
@@ -400,7 +395,7 @@ impl AirlineEnv {
 
     fn handle_list_all_airports(&self) -> String {
         // Collect airport codes from existing flights in the DB.
-        let state = self.state.lock().expect("state mutex poisoned");
+        let state = lock(&self.state);
         let mut airports: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
         for res in state.reservations.values() {
             airports.insert(res.origin.clone());
@@ -416,7 +411,7 @@ impl AirlineEnv {
         let origin = params_str(params, "origin")?;
         let destination = params_str(params, "destination")?;
         let date = params_str(params, "date")?;
-        let state = self.state.lock().expect("state mutex poisoned");
+        let state = lock(&self.state);
         let results: Vec<&serde_json::Value> = state
             .flights
             .values()
@@ -442,7 +437,7 @@ impl AirlineEnv {
         let destination = params_str(params, "destination")?;
         let date = params_str(params, "date")?;
         // For MVP: return a simple count of flights that match origin or destination on that date.
-        let state = self.state.lock().expect("state mutex poisoned");
+        let state = lock(&self.state);
         let relevant = state
             .flights
             .values()
@@ -468,7 +463,7 @@ impl AirlineEnv {
             .ok_or_else(|| ToolError::InvalidParams {
                 message: "missing or non-numeric parameter 'amount'".into(),
             })?;
-        let state = self.state.lock().expect("state mutex poisoned");
+        let state = lock(&self.state);
         if !state.users.contains_key(user_id) {
             return Err(ToolError::InvalidParams {
                 message: format!("user {user_id} not found"),
@@ -503,7 +498,7 @@ impl AirlineEnv {
         )
         .unwrap_or(u32::MAX);
         let payment_method_id = params_str(params, "payment_method_id")?;
-        let mut state = self.state.lock().expect("state mutex poisoned");
+        let mut state = lock(&self.state);
         let res =
             state
                 .reservations
@@ -530,7 +525,7 @@ impl AirlineEnv {
             .cloned()
             .unwrap_or_default();
         let payment_method_id = params_str(params, "payment_method_id")?;
-        let mut state = self.state.lock().expect("state mutex poisoned");
+        let mut state = lock(&self.state);
         let res =
             state
                 .reservations
@@ -555,7 +550,7 @@ impl AirlineEnv {
             .and_then(|v| v.as_array())
             .cloned()
             .unwrap_or_default();
-        let mut state = self.state.lock().expect("state mutex poisoned");
+        let mut state = lock(&self.state);
         let res =
             state
                 .reservations
@@ -575,7 +570,7 @@ impl AirlineEnv {
     ) -> Result<String, ToolError> {
         let flight_number = params_str(params, "flight_number")?;
         let date = params_str(params, "date")?;
-        let state = self.state.lock().expect("state mutex poisoned");
+        let state = lock(&self.state);
         if let Some(flight) = state.flights.get(flight_number) {
             return Ok(format!(
                 "flight_number={flight_number} date={date} info={flight}"
@@ -585,39 +580,6 @@ impl AirlineEnv {
             "flight_number={flight_number} date={date} status=unknown"
         ))
     }
-}
-
-fn eval_expr(expr: &str) -> String {
-    let tokens: Vec<&str> = expr.split_whitespace().collect();
-    if tokens.is_empty() {
-        return "NaN".into();
-    }
-    let mut result: f64 = match tokens[0].parse() {
-        Ok(v) => v,
-        Err(_) => return "NaN".into(),
-    };
-    let mut i = 1;
-    while i + 1 < tokens.len() {
-        let op = tokens[i];
-        let right: f64 = match tokens[i + 1].parse() {
-            Ok(v) => v,
-            Err(_) => return "NaN".into(),
-        };
-        match op {
-            "+" => result += right,
-            "-" => result -= right,
-            "*" => result *= right,
-            "/" => {
-                if right == 0.0 {
-                    return "division by zero".into();
-                }
-                result /= right;
-            }
-            _ => return format!("unknown op: {op}"),
-        }
-        i += 2;
-    }
-    format!("{result}")
 }
 
 #[cfg(test)]

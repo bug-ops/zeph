@@ -113,7 +113,7 @@ embedding_model = "qwen3-embedding"
 # Google Gemini
 # [[llm.providers]]
 # type = "gemini"
-# model = "gemini-2.0-flash"
+# model = "gemini-3.6-flash"
 # max_tokens = 8192
 # embedding_model = "text-embedding-004"
 # thinking_level = "low"                # minimal, low, medium, high (Gemini 3+)

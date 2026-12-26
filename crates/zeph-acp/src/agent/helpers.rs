@@ -156,9 +156,9 @@ pub(super) fn build_config_options(
 ) -> Vec<SessionConfigOption> {
     let mut opts = Vec::new();
 
-    if !available_models.is_empty() {
+    if let Some(first_model) = available_models.first() {
         let current_value = if current_model.is_empty() {
-            available_models[0].clone()
+            first_model.clone()
         } else {
             current_model.to_owned()
         };

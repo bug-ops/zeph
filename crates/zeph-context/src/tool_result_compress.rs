@@ -189,7 +189,10 @@ impl ToolResultCompressor {
             .saturating_sub(TRUNCATION_MARKER.len());
         let truncated = format!(
             "{}{}",
-            zeph_common::text::truncate_to_bytes_ref(text, byte_limit),
+            zeph_common::text::truncate_to_bytes_ref(
+                text,
+                zeph_common::text::ByteLimit::new(byte_limit)
+            ),
             TRUNCATION_MARKER
         );
         let compressed_tokens = tc.count_tokens(&truncated);
@@ -263,21 +266,20 @@ impl ToolResultCompressor {
 
         // Build a sorted list of (compressed_tokens, original_index) to trim the largest first.
         // Tiebreaker: lower input index is trimmed first (critic note M3).
-        let mut order: Vec<usize> = (0..results.len()).collect();
-        order.sort_unstable_by(|&a, &b| {
-            let ta = results[a].compressed_tokens;
-            let tb = results[b].compressed_tokens;
+        let mut order: Vec<_> = results.iter_mut().zip(entries).collect();
+        order.sort_unstable_by(|(a, entry_a), (b, entry_b)| {
             // Descending by tokens, then ascending by index for ties.
-            tb.cmp(&ta)
-                .then_with(|| entries[a].index.cmp(&entries[b].index))
+            b.compressed_tokens
+                .cmp(&a.compressed_tokens)
+                .then_with(|| entry_a.index.cmp(&entry_b.index))
         });
 
         let mut remaining = total_tokens;
-        for &idx in &order {
+        for (result, _) in order {
             if remaining <= config.total_budget {
                 break;
             }
-            let current = results[idx].compressed_tokens;
+            let current = result.compressed_tokens;
             // Shrink this result proportionally so the total fits.
             let excess = remaining.saturating_sub(config.total_budget);
             let target_tokens = current.saturating_sub(excess.min(current));
@@ -285,13 +287,16 @@ impl ToolResultCompressor {
             let byte_limit = target_tokens.max(1).saturating_mul(4);
             let trimmed = format!(
                 "{} [...truncated]",
-                zeph_common::text::truncate_to_bytes_ref(&results[idx].text, byte_limit)
+                zeph_common::text::truncate_to_bytes_ref(
+                    &result.text,
+                    zeph_common::text::ByteLimit::new(byte_limit)
+                )
             );
             let new_tokens = tc.count_tokens(&trimmed);
             remaining = remaining.saturating_sub(current).saturating_add(new_tokens);
-            results[idx].compressed_tokens = new_tokens;
-            results[idx].text = trimmed;
-            results[idx].method = CompressionMethod::BatchTrimmed;
+            result.compressed_tokens = new_tokens;
+            result.text = trimmed;
+            result.method = CompressionMethod::BatchTrimmed;
         }
 
         results

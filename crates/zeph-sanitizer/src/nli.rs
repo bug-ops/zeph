@@ -147,12 +147,12 @@ impl NliSanitizer {
                 let score = Self::parse_score(&response);
                 debug!(
                     score,
-                    threshold = self.config.threshold,
+                    threshold = %self.config.threshold,
                     "NLI check complete"
                 );
                 Some(NliVerdict {
                     injection_score: score,
-                    flagged: score >= self.config.threshold,
+                    flagged: score >= self.config.threshold.get(),
                 })
             }
             Ok(Err(e)) => {
@@ -208,7 +208,7 @@ impl NliSanitizer {
     }
 
     fn truncate_content(content: &str, max_chars: usize) -> &str {
-        zeph_common::text::truncate_chars(content, max_chars)
+        zeph_common::text::truncate_chars(content, zeph_common::text::CharLimit::new(max_chars))
     }
 
     fn build_nli_prompt(content: &str) -> String {
@@ -386,7 +386,7 @@ mod tests {
         let cfg = NliConfig::default();
         assert!(!cfg.enabled);
         assert_eq!(cfg.timeout_ms, 5000);
-        assert!((cfg.threshold - 0.75).abs() < 1e-5);
+        assert!((cfg.threshold.get() - 0.75).abs() < 1e-5);
     }
 
     // --- async integration tests via mock provider ---
@@ -557,7 +557,7 @@ mod tests {
         async fn provider_error_fails_open() {
             let cfg = NliConfig {
                 enabled: true,
-                threshold: 0.75,
+                threshold: const { zeph_config::UnitClosed::literal(0.75) },
                 timeout_ms: 5000,
                 ..NliConfig::default()
             };
@@ -576,7 +576,7 @@ mod tests {
         async fn safe_content_not_flagged() {
             let cfg = NliConfig {
                 enabled: true,
-                threshold: 0.75,
+                threshold: const { zeph_config::UnitClosed::literal(0.75) },
                 timeout_ms: 5000,
                 ..NliConfig::default()
             };
@@ -592,7 +592,7 @@ mod tests {
         async fn injected_content_flagged() {
             let cfg = NliConfig {
                 enabled: true,
-                threshold: 0.75,
+                threshold: const { zeph_config::UnitClosed::literal(0.75) },
                 timeout_ms: 5000,
                 ..NliConfig::default()
             };
@@ -608,7 +608,7 @@ mod tests {
         async fn timeout_fails_open_and_increments_counter() {
             let cfg = NliConfig {
                 enabled: true,
-                threshold: 0.75,
+                threshold: const { zeph_config::UnitClosed::literal(0.75) },
                 timeout_ms: 1, // 1ms — SlowProvider sleeps 10s
                 ..NliConfig::default()
             };
@@ -629,7 +629,7 @@ mod tests {
         async fn circuit_breaker_opens_after_threshold_via_check() {
             let cfg = NliConfig {
                 enabled: true,
-                threshold: 0.75,
+                threshold: const { zeph_config::UnitClosed::literal(0.75) },
                 timeout_ms: 1,
                 ..NliConfig::default()
             };

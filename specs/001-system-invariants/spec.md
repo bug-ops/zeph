@@ -224,7 +224,7 @@ Feature flags (`Cargo.toml [features]`):
 - Library crates (`zeph-*`): `thiserror` typed errors — every error variant is named and meaningful
 - Binary (`src/main.rs`) and `zeph-core` agent code: `anyhow::Result` for top-level propagation
 - `ToolError::kind()` classifies: `Transient` (retry) vs `Permanent` (abort) — callers must check
-- No `unwrap()` or `expect()` in production paths — only in tests and `main()` for unrecoverable init failures
+- No `unwrap()`, `expect()` or panicking indexing in production paths. `clippy::unwrap_used`, `clippy::expect_used` and `clippy::indexing_slicing` are warned in `[workspace.lints.clippy]` (denied by CI) and `clippy.toml` exempts test code (#7298). A site stays only under a narrow `#[expect(..., reason)]` that states the local invariant or documented panic contract
 
 **NEVER**: use `panic!()` in library code; never ignore `ToolError::kind()` classification.
 

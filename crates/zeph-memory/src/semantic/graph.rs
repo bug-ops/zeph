@@ -289,13 +289,14 @@ async fn embed_work_items(
     };
     embed_results
         .into_iter()
+        .zip(work_items)
         .enumerate()
-        .filter_map(|(i, r)| match r {
+        .filter_map(|(i, (r, item))| match r {
             Ok(v) => Some((i, v)),
             Err(e) => {
                 tracing::debug!(
                     "note_linking: embed failed for entity {:?}: {e:#}",
-                    work_items[i].canonical_name
+                    item.canonical_name
                 );
                 None
             }
@@ -337,7 +338,9 @@ async fn insert_similarity_edges(
     let mut seen_pairs = std::collections::HashSet::new();
 
     for ((work_idx, _), search_result) in valid.iter().zip(search_results.iter()) {
-        let w = &work_items[*work_idx];
+        let Some(w) = work_items.get(*work_idx) else {
+            continue;
+        };
 
         let results = match search_result {
             Ok(r) => r,
@@ -878,11 +881,6 @@ impl SemanticMemory {
     /// When `config.note_linking.enabled` is `true` and an embedding store is available,
     /// `link_memory_notes` runs after successful extraction inside the same task, bounded
     /// by `config.note_linking.timeout_secs`.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the internal `graph_cancel` mutex is poisoned (another thread panicked
-    /// while holding the lock).
     pub fn spawn_graph_extraction(
         &self,
         content: String,
@@ -901,10 +899,7 @@ impl SemanticMemory {
             );
         }
         {
-            let mut tokens = self
-                .graph_cancel
-                .lock()
-                .expect("graph_cancel mutex poisoned");
+            let mut tokens = self.graph_cancel.lock();
             tokens.retain(|t| !t.is_cancelled());
             tokens.push(cancel.clone());
         }
@@ -940,19 +935,9 @@ impl SemanticMemory {
     ///
     /// No-op if no extraction has been spawned or all tracked tokens have already fired.
     ///
-    /// # Panics
-    ///
-    /// Panics if the internal `graph_cancel` mutex is poisoned (another thread panicked
-    /// while holding the lock).
-    ///
     /// [`spawn_graph_extraction`]: SemanticMemory::spawn_graph_extraction
     pub fn cancel_graph_extraction(&self) {
-        let tokens = std::mem::take(
-            &mut *self
-                .graph_cancel
-                .lock()
-                .expect("graph_cancel mutex poisoned"),
-        );
+        let tokens = std::mem::take(&mut *self.graph_cancel.lock());
         for token in tokens {
             token.cancel();
         }

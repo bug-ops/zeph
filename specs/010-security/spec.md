@@ -201,9 +201,8 @@ follow-up issue filed with the #3077 PR.
 | (b) Model-weight mmap | `zeph_llm::classifier::candle` (`candle.rs:222`, `load_inner`) | mmap of safetensors |
 | (b) Model-weight mmap | `zeph_llm::candle_whisper` (`candle_whisper.rs:52`) | mmap of safetensors |
 | (b) Model-weight mmap | `zeph_llm::candle_provider::embed` (`embed.rs:37`) | mmap of safetensors |
-| (b) Model-weight mmap | `zeph_llm::classifier::ner` (`ner.rs:256`) | mmap of safetensors |
+| (b) Model-weight mmap | `zeph_llm::classifier::ner` (`ner.rs:369`) | mmap of safetensors |
 | (b) Model-weight mmap | `zeph_llm::classifier::three_class` (`three_class.rs:261`) | mmap of safetensors |
-| (b) Model-weight mmap | `zeph_llm::classifier::candle_pii` (`candle_pii.rs:127`) | mmap of safetensors |
 | (c) Test-only env mutation | `std::env::set_var`/`remove_var` in tests (edition 2024), each serialized or process-isolated by nextest: zeph-tools `shell/tests.rs`, zeph-tui `theme/color_mode.rs`, zeph-vault `lib.rs`, zeph-acp `client/tests.rs`, and in the binary `src/bootstrap/tests.rs`, `src/commands/{durable,registry_client,scheduler_daemon,skill,vault}.rs` (test modules), `src/execution_mode.rs` (test), `src/init/durable.rs` (test guard), `src/url_scheme/register.rs` (`linux` test module) | Process env mutation is `unsafe` in edition 2024; no new file may be added |
 | (d) Profiling allocator | `src/main.rs` `alloc_counter` and `#[global_allocator]` (`main.rs:14,103`, feature `profiling-alloc` only) | `GlobalAlloc` impl that forwards every call to `System` with the caller's `Layout` unchanged and only counts per thread; a global allocator has no safe API |
 | (d) Process env marker | `src/main.rs` `guard_url_open_depth`: `std::env::set_var("ZEPH_URL_OPEN_DEPTH")` for `zeph url-open` only | Runs on the main thread before `zeph-main` and the tokio runtime are spawned, so no other thread can race on the environment; the marker must be inherited by child processes of the dispatch. Architectural decision #7025 (replaces the former in-runtime `handle_url_open` site) |
@@ -292,31 +291,34 @@ causal_analysis = false
 
 ## PII NER Circuit Breaker
 
+With the `classifiers` feature, `CandleNerClassifier` adds NER spans to the regex `PiiFilter` spans on tool output; the union is redacted, the content is not blocked. NER is attached only when `classifiers.enabled`, `classifiers.pii_enabled` (default `true`) and `security.pii_filter.enabled` are all `true`.
 
-`CandlePiiClassifier` detects PII (Personal Identifiable Information) in tool inputs and outputs using a candle-backed NER model. When PII is detected above the configured threshold, the content is blocked before being passed to the LLM or stored in memory.
+`pii_ner_circuit_breaker` consecutive timeouts disable NER for the session, and the regex filter continues alone.
 
 ### PII Allowlist
 
-`pii_allowlist` in `[security.pii]` config: a list of regex patterns that exempt matched strings from PII blocking. Useful for known-safe identifiers that the NER model may misclassify.
+`classifiers.pii_ner_allowlist` lists texts the NER classifier never gets redacted. An entry matches a whole NER span, ignoring case. Matches of the regex filter are never dropped.
 
 ### Input Truncation
 
-PII NER input is truncated to `pii_max_input_chars` (default 4096) before model inference to prevent OOM on very large tool outputs during paginated reads.
+NER input is cut to `classifiers.pii_ner_max_bytes` bytes (default 8192) at a character boundary before inference.
 
 ### Config
 
 ```toml
-[security.pii]
+[classifiers]
 enabled = false
-threshold = 0.85
-pii_max_input_chars = 4096
-pii_allowlist = []     # regex patterns exempt from PII blocking
+pii_enabled = true
+pii_threshold = 0.75
+pii_ner_max_bytes = 8192
+pii_ner_circuit_breaker = 2
+pii_ner_allowlist = ["Zeph", "Rust", "OpenAI", "Ollama", "Claude"]
 ```
 
 ### Key Invariants
 
 - PII NER input must be truncated before model inference — never pass unbounded input
-- `pii_allowlist` patterns are matched against detected PII entity strings, not full content
+- `pii_ner_allowlist` entries are matched against NER span texts, not full content, and never drop a regex span
 - `search_code` tool results must be reclassified as `ToolResult` for PII scanning (not `UserContent`)
 - NEVER block agent-generated content on PII signal — only external/tool-sourced content
 

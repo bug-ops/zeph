@@ -9,7 +9,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use tokio::sync::Mutex;
 use zeph_common::sanitize::strip_control_chars;
-use zeph_common::text::truncate_to_bytes_ref;
+use zeph_common::text::{ByteLimit, truncate_to_bytes_ref};
 use zeph_llm::any::AnyProvider;
 use zeph_llm::provider::{LlmProvider as _, Message, Role};
 
@@ -24,15 +24,15 @@ use crate::vector_store::{FieldCondition, FieldValue, VectorFilter};
 /// Minimum byte length for entity names — rejects noise tokens like "go", "cd".
 const MIN_ENTITY_NAME_BYTES: usize = 3;
 /// Maximum byte length for entity names stored in the graph.
-const MAX_ENTITY_NAME_BYTES: usize = 512;
+const MAX_ENTITY_NAME_BYTES: ByteLimit = ByteLimit::new(512);
 /// Maximum byte length for relation strings.
 ///
 /// `pub(crate)` so `semantic::graph` can share this cap instead of re-declaring it.
-pub(crate) const MAX_RELATION_BYTES: usize = 256;
+pub(crate) const MAX_RELATION_BYTES: ByteLimit = ByteLimit::new(256);
 /// Maximum byte length for fact strings.
 ///
 /// `pub(crate)` so `semantic::graph` can share this cap instead of re-declaring it.
-pub(crate) const MAX_FACT_BYTES: usize = 2048;
+pub(crate) const MAX_FACT_BYTES: ByteLimit = ByteLimit::new(2048);
 
 /// Sanitize a relation string for use as an edge dedup key: strip control chars, lowercase,
 /// trim, then truncate to [`MAX_RELATION_BYTES`].
@@ -196,7 +196,7 @@ impl<'a> EntityResolver<'a> {
         if normalized.len() < cleaned.len() {
             tracing::debug!(
                 "graph resolver: entity name truncated to {} bytes",
-                MAX_ENTITY_NAME_BYTES
+                MAX_ENTITY_NAME_BYTES.get()
             );
         }
         normalized
@@ -1008,7 +1008,11 @@ impl<'a> EntityResolver<'a> {
 
         while let Some((i, result)) = stream.next().await {
             match result {
-                Ok(outcome) => results[i] = Some(outcome),
+                Ok(outcome) => {
+                    if let Some(slot) = results.get_mut(i) {
+                        *slot = Some(outcome);
+                    }
+                }
                 Err(err) => return Err(err),
             }
         }

@@ -95,6 +95,10 @@ fn chat_request_body(
 /// `ollama-rs`'s `send_chat_messages`/`send_chat_messages_stream`, which discard the HTTP status
 /// code on non-2xx responses and so cannot support real 429/503 + `Retry-After` retry parity
 /// with the Claude/OpenAI/Gemini backends (#6491).
+#[expect(
+    clippy::expect_used,
+    reason = "the builder takes only constant settings, so it fails only when TLS cannot initialize at all"
+)]
 fn ollama_http_client() -> crate::http::LlmHttp {
     const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_mins(10);
     let client = reqwest::Client::builder()
@@ -513,8 +517,8 @@ impl OllamaProvider {
         let url = format!("{}api/chat", self.client.url_str());
         let mut body = chat_request_body(request, false)?;
         let logprobs = want_logprobs && !self.logprobs_rejected.load(Ordering::Relaxed);
-        if logprobs {
-            body["logprobs"] = serde_json::Value::Bool(true);
+        if logprobs && let Some(object) = body.as_object_mut() {
+            object.insert("logprobs".to_owned(), serde_json::Value::Bool(true));
         }
 
         let (mut status, mut text) = self.post_chat(&url, &body, error_context).await?;

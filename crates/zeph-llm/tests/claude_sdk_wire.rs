@@ -1,11 +1,5 @@
 // SPDX-FileCopyrightText: 2026 Andrei G <bug-ops>
 // SPDX-License-Identifier: MIT OR Apache-2.0
-#![expect(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    reason = "Fixture failures should fail the test immediately."
-)]
-
 //! Acceptance tests (tests-first) for the Claude SDK migration (#7277, #7276, #7275, #7034,
 //! spec 114): wire behaviour against wiremock, retry policy, thinking-first replies and
 //! "sampling is never sent". Requires the `testing` feature (`ClaudeProvider::with_base_url`).

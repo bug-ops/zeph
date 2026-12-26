@@ -50,18 +50,18 @@ fn sanitize_relation_strips_bidi_override_chars() {
 
 #[test]
 fn sanitize_relation_truncates_oversized_input() {
-    let long = "a".repeat(MAX_RELATION_BYTES + 100);
+    let long = "a".repeat(MAX_RELATION_BYTES.get() + 100);
     let result = sanitize_relation(&long);
-    assert_eq!(result.len(), MAX_RELATION_BYTES);
+    assert_eq!(result.len(), MAX_RELATION_BYTES.get());
 }
 
 #[test]
 fn sanitize_relation_truncates_at_utf8_char_boundary() {
     // Each '日' is 3 bytes — a naive byte-index truncation at MAX_RELATION_BYTES would
     // split a char and panic; the shared helper must clamp to a valid boundary instead.
-    let long = "日".repeat(MAX_RELATION_BYTES);
+    let long = "日".repeat(MAX_RELATION_BYTES.get());
     let result = sanitize_relation(&long);
-    assert!(result.len() <= MAX_RELATION_BYTES);
+    assert!(result.len() <= MAX_RELATION_BYTES.get());
     assert_ne!(result, "");
 }
 
@@ -78,9 +78,9 @@ fn sanitize_fact_preserves_case() {
 
 #[test]
 fn sanitize_fact_truncates_oversized_input() {
-    let long = "b".repeat(MAX_FACT_BYTES + 100);
+    let long = "b".repeat(MAX_FACT_BYTES.get() + 100);
     let result = sanitize_fact(&long);
-    assert_eq!(result.len(), MAX_FACT_BYTES);
+    assert_eq!(result.len(), MAX_FACT_BYTES.get());
 }
 
 // ── #5925: sanitize_relation/sanitize_fact call strip_control_chars, which now shares
@@ -530,15 +530,21 @@ fn strip_control_chars_removes_hangul_khmer_mongolian_fillers() {
 #[test]
 fn truncate_to_bytes_exact_boundary() {
     let s = "hello";
-    assert_eq!(truncate_to_bytes_ref(s, 5), "hello");
-    assert_eq!(truncate_to_bytes_ref(s, 3), "hel");
+    assert_eq!(
+        truncate_to_bytes_ref(s, zeph_common::text::ByteLimit::new(5)),
+        "hello"
+    );
+    assert_eq!(
+        truncate_to_bytes_ref(s, zeph_common::text::ByteLimit::new(3)),
+        "hel"
+    );
 }
 
 #[test]
 fn truncate_to_bytes_respects_utf8_boundary() {
     // "é" is 2 bytes in UTF-8 — truncating at 1 byte should give ""
     let s = "élan";
-    let truncated = truncate_to_bytes_ref(s, 1);
+    let truncated = truncate_to_bytes_ref(s, zeph_common::text::ByteLimit::new(1));
     assert!(s.is_char_boundary(truncated.len()));
 }
 

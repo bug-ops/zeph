@@ -12,7 +12,7 @@ use std::borrow::Cow;
 /// scripts (CJK, emoji) each character may encode more than one token, so
 /// `InvalidInput` returned by providers on HTTP 400 serves as the real safety net.
 pub(crate) const EMBED_MAX_BYTES: usize = 32_000;
-const EMBED_HEAD_BYTES: usize = 24_000;
+const EMBED_HEAD_BYTES: zeph_common::text::ByteLimit = zeph_common::text::ByteLimit::new(24_000);
 const EMBED_TAIL_BYTES: usize = 8_000;
 const EMBED_TRUNCATION_MARKER: &str = "\n...[truncated]...\n";
 
@@ -41,7 +41,7 @@ pub(crate) fn truncate_for_embed(text: &str) -> Cow<'_, str> {
     }
 
     // Guard: if barely over limit, head+tail ranges would overlap — return as-is.
-    if text.len() <= EMBED_HEAD_BYTES + EMBED_TAIL_BYTES + EMBED_TRUNCATION_MARKER.len() {
+    if text.len() <= EMBED_HEAD_BYTES.get() + EMBED_TAIL_BYTES + EMBED_TRUNCATION_MARKER.len() {
         return Cow::Borrowed(text);
     }
 
@@ -141,7 +141,7 @@ mod tests {
     fn overlap_guard_upper_boundary_is_borrowed() {
         // A string of exactly HEAD + TAIL + MARKER bytes is still within the guard
         // (condition uses <=) and must be returned borrowed.
-        let boundary = EMBED_HEAD_BYTES + EMBED_TAIL_BYTES + EMBED_TRUNCATION_MARKER.len();
+        let boundary = EMBED_HEAD_BYTES.get() + EMBED_TAIL_BYTES + EMBED_TRUNCATION_MARKER.len();
         let input = "c".repeat(boundary);
         let result = truncate_for_embed(&input);
         assert_matches!(
@@ -154,7 +154,7 @@ mod tests {
     #[test]
     fn one_byte_past_overlap_guard_produces_owned() {
         // One byte past the overlap guard boundary: splitting is now valid.
-        let boundary = EMBED_HEAD_BYTES + EMBED_TAIL_BYTES + EMBED_TRUNCATION_MARKER.len();
+        let boundary = EMBED_HEAD_BYTES.get() + EMBED_TAIL_BYTES + EMBED_TRUNCATION_MARKER.len();
         let input = "d".repeat(boundary + 1);
         let result = truncate_for_embed(&input);
         assert_matches!(
@@ -168,7 +168,7 @@ mod tests {
     #[test]
     fn truncated_result_has_correct_structure() {
         // Create a string large enough to avoid the overlap guard.
-        let head = "H".repeat(EMBED_HEAD_BYTES);
+        let head = "H".repeat(EMBED_HEAD_BYTES.get());
         let middle = "M".repeat(5_000);
         let tail = "T".repeat(EMBED_TAIL_BYTES);
         let input = format!("{head}{middle}{tail}");

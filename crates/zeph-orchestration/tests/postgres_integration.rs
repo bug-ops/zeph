@@ -32,6 +32,11 @@ use zeph_orchestration::{PlanCache, TaskGraph};
 
 // Generous startup timeout, matching the zeph-memory pattern: under concurrent CI load the
 // default 60s can elapse before Postgres is ready.
+#[expect(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "fixture failures fail the test"
+)]
 async fn start_pg() -> (zeph_db::DbPool, impl Drop) {
     let image = Postgres::default().with_startup_timeout(Duration::from_mins(2));
     let container = image.start().await.expect("docker must be available");
@@ -101,7 +106,7 @@ async fn cache_plan_dedup_increments_success_count_on_postgres() {
 async fn find_similar_updates_last_accessed_on_postgres() {
     let (pool, _container) = start_pg().await;
     let config = PlanCacheConfig {
-        similarity_threshold: 0.9,
+        similarity_threshold: const { zeph_config::UnitClosed::literal(0.9) },
         ..PlanCacheConfig::default()
     };
     let cache = PlanCache::new(pool, config, "test-model").await.unwrap();

@@ -55,7 +55,10 @@ pub const DOCUMENT_RAG_PREFIX: &str = "## Relevant documents\n";
 pub fn format_correction_note(correction_text: &str) -> String {
     format!(
         "- Past user correction: \"{}\"",
-        zeph_common::text::truncate_to_chars(correction_text, 200)
+        zeph_common::text::truncate_to_chars(
+            correction_text,
+            zeph_common::text::CharLimit::new(200)
+        )
     )
 }
 

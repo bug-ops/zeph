@@ -1,7 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Andrei G <bug-ops>
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Acceptance test for #7319: every `pattern_strictness` value named in the default config parses.
-#![expect(clippy::expect_used, reason = "fixture failures fail the test")]
 
 use zeph_config::PatternStrictness;
 

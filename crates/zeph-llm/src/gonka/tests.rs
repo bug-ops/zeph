@@ -22,10 +22,18 @@ use crate::testing::redirecting_servers;
 
 const PRIV_KEY: &str = "0000000000000000000000000000000000000000000000000000000000000001";
 
+#[expect(
+    clippy::unwrap_used,
+    reason = "test helper: a failure must fail the test"
+)]
 fn make_signer() -> Arc<RequestSigner> {
     Arc::new(RequestSigner::from_hex(PRIV_KEY, "gonka").unwrap())
 }
 
+#[expect(
+    clippy::unwrap_used,
+    reason = "test helper: a failure must fail the test"
+)]
 fn make_provider(base_url: &str) -> GonkaProvider {
     let signer = make_signer();
     let pool = Arc::new(

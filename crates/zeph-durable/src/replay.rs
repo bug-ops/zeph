@@ -271,7 +271,8 @@ fn insert_entry(state: &mut CursorState, entry: JournalEntry) {
     }
 }
 
-#[cfg(all(test, feature = "sqlite"))]
+#[cfg(test)]
+#[cfg(feature = "sqlite")]
 mod tests {
     use std::assert_matches;
 

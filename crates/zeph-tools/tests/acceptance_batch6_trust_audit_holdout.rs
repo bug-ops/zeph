@@ -1,7 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Andrei G <bug-ops>
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Holdout for #7500: MCP quarantine rows and permission deny of each repeated call.
-#![expect(clippy::unwrap_used, reason = "fixture failures fail the test")]
 
 use std::collections::HashMap;
 use std::future::ready;

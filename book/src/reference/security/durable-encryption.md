@@ -151,6 +151,12 @@ open at a time — running `rotate-key` again while a window is already open is
 refused (the cipher has a single previous-key slot; a second rotation would
 silently orphan the first previous key), so close the current window first.
 
+`rotate-key`, `rotate-key --drop-previous` and `seal-integrity` change the
+vault, so they refuse a classical (read-only) vault before they change the
+config or the journal. Run `zeph vault migrate-pq` first; see
+[Upgrading a Classical Vault](../security.md#upgrading-a-classical-vault).
+`--dry-run` still works.
+
 The cipher is built once at process startup and does not hot-reload, so **a
 restart is required** after rotating for every consumer (agent process,
 scheduler daemon, `--reveal`, the TUI durable panel) to pick up the new key.

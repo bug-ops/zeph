@@ -93,7 +93,7 @@ impl AgeVaultProvider {
         -> Result<(), AgeVaultError>;
     
     /// Remove a secret.
-    pub fn remove_secret_mut(&mut self, key: &str) -> bool;
+    pub fn remove_secret_mut(&mut self, key: &str) -> Result<bool, AgeVaultError>;
     
     /// Save encrypted vault to disk (atomic write via `.tmp` suffix).
     pub fn save(&self) -> Result<(), AgeVaultError>;
@@ -119,7 +119,7 @@ Secrets stored as JSON (not YAML) for forward compatibility:
 
 ## Post-Quantum Wrapping (#7266)
 
-New vaults use age `pq` (ML-KEM-768 + X25519). Un-migrated x25519 vaults stay readable and writable with a WARN; `zeph vault migrate-pq` converts them and is never run implicitly. Contract: [[038-vault/spec]] §3.5.
+New vaults use age `pq` (ML-KEM-768 + X25519). Un-migrated x25519 vaults are read-only, with a WARN: every write returns `AgeVaultError::ReadOnly`. `zeph vault migrate-pq` converts them and is never run implicitly. Contract: [[038-vault/spec]] §3.5.
 
 ## Env Backend
 
@@ -159,6 +159,9 @@ impl ArcAgeVaultProvider {
 Management interface:
 
 ```bash
+# Store a secret without showing it in the process listing
+cargo run -- vault set ZEPH_OPENAI_API_KEY --stdin < key-file
+
 # List all vault keys (names only, not values)
 cargo run -- vault list
 

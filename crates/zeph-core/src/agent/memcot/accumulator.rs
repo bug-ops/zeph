@@ -182,7 +182,11 @@ impl SemanticStateAccumulator {
                         let raw = response.trim().to_owned();
                         let cap = cfg.max_state_chars;
                         let new_buf = if raw.chars().count() > cap {
-                            zeph_common::text::truncate_chars(&raw, cap).to_owned()
+                            zeph_common::text::truncate_chars(
+                                &raw,
+                                zeph_common::text::CharLimit::new(cap),
+                            )
+                            .to_owned()
                         } else {
                             raw
                         };

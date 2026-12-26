@@ -73,6 +73,10 @@ impl UpdateCheckHandler {
     /// Panics if the underlying `reqwest` client cannot be constructed (unreachable in practice).
     #[must_use]
     pub fn new(current_version: &'static str, notify_tx: mpsc::Sender<String>) -> Self {
+        #[expect(
+            clippy::expect_used,
+            reason = "only a TLS backend or user-agent defect can fail here, documented under # Panics"
+        )]
         let http_client = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(10))
             .user_agent(format!("zeph/{current_version}"))

@@ -340,27 +340,16 @@ fn cluster_by_similarity(
     threshold: f32,
     min_cluster_size: usize,
 ) -> Vec<Vec<(i64, String, Vec<f32>)>> {
-    let n = embedded.len();
-    let mut assigned = vec![false; n];
+    let mut pending: Vec<&(i64, String, Vec<f32>)> = embedded.iter().collect();
     let mut clusters: Vec<Vec<(i64, String, Vec<f32>)>> = Vec::new();
 
-    for i in 0..n {
-        if assigned[i] {
-            continue;
-        }
-        let mut cluster = vec![embedded[i].clone()];
-        assigned[i] = true;
-
-        for j in (i + 1)..n {
-            if assigned[j] {
-                continue;
-            }
-            let sim = cosine_similarity(&embedded[i].2, &embedded[j].2);
-            if sim >= threshold {
-                cluster.push(embedded[j].clone());
-                assigned[j] = true;
-            }
-        }
+    while let Some((&seed, rest)) = pending.split_first() {
+        let (members, unassigned): (Vec<_>, Vec<_>) = rest
+            .iter()
+            .copied()
+            .partition(|other| cosine_similarity(&seed.2, &other.2) >= threshold);
+        let cluster: Vec<_> = std::iter::once(seed).chain(members).cloned().collect();
+        pending = unassigned;
 
         if cluster.len() >= min_cluster_size {
             clusters.push(cluster);

@@ -6,6 +6,7 @@
 //! [`FidelityConfig`] is serialised from the `[memory.fidelity]` section in `config.toml`.
 //! When `enabled = false` (the default) the fidelity scorer is a complete no-op.
 
+use crate::NonNegativeF32;
 use crate::fraction::UnitClosed;
 use crate::providers::ProviderName;
 use serde::{Deserialize, Serialize};
@@ -26,7 +27,7 @@ fn fidelity_lookahead_depth_default() -> u8 {
 ///
 /// let cfg = FidelityConfig::default();
 /// assert!(!cfg.enabled, "fidelity scoring is off by default");
-/// assert!((cfg.w_semantic - 0.3).abs() < f32::EPSILON);
+/// assert!((cfg.w_semantic.get() - 0.3).abs() < f32::EPSILON);
 /// ```
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default)]
@@ -37,13 +38,13 @@ pub struct FidelityConfig {
     ///
     /// Previously named `w_keyword` in config — that name is still accepted for compatibility.
     #[serde(alias = "w_keyword")]
-    pub w_semantic: f32,
+    pub w_semantic: NonNegativeF32,
     /// Recency weight.
-    pub w_temporal: f32,
+    pub w_temporal: NonNegativeF32,
     /// Role-based importance weight.
-    pub w_importance: f32,
+    pub w_importance: NonNegativeF32,
     /// Plan-hint relevance weight (active only when `planned_tools` is non-empty).
-    pub w_plan: f32,
+    pub w_plan: NonNegativeF32,
     /// Score threshold above which a message retains `Full` fidelity.
     pub full_threshold: UnitClosed,
     /// Score threshold above which a message is `Compressed` (not `Placeholder`).
@@ -51,7 +52,7 @@ pub struct FidelityConfig {
     /// Maximum tokens kept when rendering a `Compressed` message.
     pub compressed_max_tokens: usize,
     /// Budget ratio at which `AgeMem` triggers a proactive regrade.
-    pub regrade_threshold: f32,
+    pub regrade_threshold: UnitClosed,
     /// Minimum query length for semantic signal to be active.
     pub min_query_length: usize,
     /// Maximum number of messages scored per turn (performance cap).
@@ -186,14 +187,14 @@ impl Default for FidelityConfig {
     fn default() -> Self {
         Self {
             enabled: false,
-            w_semantic: 0.3,
-            w_temporal: 0.3,
-            w_importance: 0.2,
-            w_plan: 0.2,
+            w_semantic: const { NonNegativeF32::literal(0.3) },
+            w_temporal: const { NonNegativeF32::literal(0.3) },
+            w_importance: const { NonNegativeF32::literal(0.2) },
+            w_plan: const { NonNegativeF32::literal(0.2) },
             full_threshold: const { UnitClosed::literal(0.7) },
             compressed_threshold: const { UnitClosed::literal(0.3) },
             compressed_max_tokens: 50,
-            regrade_threshold: 0.6,
+            regrade_threshold: const { UnitClosed::literal(0.6) },
             min_query_length: 8,
             max_scored_messages: 500,
             exempt_tail_messages: 0,
@@ -228,8 +229,8 @@ mod tests {
         ";
         let cfg: FidelityConfig = toml::from_str(toml_str).unwrap();
         assert!(cfg.enabled);
-        assert!((cfg.w_semantic - 0.4).abs() < f32::EPSILON);
-        assert!((cfg.regrade_threshold - 0.7).abs() < f32::EPSILON);
+        assert!((cfg.w_semantic.get() - 0.4).abs() < f32::EPSILON);
+        assert!((cfg.regrade_threshold.get() - 0.7).abs() < f32::EPSILON);
     }
 
     #[test]
@@ -239,7 +240,7 @@ mod tests {
             w_keyword = 0.25
         ";
         let cfg: FidelityConfig = toml::from_str(toml_str).unwrap();
-        assert!((cfg.w_semantic - 0.25).abs() < f32::EPSILON);
+        assert!((cfg.w_semantic.get() - 0.25).abs() < f32::EPSILON);
     }
 
     #[test]
@@ -260,7 +261,7 @@ mod tests {
     #[test]
     fn deserialize_defaults_for_omitted_fields() {
         let cfg: FidelityConfig = toml::from_str("enabled = false").unwrap();
-        assert!((cfg.w_temporal - 0.3).abs() < f32::EPSILON);
+        assert!((cfg.w_temporal.get() - 0.3).abs() < f32::EPSILON);
         assert_eq!(cfg.compressed_max_tokens, 50);
         assert_eq!(cfg.max_scored_messages, 500);
     }

@@ -296,15 +296,8 @@ impl RouterProvider {
             );
             config.dim = 32;
         }
-        if config.decay_factor <= 0.0 || config.decay_factor > 1.0 {
-            tracing::warn!(
-                decay_factor = config.decay_factor,
-                "bandit: decay_factor out of (0.0, 1.0], clamping to 1.0"
-            );
-            config.decay_factor = 1.0;
-        }
-        if config.decay_factor < 1.0 {
-            state.apply_decay(config.decay_factor);
+        if config.decay_factor.get() < 1.0 {
+            state.apply_decay(config.decay_factor.get());
         }
         let known: std::collections::HashSet<String> = self
             .state
@@ -717,12 +710,12 @@ impl RouterProvider {
         &mut self,
         idx: usize,
         f: impl FnOnce(&mut AnyProvider) -> T,
-    ) -> T {
+    ) -> Option<T> {
         if let Some(providers) = Arc::get_mut(&mut self.state.providers) {
-            f(&mut providers[idx])
+            providers.get_mut(idx).map(f)
         } else {
             let mut v: Vec<_> = self.state.providers.iter().cloned().collect();
-            let out = f(&mut v[idx]);
+            let out = v.get_mut(idx).map(f);
             self.state.providers = Arc::from(v);
             out
         }
@@ -739,18 +732,18 @@ impl RouterProvider {
         &mut self,
         budget: Option<u32>,
     ) -> Result<(), LlmError> {
-        let idx =
-            self.capability_target_index()
-                .ok_or_else(|| LlmError::ModelCapabilityMismatch {
-                    provider: "router".to_owned(),
-                    message: "router has no configured providers".into(),
-                })?;
+        let no_providers = || LlmError::ModelCapabilityMismatch {
+            provider: "router".to_owned(),
+            message: "router has no configured providers".into(),
+        };
+        let idx = self.capability_target_index().ok_or_else(no_providers)?;
         tracing::debug!(
             target_idx = idx,
             strategy = ?self.strategy,
             "router: delegating set_thinking_budget to applicable inner provider"
         );
         self.with_target_provider_mut(idx, |p| p.set_thinking_budget(budget))
+            .ok_or_else(no_providers)?
     }
 
     /// Delegated implementation of [`crate::any::AnyProvider::apply_reasoning_effort`] for
@@ -764,18 +757,18 @@ impl RouterProvider {
         &mut self,
         effort: crate::any::ReasoningEffort,
     ) -> Result<(), LlmError> {
-        let idx =
-            self.capability_target_index()
-                .ok_or_else(|| LlmError::ModelCapabilityMismatch {
-                    provider: "router".to_owned(),
-                    message: "router has no configured providers".into(),
-                })?;
+        let no_providers = || LlmError::ModelCapabilityMismatch {
+            provider: "router".to_owned(),
+            message: "router has no configured providers".into(),
+        };
+        let idx = self.capability_target_index().ok_or_else(no_providers)?;
         tracing::debug!(
             target_idx = idx,
             strategy = ?self.strategy,
             "router: delegating apply_reasoning_effort to applicable inner provider"
         );
         self.with_target_provider_mut(idx, |p| p.apply_reasoning_effort(effort))
+            .ok_or_else(no_providers)?
     }
 
     /// Delegated implementation of [`crate::any::AnyProvider::current_thinking_budget`] for
@@ -783,7 +776,7 @@ impl RouterProvider {
     #[must_use]
     pub(crate) fn current_thinking_budget_delegated(&self) -> Option<u32> {
         let idx = self.capability_target_index()?;
-        self.state.providers[idx].current_thinking_budget()
+        self.state.providers.get(idx)?.current_thinking_budget()
     }
 
     /// Delegated implementation of [`crate::any::AnyProvider::current_reasoning_effort`] for
@@ -791,7 +784,7 @@ impl RouterProvider {
     #[must_use]
     pub(crate) fn current_reasoning_effort_delegated(&self) -> Option<String> {
         let idx = self.capability_target_index()?;
-        self.state.providers[idx].current_reasoning_effort()
+        self.state.providers.get(idx)?.current_reasoning_effort()
     }
 
     /// Delegated implementation of [`crate::any::AnyProvider::capability_delegation_advisory`]

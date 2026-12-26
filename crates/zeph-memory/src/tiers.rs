@@ -184,7 +184,9 @@ async fn run_promotion_sweep(
 
         stats.clusters_formed += 1;
 
-        let source_conv_id = cluster[0].0.conversation_id;
+        let Some(source_conv_id) = cluster.first().map(|(c, _)| c.conversation_id) else {
+            continue;
+        };
 
         match merge_cluster_and_promote(
             store,

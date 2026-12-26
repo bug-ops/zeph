@@ -845,7 +845,10 @@ impl ShadowSentinel {
             ProbeVerdict::Deny { reason } => {
                 format!(
                     "probe denied: {}",
-                    zeph_common::text::truncate_to_bytes_ref(reason, 120)
+                    zeph_common::text::truncate_to_bytes_ref(
+                        reason,
+                        zeph_common::text::ByteLimit::new(120)
+                    )
                 )
             }
             ProbeVerdict::Allow => format!("probe allowed {qualified_tool_id}"),

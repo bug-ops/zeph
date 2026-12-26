@@ -144,12 +144,12 @@ impl<C: Channel> Agent<C> {
         tool_results: &mut [Result<Option<zeph_tools::ToolOutput>, zeph_tools::ToolError>],
     ) -> Option<zeph_llm::provider::Message> {
         let mut pending_focus_checkpoint: Option<zeph_llm::provider::Message> = None;
-        for (idx, tc) in tool_calls.iter().enumerate() {
+        for (tc, slot) in tool_calls.iter().zip(tool_results) {
             let Some(builtin) = self.builtin_tool(tc.name.as_str()) else {
                 continue;
             };
             if self.builtin_denied(tc.name.as_str(), &tc.input) {
-                tool_results[idx] = Ok(Some(context_management_output(
+                *slot = Ok(Some(context_management_output(
                     tc.name.clone(),
                     denied_reply(tc.name.as_str()),
                 )));
@@ -180,7 +180,7 @@ impl<C: Channel> Agent<C> {
                     text
                 }
             };
-            tool_results[idx] = Ok(Some(context_management_output(tc.name.clone(), result)));
+            *slot = Ok(Some(context_management_output(tc.name.clone(), result)));
         }
         pending_focus_checkpoint
     }
@@ -196,7 +196,7 @@ impl<C: Channel> Agent<C> {
         cancel: &tokio_util::sync::CancellationToken,
         tool_results: &mut [Result<Option<zeph_tools::ToolOutput>, zeph_tools::ToolError>],
     ) {
-        for (idx, tc) in tool_calls.iter().enumerate() {
+        for (idx, (tc, slot)) in tool_calls.iter().zip(tool_results).enumerate() {
             if self.builtin_tool(tc.name.as_str()) != Some(BuiltinTool::AskUser)
                 || self.builtin_denied(tc.name.as_str(), &tc.input)
             {
@@ -205,7 +205,7 @@ impl<C: Channel> Agent<C> {
             let reply = self
                 .handle_ask_user(tc, blocked.get(idx).copied().unwrap_or(false), cancel)
                 .await;
-            tool_results[idx] = Ok(Some(user_answer_output(tc.name.clone(), reply)));
+            *slot = Ok(Some(user_answer_output(tc.name.clone(), reply)));
         }
     }
 
@@ -282,7 +282,8 @@ impl<C: Channel> Agent<C> {
 
         for (result, (part_idx, _, _)) in compressed.iter().zip(indexed_texts.iter()) {
             if result.method != CompressionMethod::PassThrough
-                && let MessagePart::ToolResult { content, .. } = &mut result_parts[*part_idx]
+                && let Some(MessagePart::ToolResult { content, .. }) =
+                    result_parts.get_mut(*part_idx)
             {
                 content.clone_from(&result.text);
                 tokens_saved = tokens_saved.saturating_add(

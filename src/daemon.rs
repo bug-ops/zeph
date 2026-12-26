@@ -552,8 +552,8 @@ where
     .with_hybrid_search(config.skills.hybrid_search)
     .with_rl_routing(
         config.skills.rl_routing_enabled,
-        config.skills.rl_learning_rate,
-        config.skills.rl_weight,
+        config.skills.rl_learning_rate.get(),
+        config.skills.rl_weight.get(),
         config.skills.rl_persist_interval,
         config.skills.rl_warmup_updates,
     )
@@ -1352,8 +1352,6 @@ pub(crate) async fn run_daemon(
     #[cfg(feature = "classifiers")]
     let agent = agent_setup::apply_three_class_classifier(agent, config);
     #[cfg(feature = "classifiers")]
-    let agent = agent_setup::apply_pii_classifier(agent, config);
-    #[cfg(feature = "classifiers")]
     let agent = agent_setup::apply_pii_ner_classifier(agent, config);
     let agent = agent_setup::apply_causal_analyzer_with_cfg(
         agent,
@@ -1456,12 +1454,14 @@ pub(crate) async fn run_daemon(
     let mut supervisor = DaemonSupervisor::new(&config.daemon, shutdown_rx.clone());
 
     let shutdown_tx_signal = shutdown_tx.clone();
+    #[cfg(unix)]
+    let mut sigterm = anyhow::Context::context(
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()),
+        "failed to register SIGTERM handler",
+    )?;
     let signal_fut = async move {
         #[cfg(unix)]
         {
-            let mut sigterm =
-                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-                    .expect("failed to register SIGTERM handler");
             tokio::select! {
                 _ = tokio::signal::ctrl_c() => {
                     tracing::info!("received Ctrl-C, initiating daemon shutdown");
@@ -1819,9 +1819,9 @@ mod tests {
         let conversation_id = memory.sqlite().create_conversation().await.unwrap();
 
         let mut config = Config::default();
-        config.skills.disambiguation_threshold = 0.77;
+        config.skills.disambiguation_threshold = const { zeph_config::UnitClosed::literal(0.77) };
         config.skills.two_stage_matching = true;
-        config.skills.confusability_threshold = 0.42;
+        config.skills.confusability_threshold = const { zeph_config::UnitClosed::literal(0.42) };
 
         let skill_meta = zeph_skills::loader::SkillMeta::new(
             zeph_common::SkillName::parse("solo-skill").unwrap(),
@@ -1986,7 +1986,7 @@ mod tests {
         let mut config = Config::default();
         config.skills.group_structured = true;
         config.skills.support_similarity_threshold = zeph_config::UnitClosed::literal(0.73);
-        config.skills.min_injection_score = 0.35;
+        config.skills.min_injection_score = const { zeph_config::FiniteF32::literal(0.35) };
 
         let skill_meta = zeph_skills::loader::SkillMeta::new(
             zeph_common::SkillName::parse("solo-skill").unwrap(),

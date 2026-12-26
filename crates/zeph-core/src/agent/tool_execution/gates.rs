@@ -258,17 +258,18 @@ impl<C: Channel> Agent<C> {
 
         calls
             .iter()
-            .enumerate()
-            .map(|(idx, call)| {
+            .zip(policy_blocked)
+            .zip(repeated)
+            .map(|((call, blocked), repeated)| {
                 if task_allowlist.is_some_and(|allowed| {
                     !allowed.contains(&zeph_subagent::normalize_tool_id(call.tool_id.as_str()))
                 }) {
                     Some(GateRefusal::NotInTaskAllowlist)
                 } else if quota_blocked {
                     Some(GateRefusal::QuotaExceeded { max })
-                } else if policy_blocked[idx] {
+                } else if blocked {
                     Some(GateRefusal::PreExecutionBlocked)
-                } else if repeated[idx] {
+                } else if repeated {
                     Some(GateRefusal::Repeated)
                 } else {
                     None
@@ -306,7 +307,7 @@ impl<C: Channel> Agent<C> {
             return pre_exec_blocked;
         }
         let recorder = self.pre_dispatch_block_recorder();
-        for (idx, call) in calls.iter().enumerate() {
+        for (call, blocked) in calls.iter().zip(&mut pre_exec_blocked) {
             if self.is_gate_exempt(call.tool_id.as_str()) {
                 continue;
             }
@@ -329,7 +330,7 @@ impl<C: Channel> Agent<C> {
                         async move { logger.log(&entry).await },
                     );
                 }
-                pre_exec_blocked[idx] = true;
+                *blocked = true;
             }
         }
         pre_exec_blocked
@@ -343,8 +344,8 @@ impl<C: Channel> Agent<C> {
         let Some(ref allowlist) = self.runtime.config.channel_tool_allowlist else {
             return;
         };
-        for (idx, call) in calls.iter().enumerate() {
-            if pre_exec_blocked[idx] || self.is_gate_exempt(call.tool_id.as_str()) {
+        for (call, blocked) in calls.iter().zip(pre_exec_blocked) {
+            if *blocked || self.is_gate_exempt(call.tool_id.as_str()) {
                 continue;
             }
             if !allowlist.iter().any(|t| t == call.tool_id.as_str()) {
@@ -358,7 +359,7 @@ impl<C: Channel> Agent<C> {
                         call.tool_id
                     ),
                 );
-                pre_exec_blocked[idx] = true;
+                *blocked = true;
             }
         }
     }

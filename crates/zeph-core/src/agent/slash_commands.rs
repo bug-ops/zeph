@@ -1186,7 +1186,7 @@ async fn handle_conv_list(store: &zeph_session::SessionStore) -> Result<String, 
             out,
             "{:<38} {:<30} {:<9} {:>6} {:<24}",
             s.session_id,
-            crate::text::truncate_to_chars(title, 30),
+            crate::text::truncate_to_chars(title, zeph_common::text::CharLimit::new(30)),
             s.status.as_str(),
             s.event_count,
             s.updated_at

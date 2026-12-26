@@ -46,7 +46,7 @@ use crate::{
 
 use super::{
     data::{Action, Domain, EvaluationCriteria},
-    envs::{ActionTrace, RecordedToolCall, SnapshotableEnv},
+    envs::{ActionTrace, RecordedToolCall, SnapshotableEnv, lock},
 };
 
 /// Evaluates agent tool-call traces against tau2-bench gold actions.
@@ -109,7 +109,7 @@ impl TauBenchEvaluator {
 
 impl Evaluator for TauBenchEvaluator {
     fn evaluate(&self, scenario: &Scenario, _agent_response: &str) -> EvalResult {
-        let recorded = self.trace.lock().expect("trace mutex poisoned").clone();
+        let recorded = lock(&self.trace).clone();
 
         let total = self.gold_actions.len();
         if total == 0 {

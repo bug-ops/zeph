@@ -769,7 +769,7 @@ fn verify_and_extract_messages(
         return Ok((entries.into_iter().map(|e| e.message).collect(), None));
     };
 
-    for (offset, entry) in entries[chain_start..].iter().enumerate() {
+    for (offset, entry) in entries.iter().skip(chain_start).enumerate() {
         if entry.chain.is_none() {
             return Err(SubAgentError::Integrity(format!(
                 "transcript '{}' entry at chained-region position {offset} is missing its \
@@ -789,7 +789,7 @@ fn verify_and_extract_messages(
     };
 
     let mut chained: Vec<(Vec<u8>, ChainHash)> = Vec::with_capacity(entries.len() - chain_start);
-    for entry in &entries[chain_start..] {
+    for entry in entries.iter().skip(chain_start) {
         let stored_hex = entry.chain.as_deref().unwrap_or_default();
         let stored = ChainHash::from_hex(stored_hex).map_err(|_| {
             SubAgentError::Integrity(format!(

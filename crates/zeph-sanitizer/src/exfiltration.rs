@@ -59,6 +59,10 @@ pub use zeph_config::ExfiltrationGuardConfig;
 /// The scheme is matched case-insensitively (`(?i)`) and is optional — a scheme-relative
 /// destination (`//evil.com/x.gif`) is treated the same as an explicit `https://` one, since
 /// both resolve to an attacker-controlled origin when rendered.
+#[expect(
+    clippy::expect_used,
+    reason = "constant pattern, compiled by the tests"
+)]
 static MARKDOWN_IMAGE_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r#"(?i)!\[([^\]]*)\]\(\s*(?:<((?:https?:)?//[^>]+)>|((?:https?:)?//[^)\s]+))(?:\s+(?:"(?:\\.|[^"])*"|'[^']*'|\([^)]*\)))?\s*\)"#,
@@ -75,12 +79,20 @@ static MARKDOWN_IMAGE_RE: LazyLock<Regex> = LazyLock::new(|| {
 ///
 /// The scheme is matched case-insensitively and is optional, so scheme-relative
 /// destinations (`//evil.com/img`) are captured alongside explicit `https://` ones.
+#[expect(
+    clippy::expect_used,
+    reason = "constant pattern, compiled by the tests"
+)]
 static REFERENCE_DEF_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?im)^\[([^\]]+)\]:\s*(?:<((?:https?:)?//[^>]+)>|((?:https?:)?//\S+))")
         .expect("valid REFERENCE_DEF_RE")
 });
 
 /// Matches reference-style image usages: `![alt][ref]`
+#[expect(
+    clippy::expect_used,
+    reason = "constant pattern, compiled by the tests"
+)]
 static REFERENCE_USAGE_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"!\[([^\]]*)\]\[([^\]]+)\]").expect("valid REFERENCE_USAGE_RE"));
 
@@ -93,6 +105,10 @@ static REFERENCE_USAGE_RE: LazyLock<Regex> =
 ///
 /// Matches from this regex must be passed through [`normalize_url_for_matching`] before being
 /// inserted into or looked up in a `flagged_urls` set — see that function's doc comment for why.
+#[expect(
+    clippy::expect_used,
+    reason = "constant pattern, compiled by the tests"
+)]
 static URL_EXTRACT_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"(?i)(?:https?:)?//[^\s"'<>]+"#).expect("valid URL_EXTRACT_RE"));
 
@@ -105,6 +121,10 @@ static URL_EXTRACT_RE: LazyLock<Regex> =
 /// The `(?i)` flag also makes the scheme case-insensitive, and the scheme is optional so
 /// scheme-relative `src` values (`//evil.com/track.gif`) are matched too — both are
 /// HTML5-legal and render identically to an explicit `https://` URL.
+#[expect(
+    clippy::expect_used,
+    reason = "constant pattern, compiled by the tests"
+)]
 static HTML_IMG_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r#"(?i)<img\b[^>]*\bsrc\s*=\s*(?:["']((?:https?:)?//[^"']+)["']|((?:https?:)?//[^\s>]+))[^>]*>"#,
@@ -122,6 +142,10 @@ static HTML_IMG_RE: LazyLock<Regex> = LazyLock::new(|| {
 ///   (U+00AD), Mongolian vowel separator (U+180E), and the entire TAGS block (U+E0000–E007F).
 /// - U+034F (COMBINING GRAPHEME JOINER, category Mn): invisible combining mark; not in `\p{Cf}`,
 ///   added explicitly.
+#[expect(
+    clippy::expect_used,
+    reason = "constant pattern, compiled by the tests"
+)]
 static UNICODE_BYPASS_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"!(?:[\p{Cf}\x{034F}])+\[").expect("valid UNICODE_BYPASS_RE"));
 
@@ -256,12 +280,8 @@ impl ExfiltrationGuard {
         let mut replacement = String::new();
         let mut last_end = 0usize;
         for cap in MARKDOWN_IMAGE_RE.captures_iter(text) {
-            let m = cap.get(0).expect("full match");
-            let raw_url = cap
-                .get(2)
-                .or_else(|| cap.get(3))
-                .expect("url group")
-                .as_str();
+            let m = cap.get_match();
+            let (_, [_alt, raw_url]) = cap.extract();
             let url = percent_decode_url(raw_url);
 
             if is_external_url(&url) {
@@ -281,8 +301,8 @@ impl ExfiltrationGuard {
         let mut ref_defs: std::collections::HashMap<String, String> =
             std::collections::HashMap::new();
         for cap in REFERENCE_DEF_RE.captures_iter(&result) {
-            let label = cap.get(1).expect("label").as_str().to_lowercase();
-            let raw_url = cap.get(2).or_else(|| cap.get(3)).expect("url").as_str();
+            let (_, [label, raw_url]) = cap.extract();
+            let label = label.to_lowercase();
             let url = percent_decode_url(raw_url);
             if is_external_url(&url) {
                 ref_defs.insert(label, url);
@@ -294,8 +314,9 @@ impl ExfiltrationGuard {
             let mut cleaned = String::with_capacity(result.len());
             let mut last_end = 0usize;
             for cap in REFERENCE_USAGE_RE.captures_iter(&result) {
-                let m = cap.get(0).expect("full match");
-                let label = cap.get(2).expect("label").as_str().to_lowercase();
+                let m = cap.get_match();
+                let (_, [_alt, label]) = cap.extract();
+                let label = label.to_lowercase();
                 if let Some(url) = ref_defs.get(&label) {
                     cleaned.push_str(segment(&result, last_end..m.start()));
                     let _ = write!(cleaned, "[image removed: {url}]");
@@ -314,7 +335,8 @@ impl ExfiltrationGuard {
             for line in result.split('\n') {
                 let mut keep = true;
                 for cap in REFERENCE_DEF_RE.captures_iter(line) {
-                    let label = cap.get(1).expect("label").as_str().to_lowercase();
+                    let (_, [label, _url]) = cap.extract();
+                    let label = label.to_lowercase();
                     if ref_defs.contains_key(&label) {
                         keep = false;
                         break;
@@ -336,13 +358,9 @@ impl ExfiltrationGuard {
         let mut html_result = String::with_capacity(result.len());
         let mut html_last_end = 0usize;
         for cap in HTML_IMG_RE.captures_iter(&result) {
-            let m = cap.get(0).expect("full match");
-            let url = cap
-                .get(1)
-                .or_else(|| cap.get(2))
-                .expect("src url group")
-                .as_str()
-                .to_owned();
+            let m = cap.get_match();
+            let (_, [url]) = cap.extract();
+            let url = url.to_owned();
             tracing::warn!(url = %url, "HTML img tag with external URL stripped from LLM output");
             html_result.push_str(segment(&result, html_last_end..m.start()));
             let _ = write!(html_result, "[image removed: {url}]");
@@ -513,13 +531,10 @@ fn percent_decode_url(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     let bytes = raw.as_bytes();
     let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%'
-            && i + 2 < bytes.len()
-            && let (Some(hi), Some(lo)) = (
-                (bytes[i + 1] as char).to_digit(16),
-                (bytes[i + 2] as char).to_digit(16),
-            )
+    while let Some(&current) = bytes.get(i) {
+        if current == b'%'
+            && let Some(&[high, low]) = bytes.get(i + 1..i + 3)
+            && let (Some(hi), Some(lo)) = ((high as char).to_digit(16), (low as char).to_digit(16))
         {
             #[expect(
                 clippy::cast_possible_truncation,
@@ -530,7 +545,7 @@ fn percent_decode_url(raw: &str) -> String {
             i += 3;
             continue;
         }
-        out.push(bytes[i] as char);
+        out.push(current as char);
         i += 1;
     }
     out

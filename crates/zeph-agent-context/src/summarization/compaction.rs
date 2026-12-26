@@ -261,8 +261,8 @@ fn partition_messages_for_compaction(
     compact_end: usize,
 ) -> (Vec<Message>, Vec<Message>, Vec<Message>) {
     let floor = context_floor(summ.messages);
-    let pinned: Vec<Message> = summ.messages[floor..compact_end]
-        .iter()
+    let drained = || summ.messages.iter().take(compact_end).skip(floor);
+    let pinned: Vec<Message> = drained()
         .filter(|m| m.metadata.focus_pinned)
         .cloned()
         .collect();
@@ -279,22 +279,23 @@ fn partition_messages_for_compaction(
     };
 
     if !is_subgoal {
-        let to_compact = summ.messages[floor..compact_end]
-            .iter()
-            .filter(|m| is_compactable(m))
-            .cloned()
-            .collect();
+        let to_compact = drained().filter(|m| is_compactable(m)).cloned().collect();
         return (pinned, vec![], to_compact);
     }
 
     let preserved = subgoal_preserved_indices(summ, compact_end);
     let active_subgoal = preserved
         .iter()
-        .map(|&i| summ.messages[i].clone())
+        .filter_map(|&i| summ.messages.get(i).cloned())
         .collect();
-    let to_compact = (floor..compact_end)
-        .filter(|i| !preserved.contains(i))
-        .map(|i| &summ.messages[i])
+    let to_compact = summ
+        .messages
+        .iter()
+        .enumerate()
+        .take(compact_end)
+        .skip(floor)
+        .filter(|(i, _)| !preserved.contains(i))
+        .map(|(_, m)| m)
         .filter(|m| is_compactable(m))
         .cloned()
         .collect();
@@ -312,21 +313,28 @@ fn subgoal_preserved_indices(
     compact_end: usize,
 ) -> BTreeSet<usize> {
     let messages: &[Message] = summ.messages;
-    let mut preserved: BTreeSet<usize> = (context_floor(messages)..compact_end)
-        .filter(|&i| {
-            !messages[i].metadata.focus_pinned
+    let mut preserved: BTreeSet<usize> = messages
+        .iter()
+        .enumerate()
+        .take(compact_end)
+        .skip(context_floor(messages))
+        .filter(|(_, m)| {
+            !m.metadata.focus_pinned
                 && matches!(
-                    summ.subgoal_registry.subgoal_state(&messages[i]),
+                    summ.subgoal_registry.subgoal_state(m),
                     Some(SubgoalState::Active)
                 )
         })
+        .map(|(i, _)| i)
         .collect();
 
     loop {
         let partners: Vec<usize> = preserved
             .iter()
             .filter_map(|&i| tool_pair_partner(messages, i, compact_end))
-            .filter(|&p| !messages[p].metadata.focus_pinned && !preserved.contains(&p))
+            .filter(|&p| {
+                messages.get(p).is_some_and(|m| !m.metadata.focus_pinned) && !preserved.contains(&p)
+            })
             .collect();
         if partners.is_empty() {
             return preserved;
@@ -342,7 +350,7 @@ fn subgoal_preserved_indices(
 /// Index of the message paired with `messages[i]` through a `ToolUse`/`ToolResult` hand-off,
 /// skipping `System` messages and staying inside `[1, compact_end)`.
 fn tool_pair_partner(messages: &[Message], i: usize, compact_end: usize) -> Option<usize> {
-    let msg = &messages[i];
+    let msg = messages.get(i)?;
     let carries = |m: &Message, want_result: bool| {
         m.parts.iter().any(|p| match p {
             MessagePart::ToolResult { .. } => want_result,
@@ -352,12 +360,23 @@ fn tool_pair_partner(messages: &[Message], i: usize, compact_end: usize) -> Opti
     };
     match msg.role {
         Role::User if carries(msg, true) => {
-            let p = (1..i).rev().find(|&j| messages[j].role != Role::System)?;
-            (messages[p].role == Role::Assistant && carries(&messages[p], false)).then_some(p)
+            let (p, prev) = messages
+                .iter()
+                .enumerate()
+                .take(i)
+                .skip(1)
+                .rev()
+                .find(|(_, m)| m.role != Role::System)?;
+            (prev.role == Role::Assistant && carries(prev, false)).then_some(p)
         }
         Role::Assistant if carries(msg, false) => {
-            let n = (i + 1..compact_end).find(|&j| messages[j].role != Role::System)?;
-            (messages[n].role == Role::User && carries(&messages[n], true)).then_some(n)
+            let (n, next) = messages
+                .iter()
+                .enumerate()
+                .take(compact_end)
+                .skip(i + 1)
+                .find(|(_, m)| m.role != Role::System)?;
+            (next.role == Role::User && carries(next, true)).then_some(n)
         }
         _ => None,
     }

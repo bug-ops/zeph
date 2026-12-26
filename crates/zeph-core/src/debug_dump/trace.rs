@@ -592,12 +592,18 @@ pub fn serialize_otlp_json<S: std::hash::BuildHasher>(
                 }
             });
 
-            if let Some(parent) = s.parent_span_id {
-                obj["parentSpanId"] = serde_json::json!(hex8(parent));
+            if let Some(parent) = s.parent_span_id
+                && let Some(fields) = obj.as_object_mut()
+            {
+                fields.insert("parentSpanId".to_owned(), serde_json::json!(hex8(parent)));
             }
 
-            if let SpanStatus::Error { message } = &s.status {
-                obj["status"]["message"] = serde_json::json!(message);
+            if let SpanStatus::Error { message } = &s.status
+                && let Some(status) = obj
+                    .get_mut("status")
+                    .and_then(serde_json::Value::as_object_mut)
+            {
+                status.insert("message".to_owned(), serde_json::json!(message));
             }
 
             obj

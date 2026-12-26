@@ -374,11 +374,7 @@ async fn spawn_graph_extraction_prunes_finished_tokens_on_next_spawn() {
         CancellationToken::new(),
     );
 
-    let tracked = memory
-        .graph_cancel
-        .lock()
-        .expect("graph_cancel mutex poisoned")
-        .len();
+    let tracked = memory.graph_cancel.lock().len();
     assert_eq!(
         tracked, 1,
         "finished extraction's token must be pruned, leaving only the live one"
@@ -475,7 +471,7 @@ async fn memory_with_in_memory_vector_store() -> (
         query_sensitive_cost: false,
         five_signal: None,
         embed_timeout: std::time::Duration::from_secs(5),
-        graph_cancel: std::sync::Mutex::new(Vec::new()),
+        graph_cancel: parking_lot::Mutex::new(Vec::new()),
     };
 
     (memory, embedding_store)

@@ -34,6 +34,10 @@ fn qdrant_image() -> GenericImage {
         .with_exposed_port(QDRANT_GRPC_PORT)
 }
 
+#[expect(
+    clippy::unwrap_used,
+    reason = "integration test setup: a failure aborts the test"
+)]
 async fn setup() -> (
     GraphStore,
     EmbeddingStore,
@@ -55,6 +59,10 @@ async fn setup() -> (
 ///
 /// Returns `(entity_id, point_id)`. The `point_id` is set in `qdrant_point_id` so that
 /// `qdrant_point_ids_for_entities` can find it.
+#[expect(
+    clippy::unwrap_used,
+    reason = "integration test setup: a failure aborts the test"
+)]
 async fn seed_entity(
     graph: &GraphStore,
     embeddings: &EmbeddingStore,

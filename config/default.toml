@@ -128,7 +128,7 @@ embedding_model = "qwen3-embedding"
 # Google Gemini
 # [[llm.providers]]
 # type = "gemini"
-# model = "gemini-2.0-flash"
+# model = "gemini-3.6-flash"
 # max_tokens = 8192
 # embedding_model = "text-embedding-004"
 # thinking_level = "low"                # minimal, low, medium, high (Gemini 3+)
@@ -1402,6 +1402,8 @@ timeout_ms = 5000
 injection_model = "protectai/deberta-v3-small-prompt-injection-v2"
 # Minimum classifier score (0.0–1.0) to treat a result as injection. Conservative default.
 injection_threshold = 0.8
+# NER PII detection on tool output, merged with [security.pii_filter]. false keeps only the regex filter.
+pii_enabled = true
 # HuggingFace repo ID for the NER model used by CandleNerClassifier (piiranha by default).
 # Used when detector_mode = "model" and detector_model in [skills.learning] is empty.
 ner_model = "iiiorg/piiranha-v1-detect-personal-information"

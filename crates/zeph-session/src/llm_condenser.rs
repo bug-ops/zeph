@@ -112,15 +112,23 @@ impl Condenser for LlmCondenser {
             .map(|(i, _)| i)
             .collect();
 
-        if boundaries.len() <= self.keep_recent {
+        let Some(&cutoff) = boundaries
+            .len()
+            .checked_sub(self.keep_recent)
+            .filter(|&first_kept| first_kept > 0)
+            .and_then(|first_kept| boundaries.get(first_kept))
+        else {
             return Err(SessionError::CondensationOverlap(format!(
                 "not enough events to condense: {} message(s) available, keep_recent={}",
                 boundaries.len(),
                 self.keep_recent
             )));
-        }
+        };
 
-        let cutoff = boundaries[boundaries.len() - self.keep_recent];
+        #[expect(
+            clippy::indexing_slicing,
+            reason = "`cutoff` is the index of an element of `uncondensed`"
+        )]
         let to_condense = &uncondensed[..cutoff];
         let lo = to_condense
             .first()

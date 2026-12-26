@@ -198,7 +198,9 @@ fn collect_message_lines_from(
     for (group_pos, group) in groups.iter().enumerate() {
         match group {
             MessageGroup::Single { idx, msg } => {
-                message_line_starts[*idx] = lines.len();
+                if let Some(start) = message_line_starts.get_mut(*idx) {
+                    *start = lines.len();
+                }
                 let accent = match msg.role {
                     MessageRole::User => theme.user_message,
                     MessageRole::Assistant => theme.assistant_accent,
@@ -316,8 +318,12 @@ fn collect_message_lines_from(
                 // Grouped members render as one folded cell — every member's original
                 // index shares the same anchor line (the group's start), since that is
                 // the closest visible anchor for a match inside any one of them.
-                for member_offset in 0..members.len() {
-                    message_line_starts[*start_idx + member_offset] = lines.len();
+                for start in message_line_starts
+                    .iter_mut()
+                    .skip(*start_idx)
+                    .take(members.len())
+                {
+                    *start = lines.len();
                 }
                 let role_changed = prev_role != Some(MessageRole::Tool);
                 if role_changed {
@@ -325,9 +331,10 @@ fn collect_message_lines_from(
                         lines.push(Line::default());
                     }
                     // invariant: group_messages guarantees len >= 2
-                    let first_ts = &members[0].timestamp;
-                    let sep_text = format!("── {first_ts} Tool ──");
-                    lines.push(Line::from(Span::styled(sep_text, theme.turn_separator)));
+                    if let Some(first) = members.first() {
+                        let sep_text = format!("── {} Tool ──", first.timestamp);
+                        lines.push(Line::from(Span::styled(sep_text, theme.turn_separator)));
+                    }
                 } else if group_pos > 0 {
                     lines.push(Line::default());
                 }
@@ -435,14 +442,17 @@ fn highlight_span(
     let mut seg_start = 0usize;
     let mut i = 0usize;
     while i + qlen <= n {
-        let is_match = (0..qlen).all(|k| {
-            positions[i + k]
-                .1
-                .to_lowercase()
-                .eq(query_chars[k].to_lowercase())
-        });
-        if is_match {
-            let match_start = positions[i].0;
+        let match_start = positions
+            .get(i..i + qlen)
+            .filter(|window| {
+                window
+                    .iter()
+                    .zip(query_chars)
+                    .all(|((_, c), query)| c.to_lowercase().eq(query.to_lowercase()))
+            })
+            .and_then(|window| window.first())
+            .map(|&(byte, _)| byte);
+        if let Some(match_start) = match_start {
             let match_end = positions
                 .get(i + qlen)
                 .map_or(content.len(), |(byte, _)| *byte);
@@ -592,10 +602,9 @@ fn render_chat_message(
         } else {
             indent.clone()
         };
-        let pfx_style = if is_assistant && !spans.is_empty() {
-            spans[0].style
-        } else {
-            base_style
+        let pfx_style = match spans.first() {
+            Some(first) if is_assistant => first.style,
+            _ => base_style,
         };
         line_spans.push(Span::styled(pfx, pfx_style));
         line_spans.extend(spans.iter().cloned());
@@ -690,8 +699,7 @@ enum MessageGroup<'a> {
 fn group_messages(messages: &[crate::app::ChatMessage]) -> Vec<MessageGroup<'_>> {
     let mut groups = Vec::new();
     let mut i = 0;
-    while i < messages.len() {
-        let msg = &messages[i];
+    while let Some(msg) = messages.get(i) {
         if msg.role != MessageRole::Tool || msg.streaming {
             groups.push(MessageGroup::Single { idx: i, msg });
             i += 1;
@@ -713,8 +721,7 @@ fn group_messages(messages: &[crate::app::ChatMessage]) -> Vec<MessageGroup<'_>>
         let start_idx = i;
         let mut members: Vec<&crate::app::ChatMessage> = vec![msg];
         i += 1;
-        while i < messages.len() {
-            let next = &messages[i];
+        while let Some(next) = messages.get(i) {
             if next.role != MessageRole::Tool || next.streaming {
                 break;
             }
@@ -730,10 +737,10 @@ fn group_messages(messages: &[crate::app::ChatMessage]) -> Vec<MessageGroup<'_>>
             members.push(next);
             i += 1;
         }
-        if members.len() == 1 {
+        if let &[only] = members.as_slice() {
             groups.push(MessageGroup::Single {
                 idx: start_idx,
-                msg: members[0],
+                msg: only,
             });
         } else {
             groups.push(MessageGroup::Grouped {
@@ -911,24 +918,23 @@ fn render_tool_message(
             if show_all {
                 lines.extend(wrapped);
             } else {
-                let head = wrapped[..TOOL_OUTPUT_HEAD].to_vec();
-                let tail = wrapped[total_visual - TOOL_OUTPUT_TAIL..].to_vec();
                 let hidden = total_visual - TOOL_OUTPUT_HEAD - TOOL_OUTPUT_TAIL;
-                lines.extend(head);
+                let mut rest = wrapped.into_iter();
+                lines.extend(rest.by_ref().take(TOOL_OUTPUT_HEAD));
                 lines.push(Line::from(Span::styled(
                     format!("{indent}... ({hidden} lines hidden, press 'e' to expand)"),
                     dim,
                 )));
-                lines.extend(tail);
+                lines.extend(rest.skip(hidden));
             }
         }
         return;
     }
 
     // Output lines (everything after the command header)
-    if content_lines.len() > 1 {
-        let output_lines = &content_lines[1..];
-
+    if let Some((_, output_lines)) = content_lines.split_first()
+        && !output_lines.is_empty()
+    {
         if tool_density == ToolDensity::Compact && !tool_expanded {
             let line_count = output_lines.len();
             let noun = if line_count == 1 { "line" } else { "lines" };
@@ -939,14 +945,14 @@ fn render_tool_message(
             return;
         }
 
-        let has_diagnostics = tool_expanded
-            && msg.kept_lines.is_some()
-            && !msg.kept_lines.as_ref().unwrap().is_empty();
+        let diagnostics = msg
+            .kept_lines
+            .as_ref()
+            .filter(|kept| tool_expanded && !kept.is_empty());
 
         let mut wrapped: Vec<Line<'static>> = Vec::new();
-        if has_diagnostics {
-            let kept_set: std::collections::HashSet<usize> =
-                msg.kept_lines.as_ref().unwrap().iter().copied().collect();
+        if let Some(kept) = diagnostics {
+            let kept_set: std::collections::HashSet<usize> = kept.iter().copied().collect();
             for (raw_idx, line) in output_lines.iter().enumerate() {
                 let is_kept = kept_set.contains(&raw_idx);
                 let line_style = if is_kept {
@@ -985,11 +991,10 @@ fn render_tool_message(
             if show_all {
                 lines.extend(wrapped);
             } else {
-                let head = wrapped[..TOOL_OUTPUT_HEAD].to_vec();
-                let tail = wrapped[total_visual - TOOL_OUTPUT_TAIL..].to_vec();
                 let hidden = total_visual - TOOL_OUTPUT_HEAD - TOOL_OUTPUT_TAIL;
                 let stats_style = Style::default().fg(ratatui::style::Color::Indexed(243));
-                lines.extend(head);
+                let mut rest = wrapped.into_iter();
+                lines.extend(rest.by_ref().take(TOOL_OUTPUT_HEAD));
                 let mut ellipsis_spans = vec![Span::styled(
                     format!("{indent}... ({hidden} lines hidden, press 'e' to expand)"),
                     dim,
@@ -998,7 +1003,7 @@ fn render_tool_message(
                     ellipsis_spans.push(Span::styled(format!(" | {stats}"), stats_style));
                 }
                 lines.push(Line::from(ellipsis_spans));
-                lines.extend(tail);
+                lines.extend(rest.skip(hidden));
             }
         }
     }
@@ -1289,8 +1294,8 @@ impl<'t> MdRenderer<'t> {
 
         let mut col_widths = vec![3usize; col_count];
         for row in &self.table_rows {
-            for (ci, cell) in row.iter().enumerate() {
-                col_widths[ci] = col_widths[ci].max(cell.width());
+            for (col_width, cell) in col_widths.iter_mut().zip(row) {
+                *col_width = (*col_width).max(cell.width());
             }
         }
 
@@ -1503,12 +1508,12 @@ fn wrap_spans(spans: Vec<Span<'static>>, max_width: usize) -> Vec<Line<'static>>
             // Greedily take chars whose total display width fits within `space`.
             let mut chunk = String::new();
             let mut chunk_width = 0;
-            while pos < chars.len() {
-                let cw = chars[pos].width().unwrap_or(0);
+            while let Some(&ch) = chars.get(pos) {
+                let cw = ch.width().unwrap_or(0);
                 if chunk_width + cw > space {
                     break;
                 }
-                chunk.push(chars[pos]);
+                chunk.push(ch);
                 chunk_width += cw;
                 pos += 1;
             }
@@ -1597,7 +1602,7 @@ impl App {
         let content_total = lines.len();
         let padded_total = content_total.max(inner_height);
         let padding = padded_total - content_total;
-        let start = starts[msg_idx] + padding;
+        let start = starts.get(msg_idx)? + padding;
         let max_scroll = padded_total.saturating_sub(inner_height);
         Some(max_scroll.saturating_sub(start))
     }

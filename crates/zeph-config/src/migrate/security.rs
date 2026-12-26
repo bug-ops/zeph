@@ -10,7 +10,7 @@
 //! `[security.causal_ipi] provider` could hold a type string too; an unknown name there is rejected
 //! at startup (#7301), so it is rewritten to the entry name as well.
 
-use toml_edit::{DocumentMut, Item, TableLike, Value};
+use toml_edit::{DocumentMut, Item, Key, TableLike, Value};
 
 use super::{MigrateError, MigrationResult, insert_after_section, insert_below_header};
 
@@ -354,9 +354,151 @@ pub fn migrate_trajectory_inheritance_factor(
     })
 }
 
+/// Removes the `[classifiers] pii_enabled = false` that the former `--init` wizard wrote by
+/// default, so NER PII detection stays on after the upgrade (#7516).
+///
+/// Only a section that still carries `pii_ner_max_chars`, which every config written by that
+/// wizard has, is touched. [`migrate_pii_ner_max_bytes`] renames the key and therefore has to
+/// run after this step; later runs keep a `false` the user sets on purpose.
+///
+/// # Errors
+///
+/// Returns [`MigrateError`] when `toml_src` is not valid TOML.
+///
+/// # Examples
+///
+/// ```
+/// use zeph_config::migrate::migrate_pii_wizard_opt_out;
+///
+/// let src = "[classifiers]\npii_enabled = false\npii_ner_max_chars = 8192\n";
+/// assert_eq!(
+///     migrate_pii_wizard_opt_out(src)?.output,
+///     "[classifiers]\npii_ner_max_chars = 8192\n"
+/// );
+/// # Ok::<(), zeph_config::migrate::MigrateError>(())
+/// ```
+pub fn migrate_pii_wizard_opt_out(toml_src: &str) -> Result<MigrationResult, MigrateError> {
+    let mut doc = toml_src.parse::<DocumentMut>()?;
+    let removed = doc
+        .get_mut("classifiers")
+        .and_then(Item::as_table_like_mut)
+        .is_some_and(|classifiers| {
+            classifiers.contains_key("pii_ner_max_chars")
+                && classifiers.get("pii_enabled").and_then(Item::as_bool) == Some(false)
+                && classifiers.remove("pii_enabled").is_some()
+        });
+    if !removed {
+        return Ok(MigrationResult {
+            output: toml_src.to_owned(),
+            changed_count: 0,
+            sections_changed: Vec::new(),
+        });
+    }
+    Ok(MigrationResult {
+        output: doc.to_string(),
+        changed_count: 1,
+        sections_changed: vec!["classifiers".to_owned()],
+    })
+}
+
+/// Renames `[classifiers] pii_ner_max_chars` to `pii_ner_max_bytes`, the unit the value was
+/// always applied in (#7053). An existing `pii_ner_max_bytes` wins over the old key.
+///
+/// # Errors
+///
+/// Returns [`MigrateError`] when `toml_src` is not valid TOML.
+///
+/// # Examples
+///
+/// ```
+/// use zeph_config::migrate::migrate_pii_ner_max_bytes;
+///
+/// let out = migrate_pii_ner_max_bytes("[classifiers]\npii_ner_max_chars = 1234\n")?;
+/// assert_eq!(out.output, "[classifiers]\npii_ner_max_bytes = 1234\n");
+/// # Ok::<(), zeph_config::migrate::MigrateError>(())
+/// ```
+pub fn migrate_pii_ner_max_bytes(toml_src: &str) -> Result<MigrationResult, MigrateError> {
+    let mut doc = toml_src.parse::<DocumentMut>()?;
+    let renamed = doc
+        .get_mut("classifiers")
+        .and_then(Item::as_table_like_mut)
+        .is_some_and(|classifiers| {
+            let Some((key, item)) = classifiers.get_key_value("pii_ner_max_chars") else {
+                return false;
+            };
+            let renamed = Key::new("pii_ner_max_bytes").with_leaf_decor(key.leaf_decor().clone());
+            let item = item.clone();
+            classifiers.remove("pii_ner_max_chars");
+            classifiers.entry_format(&renamed).or_insert(item);
+            true
+        });
+    if !renamed {
+        return Ok(MigrationResult {
+            output: toml_src.to_owned(),
+            changed_count: 0,
+            sections_changed: Vec::new(),
+        });
+    }
+    Ok(MigrationResult {
+        output: doc.to_string(),
+        changed_count: 1,
+        sections_changed: vec!["classifiers".to_owned()],
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pii_ner_limit_rename_keeps_an_existing_new_key_and_the_key_comment() {
+        let both = "[classifiers]\npii_ner_max_chars = 1\npii_ner_max_bytes = 2\n";
+        assert_eq!(
+            migrate_pii_ner_max_bytes(both).unwrap().output,
+            "[classifiers]\npii_ner_max_bytes = 2\n"
+        );
+        let commented = "[classifiers]\n# NER input cap\npii_ner_max_chars = 1\n";
+        assert_eq!(
+            migrate_pii_ner_max_bytes(commented).unwrap().output,
+            "[classifiers]\n# NER input cap\npii_ner_max_bytes = 1\n"
+        );
+    }
+
+    #[test]
+    fn pii_wizard_opt_out_removal_keeps_the_rest_of_the_section() {
+        for (src, expected) in [
+            (
+                "[classifiers]\n# master switch\nenabled = true\npii_enabled = false\npii_ner_max_chars = 1\n",
+                "[classifiers]\n# master switch\nenabled = true\npii_ner_max_chars = 1\n",
+            ),
+            (
+                "classifiers = { pii_enabled = false, pii_ner_max_chars = 1 }\n",
+                "classifiers = { pii_ner_max_chars = 1 }\n",
+            ),
+        ] {
+            let result = migrate_pii_wizard_opt_out(src).unwrap();
+            assert_eq!(
+                (result.output.as_str(), result.changed_count),
+                (expected, 1)
+            );
+            assert_eq!(result.sections_changed, ["classifiers"]);
+        }
+    }
+
+    #[test]
+    fn pii_wizard_opt_out_is_removed_only_next_to_the_old_limit_key() {
+        for kept in [
+            "[classifiers]\npii_enabled = false\npii_ner_max_bytes = 8192\n",
+            "[classifiers]\npii_enabled = false\n",
+            "[classifiers]\npii_enabled = true\npii_ner_max_chars = 8192\n",
+            "[classifiers]\n# pii_enabled = false\npii_ner_max_chars = 8192\n",
+            "[classifiers]\npii_enabled = \"false\"\npii_ner_max_chars = 8192\n",
+            "[agent]\nname = \"zeph\"\n",
+        ] {
+            let result = migrate_pii_wizard_opt_out(kept).unwrap();
+            assert_eq!((result.output.as_str(), result.changed_count), (kept, 0));
+        }
+    }
 
     const POOL: &str = "[[llm.providers]]\nname = \"main\"\ntype = \"claude\"\n\n\
                         [[llm.providers]]\nname = \"local\"\ntype = \"ollama\"\n\n";

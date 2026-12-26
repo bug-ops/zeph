@@ -55,14 +55,23 @@ struct LangPatterns {
     self_correction: Vec<(Regex, f32)>,
 }
 
-// All `Regex::new(literal).unwrap()` calls below are infallible: the patterns are hardcoded
-// string literals validated by the test suite. A panic here would indicate a regex syntax error
-// introduced in source code, not a runtime condition — it is caught immediately by any test run.
 static PATTERNS: LazyLock<LangPatterns> = LazyLock::new(|| LangPatterns {
     rejection: build_rejection_patterns(),
     alternative: build_alternative_patterns(),
     self_correction: build_self_correction_patterns(),
 });
+
+/// Pairs a hardcoded correction pattern with its base confidence.
+#[expect(
+    clippy::expect_used,
+    reason = "every caller passes a literal, and any test that reads `PATTERNS` compiles all of them"
+)]
+fn pattern(regex: &'static str, confidence: f32) -> (Regex, f32) {
+    (
+        Regex::new(regex).expect("hardcoded correction pattern compiles"),
+        confidence,
+    )
+}
 
 #[expect(
     clippy::vec_init_then_push,
@@ -75,34 +84,27 @@ fn build_rejection_patterns() -> Vec<(Regex, f32)> {
     // Anchored: base confidence 0.85
     // "no" alone (or with punctuation) is unambiguous in English; "no" followed by neutral words
     // (e.g. "no worries") is NOT a rejection — same Principle 1 applied to English as to Spanish.
-    p.push((
-        Regex::new(
-            r"(?i)^(no[,!.]?\s*$|nope|wrong|incorrect|that'?s\s+not\s+(right|correct|what\s+i))",
-        )
-        .unwrap(),
+    p.push(pattern(
+        r"(?i)^(no[,!.]?\s*$|nope|wrong|incorrect|that'?s\s+not\s+(right|correct|what\s+i))",
         0.85,
     ));
-    p.push((
-        Regex::new(r"(?i)^(that'?s\s+(wrong|incorrect|bad|terrible|not\s+helpful)|no[,.]?\s+that'?s\s+(wrong|incorrect|not\s+(right|correct)))\b").unwrap(),
-        0.85,
-    ));
+    p.push(pattern(r"(?i)^(that'?s\s+(wrong|incorrect|bad|terrible|not\s+helpful)|no[,.]?\s+that'?s\s+(wrong|incorrect|not\s+(right|correct)))\b", 0.85));
     // Unanchored English patterns retain 0.85 (no -0.10 reduction).
     // Rationale: these are multi-word, highly specific phrases ("don't do that", "that didn't work",
     // "bad answer") that carry the same signal strength regardless of position in the message.
     // The -0.10 reduction is applied to non-English unanchored patterns where single-word matches
     // are common and mid-sentence ambiguity is higher. English unanchored patterns are already
     // multi-word guards and do not benefit from confidence reduction.
-    p.push((
-        Regex::new(r"(?i)\b(don'?t|do\s+not|stop|quit)\s+(do|doing|use|using)\b").unwrap(),
+    p.push(pattern(
+        r"(?i)\b(don'?t|do\s+not|stop|quit)\s+(do|doing|use|using)\b",
         0.85,
     ));
-    p.push((
-        Regex::new(r"(?i)\bthat\s+(didn'?t|does\s*n'?t|won'?t)\s+work\b").unwrap(),
+    p.push(pattern(
+        r"(?i)\bthat\s+(didn'?t|does\s*n'?t|won'?t)\s+work\b",
         0.85,
     ));
-    p.push((
-        Regex::new(r"(?i)\b(bad|terrible|useless|broken)\s+(answer|response|output|result)\b")
-            .unwrap(),
+    p.push(pattern(
+        r"(?i)\b(bad|terrible|useless|broken)\s+(answer|response|output|result)\b",
         0.85,
     ));
 
@@ -110,101 +112,88 @@ fn build_rejection_patterns() -> Vec<(Regex, f32)> {
     // Anchored: "нет" only when it is the whole message or ends with punctuation (bare "нет"
     // alone at start of message followed by neutral content would be: "нет, я хочу спросить"
     // which this pattern intentionally does NOT match — see the full pattern).
-    p.push((
-        Regex::new(r"^(нет[,!.]?\s*$|неправильно|неверно|это\s+не\s+(так|то|правильно))").unwrap(),
+    p.push(pattern(
+        r"^(нет[,!.]?\s*$|неправильно|неверно|это\s+не\s+(так|то|правильно))",
         0.85,
     ));
     // Unanchored: mid-sentence "this is wrong/doesn't work" — 0.75
     // Trailing \W? ensures we don't match "неправильного" (genitive form) — the pattern
     // ends at a non-word boundary (punctuation, space, or end of string).
     // Handles mixed-language inputs like "That's неправильно".
-    p.push((
-        Regex::new(r"(это\s+)?(неправильно|неверно)(\W|$)").unwrap(),
-        0.75,
-    ));
-    p.push((Regex::new(r"это\s+(ошибка|не\s+работает)").unwrap(), 0.75));
-    p.push((
-        Regex::new(r"(плохой|ужасный|бесполезный|никуда\s+не\s+годится)\s*(ответ|результат)")
-            .unwrap(),
+    p.push(pattern(r"(это\s+)?(неправильно|неверно)(\W|$)", 0.75));
+    p.push(pattern(r"это\s+(ошибка|не\s+работает)", 0.75));
+    p.push(pattern(
+        r"(плохой|ужасный|бесполезный|никуда\s+не\s+годится)\s*(ответ|результат)",
         0.75,
     ));
 
     // ── Spanish ──
     // Anchored: no bare "no" — requires a rejection qualifier to follow (Principle 1).
-    p.push((
-        Regex::new(r"(?i)^(incorrecto|eso\s+no\s+es|está\s+mal|eso\s+está\s+mal)").unwrap(),
+    p.push(pattern(
+        r"(?i)^(incorrecto|eso\s+no\s+es|está\s+mal|eso\s+está\s+mal)",
         0.85,
     ));
-    p.push((
-        Regex::new(r"(?i)^no[,.]?\s+(es|está|sirve|funciona|es\s+correcto)").unwrap(),
+    p.push(pattern(
+        r"(?i)^no[,.]?\s+(es|está|sirve|funciona|es\s+correcto)",
         0.85,
     ));
     // Unanchored: 0.75
-    p.push((
-        Regex::new(r"(?i)(mala|terrible|inútil)\s+(respuesta|resultado)").unwrap(),
+    p.push(pattern(
+        r"(?i)(mala|terrible|inútil)\s+(respuesta|resultado)",
         0.75,
     ));
-    p.push((
-        Regex::new(r"(?i)eso\s+(no\s+funciona|no\s+sirve|está\s+mal)").unwrap(),
+    p.push(pattern(
+        r"(?i)eso\s+(no\s+funciona|no\s+sirve|está\s+mal)",
         0.75,
     ));
 
     // ── German ──
     // Anchored: "nein" is unambiguous as a standalone rejection.
-    p.push((
-        Regex::new(r"(?i)^(nein|falsch|das\s+ist\s+(falsch|nicht\s+richtig|inkorrekt))").unwrap(),
+    p.push(pattern(
+        r"(?i)^(nein|falsch|das\s+ist\s+(falsch|nicht\s+richtig|inkorrekt))",
         0.85,
     ));
     // Unanchored: 0.75
-    p.push((
-        Regex::new(r"(?i)(schlechte|furchtbare|nutzlose)\s+(antwort|ergebnis|lösung)").unwrap(),
+    p.push(pattern(
+        r"(?i)(schlechte|furchtbare|nutzlose)\s+(antwort|ergebnis|lösung)",
         0.75,
     ));
-    p.push((
-        Regex::new(r"(?i)das\s+(stimmt\s+nicht|ist\s+falsch|funktioniert\s+nicht)").unwrap(),
+    p.push(pattern(
+        r"(?i)das\s+(stimmt\s+nicht|ist\s+falsch|funktioniert\s+nicht)",
         0.75,
     ));
 
     // ── French ──
     // Anchored: no bare "non" at start — requires a rejection qualifier (Principle 1).
-    p.push((
-        Regex::new(r"(?i)^(faux|incorrect|c'est\s+(faux|pas\s+(correct|ça|bon)))").unwrap(),
+    p.push(pattern(
+        r"(?i)^(faux|incorrect|c'est\s+(faux|pas\s+(correct|ça|bon)))",
         0.85,
     ));
-    p.push((
-        Regex::new(r"(?i)^non[,.]?\s+(c'est|ce\s+n'est|ça\s+ne)").unwrap(),
-        0.85,
-    ));
+    p.push(pattern(r"(?i)^non[,.]?\s+(c'est|ce\s+n'est|ça\s+ne)", 0.85));
     // Unanchored: 0.75
-    p.push((
-        Regex::new(r"(?i)(mauvaise|terrible|inutile)\s+(réponse|résultat)").unwrap(),
+    p.push(pattern(
+        r"(?i)(mauvaise|terrible|inutile)\s+(réponse|résultat)",
         0.75,
     ));
 
     // ── Chinese (Simplified) ──
     // No \b — CJK has no word boundaries; use explicit multi-character anchors.
     // Anchored: short unambiguous phrases — 0.85
-    p.push((Regex::new(r"^(不对|不是的|错了|不正确)").unwrap(), 0.85));
+    p.push(pattern(r"^(不对|不是的|错了|不正确)", 0.85));
     // Unanchored: multi-character patterns only (2+ chars to reduce false positives) — 0.75
     // Note: 错误 (error/mistake) is intentionally omitted here — it appears in instructional
     // phrases like "避免错误的结果" (avoid wrong results) and causes false positives.
-    p.push((
-        Regex::new(r"(糟糕|没用)(的)?(回答|结果|答案)").unwrap(),
-        0.75,
-    ));
-    p.push((Regex::new(r"这(不对|是错的|不正确|没用)").unwrap(), 0.75));
+    p.push(pattern(r"(糟糕|没用)(的)?(回答|结果|答案)", 0.75));
+    p.push(pattern(r"这(不对|是错的|不正确|没用)", 0.75));
 
     // ── Japanese ──
     // 違う is split from the group: require it to be followed by punctuation, whitespace, or EOL
     // so that "違う質問があります" (different question) does not fire.
     // "違う、もう一度やって" still matches because 、 is in the allowed set.
-    p.push((Regex::new(r"^違う(?:[。！!？?、 \t]|$)").unwrap(), 0.85));
-    p.push((Regex::new(r"^(間違い|それは違|ダメ)").unwrap(), 0.85));
+    p.push(pattern(r"^違う(?:[。！!？?、 \t]|$)", 0.85));
+    p.push(pattern(r"^(間違い|それは違|ダメ)", 0.85));
     // Unanchored: multi-character — 0.75
-    p.push((
-        Regex::new(r"(ひどい|悪い|間違った)(回答|答え|結果)").unwrap(),
-        0.75,
-    ));
+    p.push(pattern(r"(ひどい|悪い|間違った)(回答|答え|結果)", 0.75));
 
     p
 }
@@ -213,78 +202,65 @@ fn build_alternative_patterns() -> Vec<(Regex, f32)> {
     let mut p = Vec::with_capacity(20);
 
     // ── English ──
-    p.push((Regex::new(r"(?i)^(instead|rather)\b").unwrap(), 0.70));
-    p.push((
-        Regex::new(r"(?i)\b(instead\s+of|rather\s+than|not\s+that[,.]?\s+(try|use))\b").unwrap(),
+    p.push(pattern(r"(?i)^(instead|rather)\b", 0.70));
+    p.push(pattern(
+        r"(?i)\b(instead\s+of|rather\s+than|not\s+that[,.]?\s+(try|use))\b",
         0.70,
     ));
-    p.push((
-        Regex::new(r"(?i)\b(different|another|alternative)\s+(approach|way|method|solution)\b")
-            .unwrap(),
+    p.push(pattern(
+        r"(?i)\b(different|another|alternative)\s+(approach|way|method|solution)\b",
         0.70,
     ));
-    p.push((
-        Regex::new(r"(?i)\bcan\s+you\s+(try|do)\s+it\s+(differently|another\s+way)\b").unwrap(),
+    p.push(pattern(
+        r"(?i)\bcan\s+you\s+(try|do)\s+it\s+(differently|another\s+way)\b",
         0.70,
     ));
 
     // ── Russian ──
-    p.push((
-        Regex::new(r"^(вместо\s+этого|лучше\s+(сделай|попробуй))").unwrap(),
+    p.push(pattern(
+        r"^(вместо\s+этого|лучше\s+(сделай|попробуй))",
         0.70,
     ));
-    p.push((
-        Regex::new(r"(по-другому|другой\s+(способ|подход|метод|вариант))").unwrap(),
+    p.push(pattern(
+        r"(по-другому|другой\s+(способ|подход|метод|вариант))",
         0.65,
     ));
-    p.push((
-        Regex::new(r"попробуй\s+(иначе|по-другому|другой)").unwrap(),
-        0.65,
-    ));
+    p.push(pattern(r"попробуй\s+(иначе|по-другому|другой)", 0.65));
 
     // ── Spanish ──
-    p.push((
-        Regex::new(r"(?i)^(en\s+vez\s+de|mejor\s+(intenta|prueba))").unwrap(),
+    p.push(pattern(
+        r"(?i)^(en\s+vez\s+de|mejor\s+(intenta|prueba))",
         0.70,
     ));
-    p.push((
-        Regex::new(r"(?i)(de\s+otra\s+manera|otro\s+(método|enfoque|modo))").unwrap(),
+    p.push(pattern(
+        r"(?i)(de\s+otra\s+manera|otro\s+(método|enfoque|modo))",
         0.65,
     ));
 
     // ── German ──
-    p.push((
-        Regex::new(r"(?i)^(stattdessen|versuch\s+(es\s+)?anders)").unwrap(),
+    p.push(pattern(
+        r"(?i)^(stattdessen|versuch\s+(es\s+)?anders)",
         0.70,
     ));
-    p.push((
-        Regex::new(r"(?i)(eine\s+andere\s+(methode|lösung|möglichkeit))").unwrap(),
+    p.push(pattern(
+        r"(?i)(eine\s+andere\s+(methode|lösung|möglichkeit))",
         0.65,
     ));
 
     // ── French ──
-    p.push((
-        Regex::new(r"(?i)^(au\s+lieu\s+de|essaie\s+autrement)").unwrap(),
-        0.70,
-    ));
-    p.push((
-        Regex::new(r"(?i)(une\s+autre\s+(méthode|approche|façon))").unwrap(),
+    p.push(pattern(r"(?i)^(au\s+lieu\s+de|essaie\s+autrement)", 0.70));
+    p.push(pattern(
+        r"(?i)(une\s+autre\s+(méthode|approche|façon))",
         0.65,
     ));
 
     // ── Chinese (Simplified) ──
-    p.push((Regex::new(r"^(换一个|用别的|别这样)").unwrap(), 0.70));
-    p.push((
-        Regex::new(r"(试试|换成|改用)(别的|其他的?|另一个)").unwrap(),
-        0.65,
-    ));
+    p.push(pattern(r"^(换一个|用别的|别这样)", 0.70));
+    p.push(pattern(r"(试试|换成|改用)(别的|其他的?|另一个)", 0.65));
 
     // ── Japanese ──
-    p.push((Regex::new(r"^(代わりに|別の方法で)").unwrap(), 0.70));
-    p.push((
-        Regex::new(r"(別の|他の)(方法|やり方|アプローチ)").unwrap(),
-        0.65,
-    ));
+    p.push(pattern(r"^(代わりに|別の方法で)", 0.70));
+    p.push(pattern(r"(別の|他の)(方法|やり方|アプローチ)", 0.65));
 
     p
 }
@@ -293,72 +269,50 @@ fn build_self_correction_patterns() -> Vec<(Regex, f32)> {
     let mut p = Vec::with_capacity(20);
 
     // ── English ──
-    p.push((
-        Regex::new(
-            r"(?i)\b(i\s+was\s+wrong|my\s+(mistake|bad|error)|i\s+meant|let\s+me\s+correct|i\s+misspoke|i\s+made\s+a\s+mistake)\b",
-        )
-        .unwrap(),
+    p.push(pattern(r"(?i)\b(i\s+was\s+wrong|my\s+(mistake|bad|error)|i\s+meant|let\s+me\s+correct|i\s+misspoke|i\s+made\s+a\s+mistake)\b", 0.80));
+    p.push(pattern(
+        r"(?i)\b(actually\s+i\s+was\s+wrong|actually[,.]?\s+(i\s+meant|my\s+mistake|let\s+me))\b",
         0.80,
     ));
-    p.push((
-        Regex::new(
-            r"(?i)\b(actually\s+i\s+was\s+wrong|actually[,.]?\s+(i\s+meant|my\s+mistake|let\s+me))\b",
-        )
-        .unwrap(),
-        0.80,
-    ));
-    p.push((
-        Regex::new(
-            r"(?i)^(oops|scratch that|wait[,.]?\s+(no|i\s+meant)|sorry[,.]?\s+(i\s+meant|my\s+(mistake|bad)))\b",
-        )
-        .unwrap(),
-        0.80,
-    ));
+    p.push(pattern(r"(?i)^(oops|scratch that|wait[,.]?\s+(no|i\s+meant)|sorry[,.]?\s+(i\s+meant|my\s+(mistake|bad)))\b", 0.80));
 
     // ── Russian ──
     // Anchored: interjections — 0.80
-    p.push((Regex::new(r"^(ой|стоп|подожди)").unwrap(), 0.80));
+    p.push(pattern(r"^(ой|стоп|подожди)", 0.80));
     // Unanchored: mid-sentence — 0.70
-    p.push((
-        Regex::new(r"(я\s+ошибся|моя\s+ошибка|я\s+имел\s+в\s+виду|я\s+неправильно\s+сказал)")
-            .unwrap(),
+    p.push(pattern(
+        r"(я\s+ошибся|моя\s+ошибка|я\s+имел\s+в\s+виду|я\s+неправильно\s+сказал)",
         0.70,
     ));
 
     // ── Spanish ──
-    p.push((Regex::new(r"(?i)^(ups|espera|perdón)").unwrap(), 0.80));
-    p.push((
-        Regex::new(r"(?i)(me\s+equivoqué|mi\s+error|quise\s+decir|quería\s+decir)").unwrap(),
+    p.push(pattern(r"(?i)^(ups|espera|perdón)", 0.80));
+    p.push(pattern(
+        r"(?i)(me\s+equivoqué|mi\s+error|quise\s+decir|quería\s+decir)",
         0.70,
     ));
 
     // ── German ──
-    p.push((Regex::new(r"(?i)^(ups|warte|moment|halt)\b").unwrap(), 0.80));
-    p.push((
-        Regex::new(r"(?i)(ich\s+habe\s+mich\s+geirrt|mein\s+fehler|ich\s+meinte)").unwrap(),
+    p.push(pattern(r"(?i)^(ups|warte|moment|halt)\b", 0.80));
+    p.push(pattern(
+        r"(?i)(ich\s+habe\s+mich\s+geirrt|mein\s+fehler|ich\s+meinte)",
         0.70,
     ));
 
     // ── French ──
-    p.push((Regex::new(r"(?i)^(oups|attendez|pardon)\b").unwrap(), 0.80));
-    p.push((
-        Regex::new(r"(?i)(je\s+me\s+suis\s+trompé[e]?|mon\s+erreur|je\s+voulais\s+dire)").unwrap(),
+    p.push(pattern(r"(?i)^(oups|attendez|pardon)\b", 0.80));
+    p.push(pattern(
+        r"(?i)(je\s+me\s+suis\s+trompé[e]?|mon\s+erreur|je\s+voulais\s+dire)",
         0.70,
     ));
 
     // ── Chinese (Simplified) ──
-    p.push((Regex::new(r"^(等等|哦|不对我说错了)").unwrap(), 0.80));
-    p.push((
-        Regex::new(r"(我说错了|我搞错了|我的错|我是说)").unwrap(),
-        0.70,
-    ));
+    p.push(pattern(r"^(等等|哦|不对我说错了)", 0.80));
+    p.push(pattern(r"(我说错了|我搞错了|我的错|我是说)", 0.70));
 
     // ── Japanese ──
-    p.push((Regex::new(r"^(あ、|ごめん|待って)").unwrap(), 0.80));
-    p.push((
-        Regex::new(r"(間違えました|私のミス|言い間違い)").unwrap(),
-        0.70,
-    ));
+    p.push(pattern(r"^(あ、|ごめん|待って)", 0.80));
+    p.push(pattern(r"(間違えました|私のミス|言い間違い)", 0.70));
 
     p
 }
@@ -510,9 +464,11 @@ impl FeedbackDetector {
 // ── Judge detector ────────────────────────────────────────────────────────────
 
 /// Maximum user message length passed to the judge prompt to limit token usage.
-const JUDGE_USER_MSG_MAX_CHARS: usize = 1000;
+const JUDGE_USER_MSG_MAX_CHARS: zeph_common::text::CharLimit =
+    zeph_common::text::CharLimit::new(1000);
 /// Maximum assistant response length included in the judge prompt.
-const JUDGE_ASSISTANT_MAX_CHARS: usize = 500;
+const JUDGE_ASSISTANT_MAX_CHARS: zeph_common::text::CharLimit =
+    zeph_common::text::CharLimit::new(500);
 
 const JUDGE_SYSTEM_PROMPT: &str = "\
 You are a user satisfaction classifier for an AI assistant.

@@ -4,8 +4,6 @@ expression: pretty
 ---
 [
   {
-    "name": "bash",
-    "description": "Run a shell command",
     "input_schema": {
       "type": "object",
       "properties": {
@@ -18,8 +16,10 @@ expression: pretty
         "command"
       ]
     },
+    "name": "bash",
     "cache_control": {
       "type": "ephemeral"
-    }
+    },
+    "description": "Run a shell command"
   }
 ]

@@ -587,16 +587,24 @@ impl<C: Channel + Send + 'static> GraphAccess for Agent<C> {
                 let mut out = format!("Knowledge ingest ledger ({} entries):\n\n", rows.len());
                 let mut current_batch = String::new();
                 for row in &rows {
-                    let batch_short =
-                        zeph_common::text::truncate_to_bytes_ref(&row.import_batch_id, 8);
+                    let batch_short = zeph_common::text::truncate_to_bytes_ref(
+                        &row.import_batch_id,
+                        zeph_common::text::ByteLimit::new(8),
+                    );
                     if current_batch != row.import_batch_id {
                         if !current_batch.is_empty() {
                             out.push('\n');
                         }
                         current_batch.clone_from(&row.import_batch_id);
                     }
-                    let uri_display = zeph_common::text::truncate_to_bytes_ref(&row.source_uri, 40);
-                    let at_display = zeph_common::text::truncate_to_bytes_ref(&row.ingested_at, 19);
+                    let uri_display = zeph_common::text::truncate_to_bytes_ref(
+                        &row.source_uri,
+                        zeph_common::text::ByteLimit::new(40),
+                    );
+                    let at_display = zeph_common::text::truncate_to_bytes_ref(
+                        &row.ingested_at,
+                        zeph_common::text::ByteLimit::new(19),
+                    );
                     let _ = writeln!(
                         out,
                         "  {uri_display:<40} batch={batch_short} at={at_display} \

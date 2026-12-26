@@ -235,12 +235,12 @@ fn chunk_children(
 }
 
 fn flush_batch(ctx: &ChunkCtx<'_>, batch: &[Node], scope: &str, output: &mut Vec<CodeChunk>) {
-    if batch.is_empty() {
+    let (Some(first), Some(last)) = (batch.first(), batch.last()) else {
         return;
-    }
+    };
 
-    let start = batch[0].start_byte();
-    let end = batch[batch.len() - 1].end_byte();
+    let start = first.start_byte();
+    let end = last.end_byte();
     let code = ctx.source.get(start..end).unwrap_or_default();
     let nws = non_ws_len(code);
 
@@ -252,17 +252,14 @@ fn flush_batch(ctx: &ChunkCtx<'_>, batch: &[Node], scope: &str, output: &mut Vec
         .iter()
         .find_map(|n| extract_entity_name(n, ctx.source));
     let node_type = if batch.len() == 1 {
-        batch[0].kind().to_string()
+        first.kind().to_string()
     } else {
-        format!("{}x{}", batch[0].kind(), batch.len())
+        format!("{}x{}", first.kind(), batch.len())
     };
 
     output.push(CodeChunk {
         content_hash: blake3_hex(code),
-        line_range: (
-            batch[0].start_position().row + 1,
-            batch[batch.len() - 1].end_position().row + 1,
-        ),
+        line_range: (first.start_position().row + 1, last.end_position().row + 1),
         entity_name,
         node_type,
         scope_chain: scope.to_string(),

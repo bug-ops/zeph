@@ -173,12 +173,12 @@ async fn run_foreground(
 
     // Gracefully shut down on SIGTERM/SIGINT.
     {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut sigterm =
+            signal(SignalKind::terminate()).context("failed to register SIGTERM handler")?;
+        let mut sigint =
+            signal(SignalKind::interrupt()).context("failed to register SIGINT handler")?;
         let signal_fut = async move {
-            use tokio::signal::unix::{SignalKind, signal};
-            let mut sigterm =
-                signal(SignalKind::terminate()).expect("failed to register SIGTERM handler");
-            let mut sigint =
-                signal(SignalKind::interrupt()).expect("failed to register SIGINT handler");
             tokio::select! {
                 _ = sigterm.recv() => tracing::info!("received SIGTERM"),
                 _ = sigint.recv() => tracing::info!("received SIGINT"),

@@ -142,18 +142,22 @@ impl<'a> Reader<'a> {
     }
 
     fn u8(&mut self) -> Result<u8, DurableError> {
-        Ok(self.take(1)?[0])
+        let [byte] = self.array()?;
+        Ok(byte)
     }
 
     fn u32(&mut self) -> Result<u32, DurableError> {
-        let bytes = self.take(4)?;
-        Ok(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+        Ok(u32::from_le_bytes(self.array()?))
     }
 
     fn array32(&mut self) -> Result<[u8; 32], DurableError> {
-        let mut out = [0u8; 32];
-        out.copy_from_slice(self.take(32)?);
-        Ok(out)
+        self.array()
+    }
+
+    fn array<const N: usize>(&mut self) -> Result<[u8; N], DurableError> {
+        self.take(N)?.try_into().map_err(|_| DurableError::Decode {
+            context: "checkpoint snapshot is truncated",
+        })
     }
 }
 

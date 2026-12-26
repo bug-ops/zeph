@@ -152,12 +152,13 @@ async fn resolve_vault_secrets(
 
 /// Build a probe request body for `/chat/completions`.
 fn build_probe_body(model: &str) -> Vec<u8> {
-    serde_json::to_vec(&serde_json::json!({
+    serde_json::json!({
         "model": model,
         "messages": [{"role": "user", "content": "ping"}],
         "max_tokens": 1,
-    }))
-    .expect("static JSON body serialization never fails")
+    })
+    .to_string()
+    .into_bytes()
 }
 
 /// Build the HTTP client shared by all node probes. Redirects are not followed, so a `3xx`
@@ -446,19 +447,17 @@ pub(crate) async fn run_gonka_doctor(
         vault_path_override,
     )
     .await;
-    let priv_key_failed = priv_key_result.status == CheckStatus::Fail;
+    let priv_key = priv_key_opt.filter(|_| priv_key_result.status != CheckStatus::Fail);
     results.push(priv_key_result);
     results.push(addr_result);
 
-    if priv_key_failed {
+    let Some(priv_key) = priv_key else {
         let report = DoctorReport {
             results,
             elapsed_ms: elapsed_ms(total_start),
         };
         return finish(&report, json);
-    }
-
-    let priv_key = priv_key_opt.expect("priv_key_opt is Some when !priv_key_failed");
+    };
 
     // 4. Signer construction + optional address mismatch check
     let chain_prefix = gonka_providers.first().map_or_else(

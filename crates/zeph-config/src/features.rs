@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 use crate::fraction::UnitClosed;
+use crate::{FiniteF32, NonNegativeF32};
 use std::num::NonZeroUsize;
 
 use serde::{Deserialize, Serialize};
@@ -11,16 +12,20 @@ use crate::learning::LearningConfig;
 use crate::providers::ProviderName;
 use crate::security::TrustConfig;
 
-fn default_disambiguation_threshold() -> f32 {
-    0.20
+fn default_confusability_threshold() -> UnitClosed {
+    const { UnitClosed::literal(0.0) }
 }
 
-fn default_rl_learning_rate() -> f32 {
-    0.01
+fn default_disambiguation_threshold() -> UnitClosed {
+    const { UnitClosed::literal(0.20) }
 }
 
-fn default_rl_weight() -> f32 {
-    0.3
+fn default_rl_learning_rate() -> NonNegativeF32 {
+    const { NonNegativeF32::literal(0.01) }
+}
+
+fn default_rl_weight() -> UnitClosed {
+    const { UnitClosed::literal(0.3) }
 }
 
 fn default_rl_persist_interval() -> u32 {
@@ -31,12 +36,12 @@ fn default_rl_warmup_updates() -> u32 {
     50
 }
 
-fn default_min_injection_score() -> f32 {
-    0.20
+fn default_min_injection_score() -> FiniteF32 {
+    const { FiniteF32::literal(0.20) }
 }
 
-fn default_cosine_weight() -> f32 {
-    0.7
+fn default_cosine_weight() -> UnitClosed {
+    const { UnitClosed::literal(0.7) }
 }
 
 fn default_hybrid_search() -> bool {
@@ -48,7 +53,7 @@ fn default_bm25_alpha() -> UnitClosed {
 }
 
 fn default_max_active_skills() -> NonZeroUsize {
-    NonZeroUsize::new(5).expect("5 is non-zero")
+    const { NonZeroUsize::new(5).expect("5 is non-zero") }
 }
 
 /// Default value for [`SkillsConfig::subagent_skill_token_budget`].
@@ -56,13 +61,9 @@ fn default_max_active_skills() -> NonZeroUsize {
 /// Exposed as `pub` (unlike this file's other `default_*` helpers) so `zeph-core` can source
 /// its `SkillState` construction-time default from the same constant instead of duplicating
 /// the literal, which would otherwise be free to drift from the config default over time.
-///
-/// # Panics
-///
-/// Never panics in practice — `12_000` is a non-zero literal.
 #[must_use]
 pub fn default_subagent_skill_token_budget() -> NonZeroUsize {
-    NonZeroUsize::new(12_000).expect("12000 is non-zero")
+    const { NonZeroUsize::new(12_000).expect("12000 is non-zero") }
 }
 
 fn default_index_watch() -> bool {
@@ -105,12 +106,12 @@ fn default_initial_pass_batch_delay_ms() -> u64 {
     75
 }
 
-fn default_index_score_threshold() -> f32 {
-    0.25
+fn default_index_score_threshold() -> UnitClosed {
+    const { UnitClosed::literal(0.25) }
 }
 
-fn default_index_budget_ratio() -> f32 {
-    0.40
+fn default_index_budget_ratio() -> UnitClosed {
+    const { UnitClosed::literal(0.40) }
 }
 
 fn default_index_repo_map_tokens() -> usize {
@@ -380,11 +381,11 @@ pub struct SkillsConfig {
     #[serde(default = "default_max_active_skills")]
     pub max_active_skills: NonZeroUsize,
     #[serde(default = "default_disambiguation_threshold")]
-    pub disambiguation_threshold: f32,
+    pub disambiguation_threshold: UnitClosed,
     #[serde(default = "default_min_injection_score")]
-    pub min_injection_score: f32,
+    pub min_injection_score: FiniteF32,
     #[serde(default = "default_cosine_weight")]
-    pub cosine_weight: f32,
+    pub cosine_weight: UnitClosed,
     #[serde(default = "default_hybrid_search")]
     pub hybrid_search: bool,
     /// Blend weight for BM25 hybrid retrieval: `score = bm25_alpha * cosine_clamped + (1 - bm25_alpha) * bm25_norm`.
@@ -412,8 +413,8 @@ pub struct SkillsConfig {
     pub two_stage_matching: bool,
     /// Warn when any two skills have cosine similarity ≥ this threshold.
     /// Set to 0.0 (default) to disable the confusability check entirely.
-    #[serde(default)]
-    pub confusability_threshold: f32,
+    #[serde(default = "default_confusability_threshold")]
+    pub confusability_threshold: UnitClosed,
 
     // --- SkillOrchestra: RL routing head ---
     /// Enable RL routing head for skill re-ranking (disabled by default).
@@ -421,10 +422,10 @@ pub struct SkillsConfig {
     pub rl_routing_enabled: bool,
     /// Learning rate for REINFORCE weight updates.
     #[serde(default = "default_rl_learning_rate")]
-    pub rl_learning_rate: f32,
+    pub rl_learning_rate: NonNegativeF32,
     /// Blend weight: `final_score = (1-rl_weight)*cosine + rl_weight*rl_score`.
     #[serde(default = "default_rl_weight")]
-    pub rl_weight: f32,
+    pub rl_weight: UnitClosed,
     /// Persist weights every N updates (0 = persist every update).
     #[serde(default = "default_rl_persist_interval")]
     pub rl_persist_interval: u32,
@@ -582,20 +583,20 @@ fn default_support_similarity_threshold() -> UnitClosed {
 
 // --- SkillEvaluationConfig defaults ---
 
-fn default_skill_quality_threshold() -> f32 {
-    0.60
+fn default_skill_quality_threshold() -> UnitClosed {
+    const { UnitClosed::literal(0.60) }
 }
 
-fn default_weight_correctness() -> f32 {
-    0.50
+fn default_weight_correctness() -> NonNegativeF32 {
+    const { NonNegativeF32::literal(0.50) }
 }
 
-fn default_weight_reusability() -> f32 {
-    0.25
+fn default_weight_reusability() -> NonNegativeF32 {
+    const { NonNegativeF32::literal(0.25) }
 }
 
-fn default_weight_specificity() -> f32 {
-    0.25
+fn default_weight_specificity() -> NonNegativeF32 {
+    const { NonNegativeF32::literal(0.25) }
 }
 
 fn default_eval_fail_open() -> bool {
@@ -637,16 +638,16 @@ pub struct SkillEvaluationConfig {
     pub provider: ProviderName,
     /// Minimum composite score required to accept a generated skill. Default: `0.60`.
     #[serde(default = "default_skill_quality_threshold")]
-    pub quality_threshold: f32,
+    pub quality_threshold: UnitClosed,
     /// Weight for `correctness` in the composite score. Default: `0.50`.
     #[serde(default = "default_weight_correctness")]
-    pub weight_correctness: f32,
+    pub weight_correctness: NonNegativeF32,
     /// Weight for `reusability` in the composite score. Default: `0.25`.
     #[serde(default = "default_weight_reusability")]
-    pub weight_reusability: f32,
+    pub weight_reusability: NonNegativeF32,
     /// Weight for `specificity` in the composite score. Default: `0.25`.
     #[serde(default = "default_weight_specificity")]
-    pub weight_specificity: f32,
+    pub weight_specificity: NonNegativeF32,
     /// Fail-open policy: accept skill when the evaluator call fails. Default: `true`.
     #[serde(default = "default_eval_fail_open")]
     pub fail_open_on_error: bool,
@@ -736,16 +737,16 @@ fn default_max_repos_per_query() -> usize {
     20
 }
 
-fn default_dedup_threshold() -> f32 {
-    0.85
+fn default_dedup_threshold() -> UnitClosed {
+    const { UnitClosed::literal(0.85) }
 }
 
 fn default_rate_limit_rpm() -> u32 {
     25
 }
 
-fn default_mining_merge_threshold() -> f32 {
-    0.75
+fn default_mining_merge_threshold() -> UnitClosed {
+    const { UnitClosed::literal(0.75) }
 }
 
 fn default_mining_merge_enabled() -> bool {
@@ -763,12 +764,12 @@ pub struct SkillMiningConfig {
     pub max_repos_per_query: usize,
     /// Cosine similarity threshold for dedup against existing skills. Default: 0.85.
     #[serde(default = "default_dedup_threshold")]
-    pub dedup_threshold: f32,
+    pub dedup_threshold: UnitClosed,
     /// Minimum similarity to trigger a merge with the nearest skill during mining. Default: 0.75.
     ///
     /// Must be strictly less than `dedup_threshold`.
     #[serde(default = "default_mining_merge_threshold")]
-    pub merge_threshold: f32,
+    pub merge_threshold: UnitClosed,
     /// When `false`, the merge zone (`merge_threshold <= sim < dedup_threshold`) collapses to
     /// discard during mining instead of merging into the nearest skill. Default: `true`.
     #[serde(default = "default_mining_merge_enabled")]
@@ -843,9 +844,9 @@ pub struct IndexConfig {
     #[serde(default = "default_index_max_chunks")]
     pub max_chunks: usize,
     #[serde(default = "default_index_score_threshold")]
-    pub score_threshold: f32,
+    pub score_threshold: UnitClosed,
     #[serde(default = "default_index_budget_ratio")]
-    pub budget_ratio: f32,
+    pub budget_ratio: UnitClosed,
     #[serde(default = "default_index_repo_map_tokens")]
     pub repo_map_tokens: usize,
     #[serde(default = "default_repo_map_ttl_secs")]
@@ -1589,16 +1590,16 @@ fn default_compression_spectrum_min_sessions() -> u32 {
     2
 }
 
-fn default_compression_spectrum_cluster_threshold() -> f32 {
-    0.85
+fn default_compression_spectrum_cluster_threshold() -> UnitClosed {
+    const { UnitClosed::literal(0.85) }
 }
 
-fn default_retrieval_low_budget_ratio() -> f32 {
-    0.20
+fn default_retrieval_low_budget_ratio() -> UnitClosed {
+    const { UnitClosed::literal(0.20) }
 }
 
-fn default_retrieval_mid_budget_ratio() -> f32 {
-    0.50
+fn default_retrieval_mid_budget_ratio() -> UnitClosed {
+    const { UnitClosed::literal(0.50) }
 }
 
 /// Experience compression spectrum configuration, nested under `[memory.compression_spectrum]`.
@@ -1640,13 +1641,13 @@ pub struct CompressionSpectrumConfig {
     pub min_sessions: u32,
     /// Cosine similarity threshold for clustering episodic messages. Default: `0.85`.
     #[serde(default = "default_compression_spectrum_cluster_threshold")]
-    pub cluster_threshold: f32,
+    pub cluster_threshold: UnitClosed,
     /// Remaining-token ratio below which only episodic recall is used. Default: `0.20`.
     #[serde(default = "default_retrieval_low_budget_ratio")]
-    pub retrieval_low_budget_ratio: f32,
+    pub retrieval_low_budget_ratio: UnitClosed,
     /// Remaining-token ratio below which episodic + procedural recall is used. Default: `0.50`.
     #[serde(default = "default_retrieval_mid_budget_ratio")]
-    pub retrieval_mid_budget_ratio: f32,
+    pub retrieval_mid_budget_ratio: UnitClosed,
 }
 
 impl Default for CompressionSpectrumConfig {

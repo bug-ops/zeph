@@ -67,7 +67,7 @@ fn make_tool_result_message(content: &str) -> Message {
 fn truncate_chars_is_safe_for_multibyte() {
     // Each Cyrillic char is 2 bytes; slicing at byte 200 would panic on odd boundaries.
     let s: String = "Привет".repeat(50); // 300 chars, 600 bytes
-    let truncated = truncate_chars(&s, 200);
+    let truncated = truncate_chars(&s, zeph_common::text::CharLimit::new(200));
     assert!(truncated.ends_with('…'));
     // Must be valid UTF-8 (no panic means success, but also check char count)
     assert_eq!(truncated.chars().count(), 201); // 200 chars + '…'
@@ -79,7 +79,7 @@ fn truncate_chars_is_safe_for_multibyte() {
 fn truncate_chars_ascii_exact() {
     let s = "abcde";
     // max_chars == len → no truncation
-    let result = truncate_chars(s, 5);
+    let result = truncate_chars(s, zeph_common::text::CharLimit::new(5));
     assert_eq!(result, "abcde");
 }
 
@@ -87,7 +87,7 @@ fn truncate_chars_ascii_exact() {
 fn truncate_chars_emoji() {
     // 🚀 is a single Unicode scalar even though it is 4 bytes
     let s = "🚀🚀🚀🚀🚀";
-    let result = truncate_chars(s, 3);
+    let result = truncate_chars(s, zeph_common::text::CharLimit::new(3));
     assert!(result.ends_with('…'), "should append ellipsis");
     // 3 emoji + ellipsis = 4 Unicode scalars
     assert_eq!(result.chars().count(), 4);
@@ -95,14 +95,14 @@ fn truncate_chars_emoji() {
 
 #[test]
 fn truncate_chars_empty() {
-    let result = truncate_chars("", 10);
+    let result = truncate_chars("", zeph_common::text::CharLimit::new(10));
     assert_eq!(result, "");
 }
 
 #[test]
 fn truncate_chars_shorter_than_max() {
     let s = "hello";
-    let result = truncate_chars(s, 100);
+    let result = truncate_chars(s, zeph_common::text::CharLimit::new(100));
     assert_eq!(result, "hello");
 }
 
@@ -110,7 +110,7 @@ fn truncate_chars_shorter_than_max() {
 fn truncate_chars_zero_max() {
     let s = "hello";
     // max_chars = 0 → returns empty string (no chars kept, no ellipsis)
-    let result = truncate_chars(s, 0);
+    let result = truncate_chars(s, zeph_common::text::CharLimit::new(0));
     assert_eq!(result, "");
 }
 

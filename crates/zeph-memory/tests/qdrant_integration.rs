@@ -22,6 +22,10 @@ fn qdrant_image() -> GenericImage {
         .with_exposed_port(QDRANT_GRPC_PORT)
 }
 
+#[expect(
+    clippy::unwrap_used,
+    reason = "integration test setup: a failure aborts the test"
+)]
 async fn setup_with_qdrant() -> (SqliteStore, EmbeddingStore, ContainerAsync<GenericImage>) {
     let container = qdrant_image().start().await.unwrap();
     let grpc_port = container.get_host_port_ipv4(6334).await.unwrap();
@@ -136,6 +140,10 @@ async fn search_with_conversation_filter() {
 
 // --- SemanticMemory integration tests ---
 
+#[expect(
+    clippy::unwrap_used,
+    reason = "integration test setup: a failure aborts the test"
+)]
 async fn setup_semantic_memory_with_qdrant() -> (SemanticMemory, ContainerAsync<GenericImage>) {
     let container = qdrant_image().start().await.unwrap();
     let grpc_port = container.get_host_port_ipv4(6334).await.unwrap();
@@ -365,6 +373,10 @@ fn make_skill(key: &str, text: &str) -> TestSkill {
     }
 }
 
+#[expect(
+    clippy::unwrap_used,
+    reason = "integration test setup: a failure aborts the test"
+)]
 async fn setup_registry_with_qdrant(
     collection: &str,
 ) -> (EmbeddingRegistry, ContainerAsync<GenericImage>) {

@@ -237,8 +237,7 @@ pub(super) struct TransferToHumanAgentsParams {
 /// LLM providers require `type: "object"` even for no-arg tools; `schemars::schema_for!(())`
 /// produces `type: "null"` which most providers reject.
 fn empty_object_schema() -> schemars::Schema {
-    serde_json::from_value(serde_json::json!({"type": "object", "properties": {}}))
-        .expect("static schema is valid")
+    schemars::json_schema!({"type": "object", "properties": {}})
 }
 
 /// Return all tool definitions for the retail domain.

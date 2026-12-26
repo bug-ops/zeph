@@ -94,13 +94,14 @@ pub fn render(
         header_text,
         theme.system_message.add_modifier(Modifier::BOLD),
     ));
-    let splits = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).split(area);
-    frame.render_widget(Paragraph::new(header), splits[0]);
+    let [header_area, body_area] =
+        Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(area);
+    frame.render_widget(Paragraph::new(header), header_area);
 
     if snapshot.sessions.is_empty() {
         let msg = Paragraph::new("No agent sessions recorded.")
             .style(Style::default().fg(Color::DarkGray));
-        frame.render_widget(msg, splits[1]);
+        frame.render_widget(msg, body_area);
         return;
     }
 
@@ -119,7 +120,7 @@ pub fn render(
     }
 
     let list = List::new(items).highlight_style(Style::default().add_modifier(Modifier::REVERSED));
-    frame.render_stateful_widget(list, splits[1], list_state);
+    frame.render_stateful_widget(list, body_area, list_state);
 }
 
 #[cfg(test)]

@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio_stream::StreamExt;
 use zeph_common::http::{EnvProxyOnly as _, read_capped, read_prefix};
 use zeph_common::net::resolve_and_validate;
-use zeph_common::text::truncate_to_bytes;
+use zeph_common::text::{ByteLimit, truncate_to_bytes};
 
 use crate::body_limit::{ERROR_BODY, RPC_RESPONSE, SSE_EVENT, cap_event_size};
 use crate::error::A2aError;
@@ -24,7 +24,7 @@ use crate::jsonrpc::{
 };
 use crate::types::{Task, TaskArtifactUpdateEvent, TaskStatusUpdateEvent};
 
-const ERROR_BODY_SNIPPET_BYTES: usize = 256;
+const ERROR_BODY_SNIPPET_BYTES: ByteLimit = ByteLimit::new(256);
 
 /// A pinned, heap-allocated stream of [`TaskEvent`]s from a streaming A2A call.
 ///
@@ -397,7 +397,7 @@ impl A2aClient {
                 .unwrap_or_default();
             let body = String::from_utf8_lossy(&raw);
             // Truncate body to avoid leaking large upstream error responses.
-            let truncated = if body.len() > ERROR_BODY_SNIPPET_BYTES {
+            let truncated = if body.len() > ERROR_BODY_SNIPPET_BYTES.get() {
                 format!("{}…", truncate_to_bytes(&body, ERROR_BODY_SNIPPET_BYTES))
             } else {
                 body.into_owned()

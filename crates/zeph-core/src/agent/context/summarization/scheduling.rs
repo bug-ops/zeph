@@ -1,10 +1,11 @@
 // SPDX-FileCopyrightText: 2026 Andrei G <bug-ops>
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use crate::agent::Agent;
 use crate::channel::Channel;
+use parking_lot::Mutex;
 use zeph_llm::status::{StatusText, StatusUpdate};
 
 // Re-export for tests in this module (subgoal_extraction_tests) — test-only.
@@ -189,12 +190,7 @@ struct CollectStatusSink(Arc<Mutex<Vec<StatusUpdate>>>);
 impl CollectStatusSink {
     /// Drain and return all collected status messages.
     fn take(&self) -> Vec<StatusUpdate> {
-        std::mem::take(
-            &mut self
-                .0
-                .lock()
-                .expect("invariant: CollectStatusSink mutex is not poisoned"),
-        )
+        std::mem::take(&mut *self.0.lock())
     }
 }
 
@@ -202,16 +198,12 @@ impl zeph_agent_context::StatusSink for CollectStatusSink {
     fn send_status(&self, msg: &str) -> impl std::future::Future<Output = ()> + Send + '_ {
         self.0
             .lock()
-            .expect("invariant: CollectStatusSink mutex is not poisoned")
             .extend(StatusText::new(msg.to_owned()).map(StatusUpdate::Set));
         std::future::ready(())
     }
 
     fn clear_status(&self) -> impl std::future::Future<Output = ()> + Send + '_ {
-        self.0
-            .lock()
-            .expect("invariant: CollectStatusSink mutex is not poisoned")
-            .push(StatusUpdate::Clear);
+        self.0.lock().push(StatusUpdate::Clear);
         std::future::ready(())
     }
 }

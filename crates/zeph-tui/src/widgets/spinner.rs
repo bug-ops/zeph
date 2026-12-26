@@ -50,12 +50,13 @@ pub const BREEZE_ASCII: [&str; 6] = ["...", ">..", ">>.", ">>>", ".>>", "..>"];
 /// TODO(#5095): pause animation when a breathing separator is active (coordination deferred).
 #[must_use]
 pub fn breeze_frame(tick: u64, ascii: bool) -> &'static str {
-    let idx = (tick % 6) as usize;
-    if ascii {
-        BREEZE_ASCII[idx]
-    } else {
-        BREEZE_FRAMES[idx]
-    }
+    let frames = if ascii { BREEZE_ASCII } else { BREEZE_FRAMES };
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "`tick % 6` is below the length of both 6-frame arrays"
+    )]
+    let frame = frames[(tick % 6) as usize];
+    frame
 }
 
 #[cfg(test)]

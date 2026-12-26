@@ -172,16 +172,14 @@ impl Config {
         {
             self.memory.semantic.mmr_enabled = enabled;
         }
-        if let Ok(v) = std::env::var("ZEPH_MEMORY_SEMANTIC_MMR_LAMBDA")
-            && let Ok(lambda) = v.parse::<f32>()
-        {
-            self.memory.semantic.mmr_lambda = lambda;
-        }
-        if let Ok(v) = std::env::var("ZEPH_MEMORY_TOKEN_SAFETY_MARGIN")
-            && let Ok(margin) = v.parse::<f32>()
-        {
-            self.memory.token_safety_margin = margin.clamp(0.1, 10.0);
-        }
+        override_float(
+            &mut self.memory.semantic.mmr_lambda,
+            "ZEPH_MEMORY_SEMANTIC_MMR_LAMBDA",
+        );
+        override_float(
+            &mut self.memory.token_safety_margin,
+            "ZEPH_MEMORY_TOKEN_SAFETY_MARGIN",
+        );
         if let Ok(v) = std::env::var("ZEPH_TOOLS_SUMMARIZE_OUTPUT")
             && let Ok(enabled) = v.parse::<bool>()
         {
@@ -222,16 +220,11 @@ impl Config {
         {
             self.index.max_chunks = n;
         }
-        if let Ok(v) = std::env::var("ZEPH_INDEX_SCORE_THRESHOLD")
-            && let Ok(t) = v.parse::<f32>()
-        {
-            self.index.score_threshold = t.clamp(0.0, 1.0);
-        }
-        if let Ok(v) = std::env::var("ZEPH_INDEX_BUDGET_RATIO")
-            && let Ok(r) = v.parse::<f32>()
-        {
-            self.index.budget_ratio = r.clamp(0.0, 1.0);
-        }
+        override_float(
+            &mut self.index.score_threshold,
+            "ZEPH_INDEX_SCORE_THRESHOLD",
+        );
+        override_float(&mut self.index.budget_ratio, "ZEPH_INDEX_BUDGET_RATIO");
         if let Ok(v) = std::env::var("ZEPH_INDEX_REPO_MAP_TOKENS")
             && let Ok(n) = v.parse::<usize>()
         {
@@ -466,5 +459,22 @@ impl Config {
                 _ => {}
             }
         }
+    }
+}
+
+/// Replace `target` with the value of the environment variable `name`.
+///
+/// A value the field's type rejects is ignored with a warning.
+fn override_float<T>(target: &mut T, name: &str)
+where
+    T: std::str::FromStr,
+    T::Err: std::fmt::Display,
+{
+    let Ok(raw) = std::env::var(name) else {
+        return;
+    };
+    match raw.parse() {
+        Ok(value) => *target = value,
+        Err(e) => tracing::warn!(variable = name, error = %e, "ignoring invalid override"),
     }
 }

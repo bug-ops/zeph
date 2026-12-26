@@ -216,7 +216,8 @@ impl<C: Channel> Agent<C> {
     }
 }
 
-#[cfg(all(test, feature = "sqlite"))]
+#[cfg(test)]
+#[cfg(feature = "sqlite")]
 mod tests {
     use std::sync::Arc;
     use std::time::Duration;

@@ -47,7 +47,7 @@ fn build_ingest_documents(
             continue;
         }
         let start = i.saturating_sub(context_window);
-        let ctx: Vec<String> = texts[start..i].to_vec();
+        let ctx: Vec<String> = texts.iter().take(i).skip(start).cloned().collect();
         let provenance = GraphProvenance {
             origin: kind.graph_origin(),
             import_batch_id: batch_id.as_str().to_owned(),

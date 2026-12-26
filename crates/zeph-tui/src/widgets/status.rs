@@ -139,19 +139,10 @@ impl SegmentList {
                 break;
             };
             // Abbreviate the last-pushed (LIFO) abbreviatable segment at that priority.
-            let abbrev_idx = self
-                .segments
-                .iter()
-                .enumerate()
-                .rev()
-                .find(|(_, s)| {
-                    s.priority == worst_priority
-                        && s.short_spans.is_some()
-                        && s.short_width < s.width
-                })
-                .map(|(i, _)| i);
-            if let Some(idx) = abbrev_idx {
-                let seg = &mut self.segments[idx];
+            let abbrev = self.segments.iter_mut().rev().find(|s| {
+                s.priority == worst_priority && s.short_spans.is_some() && s.short_width < s.width
+            });
+            if let Some(seg) = abbrev {
                 if let Some(short) = seg.short_spans.take() {
                     seg.width = seg.short_width;
                     seg.spans = short;
@@ -210,7 +201,7 @@ impl SegmentList {
             {
                 let chars: Vec<char> = last_span.content.chars().collect();
                 let keep = chars.len().saturating_sub(overflow);
-                let truncated: String = chars[..keep].iter().collect();
+                let truncated: String = chars.iter().take(keep).collect();
                 last_span.content = truncated.into();
             }
         }

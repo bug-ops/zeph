@@ -80,7 +80,7 @@ pub(super) async fn store_correction_in_memory(
     kind_str: &str,
 ) {
     let Some(mem) = memory else { return };
-    let correction_text = context::truncate_chars(user_msg, 500);
+    let correction_text = context::truncate_chars(user_msg, zeph_common::text::CharLimit::new(500));
     match mem
         .sqlite()
         .store_user_correction(
@@ -280,7 +280,10 @@ impl<C: crate::channel::Channel> Agent<C> {
             source = signal_source,
             "implicit correction detected"
         );
-        let feedback_text = context::truncate_chars(&signal.feedback_text, 500);
+        let feedback_text = context::truncate_chars(
+            &signal.feedback_text,
+            zeph_common::text::CharLimit::new(500),
+        );
         if self.is_learning_enabled()
             && signal.kind != feedback_detector::CorrectionKind::SelfCorrection
         {
@@ -379,7 +382,8 @@ impl<C: crate::channel::Channel> Agent<C> {
         let Some(memory) = &self.services.memory.persistence.memory else {
             return;
         };
-        let correction_text = context::truncate_chars(trimmed, 500);
+        let correction_text =
+            context::truncate_chars(trimmed, zeph_common::text::CharLimit::new(500));
         match memory
             .sqlite()
             .store_user_correction(

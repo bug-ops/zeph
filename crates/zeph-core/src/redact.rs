@@ -29,6 +29,10 @@ pub fn redact_secrets(text: &str) -> Cow<'_, str> {
 const MIN_BLOB_LEN: usize = 200;
 
 // Matches contiguous runs of base64-alphabet characters, optionally with trailing padding.
+#[expect(
+    clippy::expect_used,
+    reason = "the pattern is built from a constant and compiled by this module's tests"
+)]
 static BASE64_BLOB_REGEX: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(&format!(r"[A-Za-z0-9+/]{{{MIN_BLOB_LEN},}}={{0,2}}"))
         .expect("base64 blob redaction regex is valid")
@@ -70,7 +74,10 @@ pub fn redact_binary_blobs(text: &str) -> Cow<'_, str> {
                             format!(
                                 "<redacted possible binary data: {} bytes, blake3:{}>",
                                 bytes.len(),
-                                zeph_common::text::truncate_to_bytes_ref(&hash, 16)
+                                zeph_common::text::truncate_to_bytes_ref(
+                                    &hash,
+                                    zeph_common::text::ByteLimit::new(16)
+                                )
                             )
                         },
                     )

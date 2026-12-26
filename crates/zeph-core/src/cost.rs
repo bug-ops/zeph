@@ -728,6 +728,11 @@ mod tests {
     use super::*;
 
     #[test]
+    fn default_gemini_model_has_a_price() {
+        assert!(default_pricing().contains_key(zeph_config::providers::DEFAULT_GEMINI_MODEL));
+    }
+
+    #[test]
     fn rerouted_gemini_ids_are_billed_at_the_target_rate() {
         let pricing = default_pricing();
         for (rerouted, target) in [

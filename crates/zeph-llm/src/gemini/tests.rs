@@ -692,7 +692,7 @@ fn test_build_tool_request_parameterless_tools_still_includes_tools_field() {
     ];
     let p = GeminiProvider::new("key".into(), "gemini-2.0-flash".into(), 1024);
     let messages = vec![msg(Role::User, "test")];
-    let req = p.build_tool_request(&messages, &tools);
+    let req = p.build_tool_request(&messages, &tools).unwrap();
     let tools_field = req
         .tools
         .expect("tools field must be Some for non-empty tool list");
@@ -920,9 +920,11 @@ fn test_parse_single_function_call() {
                 role: Some("model".to_owned()),
                 parts: vec![GeminiPart {
                     thought: None,
+                    thought_signature: None,
                     text: None,
                     inline_data: None,
                     function_call: Some(GeminiFunctionCall {
+                        id: None,
                         name: "get_weather".to_owned(),
                         args: Some(serde_json::json!({"location": "Tokyo"})),
                     }),
@@ -933,7 +935,7 @@ fn test_parse_single_function_call() {
         }],
         usage_metadata: None,
     };
-    let result = parse_tool_response(resp).unwrap();
+    let result = parse_tool_response(resp, &ThoughtSignatures::default()).unwrap();
     assert_matches!(result, ChatResponse::ToolUse { .. });
     if let ChatResponse::ToolUse { content, .. } = result {
         let text = content.text();
@@ -954,9 +956,11 @@ fn test_parse_multiple_function_calls() {
                 parts: vec![
                     GeminiPart {
                         thought: None,
+                        thought_signature: None,
                         text: None,
                         inline_data: None,
                         function_call: Some(GeminiFunctionCall {
+                            id: None,
                             name: "tool_a".to_owned(),
                             args: Some(serde_json::json!({"x": 1})),
                         }),
@@ -964,9 +968,11 @@ fn test_parse_multiple_function_calls() {
                     },
                     GeminiPart {
                         thought: None,
+                        thought_signature: None,
                         text: None,
                         inline_data: None,
                         function_call: Some(GeminiFunctionCall {
+                            id: None,
                             name: "tool_b".to_owned(),
                             args: Some(serde_json::json!({"y": 2})),
                         }),
@@ -978,7 +984,7 @@ fn test_parse_multiple_function_calls() {
         }],
         usage_metadata: None,
     };
-    let result = parse_tool_response(resp).unwrap();
+    let result = parse_tool_response(resp, &ThoughtSignatures::default()).unwrap();
     if let ChatResponse::ToolUse { content, .. } = result {
         let tool_calls: Vec<_> = content.tool_calls().cloned().collect();
         assert_eq!(tool_calls.len(), 2);
@@ -998,6 +1004,7 @@ fn test_parse_mixed_text_and_function_call() {
                 parts: vec![
                     GeminiPart {
                         thought: None,
+                        thought_signature: None,
                         text: Some("I'll look that up.".to_owned()),
                         inline_data: None,
                         function_call: None,
@@ -1005,9 +1012,11 @@ fn test_parse_mixed_text_and_function_call() {
                     },
                     GeminiPart {
                         thought: None,
+                        thought_signature: None,
                         text: None,
                         inline_data: None,
                         function_call: Some(GeminiFunctionCall {
+                            id: None,
                             name: "search".to_owned(),
                             args: Some(serde_json::json!({"query": "rust"})),
                         }),
@@ -1019,7 +1028,7 @@ fn test_parse_mixed_text_and_function_call() {
         }],
         usage_metadata: None,
     };
-    let result = parse_tool_response(resp).unwrap();
+    let result = parse_tool_response(resp, &ThoughtSignatures::default()).unwrap();
     if let ChatResponse::ToolUse { content, .. } = result {
         let text = content.text();
         let tool_calls: Vec<_> = content.tool_calls().cloned().collect();
@@ -1038,6 +1047,7 @@ fn test_parse_text_only_response() {
                 role: Some("model".to_owned()),
                 parts: vec![GeminiPart {
                     thought: None,
+                    thought_signature: None,
                     text: Some("Hello, world!".to_owned()),
                     inline_data: None,
                     function_call: None,
@@ -1048,7 +1058,7 @@ fn test_parse_text_only_response() {
         }],
         usage_metadata: None,
     };
-    let result = parse_tool_response(resp).unwrap();
+    let result = parse_tool_response(resp, &ThoughtSignatures::default()).unwrap();
     assert_matches!(result, ChatResponse::Text { text: s, .. } if s == "Hello, world!");
 }
 
@@ -1060,9 +1070,11 @@ fn test_parse_null_args_uses_empty_object() {
                 role: Some("model".to_owned()),
                 parts: vec![GeminiPart {
                     thought: None,
+                    thought_signature: None,
                     text: None,
                     inline_data: None,
                     function_call: Some(GeminiFunctionCall {
+                        id: None,
                         name: "no_args_tool".to_owned(),
                         args: None,
                     }),
@@ -1073,7 +1085,7 @@ fn test_parse_null_args_uses_empty_object() {
         }],
         usage_metadata: None,
     };
-    let result = parse_tool_response(resp).unwrap();
+    let result = parse_tool_response(resp, &ThoughtSignatures::default()).unwrap();
     if let ChatResponse::ToolUse { content, .. } = result {
         let tool_calls: Vec<_> = content.tool_calls().cloned().collect();
         assert_eq!(
@@ -1372,6 +1384,7 @@ fn test_mixed_text_and_image_parts() {
 fn test_inline_data_serializes_to_camel_case() {
     let part = GeminiPart {
         thought: None,
+        thought_signature: None,
         text: None,
         inline_data: Some(GeminiInlineData {
             mime_type: "image/jpeg".to_owned(),
@@ -1583,6 +1596,19 @@ async fn gemini_embed_malformed_response() {
 
     let result = p.embed("test").await;
     assert!(result.is_err(), "malformed response must return error");
+}
+
+#[test]
+fn gemini_list_models_offers_the_default_and_no_shut_down_family() {
+    let p = GeminiProvider::new("key".into(), "gemini-3.6-flash".into(), 1024);
+    let models = p.list_models();
+    assert!(models.iter().any(|m| m == DEFAULT_GEMINI_MODEL));
+    assert!(
+        !models
+            .iter()
+            .any(|m| m.starts_with("gemini-1.") || m.starts_with("gemini-2.0")),
+        "{models:?}"
+    );
 }
 
 #[test]
@@ -2456,4 +2482,199 @@ async fn reply_with_only_thought_parts_is_empty() {
 
     let err = p.chat(&[msg(Role::User, "hi")]).await.unwrap_err();
     assert_matches!(err, LlmError::EmptyResponse { .. });
+}
+
+fn call_response(calls: &[(Option<&str>, Option<&str>)]) -> GenerateContentResponse {
+    let parts: Vec<_> = calls
+        .iter()
+        .map(|(id, signature)| {
+            let mut part = serde_json::json!({"functionCall": {"name": "echo", "args": {}}});
+            if let Some(id) = id {
+                part["functionCall"]["id"] = (*id).into();
+            }
+            if let Some(signature) = signature {
+                part["thoughtSignature"] = (*signature).into();
+            }
+            part
+        })
+        .collect();
+    serde_json::from_value(serde_json::json!({"candidates": [{"content": {"parts": parts}}]}))
+        .unwrap()
+}
+
+fn parsed_calls(
+    response: GenerateContentResponse,
+    signatures: &ThoughtSignatures,
+) -> Vec<ToolUseRequest> {
+    let parsed = parse_tool_response(response, signatures).unwrap();
+    let ChatResponse::ToolUse { content, .. } = parsed else {
+        panic!("expected tool calls");
+    };
+    content.tool_calls().cloned().collect()
+}
+
+fn answered_step(calls: &[ToolUseRequest]) -> [Message; 2] {
+    let uses = calls
+        .iter()
+        .map(|c| MessagePart::ToolUse {
+            id: c.id.clone(),
+            name: c.name.to_string(),
+            input: c.input.clone(),
+        })
+        .collect();
+    let results = calls
+        .iter()
+        .map(|c| MessagePart::ToolResult {
+            tool_use_id: c.id.clone(),
+            content: "ok".into(),
+            is_error: false,
+        })
+        .collect();
+    [
+        Message::from_parts(Role::Assistant, uses),
+        Message::from_parts(Role::User, results),
+    ]
+}
+
+/// `(functionCall parts, functionResponse parts)` of the body sent for `steps`.
+fn sent_tool_parts(
+    provider: &GeminiProvider,
+    steps: &[&[ToolUseRequest]],
+) -> (Vec<serde_json::Value>, Vec<serde_json::Value>) {
+    let mut messages = vec![msg(Role::User, "go")];
+    messages.extend(steps.iter().flat_map(|calls| answered_step(calls)));
+    let body = provider.debug_request_json(&messages, &[], false);
+    let parts: Vec<serde_json::Value> = body["contents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|c| c["parts"].as_array().unwrap().clone())
+        .collect();
+    let with = |key: &str| {
+        parts
+            .iter()
+            .filter(|p| p.get(key).is_some())
+            .cloned()
+            .collect()
+    };
+    (with("functionCall"), with("functionResponse"))
+}
+
+fn current_provider() -> GeminiProvider {
+    GeminiProvider::new("key".into(), "gemini-3.6-flash".into(), 1024)
+}
+
+#[test]
+fn only_models_of_an_older_generation_are_lenient() {
+    for (model, lenient) in [
+        ("gemini-1.5-pro", true),
+        ("gemini-2.0-flash", true),
+        ("gemini-2.5-pro", false),
+        ("gemini-2.5-flash", false),
+        ("gemini-2.5-flash-preview-05-20", false),
+        ("gemini-2.5-flash-lite", true),
+        ("gemini-2.5-flash-lite-preview-09-2025", true),
+        ("gemini-3.6-flash", false),
+        ("gemini-unknown-model", false),
+    ] {
+        assert_eq!(
+            accepts_prefill_and_unsigned_calls(model),
+            lenient,
+            "{model}"
+        );
+    }
+}
+
+#[test]
+fn api_call_id_is_sent_back_in_the_call_and_its_response() {
+    let provider = current_provider();
+    let calls = parsed_calls(
+        call_response(&[(Some("api-1"), None)]),
+        &provider.thought_signatures,
+    );
+    assert_eq!(calls[0].id, "api-1");
+
+    let (sent, responses) = sent_tool_parts(&provider, &[&calls]);
+
+    assert_eq!(sent[0]["functionCall"]["id"], "api-1");
+    assert_eq!(responses[0]["functionResponse"]["id"], "api-1");
+}
+
+#[test]
+fn missing_or_empty_api_call_id_gets_a_fresh_one() {
+    let calls = parsed_calls(
+        call_response(&[(None, None), (Some(""), None)]),
+        &ThoughtSignatures::default(),
+    );
+
+    assert!(calls.iter().all(|c| !c.id.as_str().is_empty()));
+    assert_ne!(calls[0].id, calls[1].id);
+}
+
+#[test]
+fn parallel_calls_to_one_tool_keep_their_own_ids() {
+    let provider = current_provider();
+    let calls = parsed_calls(
+        call_response(&[(Some("dup"), Some("sig")), (Some("dup"), None)]),
+        &provider.thought_signatures,
+    );
+    assert_ne!(calls[0].id, calls[1].id);
+
+    let (sent, responses) = sent_tool_parts(&provider, &[&calls]);
+
+    for (i, call) in calls.iter().enumerate() {
+        assert_eq!(sent[i]["functionCall"]["id"], call.id.as_str());
+        assert_eq!(responses[i]["functionResponse"]["id"], call.id.as_str());
+    }
+    assert_eq!(sent[0]["thoughtSignature"], "sig");
+    assert!(sent[1].get("thoughtSignature").is_none());
+}
+
+#[test]
+fn repeated_api_call_id_keeps_two_signatures_apart() {
+    let provider = current_provider();
+    let signatures = &provider.thought_signatures;
+    let first = parsed_calls(call_response(&[(Some("dup"), Some("one"))]), signatures);
+    let second = parsed_calls(call_response(&[(Some("dup"), Some("two"))]), signatures);
+    assert_ne!(first[0].id, second[0].id);
+
+    let (sent, _) = sent_tool_parts(&provider, &[&first, &second]);
+
+    assert_eq!(sent[0]["thoughtSignature"], "one");
+    assert_eq!(sent[1]["thoughtSignature"], "two");
+}
+
+#[test]
+fn foreign_call_id_is_sent_in_both_parts() {
+    let calls = [ToolUseRequest {
+        id: "toolu_01".into(),
+        name: "echo".into(),
+        input: serde_json::json!({}),
+    }];
+
+    let (sent, responses) = sent_tool_parts(&current_provider(), &[&calls]);
+
+    assert_eq!(sent[0]["functionCall"]["id"], "toolu_01");
+    assert_eq!(responses[0]["functionResponse"]["id"], "toolu_01");
+    assert_eq!(sent[0]["thoughtSignature"], SKIP_SIGNATURE_VALIDATION);
+}
+
+#[test]
+fn oldest_signature_is_evicted_at_capacity() {
+    let signatures = ThoughtSignatures::default();
+    for i in 0..=MAX_THOUGHT_SIGNATURES {
+        signatures.record(i.to_string().into(), ThoughtSignature("s".into()));
+    }
+
+    assert!(signatures.get(&"0".into()).is_none());
+    assert!(signatures.get(&"1".into()).is_some());
+}
+
+#[test]
+fn request_without_user_content_is_refused_before_it_is_sent() {
+    let messages = [msg(Role::Assistant, "prefill")];
+
+    let result = current_provider().build_request(&messages);
+
+    assert!(matches!(result, Err(LlmError::InvalidInput { .. })));
 }

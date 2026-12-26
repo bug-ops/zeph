@@ -159,12 +159,18 @@ Background runs are audited but not transactional. With `[tools.audit]` enabled,
 
 With `transactional = true` and `auto_rollback = true` in `[tools.shell]`, Zeph copies the files a foreground command is about to write and puts them back when the command times out or exits with code 2 or higher. When `auto_rollback_exit_codes` is set, only the listed codes count instead; a timeout always does. Which files those are is guessed from the command text: redirection targets, path-like arguments (`./a`, `dir/a`) and bare names of existing files given to a command that writes them (`rm a`, `tee a`). It is a safety net, not a filesystem transaction.
 
+A `cd` inside the command is followed, so `cd sub && rm a` protects `sub/a`, and a `transaction_scope` glob sees it as `sub/a`. When the text does not tell the directory (`cd "$DIR"`, `cd -`, `pushd`), the relative files written after it are not protected. A `transaction_scope` does not change that: without the directory Zeph cannot tell whether a file is in scope, so each one is reported.
+
+A written file that a rollback cannot put back is named in the output as `not covered by rollback`, and the command is refused when `snapshot_required` is set. A file is written when a redirection targets it or a command such as `rm`, `tee` or `dd of=` writes it. The reasons are: its directory is unknown, it lies outside `allowed_paths`, it is a symbolic link, its `..` does not follow a plain directory, or the command names too many files. A script nested too deeply to be read is reported too. Files that are only read, devices such as `/dev/null`, and the text of a here-document that no shell reads do not count. Zeph sees such a shell only when it is named on the line of the here-document, or takes the `$(...)` or `<(...)` that holds it. After `cd sub;` or a newline, unlike `cd sub &&`, a relative path is also checked against the previous directory, so `cd sub; echo x >../f` can be refused for a path outside `allowed_paths`. Two cases are not reported: a `>` inside quoted text (`awk '{print > "f"}'`), and a `~` outside `cd` (`rm ~/f`).
+
 What a rollback does not restore:
 
 - **Hard links of a changed file.** The file is restored as a new file, so other links to the old one keep what the command wrote.
 - **A file in a directory that is not writable**, even if the file itself is writable.
 - **Files the command only creates by a bare name** (`touch new.txt`, the destination of `mv a.txt new.txt`) are not removed.
 - **Names that are not spelled out** in the command: globs, variables, `xargs` input, the files written into a `-t` directory.
+- **A `cd` that runs later than it is written.** Loops and function bodies are read once, in text order: in `for i in 1 2; do rm f; cd sub; done` the second `rm` removes `sub/f` with no copy and no warning.
+- **Directories named without a path.** `rm -rf sub` removes the directory with no copy and no warning; `rm -rf ./sub` fails the snapshot instead.
 - **Symbolic links, special files and timestamps.** Owner, group, permissions and extended attributes are restored as far as Zeph is allowed to set them.
 
 ### Requiring a snapshot

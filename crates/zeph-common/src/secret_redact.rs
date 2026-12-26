@@ -27,46 +27,64 @@ use crate::secrets::{
     SECRET_TOKEN_PATTERN, TELEGRAM_BOT_TOKEN_PATTERN, glue_anchor_pattern, redact_glued_matches,
 };
 
+/// Compiles one of this module's constant patterns.
+#[expect(
+    clippy::expect_used,
+    reason = "every pattern is built from constants and compiled by the redaction tests"
+)]
+fn constant_regex(pattern: &str, invalid: &str) -> Regex {
+    Regex::new(pattern).expect(invalid)
+}
+
 static GITHUB_PAT_REGEX: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(GITHUB_FINE_GRAINED_PAT_PATTERN).expect("github pat shape regex is valid")
+    constant_regex(
+        GITHUB_FINE_GRAINED_PAT_PATTERN,
+        "github pat shape regex is valid",
+    )
 });
 
 static SECRET_REGEX: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(SECRET_TOKEN_PATTERN).expect("secret shape regex is valid"));
+    LazyLock::new(|| constant_regex(SECRET_TOKEN_PATTERN, "secret shape regex is valid"));
 
 static GLUED_REGEXES: LazyLock<[(GluedTier, Regex); 2]> = LazyLock::new(|| {
     GluedTier::PASSES.map(|tier| {
-        let re = Regex::new(tier.pattern()).expect("glued secret shape regex is valid");
+        let re = constant_regex(tier.pattern(), "glued secret shape regex is valid");
         (tier, re)
     })
 });
 
 static BEARER_REGEX: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(BEARER_TOKEN_PATTERN).expect("bearer shape regex is valid"));
+    LazyLock::new(|| constant_regex(BEARER_TOKEN_PATTERN, "bearer shape regex is valid"));
 
 static JWT_REGEX: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(JWT_PATTERN).expect("jwt shape regex is valid"));
+    LazyLock::new(|| constant_regex(JWT_PATTERN, "jwt shape regex is valid"));
 
 static PEM_REGEX: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(PEM_PRIVATE_KEY_PATTERN).expect("pem shape regex is valid"));
+    LazyLock::new(|| constant_regex(PEM_PRIVATE_KEY_PATTERN, "pem shape regex is valid"));
 
 static PEM_UNTERMINATED_REGEX: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(PEM_PRIVATE_KEY_UNTERMINATED_PATTERN).expect("pem unterminated shape regex is valid")
+    constant_regex(
+        PEM_PRIVATE_KEY_UNTERMINATED_PATTERN,
+        "pem unterminated shape regex is valid",
+    )
 });
 
 static AWS_SECRET_REGEX: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(AWS_SECRET_KEY_PATTERN).expect("aws secret shape regex is valid"));
+    LazyLock::new(|| constant_regex(AWS_SECRET_KEY_PATTERN, "aws secret shape regex is valid"));
 
 static AWS_STS_REGEX: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(AWS_STS_ACCESS_KEY_ID_PATTERN).expect("aws sts shape regex is valid")
+    constant_regex(
+        AWS_STS_ACCESS_KEY_ID_PATTERN,
+        "aws sts shape regex is valid",
+    )
 });
 
 static GLUE_ANCHOR_REGEX: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(&glue_anchor_pattern()).expect("glue anchor regex is valid"));
+    LazyLock::new(|| constant_regex(&glue_anchor_pattern(), "glue anchor regex is valid"));
 
 static TOKEN_SHAPE_REGEXES: LazyLock<[Regex; 2]> = LazyLock::new(|| {
     [GITHUB_APP_TOKEN_PATTERN, TELEGRAM_BOT_TOKEN_PATTERN]
-        .map(|pattern| Regex::new(pattern).expect("token shape regex is valid"))
+        .map(|pattern| constant_regex(pattern, "token shape regex is valid"))
 });
 
 /// Minimum length for colon-less URL userinfo to be treated as an opaque credential token.
@@ -76,8 +94,10 @@ const URL_OPAQUE_USERINFO_MIN_LEN: usize = 20;
 // '@' are consumed whole. '?' and '#' stay allowed because passwords may contain them; '"' is
 // excluded so a match cannot span JSON string boundaries.
 static URL_CREDS_REGEX: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?i)(?P<scheme>[a-z][a-z0-9+\-.]*://)(?P<userinfo>[^/\s"]*)@"#)
-        .expect("url credential redaction regex is valid")
+    constant_regex(
+        r#"(?i)(?P<scheme>[a-z][a-z0-9+\-.]*://)(?P<userinfo>[^/\s"]*)@"#,
+        "url credential redaction regex is valid",
+    )
 });
 
 const URL_TEXT_DELIMITERS: [char; 4] = ['?', '#', ',', '\''];
@@ -147,7 +167,10 @@ fn redact_url_credentials(text: &str) -> Cow<'_, str> {
 
 static PATH_REGEX: LazyLock<Regex> = LazyLock::new(|| {
     let alt = PATH_PREFIXES.join("|");
-    Regex::new(&format!(r#"(?:{alt})[^\s"'`,;{{}}\[\]]*"#)).expect("path redaction regex is valid")
+    constant_regex(
+        &format!(r#"(?:{alt})[^\s"'`,;{{}}\[\]]*"#),
+        "path redaction regex is valid",
+    )
 });
 
 /// Keep `current` when `replaced` found nothing to change, so unchanged text stays borrowed.
@@ -356,14 +379,17 @@ const MIN_GLUE_CHARS: usize = 16;
 /// never swallows a key character). A CSI without parameters consumes only the common finals
 /// `H J K m s u` (`ESC[K`, `ESC[m`), so it never swallows the first character of a key behind it.
 static ESCAPE_SEQUENCE_REGEX: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
+    constant_regex(
         r"(?s)\x1b[\]PX^_].*?(?:\x07|\x1b\\|\z)|(?:\x1b\[|\x{9b})(?:[0-?]*[ -/]+[@-~]|[0-?]+[@-~]|[HJKmsu])?|\x1b[ -/]+[0-~]|\x1b[0-?@-_]",
+        "escape sequence regex is valid",
     )
-    .expect("escape sequence regex is valid")
 });
 
 static REDACTED_TAIL_REGEX: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(\[REDACTED[A-Z_]*\])\x01\S*").expect("redacted tail regex is valid")
+    constant_regex(
+        r"(\[REDACTED[A-Z_]*\])\x01\S*",
+        "redacted tail regex is valid",
+    )
 });
 
 fn is_strippable(c: char) -> bool {
@@ -455,11 +481,13 @@ fn glue_split_shapes(marked: &str) -> String {
     out.push_str(segments.first().copied().unwrap_or(""));
     while i + 1 < segments.len() {
         // Consecutive breaks yield empty segments: one run of breaks, then the next word.
-        let start = (i + 1..segments.len())
-            .find(|&k| !segments[k].is_empty())
-            .unwrap_or(segments.len());
-        let Some(&next) = segments.get(start) else {
-            out.extend(std::iter::repeat_n(LINE_BREAK, start - i));
+        let next_word = segments
+            .iter()
+            .enumerate()
+            .skip(i + 1)
+            .find(|(_, segment)| !segment.is_empty());
+        let Some((start, &next)) = next_word else {
+            out.extend(std::iter::repeat_n(LINE_BREAK, segments.len() - i));
             break;
         };
         let before = last_word(&out);
@@ -477,7 +505,7 @@ fn glue_split_shapes(marked: &str) -> String {
             None
         };
         if let Some(end) = glued_to {
-            for seg in &segments[start..=end] {
+            for seg in segments.iter().take(end + 1).skip(start) {
                 out.push_str(seg);
             }
             i = end;

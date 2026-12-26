@@ -75,12 +75,11 @@ pub(crate) fn make_byte_streams(
 pub(crate) fn spawn_child(cfg: &SubagentConfig) -> Result<SpawnedChild, AcpClientError> {
     let parts = shell_words::split(&cfg.command)
         .map_err(|e| AcpClientError::InvalidConfig(format!("shell_words parse error: {e}")))?;
-    if parts.is_empty() {
+    let Some((program, args)) = parts.split_first() else {
         return Err(AcpClientError::InvalidConfig(
             "command string is empty".to_owned(),
         ));
-    }
-    let (program, args) = (&parts[0], &parts[1..]);
+    };
 
     let mut cmd = Command::new(program);
     cmd.args(args);

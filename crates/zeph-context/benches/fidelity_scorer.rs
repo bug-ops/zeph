@@ -44,14 +44,14 @@ fn bench_score_500(c: &mut Criterion) {
     let scorer = FidelityScorer;
     let cfg = FidelityConfig {
         enabled: true,
-        w_temporal: 0.3,
-        w_importance: 0.2,
-        w_semantic: 0.3,
-        w_plan: 0.2,
+        w_temporal: const { zeph_config::NonNegativeF32::literal(0.3) },
+        w_importance: const { zeph_config::NonNegativeF32::literal(0.2) },
+        w_semantic: const { zeph_config::NonNegativeF32::literal(0.3) },
+        w_plan: const { zeph_config::NonNegativeF32::literal(0.2) },
         full_threshold: zeph_config::UnitClosed::literal(0.7),
         compressed_threshold: zeph_config::UnitClosed::literal(0.3),
         compressed_max_tokens: 50,
-        regrade_threshold: 0.6,
+        regrade_threshold: const { zeph_config::UnitClosed::literal(0.6) },
         min_query_length: 5,
         max_scored_messages: 500,
         exempt_tail_messages: 0,
@@ -70,6 +70,10 @@ fn bench_score_500(c: &mut Criterion) {
     c.bench_function("fidelity_score_and_apply_500", |b| {
         b.iter(|| {
             let mut messages = base_messages.clone();
+            #[expect(
+                clippy::unwrap_used,
+                reason = "benchmark setup: without a runtime the run cannot proceed"
+            )]
             let rt = tokio::runtime::Builder::new_current_thread()
                 .build()
                 .unwrap();

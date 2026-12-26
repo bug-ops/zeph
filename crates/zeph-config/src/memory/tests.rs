@@ -63,7 +63,7 @@ mod general_config {
         let cfg = TierConfig::default();
         assert!(!cfg.enabled);
         assert_eq!(cfg.promotion_min_sessions, 3);
-        assert!((cfg.similarity_threshold - 0.92).abs() < f32::EPSILON);
+        assert!((cfg.similarity_threshold.get() - 0.92).abs() < f32::EPSILON);
         assert_eq!(cfg.sweep_interval_secs, 3600);
         assert_eq!(cfg.sweep_batch_size, 100);
     }
@@ -140,19 +140,19 @@ mod general_config {
     #[test]
     fn admission_weights_normalized_sums_to_one() {
         let w = AdmissionWeights {
-            future_utility: 2.0,
-            factual_confidence: 1.0,
-            semantic_novelty: 3.0,
-            temporal_recency: 1.0,
-            content_type_prior: 3.0,
-            goal_utility: 0.0,
+            future_utility: const { crate::NonNegativeF32::literal(2.0) },
+            factual_confidence: const { crate::NonNegativeF32::literal(1.0) },
+            semantic_novelty: const { crate::NonNegativeF32::literal(3.0) },
+            temporal_recency: const { crate::NonNegativeF32::literal(1.0) },
+            content_type_prior: const { crate::NonNegativeF32::literal(3.0) },
+            goal_utility: const { crate::NonNegativeF32::literal(0.0) },
         };
         let n = w.normalized();
-        let sum = n.future_utility
-            + n.factual_confidence
-            + n.semantic_novelty
-            + n.temporal_recency
-            + n.content_type_prior;
+        let sum = n.future_utility.get()
+            + n.factual_confidence.get()
+            + n.semantic_novelty.get()
+            + n.temporal_recency.get()
+            + n.content_type_prior.get();
         assert!(
             (sum - 1.0).abs() < 0.001,
             "normalized weights must sum to 1.0, got {sum}"
@@ -164,11 +164,11 @@ mod general_config {
     fn admission_weights_normalized_preserves_already_unit_sum() {
         let w = AdmissionWeights::default();
         let n = w.normalized();
-        let sum = n.future_utility
-            + n.factual_confidence
-            + n.semantic_novelty
-            + n.temporal_recency
-            + n.content_type_prior;
+        let sum = n.future_utility.get()
+            + n.factual_confidence.get()
+            + n.semantic_novelty.get()
+            + n.temporal_recency.get()
+            + n.content_type_prior.get();
         assert!(
             (sum - 1.0).abs() < 0.001,
             "default weights sum to ~1.0 after normalization"
@@ -179,17 +179,17 @@ mod general_config {
     #[test]
     fn admission_weights_normalized_zero_sum_falls_back_to_default() {
         let w = AdmissionWeights {
-            future_utility: 0.0,
-            factual_confidence: 0.0,
-            semantic_novelty: 0.0,
-            temporal_recency: 0.0,
-            content_type_prior: 0.0,
-            goal_utility: 0.0,
+            future_utility: const { crate::NonNegativeF32::literal(0.0) },
+            factual_confidence: const { crate::NonNegativeF32::literal(0.0) },
+            semantic_novelty: const { crate::NonNegativeF32::literal(0.0) },
+            temporal_recency: const { crate::NonNegativeF32::literal(0.0) },
+            content_type_prior: const { crate::NonNegativeF32::literal(0.0) },
+            goal_utility: const { crate::NonNegativeF32::literal(0.0) },
         };
         let n = w.normalized();
         let default = AdmissionWeights::default();
         assert!(
-            (n.future_utility - default.future_utility).abs() < 0.001,
+            (n.future_utility.get() - default.future_utility.get()).abs() < 0.001,
             "zero-sum weights must fall back to defaults"
         );
     }
@@ -233,8 +233,8 @@ mod general_config {
         assert!(cfg.validate().is_ok());
 
         // Equal thresholds must be rejected.
-        cfg.activation_threshold = 0.5;
-        cfg.inhibition_threshold = 0.5;
+        cfg.activation_threshold = const { crate::UnitClosed::literal(0.5) };
+        cfg.inhibition_threshold = const { crate::UnitClosed::literal(0.5) };
         assert!(cfg.validate().is_err());
     }
 
@@ -348,16 +348,16 @@ mod apex_mem_quality_gate_config_tests {
     fn write_quality_gate_config_default_disabled() {
         let cfg = WriteQualityGateConfig::default();
         assert!(!cfg.enabled);
-        assert!((cfg.threshold - 0.55).abs() < f32::EPSILON);
+        assert!((cfg.threshold.get() - 0.55).abs() < f32::EPSILON);
         assert_eq!(cfg.recent_window, 32);
         assert_eq!(cfg.contradiction_grace_seconds, 300);
-        assert!((cfg.information_value_weight - 0.4).abs() < f32::EPSILON);
-        assert!((cfg.reference_completeness_weight - 0.3).abs() < f32::EPSILON);
-        assert!((cfg.contradiction_weight - 0.3).abs() < f32::EPSILON);
-        assert!((cfg.rejection_rate_alarm_ratio - 0.35).abs() < f32::EPSILON);
+        assert!((cfg.information_value_weight.get() - 0.4).abs() < f32::EPSILON);
+        assert!((cfg.reference_completeness_weight.get() - 0.3).abs() < f32::EPSILON);
+        assert!((cfg.contradiction_weight.get() - 0.3).abs() < f32::EPSILON);
+        assert!((cfg.rejection_rate_alarm_ratio.get() - 0.35).abs() < f32::EPSILON);
         assert!(cfg.quality_gate_provider.is_empty());
         assert_eq!(cfg.llm_timeout_ms, 500);
-        assert!((cfg.llm_weight - 0.5).abs() < f32::EPSILON);
+        assert!((cfg.llm_weight.get() - 0.5).abs() < f32::EPSILON);
         assert!(cfg.reference_check_lang_en);
     }
 
@@ -379,7 +379,7 @@ mod apex_mem_quality_gate_config_tests {
         "#;
         let cfg: WriteQualityGateConfig = toml::from_str(toml).unwrap();
         assert!(cfg.enabled);
-        assert!((cfg.threshold - 0.70).abs() < f32::EPSILON);
+        assert!((cfg.threshold.get() - 0.70).abs() < f32::EPSILON);
         assert_eq!(cfg.recent_window, 16);
         assert_eq!(cfg.contradiction_grace_seconds, 600);
         assert_eq!(cfg.quality_gate_provider.as_str(), "fast");
@@ -434,11 +434,11 @@ mod apex_mem_quality_gate_config_tests {
     fn five_signal_config_default_is_disabled() {
         let cfg: MemoryConfig = toml::from_str("history_limit = 50").expect("must deserialize");
         assert!(!cfg.five_signal.enabled);
-        assert!((cfg.five_signal.w_recency - 0.35).abs() < 1e-9);
-        assert!((cfg.five_signal.w_relevance - 0.35).abs() < 1e-9);
-        assert!((cfg.five_signal.w_frequency).abs() < 1e-9);
-        assert!((cfg.five_signal.w_causal).abs() < 1e-9);
-        assert!((cfg.five_signal.w_novelty).abs() < 1e-9);
+        assert!((cfg.five_signal.w_recency.get() - 0.35).abs() < 1e-9);
+        assert!((cfg.five_signal.w_relevance.get() - 0.35).abs() < 1e-9);
+        assert!((cfg.five_signal.w_frequency).get().abs() < 1e-9);
+        assert!((cfg.five_signal.w_causal).get().abs() < 1e-9);
+        assert!((cfg.five_signal.w_novelty).get().abs() < 1e-9);
     }
 
     #[test]
@@ -455,7 +455,7 @@ mod apex_mem_quality_gate_config_tests {
         ";
         let cfg: MemoryConfig = toml::from_str(toml).expect("must deserialize");
         assert!(cfg.five_signal.enabled);
-        assert!((cfg.five_signal.w_frequency - 0.15).abs() < 1e-9);
+        assert!((cfg.five_signal.w_frequency.get() - 0.15).abs() < 1e-9);
     }
 
     #[test]

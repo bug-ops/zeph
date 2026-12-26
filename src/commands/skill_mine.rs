@@ -173,8 +173,8 @@ fn mining_config(config: &Config, args: MineArgs) -> anyhow::Result<MiningConfig
     Ok(MiningConfig {
         queries,
         max_repos_per_query: mining.max_repos_per_query.min(MAX_REPOS_PER_QUERY),
-        dedup_threshold: mining.dedup_threshold,
-        merge_threshold: mining.merge_threshold,
+        dedup_threshold: mining.dedup_threshold.get(),
+        merge_threshold: mining.merge_threshold.get(),
         merge_enabled: mining.merge_enabled,
         output_dir,
         rate_limit_rpm: mining.rate_limit_rpm,

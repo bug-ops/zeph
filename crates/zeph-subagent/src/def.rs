@@ -26,6 +26,10 @@ pub use zeph_config::{
 
 /// Validated agent name pattern: ASCII alphanumeric, hyphen, underscore.
 /// Must start with alphanumeric, max 64 chars. Rejects unicode homoglyphs.
+#[expect(
+    clippy::unwrap_used,
+    reason = "the pattern is a literal, compiled by every definition-parsing test"
+)]
 pub(super) static AGENT_NAME_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$").unwrap());
 
@@ -1102,6 +1106,10 @@ impl SubAgentDef {
             memory: self.memory,
         };
 
+        #[expect(
+            clippy::expect_used,
+            reason = "WritableRawDef holds only string-keyed data, which YAML always represents"
+        )]
         let yaml = serde_norway::to_string(&writable).expect("serialization cannot fail");
         if self.system_prompt.is_empty() {
             format!("---\n{yaml}---\n")

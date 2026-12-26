@@ -162,6 +162,10 @@ impl Bm25Index {
             let df = postings.len() as f32;
             let idf = ((self.doc_count as f32 - df + 0.5) / (df + 0.5) + 1.0).ln();
 
+            #[expect(
+                clippy::indexing_slicing,
+                reason = "`build` posts only ids of the documents counted in `doc_lengths`, and `scores` has that length"
+            )]
             for &(doc_idx, tf) in postings {
                 let dl = self.doc_lengths[doc_idx];
                 let norm_tf = (tf * (self.k1 + 1.0))

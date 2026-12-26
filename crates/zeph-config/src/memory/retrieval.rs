@@ -8,22 +8,18 @@
 
 use crate::fraction::UnitClosed;
 use crate::providers::ProviderName;
+use crate::{NonNegativeF32, NonNegativeF64};
 use serde::{Deserialize, Serialize};
 use zeph_common::memory::{FunctionalType, MemoryRoute};
 
 use super::default_embed_timeout_secs;
 
-fn validate_tier_similarity_threshold<'de, D>(deserializer: D) -> Result<f32, D::Error>
+fn validate_tier_similarity_threshold<'de, D>(deserializer: D) -> Result<UnitClosed, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
-    let value = <f32 as serde::Deserialize>::deserialize(deserializer)?;
-    if value.is_nan() || value.is_infinite() {
-        return Err(serde::de::Error::custom(
-            "similarity_threshold must be a finite number",
-        ));
-    }
-    if !(0.5..=1.0).contains(&value) {
+    let value = <UnitClosed as serde::Deserialize>::deserialize(deserializer)?;
+    if value.get() < 0.5 {
         return Err(serde::de::Error::custom(
             "similarity_threshold must be in [0.5, 1.0]",
         ));
@@ -59,8 +55,8 @@ fn default_tier_promotion_min_sessions() -> u32 {
     3
 }
 
-fn default_tier_similarity_threshold() -> f32 {
-    0.92
+fn default_tier_similarity_threshold() -> UnitClosed {
+    const { UnitClosed::literal(0.92) }
 }
 
 fn default_tier_sweep_interval_secs() -> u64 {
@@ -71,25 +67,20 @@ fn default_tier_sweep_batch_size() -> usize {
     100
 }
 
-fn default_scene_similarity_threshold() -> f32 {
-    0.80
+fn default_scene_similarity_threshold() -> UnitClosed {
+    const { UnitClosed::literal(0.80) }
 }
 
 fn default_scene_batch_size() -> usize {
     50
 }
 
-fn validate_scene_similarity_threshold<'de, D>(deserializer: D) -> Result<f32, D::Error>
+fn validate_scene_similarity_threshold<'de, D>(deserializer: D) -> Result<UnitClosed, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
-    let value = <f32 as serde::Deserialize>::deserialize(deserializer)?;
-    if value.is_nan() || value.is_infinite() {
-        return Err(serde::de::Error::custom(
-            "scene_similarity_threshold must be a finite number",
-        ));
-    }
-    if !(0.5..=1.0).contains(&value) {
+    let value = <UnitClosed as serde::Deserialize>::deserialize(deserializer)?;
+    if value.get() < 0.5 {
         return Err(serde::de::Error::custom(
             "scene_similarity_threshold must be in [0.5, 1.0]",
         ));
@@ -134,7 +125,7 @@ pub struct TierConfig {
     /// Cosine similarity threshold for clustering near-duplicate facts during sweep.
     /// Must be in `[0.5, 1.0]`. Default: `0.92`.
     #[serde(deserialize_with = "validate_tier_similarity_threshold")]
-    pub similarity_threshold: f32,
+    pub similarity_threshold: UnitClosed,
     /// How often the background promotion sweep runs, in seconds. Default: `3600`.
     pub sweep_interval_secs: u64,
     /// Maximum number of messages to evaluate per sweep cycle. Must be `>= 1`. Default: `100`.
@@ -144,7 +135,7 @@ pub struct TierConfig {
     pub scene_enabled: bool,
     /// Cosine similarity threshold for `MemScene` clustering. Must be in `[0.5, 1.0]`. Default: `0.80`.
     #[serde(deserialize_with = "validate_scene_similarity_threshold")]
-    pub scene_similarity_threshold: f32,
+    pub scene_similarity_threshold: UnitClosed,
     /// Maximum unassigned semantic messages processed per scene consolidation sweep. Default: `50`.
     #[serde(deserialize_with = "validate_scene_batch_size")]
     pub scene_batch_size: usize,
@@ -226,7 +217,7 @@ pub struct TieredRetrievalConfig {
     /// Enable evidence validation and tier escalation. Default: `false`.
     pub validation_enabled: bool,
     /// Confidence threshold below which validation triggers tier escalation. Default: `0.6`.
-    pub validation_threshold: f32,
+    pub validation_threshold: UnitClosed,
     /// Maximum tier escalations per query. Default: `1`.
     pub max_escalations: u8,
     /// Timeout in seconds for the classifier LLM call. Default: `5`.
@@ -242,25 +233,25 @@ pub struct TieredRetrievalConfig {
     /// Weight applied to the raw similarity score from vector/keyword recall. Default: `1.0`.
     ///
     /// Set to `1.0` and all other weights to `0.0` to reproduce pre-signal behaviour.
-    pub similarity_weight: f64,
+    pub similarity_weight: NonNegativeF64,
     /// Weight applied to the recency decay signal. Default: `0.0` (disabled).
-    pub recency_weight: f64,
+    pub recency_weight: NonNegativeF64,
     /// Half-life for recency decay in days. Default: `7`.
     ///
     /// A message that is `recency_half_life_days` old receives a recency score of `0.5`.
     /// Set `recency_weight = 0.0` to disable recency scoring entirely.
     pub recency_half_life_days: u32,
     /// Weight applied to the TF-IDF signal. Default: `0.0` (disabled).
-    pub tfidf_weight: f64,
+    pub tfidf_weight: NonNegativeF64,
     /// Weight applied to the cognitive signal (message access frequency). Default: `0.0` (disabled).
-    pub cognitive_signal_weight: f64,
+    pub cognitive_signal_weight: NonNegativeF64,
     /// Weight applied to the tier boost signal for consolidated/semantic entries. Default: `0.0` (disabled).
-    pub tier_boost_weight: f64,
+    pub tier_boost_weight: NonNegativeF64,
     /// Additive score awarded to entries in the `semantic` tier when `tier_boost_weight > 0`. Default: `1.0`.
     ///
     /// The final contribution is `tier_boost_weight * semantic_tier_boost` for semantic entries
     /// and `0.0` for episodic entries.
-    pub semantic_tier_boost: f64,
+    pub semantic_tier_boost: NonNegativeF64,
     /// Route the `DeepReasoning` tier graph step through query-conditioned recall (#3994).
     ///
     /// When `true`, the graph recall step for `IntentClass::DeepReasoning` uses
@@ -278,17 +269,17 @@ impl Default for TieredRetrievalConfig {
             validator_provider: ProviderName::default(),
             token_budget: 4096,
             validation_enabled: false,
-            validation_threshold: 0.6,
+            validation_threshold: const { UnitClosed::literal(0.6) },
             max_escalations: 1,
             classifier_timeout_secs: 5,
             validator_timeout_secs: 5,
-            similarity_weight: 1.0,
-            recency_weight: 0.0,
+            similarity_weight: const { NonNegativeF64::literal(1.0) },
+            recency_weight: const { NonNegativeF64::literal(0.0) },
             recency_half_life_days: 7,
-            tfidf_weight: 0.0,
-            cognitive_signal_weight: 0.0,
-            tier_boost_weight: 0.0,
-            semantic_tier_boost: 1.0,
+            tfidf_weight: const { NonNegativeF64::literal(0.0) },
+            cognitive_signal_weight: const { NonNegativeF64::literal(0.0) },
+            tier_boost_weight: const { NonNegativeF64::literal(0.0) },
+            semantic_tier_boost: const { NonNegativeF64::literal(1.0) },
             deep_reasoning_query_conditioned: false,
         }
     }
@@ -334,8 +325,8 @@ pub struct TypeAwareComposeConfig {
     pub intent_scoped: bool,
 }
 
-fn default_retrieval_failures_low_confidence_threshold() -> f32 {
-    0.3
+fn default_retrieval_failures_low_confidence_threshold() -> NonNegativeF32 {
+    const { NonNegativeF32::literal(0.3) }
 }
 
 fn default_retrieval_failures_retention_days() -> u32 {
@@ -473,8 +464,8 @@ impl Default for RetrievalConfig {
     }
 }
 
-fn default_consolidation_confidence_threshold() -> f32 {
-    0.7
+fn default_consolidation_confidence_threshold() -> UnitClosed {
+    const { UnitClosed::literal(0.7) }
 }
 
 fn default_consolidation_sweep_interval_secs() -> u64 {
@@ -485,8 +476,8 @@ fn default_consolidation_sweep_batch_size() -> usize {
     50
 }
 
-fn default_consolidation_similarity_threshold() -> f32 {
-    0.85
+fn default_consolidation_similarity_threshold() -> UnitClosed {
+    const { UnitClosed::literal(0.85) }
 }
 
 /// Configuration for the All-Mem lifelong memory consolidation sweep (`[memory.consolidation]`).
@@ -505,7 +496,7 @@ pub struct ConsolidationConfig {
     pub consolidation_provider: ProviderName,
     /// Minimum LLM-assigned confidence for a topology op to be applied. Default: `0.7`.
     #[serde(default = "default_consolidation_confidence_threshold")]
-    pub confidence_threshold: f32,
+    pub confidence_threshold: UnitClosed,
     /// How often the background consolidation sweep runs, in seconds. Default: `3600`.
     #[serde(default = "default_consolidation_sweep_interval_secs")]
     pub sweep_interval_secs: u64,
@@ -515,7 +506,7 @@ pub struct ConsolidationConfig {
     /// Minimum cosine similarity for two messages to be considered consolidation candidates.
     /// Default: `0.85`.
     #[serde(default = "default_consolidation_similarity_threshold")]
-    pub similarity_threshold: f32,
+    pub similarity_threshold: UnitClosed,
     /// LLM call timeout per `propose_merge_op` invocation, in seconds. Default: `30`.
     #[serde(default = "default_consolidation_llm_timeout_secs")]
     pub llm_timeout_secs: u64,
@@ -588,19 +579,6 @@ pub enum AdmissionStrategy {
     Rl,
 }
 
-fn validate_admission_weight<'de, D>(deserializer: D) -> Result<f32, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let value = <f32 as serde::Deserialize>::deserialize(deserializer)?;
-    if value < 0.0 {
-        return Err(serde::de::Error::custom(
-            "admission weight must be non-negative (>= 0.0)",
-        ));
-    }
-    Ok(value)
-}
-
 /// Per-factor weights for the A-MAC admission score (`[memory.admission.weights]`).
 ///
 /// Weights are normalized at runtime (divided by their sum), so they do not need to sum to 1.0.
@@ -609,36 +587,30 @@ where
 #[serde(default)]
 pub struct AdmissionWeights {
     /// LLM-estimated future reuse probability. Default: `0.30`.
-    #[serde(deserialize_with = "validate_admission_weight")]
-    pub future_utility: f32,
+    pub future_utility: NonNegativeF32,
     /// Factual confidence heuristic (inverse of hedging markers). Default: `0.15`.
-    #[serde(deserialize_with = "validate_admission_weight")]
-    pub factual_confidence: f32,
+    pub factual_confidence: NonNegativeF32,
     /// Semantic novelty: 1 - max similarity to existing memories. Default: `0.30`.
-    #[serde(deserialize_with = "validate_admission_weight")]
-    pub semantic_novelty: f32,
+    pub semantic_novelty: NonNegativeF32,
     /// Temporal recency: always 1.0 at write time. Default: `0.10`.
-    #[serde(deserialize_with = "validate_admission_weight")]
-    pub temporal_recency: f32,
+    pub temporal_recency: NonNegativeF32,
     /// Content type prior based on role. Default: `0.15`.
-    #[serde(deserialize_with = "validate_admission_weight")]
-    pub content_type_prior: f32,
+    pub content_type_prior: NonNegativeF32,
     /// Goal-conditioned utility (#2408). `0.0` when `goal_conditioned_write = false`.
     /// When enabled, set this alongside reducing `future_utility` so total sums remain stable.
     /// Normalized automatically at runtime. Default: `0.0`.
-    #[serde(deserialize_with = "validate_admission_weight")]
-    pub goal_utility: f32,
+    pub goal_utility: NonNegativeF32,
 }
 
 impl Default for AdmissionWeights {
     fn default() -> Self {
         Self {
-            future_utility: 0.30,
-            factual_confidence: 0.15,
-            semantic_novelty: 0.30,
-            temporal_recency: 0.10,
-            content_type_prior: 0.15,
-            goal_utility: 0.0,
+            future_utility: const { NonNegativeF32::literal(0.30) },
+            factual_confidence: const { NonNegativeF32::literal(0.15) },
+            semantic_novelty: const { NonNegativeF32::literal(0.30) },
+            temporal_recency: const { NonNegativeF32::literal(0.10) },
+            content_type_prior: const { NonNegativeF32::literal(0.15) },
+            goal_utility: const { NonNegativeF32::literal(0.0) },
         }
     }
 }
@@ -649,22 +621,27 @@ impl AdmissionWeights {
     /// All weights are non-negative; the sum is always > 0 when defaults are used.
     #[must_use]
     pub fn normalized(&self) -> Self {
-        let sum = self.future_utility
-            + self.factual_confidence
-            + self.semantic_novelty
-            + self.temporal_recency
-            + self.content_type_prior
-            + self.goal_utility;
+        let sum = self.future_utility.get()
+            + self.factual_confidence.get()
+            + self.semantic_novelty.get()
+            + self.temporal_recency.get()
+            + self.content_type_prior.get()
+            + self.goal_utility.get();
         if sum <= f32::EPSILON {
             return Self::default();
         }
+        // `weight <= sum`, so the quotient is finite and non-negative.
+        let scale = |weight: NonNegativeF32| {
+            NonNegativeF32::new(weight.get() / sum)
+                .unwrap_or(const { NonNegativeF32::literal(0.0) })
+        };
         Self {
-            future_utility: self.future_utility / sum,
-            factual_confidence: self.factual_confidence / sum,
-            semantic_novelty: self.semantic_novelty / sum,
-            temporal_recency: self.temporal_recency / sum,
-            content_type_prior: self.content_type_prior / sum,
-            goal_utility: self.goal_utility / sum,
+            future_utility: scale(self.future_utility),
+            factual_confidence: scale(self.factual_confidence),
+            semantic_novelty: scale(self.semantic_novelty),
+            temporal_recency: scale(self.temporal_recency),
+            content_type_prior: scale(self.content_type_prior),
+            goal_utility: scale(self.goal_utility),
         }
     }
 }
@@ -712,19 +689,19 @@ pub struct AdmissionConfig {
     /// Minimum cosine similarity between goal embedding and candidate memory
     /// to consider it goal-relevant. Below this, `goal_utility = 0.0`. Default: `0.4`.
     #[serde(default = "default_goal_utility_threshold")]
-    pub goal_utility_threshold: f32,
+    pub goal_utility_threshold: UnitClosed,
     /// Weight of the `goal_utility` factor in the composite admission score.
     /// Set to `0.0` to disable (equivalent to `goal_conditioned_write = false`). Default: `0.25`.
     #[serde(default = "default_goal_utility_weight")]
-    pub goal_utility_weight: f32,
+    pub goal_utility_weight: UnitClosed,
 }
 
-fn default_goal_utility_threshold() -> f32 {
-    0.4
+fn default_goal_utility_threshold() -> UnitClosed {
+    const { UnitClosed::literal(0.4) }
 }
 
-fn default_goal_utility_weight() -> f32 {
-    0.25
+fn default_goal_utility_weight() -> UnitClosed {
+    const { UnitClosed::literal(0.25) }
 }
 
 impl Default for AdmissionConfig {
@@ -811,7 +788,7 @@ pub struct RetrievalFailuresConfig {
     /// MMR, temporal decay, importance weighting, and tier boost). Calibrate against
     /// the scoring pipeline in use. Default: `0.3`.
     #[serde(default = "default_retrieval_failures_low_confidence_threshold")]
-    pub low_confidence_threshold: f32,
+    pub low_confidence_threshold: NonNegativeF32,
     /// Days to retain failure records before automatic cleanup. Default: `90`.
     #[serde(default = "default_retrieval_failures_retention_days")]
     pub retention_days: u32,

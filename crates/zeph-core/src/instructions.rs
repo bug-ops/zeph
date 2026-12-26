@@ -294,6 +294,7 @@ mod watcher_tests {
     use zeph_common::TaskSupervisor;
 
     use super::*;
+    use crate::file_watcher::test_support::{EVENT_LIMIT, recv_while_repeating};
 
     fn make_supervisor() -> Arc<TaskSupervisor> {
         Arc::new(TaskSupervisor::new(CancellationToken::new()))
@@ -329,16 +330,11 @@ mod watcher_tests {
         let _watcher = InstructionWatcher::start(&[dir.path().to_path_buf()], tx, &sup).unwrap();
 
         let md_path = dir.path().join("zeph.md");
-        std::fs::write(&md_path, "initial").unwrap();
-
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        std::fs::write(&md_path, "updated").unwrap();
-
-        let result = tokio::time::timeout(std::time::Duration::from_secs(3), rx.recv()).await;
-        assert!(
-            result.is_ok(),
-            "expected InstructionEvent::Changed within timeout"
-        );
+        recv_while_repeating(&mut rx, || {
+            std::fs::write(&md_path, "updated").unwrap();
+        })
+        .await
+        .expect("expected InstructionEvent::Changed within the limit");
     }
 
     #[tokio::test]
@@ -358,21 +354,43 @@ mod watcher_tests {
     #[tokio::test]
     async fn detects_md_file_deletion() {
         let dir = tempfile::tempdir().unwrap();
-        let md_path = dir.path().join("zeph.md");
-        std::fs::write(&md_path, "content").unwrap();
+        // Several files, because the one deletion made right after a watch can go unreported.
+        let md_paths: Vec<_> = (0..EVENT_LIMIT.as_secs())
+            .map(|i| dir.path().join(format!("{i}.md")))
+            .collect();
+        for path in &md_paths {
+            std::fs::write(path, "content").unwrap();
+        }
+
+        // FSEvents skips events up to the id current at watch start, which can lag behind the
+        // writes above. Once a later write elsewhere is reported, only deletions can arrive.
+        let barrier_dir = tempfile::tempdir().unwrap();
+        let barrier_sup = make_supervisor();
+        let (barrier_tx, mut barrier_rx) = mpsc::channel(16);
+        let _barrier = InstructionWatcher::start(
+            &[barrier_dir.path().to_path_buf()],
+            barrier_tx,
+            &barrier_sup,
+        )
+        .unwrap();
+        recv_while_repeating(&mut barrier_rx, || {
+            std::fs::write(barrier_dir.path().join("barrier.md"), "x").unwrap();
+        })
+        .await
+        .expect("barrier watcher never became live");
 
         let sup = make_supervisor();
         let (tx, mut rx) = mpsc::channel(16);
         let _watcher = InstructionWatcher::start(&[dir.path().to_path_buf()], tx, &sup).unwrap();
 
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        std::fs::remove_file(&md_path).unwrap();
-
-        let result = tokio::time::timeout(std::time::Duration::from_secs(3), rx.recv()).await;
-        assert!(
-            result.is_ok(),
-            "expected InstructionEvent::Changed on .md deletion"
-        );
+        let mut remaining = md_paths.iter();
+        recv_while_repeating(&mut rx, || {
+            if let Some(path) = remaining.next() {
+                std::fs::remove_file(path).unwrap();
+            }
+        })
+        .await
+        .expect("no deletion of an .md file was reported");
     }
 }
 

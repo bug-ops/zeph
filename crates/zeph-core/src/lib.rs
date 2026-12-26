@@ -102,6 +102,7 @@ pub mod session_resume;
 #[cfg(feature = "profiling")]
 pub mod system_metrics;
 mod usage_queue;
+mod util;
 
 pub mod http;
 pub mod json_event_layer;

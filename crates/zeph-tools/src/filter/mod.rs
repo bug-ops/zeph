@@ -229,12 +229,13 @@ impl FilterMetrics {
         }
         self.raw_chars_total += result.raw_chars as u64;
         self.filtered_chars_total += result.filtered_chars as u64;
-        let idx = match result.confidence {
-            FilterConfidence::Full => 0,
-            FilterConfidence::Partial => 1,
-            FilterConfidence::Fallback => 2,
+        let [full, partial, fallback] = &mut self.confidence_counts;
+        let count = match result.confidence {
+            FilterConfidence::Full => full,
+            FilterConfidence::Partial => partial,
+            FilterConfidence::Fallback => fallback,
         };
-        self.confidence_counts[idx] += 1;
+        *count += 1;
     }
 
     #[must_use]
@@ -338,8 +339,8 @@ impl OutputFilterRegistry {
             return None;
         }
 
-        let mut result = if matching.len() == 1 {
-            matching[0].filter(command, raw_output, exit_code)
+        let mut result = if let [only] = matching.as_slice() {
+            only.filter(command, raw_output, exit_code)
         } else {
             let mut pipeline = FilterPipeline::new();
             for f in &matching {

@@ -240,15 +240,14 @@ fn push_part_to_tool_result_batch(
     seq: u64,
     part: MessagePart,
 ) {
-    let is_open_batch = messages.last().is_some_and(|m| {
+    let open_batch = messages.last_mut().filter(|m| {
         m.role == Role::User
             && !m.parts.is_empty()
             && m.parts
                 .iter()
                 .all(|p| matches!(p, MessagePart::ToolResult { .. }))
     });
-    if is_open_batch {
-        let last = messages.last_mut().expect("checked by is_open_batch above");
+    if let Some(last) = open_batch {
         last.parts.push(part);
         last.rebuild_content();
         return;

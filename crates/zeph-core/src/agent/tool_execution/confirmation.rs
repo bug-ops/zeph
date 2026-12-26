@@ -110,62 +110,59 @@ impl<C: Channel> Agent<C> {
         tool_results: &mut [Result<Option<zeph_tools::ToolOutput>, zeph_tools::ToolError>],
         cancel: &CancellationToken,
     ) -> Result<bool, crate::agent::error::AgentError> {
-        for idx in 0..tool_results.len() {
+        for ((slot, tc), call) in tool_results.iter_mut().zip(tool_calls).zip(calls) {
             if cancel.is_cancelled() {
                 self.cancel_tool_batch(tool_calls, "tool execution cancelled by user")
                     .await?;
                 return Ok(true);
             }
-            let new_result =
-                if let Err(zeph_tools::ToolError::ConfirmationRequired { ref command }) =
-                    tool_results[idx]
-                {
-                    let tc = &tool_calls[idx];
-                    let background = tc.name == "bash"
-                        && calls[idx]
-                            .params
-                            .get("background")
-                            .and_then(serde_json::Value::as_bool)
-                            == Some(true);
-                    let prompt = confirmation_prompt(tc.name.as_str(), command, background);
-                    let Some(approved) = self.confirm_unless_cancelled(&prompt, cancel).await?
+            let new_result = if let Err(zeph_tools::ToolError::ConfirmationRequired { command }) =
+                &*slot
+            {
+                let background = tc.name == "bash"
+                    && call
+                        .params
+                        .get("background")
+                        .and_then(serde_json::Value::as_bool)
+                        == Some(true);
+                let prompt = confirmation_prompt(tc.name.as_str(), command, background);
+                let Some(approved) = self.confirm_unless_cancelled(&prompt, cancel).await? else {
+                    self.cancel_tool_batch(tool_calls, "tool execution cancelled by user")
+                        .await?;
+                    return Ok(true);
+                };
+                Some(if approved {
+                    // execute_tool_call_confirmed_erased bypasses check_trust; a second
+                    // ConfirmationRequired here indicates a misconfigured executor stack.
+                    let executor = Arc::clone(&self.tool_executor);
+                    let call = call.clone();
+                    let run: ToolExecFut = Box::pin(async move {
+                        executor.execute_tool_call_confirmed_erased(&call).await
+                    });
+                    let Some(mut results) = self
+                        .execute_tier_join(vec![run], cancel, tool_calls)
+                        .await?
                     else {
-                        self.cancel_tool_batch(tool_calls, "tool execution cancelled by user")
-                            .await?;
                         return Ok(true);
                     };
-                    Some(if approved {
-                        // execute_tool_call_confirmed_erased bypasses check_trust; a second
-                        // ConfirmationRequired here indicates a misconfigured executor stack.
-                        let executor = Arc::clone(&self.tool_executor);
-                        let call = calls[idx].clone();
-                        let run: ToolExecFut = Box::pin(async move {
-                            executor.execute_tool_call_confirmed_erased(&call).await
-                        });
-                        let Some(mut results) = self
-                            .execute_tier_join(vec![run], cancel, tool_calls)
-                            .await?
-                        else {
-                            return Ok(true);
-                        };
-                        results.pop().unwrap_or(Ok(None))
-                    } else {
-                        Ok(Some(zeph_tools::ToolOutput::synthetic(
-                            tc.name.clone(),
-                            "[cancelled by user]",
-                            zeph_tools::SyntheticKind::Declined,
-                        )))
-                    })
+                    results.pop().unwrap_or(Ok(None))
                 } else {
-                    None
-                };
+                    Ok(Some(zeph_tools::ToolOutput::synthetic(
+                        tc.name.clone(),
+                        "[cancelled by user]",
+                        zeph_tools::SyntheticKind::Declined,
+                    )))
+                })
+            } else {
+                None
+            };
             if let Some(result) = new_result {
                 if let Err(ref e) = result
                     && let Some(ref d) = self.runtime.debug.debug_dumper
                 {
-                    d.dump_tool_error(tool_calls[idx].name.as_str(), e);
+                    d.dump_tool_error(tc.name.as_str(), e);
                 }
-                tool_results[idx] = result;
+                *slot = result;
             }
         }
         Ok(false)

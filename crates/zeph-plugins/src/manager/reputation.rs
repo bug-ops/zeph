@@ -198,28 +198,22 @@ fn normalized_similarity(a: &str, b: &str) -> f32 {
 /// multi-byte UTF-8 skill names are compared correctly. Two-row DP, O(`a.len() * b.len()`);
 /// plugin/skill names are bounded to 64 chars (`validate_plugin_name`), so this is trivial.
 fn levenshtein(a: &str, b: &str) -> usize {
-    let a: Vec<char> = a.chars().collect();
     let b: Vec<char> = b.chars().collect();
-    let (a_len, b_len) = (a.len(), b.len());
-    if a_len == 0 {
-        return b_len;
-    }
-    if b_len == 0 {
-        return a_len;
-    }
-
-    let mut prev: Vec<usize> = (0..=b_len).collect();
-    let mut curr: Vec<usize> = vec![0; b_len + 1];
-
-    for i in 1..=a_len {
-        curr[0] = i;
-        for j in 1..=b_len {
-            let cost = usize::from(a[i - 1] != b[j - 1]);
-            curr[j] = (prev[j] + 1).min(curr[j - 1] + 1).min(prev[j - 1] + cost);
+    // `row[j]` is the distance between the consumed prefix of `a` and `b[..=j]`.
+    let mut row: Vec<usize> = (1..=b.len()).collect();
+    let mut distance = b.len();
+    for (i, ca) in a.chars().enumerate() {
+        let mut diagonal = i;
+        let mut left = i + 1;
+        for (cell, &cb) in row.iter_mut().zip(&b) {
+            let up = *cell;
+            left = (up + 1).min(left + 1).min(diagonal + usize::from(ca != cb));
+            diagonal = up;
+            *cell = left;
         }
-        std::mem::swap(&mut prev, &mut curr);
+        distance = left;
     }
-    prev[b_len]
+    distance
 }
 
 #[cfg(test)]

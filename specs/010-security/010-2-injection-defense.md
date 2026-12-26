@@ -35,7 +35,7 @@ Zeph processes untrusted content from web scraping, MCP tool outputs, A2A calls,
 - All untrusted content (`WebScrape`, `MemoryRetrieval`, `A2A`, `McpToolResult`) wrapped in spotlighting delimiters and source attribution
 - External content injected at `ContentTrustLevel::ExternalUntrusted` or `LocalUntrusted` depending on source
 - Regex-based injection pattern detection runs unconditionally on external content (`flag_injection_patterns = true`)
-- PII entities truncated before ML model inference (max 4096 chars) to prevent OOM
+- NER PII input truncated before model inference (`classifiers.pii_ner_max_bytes`, default 8192 bytes) to prevent OOM
 - Secrets masked via `SecretMaskRegistry` at LLM boundary to prevent leakage
 
 **Never:**
@@ -118,34 +118,7 @@ This check runs **within the turn only** — state is cleared at turn boundaries
 
 ## PII Detection & Redaction
 
-`CandlePiiClassifier` (feature: `classifiers`) performs Named Entity Recognition (NER) on tool inputs/outputs when the feature is enabled:
-
-```rust
-impl ContentSanitizer {
-    /// Optional: detect PII via NER model (requires feature + backend).
-    pub async fn detect_pii(&self, text: &str) 
-        -> Result<Vec<PiiEntity>> {
-        // Truncate to pii_max_input_chars (default 4096) before model inference
-        // NER inference: returns PII entities (SSN, credit card, email, phone, etc.)
-        // Detected entities are redacted from final content
-    }
-}
-
-pub struct PiiFilter { 
-    regex_patterns: Vec<Regex>,  // Fallback: regex-based PII detection
-}
-
-impl PiiFilter {
-    /// Regex-based PII scrubbing (email, phone, SSN, credit card).
-    /// 
-    /// Returns a `Cow<'a, str>` — if no patterns matched, returns a borrow of the original;
-    /// if patterns matched, returns an owned String with scrubbed content.
-    pub fn scrub<'a>(&self, text: &'a str) -> Cow<'a, str> {
-        // Regex-based PII scrubbing (email, phone, SSN, credit card)
-        // Runs unconditionally; always precedes ML classification
-    }
-}
-```
+Tool output passes a regex `PiiFilter` (email, phone, SSN, credit card). With the `classifiers` feature, `CandleNerClassifier` adds NER spans; both span lists are merged and redacted in one pass by `SecurityState::scrub_pii` (`zeph-core`). See [[025-classifiers/spec]] for the gate, the allowlist and the model hash.
 
 Config:
 ```toml

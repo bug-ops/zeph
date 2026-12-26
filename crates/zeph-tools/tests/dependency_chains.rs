@@ -692,8 +692,8 @@ fn toml_dependency_config_deserializes() {
     let dep = &config.dependencies;
 
     assert!(dep.enabled);
-    assert!((dep.boost_per_dep - 0.10).abs() < 1e-6);
-    assert!((dep.max_total_boost - 0.30).abs() < 1e-6);
+    assert!((dep.boost_per_dep.get() - 0.10).abs() < 1e-6);
+    assert!((dep.max_total_boost.get() - 0.30).abs() < 1e-6);
 
     let fmt = dep
         .rules
@@ -715,8 +715,8 @@ fn dependency_config_default_disabled() {
         !config.enabled,
         "dependency config must be disabled by default"
     );
-    assert!((config.boost_per_dep - 0.15).abs() < 1e-6);
-    assert!((config.max_total_boost - 0.20).abs() < 1e-6);
+    assert!((config.boost_per_dep.get() - 0.15).abs() < 1e-6);
+    assert!((config.max_total_boost.get() - 0.20).abs() < 1e-6);
     assert!(config.rules.is_empty());
 }
 
@@ -728,8 +728,8 @@ fn toml_empty_dependencies_section_uses_defaults() {
     let dep = &config.dependencies;
 
     assert!(!dep.enabled);
-    assert!((dep.boost_per_dep - 0.15).abs() < 1e-6);
-    assert!((dep.max_total_boost - 0.20).abs() < 1e-6);
+    assert!((dep.boost_per_dep.get() - 0.15).abs() < 1e-6);
+    assert!((dep.max_total_boost.get() - 0.20).abs() < 1e-6);
     assert!(dep.rules.is_empty());
 }
 

@@ -2,7 +2,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Holdout acceptance test for #7326.
 #![recursion_limit = "256"]
-#![expect(clippy::unwrap_used, reason = "fixture failures fail the test")]
 
 mod capture_common;
 

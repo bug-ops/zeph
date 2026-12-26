@@ -188,7 +188,8 @@ impl<C: Channel + Send + 'static> MemoryAccess for Agent<C> {
     ) -> Pin<Box<dyn Future<Output = Result<String, CommandError>> + Send + 'a>> {
         Box::pin(
             async move {
-                const MAX_DISPLAY_CHARS: usize = 4096;
+                const MAX_DISPLAY_CHARS: zeph_common::text::CharLimit =
+                    zeph_common::text::CharLimit::new(4096);
 
                 let Some(memory) = &self.services.memory.persistence.memory else {
                     return Ok("No memory backend initialised.".to_owned());

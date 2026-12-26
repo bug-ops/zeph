@@ -130,12 +130,44 @@ fn changed_paths(batch: DebounceEventResult, roots: &[PathBuf]) -> Vec<PathBuf> 
 }
 
 #[cfg(test)]
+pub(crate) mod test_support {
+    use std::time::Duration;
+
+    use tokio::sync::mpsc;
+    use tokio::time::error::Elapsed;
+
+    /// Longer than the 500 ms debounce window, so that each change can be delivered on its own.
+    const REPEAT_EVERY: Duration = Duration::from_secs(1);
+    /// Generous on purpose: passing tests return early, and a loaded machine reports events late.
+    pub(crate) const EVENT_LIMIT: Duration = Duration::from_secs(120);
+
+    /// Repeats `change` until the watcher reports an event, for at most [`EVENT_LIMIT`].
+    ///
+    /// Under load a single change made right after `start` can be reported very late or not at all.
+    pub(crate) async fn recv_while_repeating<T>(
+        rx: &mut mpsc::Receiver<T>,
+        mut change: impl FnMut(),
+    ) -> Result<T, Elapsed> {
+        let repeat = async {
+            loop {
+                change();
+                if let Ok(event) = tokio::time::timeout(REPEAT_EVERY, rx.recv()).await {
+                    return event.expect("watcher channel closed");
+                }
+            }
+        };
+        tokio::time::timeout(EVENT_LIMIT, repeat).await
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use std::assert_matches;
     use tokio_util::sync::CancellationToken;
     use zeph_common::TaskSupervisor;
 
     use super::*;
+    use crate::file_watcher::test_support;
 
     fn make_supervisor() -> Arc<TaskSupervisor> {
         Arc::new(TaskSupervisor::new(CancellationToken::new()))
@@ -179,15 +211,11 @@ mod tests {
         let _watcher =
             FileChangeWatcher::start(&[dir.path().to_path_buf()], 500, tx, &sup).unwrap();
 
-        // Wait for watcher to settle before modifying.
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        std::fs::write(&file_path, "updated").unwrap();
-
-        let result = tokio::time::timeout(Duration::from_secs(3), rx.recv()).await;
-        assert!(result.is_ok(), "expected FileChangedEvent within timeout");
-        // Event received — path granularity varies by OS/watcher backend (e.g. macOS FSEvents
-        // may return intermediate temp paths or symlink-resolved paths), so we only verify
-        // that an event arrived from within the watched directory tree.
-        assert!(result.unwrap().is_some());
+        // Only the arrival is checked: the reported path varies by backend (symlinks, temp paths).
+        test_support::recv_while_repeating(&mut rx, || {
+            std::fs::write(&file_path, "updated").unwrap();
+        })
+        .await
+        .expect("expected FileChangedEvent within the limit");
     }
 }

@@ -107,13 +107,13 @@ impl ZephAcpAgentState {
                 tokens.iter().all(|t| lower.contains(t.as_str()))
             })
             .collect();
-        match candidates.len() {
-            0 => {
+        match candidates.as_slice() {
+            [] => {
                 let models = available_models.join(", ");
                 Err(acp::Error::invalid_request()
                     .data(format!("no matching model found. Available: {models}")))
             }
-            1 => Ok(candidates[0].clone()),
+            [only] => Ok((*only).clone()),
             _ => {
                 let names: Vec<&str> = candidates.iter().map(|s| s.as_str()).collect();
                 Err(acp::Error::invalid_request()

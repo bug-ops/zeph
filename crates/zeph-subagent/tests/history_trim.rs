@@ -37,8 +37,8 @@ fn count(m: &[Message], text: &str) -> usize {
 }
 
 fn no_adjacent_users(m: &[Message]) -> bool {
-    m.windows(2)
-        .all(|w| !(w[0].role == Role::User && w[1].role == Role::User))
+    m.array_windows()
+        .all(|[a, b]| !(a.role == Role::User && b.role == Role::User))
 }
 
 #[test]

@@ -188,6 +188,10 @@ pub(super) fn store_durable_key(state: &WizardState) -> anyhow::Result<()> {
     }
     let mut provider = zeph_core::vault::AgeVaultProvider::load(&key_path, &vault_path)
         .map_err(|e| anyhow::anyhow!("failed to load age vault: {e}"))?;
+    if let Err(e) = provider.ensure_writable() {
+        println!("ZEPH_DURABLE_KEY was not stored: {e}. Then run `zeph --init` again.");
+        return Ok(());
+    }
     // `overwrite: true` here is about the ZEPH_DURABLE_KEY *secret*, not the vault file guard
     // above: reaching this point implies the caller's own rotation gate already approved
     // replacing the secret (no pre-existing key, or the user typed the "rotate" confirmation
@@ -264,6 +268,21 @@ mod tests {
             durable_key_b64,
             ..WizardState::default()
         }
+    }
+
+    #[test]
+    #[serial]
+    fn store_durable_key_leaves_a_read_only_vault_unchanged() {
+        let _guard = VaultDirGuard::new();
+        let vault_root = zeph_core::vault::default_vault_dir();
+        std::fs::create_dir_all(&vault_root).expect("vault dir");
+        let (_, vault_path) = crate::tests::classical_vault(&vault_root, "{}");
+        let before = std::fs::read(&vault_path).expect("read vault");
+
+        store_durable_key(&durable_state(Some("new-key".to_owned())))
+            .expect("the wizard prints a hint and continues");
+
+        assert_eq!(std::fs::read(&vault_path).expect("read vault"), before);
     }
 
     /// Regression for #5874: when the rotate confirmation is declined, `step_durable` leaves

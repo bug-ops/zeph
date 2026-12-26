@@ -286,24 +286,24 @@ impl CascadeDetector {
     /// Asserts (in debug builds) that a cached vector has the same length as `graph.tasks`,
     /// catching stale-cache bugs where `graph.tasks` was mutated without calling `reset()`.
     fn ensure_adjacency(&mut self, graph: &TaskGraph) -> &[Vec<TaskId>] {
-        if self.forward_adjacency.is_none() {
-            let mut forward: Vec<Vec<TaskId>> = vec![Vec::new(); graph.tasks.len()];
-            for task in &graph.tasks {
-                for &dep in &task.depends_on {
-                    forward[dep.index()].push(task.id);
-                }
-            }
-            self.forward_adjacency = Some(forward);
-        } else if let Some(ref fwd) = self.forward_adjacency {
+        if let Some(fwd) = &self.forward_adjacency {
             debug_assert_eq!(
                 fwd.len(),
                 graph.tasks.len(),
                 "forward_adjacency stale: graph.tasks was mutated without CascadeDetector::reset()"
             );
         }
-        self.forward_adjacency
-            .as_deref()
-            .expect("ensure_adjacency was called")
+        self.forward_adjacency.get_or_insert_with(|| {
+            let mut forward: Vec<Vec<TaskId>> = vec![Vec::new(); graph.tasks.len()];
+            for task in &graph.tasks {
+                for &dep in &task.depends_on {
+                    if let Some(children) = forward.get_mut(dep.index()) {
+                        children.push(task.id);
+                    }
+                }
+            }
+            forward
+        })
     }
 
     /// Compute the "heaviest" root for `task_id` using the cached forward adjacency.
@@ -312,8 +312,8 @@ impl CascadeDetector {
         if roots.is_empty() {
             return task_id;
         }
-        if roots.len() == 1 {
-            return roots[0];
+        if let [root] = roots.as_slice() {
+            return *root;
         }
         roots
             .into_iter()
@@ -323,14 +323,7 @@ impl CascadeDetector {
 
     /// Count tasks reachable from `root` (inclusive) using the cached forward adjacency.
     fn descendant_count(&mut self, root: TaskId, graph: &TaskGraph) -> usize {
-        // Ensure the cache is populated, then take ownership of the slice length
-        // by pre-collecting children into a local work-list to avoid a long-lived
-        // borrow of `self` that would conflict with the mutable `ensure_adjacency`.
-        self.ensure_adjacency(graph);
-        let fwd = self
-            .forward_adjacency
-            .as_ref()
-            .expect("ensure_adjacency was called");
+        let fwd = self.ensure_adjacency(graph);
 
         let mut visited = HashSet::new();
         let mut queue = VecDeque::new();
@@ -359,7 +352,9 @@ fn ancestor_roots(task_id: TaskId, graph: &TaskGraph) -> Vec<TaskId> {
     let mut roots = Vec::new();
 
     while let Some(id) = queue.pop_front() {
-        let task = &graph.tasks[id.index()];
+        let Some(task) = graph.task(id) else {
+            continue;
+        };
         if task.depends_on.is_empty() {
             roots.push(id);
         } else {

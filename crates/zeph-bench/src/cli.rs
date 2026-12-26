@@ -13,6 +13,7 @@
 /// - [`Download`][BenchCommand::Download] — fetch a dataset from its canonical URL.
 /// - [`Run`][BenchCommand::Run] — execute a full benchmark run and write results.
 /// - [`Show`][BenchCommand::Show] — print a summary of a previously saved run.
+/// - [`SkillState`][BenchCommand::SkillState] — A/B comparison of skill execution state.
 ///
 /// # Examples
 ///
@@ -80,5 +81,32 @@ pub enum BenchCommand {
         /// Path to the `results.json` file produced by `bench run`
         #[arg(long)]
         results: std::path::PathBuf,
+    },
+
+    /// Compare `skill-audit` with and without skill execution state (spec 086 SC-010)
+    SkillState {
+        /// Directory where `results.json` and `summary.md` are written
+        #[arg(long)]
+        output: std::path::PathBuf,
+
+        /// LLM provider name as declared in `[[llm.providers]]` (uses default if omitted)
+        #[arg(long)]
+        provider: Option<String>,
+
+        /// Provider that computes the skill-matching embeddings (same as `--provider` if omitted)
+        #[arg(long)]
+        embedding_provider: Option<String>,
+
+        /// Runs per arm
+        #[arg(long, default_value = "5")]
+        repeats: std::num::NonZeroU32,
+
+        /// The `skill-audit` skill file to run
+        #[arg(long, default_value = ".zeph/skills/skill-audit/SKILL.md")]
+        skill: std::path::PathBuf,
+
+        /// Wall-clock limit of one run, in seconds
+        #[arg(long, default_value = "900")]
+        run_timeout_secs: std::num::NonZeroU64,
     },
 }

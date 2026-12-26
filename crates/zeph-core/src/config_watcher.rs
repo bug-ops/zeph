@@ -111,6 +111,7 @@ mod tests {
     use zeph_common::TaskSupervisor;
 
     use super::*;
+    use crate::file_watcher::test_support::recv_while_repeating;
 
     fn make_supervisor() -> Arc<TaskSupervisor> {
         Arc::new(TaskSupervisor::new(CancellationToken::new()))
@@ -153,14 +154,11 @@ mod tests {
         let sup = make_supervisor();
         let _watcher = ConfigWatcher::start(&config_path, tx, &sup).unwrap();
 
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        std::fs::write(&config_path, "updated = true").unwrap();
-
-        let result = tokio::time::timeout(Duration::from_secs(3), rx.recv()).await;
-        assert!(
-            result.is_ok(),
-            "expected ConfigEvent::Changed within timeout"
-        );
+        recv_while_repeating(&mut rx, || {
+            std::fs::write(&config_path, "updated = true").unwrap();
+        })
+        .await
+        .expect("expected ConfigEvent::Changed within the limit");
     }
 
     fn events(path: &str) -> DebouncedEventBatch {

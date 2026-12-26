@@ -25,7 +25,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use zeph_common::task_supervisor::TaskSupervisor;
-use zeph_common::text::truncate_to_bytes_ref;
+use zeph_common::text::{ByteLimit, truncate_to_bytes_ref};
 
 // ── PageType ──────────────────────────────────────────────────────────────────
 
@@ -732,7 +732,7 @@ fn classify_with_role_inner(body: &str, is_system_role: bool) -> PageType {
     }
 
     tracing::warn!(
-        body_prefix = truncate_to_bytes_ref(body, 80),
+        body_prefix = truncate_to_bytes_ref(body, ByteLimit::new(80)),
         "typed-page classification fallback to ConversationTurn"
     );
     PageType::ConversationTurn

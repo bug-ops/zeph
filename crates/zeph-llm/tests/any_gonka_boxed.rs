@@ -1,11 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Andrei G <bug-ops>
 // SPDX-License-Identifier: MIT OR Apache-2.0
 #![cfg(feature = "gonka")]
-#![expect(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    reason = "Fixture construction failures should fail the test immediately."
-)]
 
 //! Acceptance test (tests-first) for #7147 (D2): `AnyProvider::Gonka` carries a boxed
 //! `GonkaProvider`, so the variant no longer inflates `AnyProvider` and needs no feature-conditional

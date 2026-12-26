@@ -115,7 +115,7 @@ impl FiveSignalRuntime {
                 config.causal_bfs_max_depth,
                 config.neutral_causal_distance,
             ),
-            novelty_computer: NoveltyComputer::new(session_start, config.novelty_decay_rate),
+            novelty_computer: NoveltyComputer::new(session_start, config.novelty_decay_rate.get()),
             metrics: Arc::new(FiveSignalMetrics::default()),
             pool,
             qdrant,

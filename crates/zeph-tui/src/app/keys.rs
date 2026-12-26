@@ -886,10 +886,10 @@ impl App {
     pub(super) fn prev_word_boundary(&self) -> usize {
         let chars: Vec<char> = self.sessions.current().input.chars().collect();
         let mut pos = self.sessions.current().cursor_position;
-        while pos > 0 && !chars[pos - 1].is_alphanumeric() {
+        while pos > 0 && chars.get(pos - 1).is_some_and(|c| !c.is_alphanumeric()) {
             pos -= 1;
         }
-        while pos > 0 && chars[pos - 1].is_alphanumeric() {
+        while pos > 0 && chars.get(pos - 1).is_some_and(|c| c.is_alphanumeric()) {
             pos -= 1;
         }
         pos
@@ -897,12 +897,11 @@ impl App {
 
     pub(super) fn next_word_boundary(&self) -> usize {
         let chars: Vec<char> = self.sessions.current().input.chars().collect();
-        let len = chars.len();
         let mut pos = self.sessions.current().cursor_position;
-        while pos < len && chars[pos].is_alphanumeric() {
+        while chars.get(pos).is_some_and(|c| c.is_alphanumeric()) {
             pos += 1;
         }
-        while pos < len && !chars[pos].is_alphanumeric() {
+        while chars.get(pos).is_some_and(|c| !c.is_alphanumeric()) {
             pos += 1;
         }
         pos
@@ -1204,20 +1203,28 @@ impl App {
                     .current()
                     .input_history
                     .iter()
-                    .rposition(|e| prefix.is_empty() || e.starts_with(prefix));
-                let Some(idx) = found else { return };
+                    .enumerate()
+                    .rev()
+                    .find(|(_, e)| prefix.is_empty() || e.starts_with(prefix))
+                    .map(|(idx, e)| (idx, e.clone()));
+                let Some((idx, text)) = found else { return };
                 self.sessions.current_mut().history_index = Some(idx);
-                let text = self.sessions.current().input_history[idx].clone();
                 self.sessions.current_mut().input = text;
             }
             Some(i) => {
                 let prefix = &self.sessions.current().draft_input;
-                let found = self.sessions.current().input_history[..i]
+                let found = self
+                    .sessions
+                    .current()
+                    .input_history
                     .iter()
-                    .rposition(|e| prefix.is_empty() || e.starts_with(prefix));
-                let Some(idx) = found else { return };
+                    .take(i)
+                    .enumerate()
+                    .rev()
+                    .find(|(_, e)| prefix.is_empty() || e.starts_with(prefix))
+                    .map(|(idx, e)| (idx, e.clone()));
+                let Some((idx, text)) = found else { return };
                 self.sessions.current_mut().history_index = Some(idx);
-                let text = self.sessions.current().input_history[idx].clone();
                 self.sessions.current_mut().input = text;
             }
         }

@@ -5,18 +5,19 @@ use crate::calibration::{
     ConfidenceCalibration, ConfidenceThreshold, DEFAULT_CORRECTION_CONFIDENCE,
 };
 use crate::providers::ProviderName;
+use crate::{UnitClosed, UnitClosed64};
 use serde::{Deserialize, Serialize};
 
 fn default_min_failures() -> u32 {
     3
 }
 
-fn default_improve_threshold() -> f64 {
-    0.7
+fn default_improve_threshold() -> UnitClosed64 {
+    const { UnitClosed64::literal(0.7) }
 }
 
-fn default_rollback_threshold() -> f64 {
-    0.5
+fn default_rollback_threshold() -> UnitClosed64 {
+    const { UnitClosed64::literal(0.5) }
 }
 
 fn default_min_evaluations() -> u32 {
@@ -63,16 +64,16 @@ fn default_auto_promote_min_uses() -> u32 {
     50
 }
 
-fn default_auto_promote_threshold() -> f64 {
-    0.95
+fn default_auto_promote_threshold() -> UnitClosed64 {
+    const { UnitClosed64::literal(0.95) }
 }
 
 fn default_auto_demote_min_uses() -> u32 {
     30
 }
 
-fn default_auto_demote_threshold() -> f64 {
-    0.40
+fn default_auto_demote_threshold() -> UnitClosed64 {
+    const { UnitClosed64::literal(0.40) }
 }
 
 fn default_min_sessions_before_promote() -> u32 {
@@ -95,8 +96,8 @@ fn default_stem_min_occurrences() -> u32 {
     3
 }
 
-fn default_stem_min_success_rate() -> f64 {
-    0.8
+fn default_stem_min_success_rate() -> UnitClosed64 {
+    const { UnitClosed64::literal(0.8) }
 }
 
 fn default_stem_retention_days() -> u32 {
@@ -111,12 +112,12 @@ fn default_erl_max_heuristics_per_skill() -> u32 {
     3
 }
 
-fn default_erl_dedup_threshold() -> f32 {
-    0.9
+fn default_erl_dedup_threshold() -> UnitClosed {
+    const { UnitClosed::literal(0.9) }
 }
 
-fn default_erl_min_confidence() -> f64 {
-    0.5
+fn default_erl_min_confidence() -> UnitClosed64 {
+    const { UnitClosed64::literal(0.5) }
 }
 
 fn default_d2skill_max_corrections() -> u32 {
@@ -135,12 +136,12 @@ fn default_trace_extraction_max_input_bytes() -> usize {
     131_072 // 128 KB
 }
 
-fn default_merge_threshold() -> f32 {
-    0.75
+fn default_merge_threshold() -> UnitClosed {
+    const { UnitClosed::literal(0.75) }
 }
 
-fn default_dedup_threshold() -> f32 {
-    0.90
+fn default_dedup_threshold() -> UnitClosed {
+    const { UnitClosed::literal(0.90) }
 }
 
 fn default_skill_merge_enabled() -> bool {
@@ -217,9 +218,9 @@ pub struct LearningConfig {
     #[serde(default = "default_min_failures")]
     pub min_failures: u32,
     #[serde(default = "default_improve_threshold")]
-    pub improve_threshold: f64,
+    pub improve_threshold: UnitClosed64,
     #[serde(default = "default_rollback_threshold")]
-    pub rollback_threshold: f64,
+    pub rollback_threshold: UnitClosed64,
     #[serde(default = "default_min_evaluations")]
     pub min_evaluations: u32,
     #[serde(default = "default_max_versions")]
@@ -269,11 +270,11 @@ pub struct LearningConfig {
     #[serde(default = "default_auto_promote_min_uses")]
     pub auto_promote_min_uses: u32,
     #[serde(default = "default_auto_promote_threshold")]
-    pub auto_promote_threshold: f64,
+    pub auto_promote_threshold: UnitClosed64,
     #[serde(default = "default_auto_demote_min_uses")]
     pub auto_demote_min_uses: u32,
     #[serde(default = "default_auto_demote_threshold")]
-    pub auto_demote_threshold: f64,
+    pub auto_demote_threshold: UnitClosed64,
     /// When true, auto-promote and auto-demote decisions require the skill to have been used
     /// across at least `min_sessions_before_promote` (for promotion) or
     /// `min_sessions_before_demote` (for demotion) distinct conversation sessions.
@@ -323,7 +324,7 @@ pub struct LearningConfig {
     pub stem_min_occurrences: u32,
     /// Minimum success rate of the pattern before generating a skill candidate.
     #[serde(default = "default_stem_min_success_rate")]
-    pub stem_min_success_rate: f64,
+    pub stem_min_success_rate: UnitClosed64,
     /// Provider name from `[[llm.providers]]` for STEM skill generation.
     /// Empty = fall back to primary provider.
     #[serde(default)]
@@ -349,10 +350,10 @@ pub struct LearningConfig {
     /// Text similarity threshold (Jaccard) for heuristic deduplication.
     /// When exact text match exceeds this, increment `use_count` instead of inserting.
     #[serde(default = "default_erl_dedup_threshold")]
-    pub erl_dedup_threshold: f32,
+    pub erl_dedup_threshold: UnitClosed,
     /// Minimum confidence to include a heuristic at match time.
     #[serde(default = "default_erl_min_confidence")]
-    pub erl_min_confidence: f64,
+    pub erl_min_confidence: UnitClosed64,
 
     // --- D2Skill: step-level error correction ---
     /// Enable `D2Skill` step-level error correction (disabled by default).
@@ -407,12 +408,12 @@ pub struct LearningConfig {
     ///
     /// Must be strictly less than `dedup_threshold` (validated at startup).
     #[serde(default = "default_merge_threshold")]
-    pub merge_threshold: f32,
+    pub merge_threshold: UnitClosed,
     /// Minimum cosine similarity to discard a candidate as a near-exact duplicate. Default: 0.90.
     ///
     /// Must be strictly greater than `merge_threshold` (validated at startup).
     #[serde(default = "default_dedup_threshold")]
-    pub dedup_threshold: f32,
+    pub dedup_threshold: UnitClosed,
 
     // --- AutoSkill A6: Heuristic promotion from ERL (spec 061) ---
     /// Enable periodic heuristic promotion from ERL to full skills. Default: `false`.
@@ -715,15 +716,15 @@ feedback_provider = "fast""#;
         assert!(cfg.arise_trace_provider.is_empty());
         assert!(!cfg.stem_enabled);
         assert_eq!(cfg.stem_min_occurrences, 3);
-        assert!((cfg.stem_min_success_rate - 0.8).abs() < f64::EPSILON);
+        assert!((cfg.stem_min_success_rate.get() - 0.8).abs() < f64::EPSILON);
         assert!(cfg.stem_provider.is_empty());
         assert_eq!(cfg.stem_retention_days, 90);
         assert_eq!(cfg.stem_pattern_window_days, 30);
         assert!(!cfg.erl_enabled);
         assert!(cfg.erl_extract_provider.is_empty());
         assert_eq!(cfg.erl_max_heuristics_per_skill, 3);
-        assert!((cfg.erl_dedup_threshold - 0.9).abs() < f32::EPSILON);
-        assert!((cfg.erl_min_confidence - 0.5).abs() < f64::EPSILON);
+        assert!((cfg.erl_dedup_threshold.get() - 0.9).abs() < f32::EPSILON);
+        assert!((cfg.erl_min_confidence.get() - 0.5).abs() < f64::EPSILON);
     }
 
     #[test]
@@ -750,15 +751,15 @@ erl_min_confidence = 0.6
         assert_eq!(cfg.arise_trace_provider, "fast");
         assert!(cfg.stem_enabled);
         assert_eq!(cfg.stem_min_occurrences, 5);
-        assert!((cfg.stem_min_success_rate - 0.9).abs() < f64::EPSILON);
+        assert!((cfg.stem_min_success_rate.get() - 0.9).abs() < f64::EPSILON);
         assert_eq!(cfg.stem_provider, "mid");
         assert_eq!(cfg.stem_retention_days, 60);
         assert_eq!(cfg.stem_pattern_window_days, 14);
         assert!(cfg.erl_enabled);
         assert_eq!(cfg.erl_extract_provider, "fast");
         assert_eq!(cfg.erl_max_heuristics_per_skill, 5);
-        assert!((cfg.erl_dedup_threshold - 0.85_f32).abs() < f32::EPSILON);
-        assert!((cfg.erl_min_confidence - 0.6).abs() < f64::EPSILON);
+        assert!((cfg.erl_dedup_threshold.get() - 0.85_f32).abs() < f32::EPSILON);
+        assert!((cfg.erl_min_confidence.get() - 0.6).abs() < f64::EPSILON);
     }
 
     #[test]
@@ -774,8 +775,8 @@ erl_min_confidence = 0.6
         let cfg = LearningConfig::default();
         assert!(cfg.skill_merge_enabled);
         assert!(cfg.skill_merge_provider.is_empty());
-        assert!((cfg.merge_threshold - 0.75_f32).abs() < f32::EPSILON);
-        assert!((cfg.dedup_threshold - 0.90_f32).abs() < f32::EPSILON);
+        assert!((cfg.merge_threshold.get() - 0.75_f32).abs() < f32::EPSILON);
+        assert!((cfg.dedup_threshold.get() - 0.90_f32).abs() < f32::EPSILON);
     }
 
     #[test]
@@ -787,8 +788,8 @@ erl_min_confidence = 0.6
     #[test]
     fn validate_merge_eq_dedup_err() {
         let cfg = LearningConfig {
-            merge_threshold: 0.90,
-            dedup_threshold: 0.90,
+            merge_threshold: const { UnitClosed::literal(0.90) },
+            dedup_threshold: const { UnitClosed::literal(0.90) },
             ..LearningConfig::default()
         };
         let err = cfg.validate().unwrap_err();
@@ -801,8 +802,8 @@ erl_min_confidence = 0.6
     #[test]
     fn validate_merge_gt_dedup_err() {
         let cfg = LearningConfig {
-            merge_threshold: 0.95,
-            dedup_threshold: 0.90,
+            merge_threshold: const { UnitClosed::literal(0.95) },
+            dedup_threshold: const { UnitClosed::literal(0.90) },
             ..LearningConfig::default()
         };
         let err = cfg.validate().unwrap_err();
@@ -815,9 +816,9 @@ erl_min_confidence = 0.6
     #[test]
     fn autoskill_a2_dedup_threshold_default_and_roundtrip() {
         let cfg = LearningConfig::default();
-        assert!((cfg.dedup_threshold - 0.90_f32).abs() < f32::EPSILON);
+        assert!((cfg.dedup_threshold.get() - 0.90_f32).abs() < f32::EPSILON);
         let cfg: LearningConfig = toml::from_str("dedup_threshold = 0.95").unwrap();
-        assert!((cfg.dedup_threshold - 0.95_f32).abs() < f32::EPSILON);
+        assert!((cfg.dedup_threshold.get() - 0.95_f32).abs() < f32::EPSILON);
     }
 
     #[test]

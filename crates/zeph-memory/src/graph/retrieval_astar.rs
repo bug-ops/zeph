@@ -339,8 +339,10 @@ pub async fn graph_recall_astar(
     let mut seen: HashSet<(String, String, String, EdgeType)> = HashSet::new();
 
     for (a_idx, b_idx) in &path_pairs {
-        let a_id = id_map[a_idx.index()];
-        let b_id = id_map[b_idx.index()];
+        let (Some(&a_id), Some(&b_id)) = (id_map.get(a_idx.index()), id_map.get(b_idx.index()))
+        else {
+            continue;
+        };
 
         // Try both directions (undirected graph, but db edges are directed).
         for (src_id, tgt_id) in [(a_id, b_id), (b_id, a_id)] {

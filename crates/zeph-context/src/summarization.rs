@@ -591,17 +591,18 @@ pub fn remove_tool_responses_middle_out(mut messages: Vec<Message>, fraction: f3
     let mut count = 0;
 
     while count < to_remove {
-        if right < n {
-            remove_set.push(tool_indices[right]);
+        if let Some(&index) = tool_indices.get(right) {
+            remove_set.push(index);
             count += 1;
             right += 1;
         }
-        if count < to_remove && left >= 0 {
-            let idx = left as usize;
-            if !remove_set.contains(&tool_indices[idx]) {
-                remove_set.push(tool_indices[idx]);
-                count += 1;
-            }
+        if count < to_remove
+            && left >= 0
+            && let Some(&index) = tool_indices.get(left as usize)
+            && !remove_set.contains(&index)
+        {
+            remove_set.push(index);
+            count += 1;
         }
         left -= 1;
         if left < 0 && right >= n {
@@ -610,7 +611,9 @@ pub fn remove_tool_responses_middle_out(mut messages: Vec<Message>, fraction: f3
     }
 
     for &msg_idx in &remove_set {
-        let msg = &mut messages[msg_idx];
+        let Some(msg) = messages.get_mut(msg_idx) else {
+            continue;
+        };
         for part in &mut msg.parts {
             match part {
                 MessagePart::ToolResult { content, .. } => {

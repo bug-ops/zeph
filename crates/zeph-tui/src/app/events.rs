@@ -221,10 +221,10 @@ impl App {
                         .iter()
                         .rposition(|m| m.role == MessageRole::Tool && m.streaming)
                 };
-                if let Some(pos) = pos {
-                    self.sessions.current_mut().messages[pos]
-                        .content
-                        .push_str(&chunk);
+                if let Some(pos) = pos
+                    && let Some(message) = self.sessions.current_mut().messages.get_mut(pos)
+                {
+                    message.content.push_str(&chunk);
                     self.sessions.current_mut().render_cache.invalidate(pos);
                 }
                 self.auto_scroll();
@@ -440,22 +440,17 @@ impl App {
             // appending would duplicate the output. Truncating to the header and re-writing
             // body_display produces exactly one copy regardless of whether chunks arrived.
             debug!("finalizing existing streaming Tool message");
-            let header_end = self.sessions.current_mut().messages[pos]
-                .content
-                .find('\n')
-                .map_or(0, |i| i + 1);
-            self.sessions.current_mut().messages[pos]
-                .content
-                .truncate(header_end);
-            self.sessions.current_mut().messages[pos]
-                .content
-                .push_str(&output);
-            self.sessions.current_mut().messages[pos].streaming = false;
-            self.sessions.current_mut().messages[pos].diff_data = diff;
-            self.sessions.current_mut().messages[pos].filter_stats = filter_stats;
-            self.sessions.current_mut().messages[pos].kept_lines = kept_lines;
-            self.sessions.current_mut().messages[pos].success = Some(success);
-            self.sessions.current_mut().render_cache.invalidate(pos);
+            if let Some(message) = self.sessions.current_mut().messages.get_mut(pos) {
+                let header_end = message.content.find('\n').map_or(0, |i| i + 1);
+                message.content.truncate(header_end);
+                message.content.push_str(&output);
+                message.streaming = false;
+                message.diff_data = diff;
+                message.filter_stats = filter_stats;
+                message.kept_lines = kept_lines;
+                message.success = Some(success);
+                self.sessions.current_mut().render_cache.invalidate(pos);
+            }
         } else if diff.is_some() || filter_stats.is_some() || kept_lines.is_some() {
             // No prior ToolStart: create the message now (legacy fallback).
             debug!("creating new Tool message with diff (no prior ToolStart)");
@@ -501,14 +496,17 @@ impl App {
         };
 
         // Walk backward to find the start of the contiguous Tool run.
-        let mut start_idx = last_tool_pos;
-        while start_idx > 0 && messages[start_idx - 1].role == MessageRole::Tool {
-            start_idx -= 1;
-        }
+        let start_idx = messages
+            .iter()
+            .take(last_tool_pos)
+            .rposition(|m| m.role != MessageRole::Tool)
+            .map_or(0, |i| i + 1);
 
         // Check that every message in this run is finalized (not streaming).
-        let all_done = messages[start_idx..=last_tool_pos]
+        let all_done = messages
             .iter()
+            .take(last_tool_pos + 1)
+            .skip(start_idx)
             .all(|m| !m.streaming && m.success.is_some());
         if !all_done {
             return;

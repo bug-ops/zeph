@@ -23,8 +23,8 @@ impl DagScheduler {
     /// no `Completed`-dependency channel to the source, so the `routed_from` marker is
     /// the sole path for the source's output to reach this prompt.
     pub(super) fn build_task_prompt(&self, task: &TaskNode) -> String {
-        let recovery_block = task.routed_from.map(|src_id| {
-            let src = &self.graph.tasks[src_id.index()];
+        let recovery_source = task.routed_from.and_then(|src_id| self.graph.task(src_id));
+        let recovery_block = recovery_source.map(|src| {
             let escaped_id = xml_escape(&src.id.to_string());
             let escaped_title = xml_escape(&src.title);
             let safe_output = src
@@ -46,14 +46,8 @@ impl DagScheduler {
         let completed_deps: Vec<&TaskNode> = task
             .depends_on
             .iter()
-            .filter_map(|dep_id| {
-                let dep = &self.graph.tasks[dep_id.index()];
-                if dep.status == TaskStatus::Completed {
-                    Some(dep)
-                } else {
-                    None
-                }
-            })
+            .filter_map(|dep_id| self.graph.task(*dep_id))
+            .filter(|dep| dep.status == TaskStatus::Completed)
             .collect();
 
         if completed_deps.is_empty() {
@@ -99,8 +93,7 @@ impl DagScheduler {
         }
 
         // Add notes for skipped deps.
-        for dep_id in &task.depends_on {
-            let dep = &self.graph.tasks[dep_id.index()];
+        for dep in task.depends_on.iter().filter_map(|id| self.graph.task(*id)) {
             if dep.status == TaskStatus::Skipped {
                 let escaped_id = xml_escape(&dep.id.to_string());
                 let escaped_title = xml_escape(&dep.title);

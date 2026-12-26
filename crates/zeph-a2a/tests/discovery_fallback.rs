@@ -17,6 +17,7 @@ fn registry() -> AgentRegistry {
         .with_request_timeout(Duration::from_secs(5))
 }
 
+#[expect(clippy::unwrap_used, reason = "fixture failures fail the test")]
 fn card_json(server: &MockServer, name: &str) -> serde_json::Value {
     serde_json::to_value(AgentCardBuilder::new(name, server.uri(), "1.0.0").build()).unwrap()
 }

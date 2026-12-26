@@ -159,7 +159,7 @@ impl WebSearchExecutor {
             egress_config: EgressConfig::default(),
             egress_tx: None,
             egress_dropped: Arc::new(AtomicU64::new(0)),
-            ipi_filter: IpiFilter::new(scrape_cfg.ipi_filter_threshold),
+            ipi_filter: IpiFilter::new(scrape_cfg.ipi_filter_threshold.get()),
             client_cache: RwLock::new(None),
             #[cfg(test)]
             client_rebuilds: std::sync::atomic::AtomicU32::new(0),

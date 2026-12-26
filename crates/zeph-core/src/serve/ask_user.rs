@@ -164,7 +164,7 @@ fn validate_selection(request: &AskUserRequest, indices: &[usize]) -> Option<Ask
         AskUserKind::SingleChoice { options, .. } => (options.labels().len(), true),
         AskUserKind::MultiChoice { options, .. } => (options.labels().len(), false),
     };
-    let ascending = indices.windows(2).all(|w| w[0] < w[1]);
+    let ascending = indices.is_sorted_by(|a, b| a < b);
     let ok = !indices.is_empty()
         && ascending
         && indices.iter().all(|i| *i < count)

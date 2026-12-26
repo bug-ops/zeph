@@ -310,13 +310,15 @@ pub(crate) fn compute_depths_for_scheduler(
 /// Build a reverse-adjacency list from a task slice.
 ///
 /// `rev_adj[i]` contains the IDs of all tasks that list task `i` in their
-/// `depends_on`. Assumes tasks are validated (no out-of-bounds deps).
+/// `depends_on`. Assumes validated tasks: a dependency outside the slice is ignored.
 #[must_use]
 pub fn build_rev_adj(tasks: &[TaskNode]) -> Vec<Vec<TaskId>> {
     let mut rev_adj = vec![Vec::new(); tasks.len()];
     for task in tasks {
         for dep in &task.depends_on {
-            rev_adj[dep.index()].push(task.id);
+            if let Some(dependents) = rev_adj.get_mut(dep.index()) {
+                dependents.push(task.id);
+            }
         }
     }
     rev_adj
@@ -337,9 +339,13 @@ fn compute_longest_path_and_depths(tasks: &[TaskNode]) -> (usize, HashMap<TaskId
     let mut dependents: Vec<Vec<usize>> = vec![Vec::new(); n];
     for task in tasks {
         let i = task.id.index();
-        in_degree[i] = task.depends_on.len();
+        if let Some(degree) = in_degree.get_mut(i) {
+            *degree = task.depends_on.len();
+        }
         for dep in &task.depends_on {
-            dependents[dep.index()].push(i);
+            if let Some(children) = dependents.get_mut(dep.index()) {
+                children.push(i);
+            }
         }
     }
 
@@ -354,22 +360,26 @@ fn compute_longest_path_and_depths(tasks: &[TaskNode]) -> (usize, HashMap<TaskId
     let mut max_dist = 0usize;
 
     while let Some(u) = queue.pop_front() {
-        for &v in &dependents[u] {
-            let new_dist = dist[u] + 1;
-            if new_dist > dist[v] {
-                dist[v] = new_dist;
-            }
-            if dist[v] > max_dist {
-                max_dist = dist[v];
-            }
-            in_degree[v] -= 1;
-            if in_degree[v] == 0 {
+        let Some(&dist_u) = dist.get(u) else {
+            continue;
+        };
+        for &v in dependents.get(u).into_iter().flatten() {
+            let (Some(dist_v), Some(degree)) = (dist.get_mut(v), in_degree.get_mut(v)) else {
+                continue;
+            };
+            *dist_v = (*dist_v).max(dist_u + 1);
+            max_dist = max_dist.max(*dist_v);
+            *degree -= 1;
+            if *degree == 0 {
                 queue.push_back(v);
             }
         }
     }
 
-    let depths: HashMap<TaskId, usize> = tasks.iter().map(|t| (t.id, dist[t.id.index()])).collect();
+    let depths: HashMap<TaskId, usize> = tasks
+        .iter()
+        .filter_map(|t| dist.get(t.id.index()).map(|&depth| (t.id, depth)))
+        .collect();
 
     (max_dist, depths)
 }

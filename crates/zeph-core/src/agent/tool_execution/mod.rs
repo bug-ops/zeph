@@ -26,7 +26,7 @@ mod tool_result;
 pub(in crate::agent) use focus::BuiltinReply;
 #[cfg(feature = "scheduler")]
 pub(in crate::agent) use sanitize::ToolOutputOrigin;
-use zeph_common::text::truncate_to_bytes;
+use zeph_common::text::{ByteLimit, CharLimit, truncate_to_bytes};
 use zeph_llm::provider::{LlmProvider, Message, MessageMetadata, Role, ToolDefinition};
 use zeph_tools::executor::ToolCall;
 
@@ -729,7 +729,7 @@ impl<C: Channel> Agent<C> {
     /// Takes the last user message and last assistant message, each truncated to 500 chars.
     /// Never exposes the full message history to the probe provider.
     pub(super) fn build_causal_context_summary(&self) -> String {
-        const MAX_CHARS: usize = 500;
+        const MAX_CHARS: CharLimit = CharLimit::new(500);
 
         let mut last_user: Option<&str> = None;
         let mut last_assistant: Option<&str> = None;
@@ -1105,7 +1105,7 @@ impl<C: Channel> Agent<C> {
 
 /// Truncate `s` to at most `max_bytes` bytes, preserving valid UTF-8 boundaries.
 fn truncate_utf8(s: &str, max_bytes: usize) -> String {
-    truncate_to_bytes(s, max_bytes)
+    truncate_to_bytes(s, ByteLimit::new(max_bytes))
 }
 
 #[cfg(test)]

@@ -175,11 +175,6 @@ impl PromotionEngine {
     ///
     /// Messages without embeddings (`embedding == None`) are silently skipped.
     ///
-    /// # Panics
-    ///
-    /// Does not panic in practice — the `unwrap` on `embedding` is guarded by the
-    /// `filter(|p| p.embedding.is_some())` step immediately above.
-    ///
     /// # Errors
     ///
     /// Returns [`MemoryError::Promotion`] if embeddings have inconsistent dimensions.
@@ -190,15 +185,15 @@ impl PromotionEngine {
         window: &[PromotionInput],
     ) -> Result<Vec<PromotionCandidate>, MemoryError> {
         // Filter to messages that have embeddings.
-        let embeds: Vec<&PromotionInput> =
-            window.iter().filter(|p| p.embedding.is_some()).collect();
+        let embeds: Vec<_> = window
+            .iter()
+            .filter_map(|p| p.embedding.as_ref().map(|emb| (p, emb)))
+            .collect();
 
-        if embeds.is_empty() {
+        let Some(&(_, first)) = embeds.first() else {
             return Ok(vec![]);
-        }
-
-        // Safety: filtered to `is_some()` above.
-        let dim = embeds[0].embedding.as_ref().unwrap().len();
+        };
+        let dim = first.len();
 
         // Greedy centroid clustering.
         struct Cluster {
@@ -209,8 +204,7 @@ impl PromotionEngine {
 
         let mut clusters: Vec<Cluster> = Vec::new();
 
-        for input in &embeds {
-            let emb = input.embedding.as_ref().unwrap();
+        for &(input, emb) in &embeds {
             if emb.len() != dim {
                 return Err(MemoryError::Promotion(format!(
                     "embedding dimension mismatch: expected {dim}, got {}",
@@ -282,7 +276,10 @@ impl PromotionEngine {
         // Idempotency: skip if already exists.
         let skill_name = format!(
             "promoted-pattern-{}",
-            zeph_common::text::truncate_to_bytes_ref(&candidate.signature, 12)
+            zeph_common::text::truncate_to_bytes_ref(
+                &candidate.signature,
+                zeph_common::text::ByteLimit::new(12)
+            )
         );
         let skill_dir = self.output_dir.join(&skill_name);
         if skill_dir.exists() {

@@ -508,8 +508,8 @@ impl AppBuilder {
                     db_path,
                     memory_provider.clone(),
                     &embed_model,
-                    self.config.memory.semantic.vector_weight,
-                    self.config.memory.semantic.keyword_weight,
+                    self.config.memory.semantic.vector_weight.get(),
+                    self.config.memory.semantic.keyword_weight.get(),
                     self.config.memory.sqlite_pool_size,
                 )
                 .await
@@ -530,8 +530,8 @@ impl AppBuilder {
                     ops,
                     memory_provider.clone(),
                     &embed_model,
-                    self.config.memory.semantic.vector_weight,
-                    self.config.memory.semantic.keyword_weight,
+                    self.config.memory.semantic.vector_weight.get(),
+                    self.config.memory.semantic.keyword_weight.get(),
                     self.config.memory.sqlite_pool_size,
                 )
                 .await
@@ -541,8 +541,8 @@ impl AppBuilder {
                 db_path,
                 memory_provider.clone(),
                 &embed_model,
-                self.config.memory.semantic.vector_weight,
-                self.config.memory.semantic.keyword_weight,
+                self.config.memory.semantic.vector_weight.get(),
+                self.config.memory.semantic.keyword_weight.get(),
                 self.config.memory.sqlite_pool_size,
             )
             .await
@@ -553,7 +553,7 @@ impl AppBuilder {
             self.config.memory.semantic.temporal_decay_enabled.into(),
             self.config.memory.semantic.temporal_decay_half_life_days,
             self.config.memory.semantic.mmr_enabled.into(),
-            self.config.memory.semantic.mmr_lambda,
+            self.config.memory.semantic.mmr_lambda.get(),
         );
 
         memory = memory.with_importance_options(
@@ -568,7 +568,7 @@ impl AppBuilder {
 
         memory = memory.with_query_bias(
             self.config.memory.retrieval.query_bias_correction.into(),
-            self.config.memory.retrieval.query_bias_profile_weight.get(),
+            self.config.memory.retrieval.query_bias_profile_weight,
             self.config.memory.retrieval.query_bias_centroid_ttl_secs,
         );
 
@@ -614,8 +614,8 @@ impl AppBuilder {
             memory = memory.with_embedding_provider(ep);
         }
 
-        memory =
-            memory.with_key_facts_dedup_threshold(self.config.memory.key_facts_dedup_threshold);
+        memory = memory
+            .with_key_facts_dedup_threshold(self.config.memory.key_facts_dedup_threshold.get());
 
         if let Some(logger) = self.build_retrieval_failure_logger(memory.sqlite(), supervisor) {
             memory = memory.with_retrieval_failure_logger(logger);
@@ -707,7 +707,7 @@ impl AppBuilder {
             tracing::info!(
                 evolution_sweep_enabled = exp_cfg.evolution_sweep_enabled,
                 evolution_sweep_interval = exp_cfg.evolution_sweep_interval,
-                confidence_prune_threshold = exp_cfg.confidence_prune_threshold,
+                confidence_prune_threshold = %exp_cfg.confidence_prune_threshold,
                 "experience memory enabled",
             );
         }
@@ -921,8 +921,8 @@ impl AppBuilder {
             ":memory:",
             self.background_metered(provider.clone()),
             &embed_model,
-            self.config.memory.semantic.vector_weight,
-            self.config.memory.semantic.keyword_weight,
+            self.config.memory.semantic.vector_weight.get(),
+            self.config.memory.semantic.keyword_weight.get(),
             1,
         )
         .await
@@ -1002,12 +1002,12 @@ impl AppBuilder {
     fn build_admission_control(&self) -> zeph_memory::AdmissionControl {
         let w = &self.config.memory.admission.weights;
         let weights = zeph_memory::AdmissionWeights {
-            future_utility: w.future_utility,
-            factual_confidence: w.factual_confidence,
-            semantic_novelty: w.semantic_novelty,
-            temporal_recency: w.temporal_recency,
-            content_type_prior: w.content_type_prior,
-            goal_utility: w.goal_utility,
+            future_utility: w.future_utility.get(),
+            factual_confidence: w.factual_confidence.get(),
+            semantic_novelty: w.semantic_novelty.get(),
+            temporal_recency: w.temporal_recency.get(),
+            content_type_prior: w.content_type_prior.get(),
+            goal_utility: w.goal_utility.get(),
         };
         let mut control = zeph_memory::AdmissionControl::new(
             self.config.memory.admission.threshold.get(),
@@ -1028,13 +1028,13 @@ impl AppBuilder {
                 &self.config.memory.admission.goal_utility_provider,
             );
             control = control.with_goal_gate(zeph_memory::GoalGateConfig {
-                threshold: self.config.memory.admission.goal_utility_threshold,
+                threshold: self.config.memory.admission.goal_utility_threshold.get(),
                 provider: goal_provider,
                 weight: self.config.memory.admission.goal_utility_weight,
             });
             tracing::info!(
-                threshold = self.config.memory.admission.goal_utility_threshold,
-                weight = self.config.memory.admission.goal_utility_weight,
+                threshold = %self.config.memory.admission.goal_utility_threshold,
+                weight = %self.config.memory.admission.goal_utility_weight,
                 "A-MAC: goal-conditioned write gate enabled"
             );
         }
@@ -1062,15 +1062,15 @@ impl AppBuilder {
         let qg_cfg = &self.config.memory.quality_gate;
         let runtime_cfg = zeph_memory::quality_gate::QualityGateConfig {
             enabled: qg_cfg.enabled,
-            threshold: qg_cfg.threshold,
+            threshold: qg_cfg.threshold.get(),
             recent_window: qg_cfg.recent_window,
             contradiction_grace_seconds: qg_cfg.contradiction_grace_seconds,
-            information_value_weight: qg_cfg.information_value_weight,
-            reference_completeness_weight: qg_cfg.reference_completeness_weight,
-            contradiction_weight: qg_cfg.contradiction_weight,
-            rejection_rate_alarm_ratio: qg_cfg.rejection_rate_alarm_ratio,
+            information_value_weight: qg_cfg.information_value_weight.get(),
+            reference_completeness_weight: qg_cfg.reference_completeness_weight.get(),
+            contradiction_weight: qg_cfg.contradiction_weight.get(),
+            rejection_rate_alarm_ratio: qg_cfg.rejection_rate_alarm_ratio.get(),
             llm_timeout_ms: qg_cfg.llm_timeout_ms,
-            llm_weight: qg_cfg.llm_weight,
+            llm_weight: qg_cfg.llm_weight.get(),
             reference_check_lang_en: qg_cfg.reference_check_lang_en,
         };
         let mut gate = zeph_memory::quality_gate::QualityGate::new(runtime_cfg)

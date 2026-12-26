@@ -4,9 +4,9 @@
 //! Per-turn goal token accounting (G4).
 //!
 //! `GoalAccounting` is the bridge between the agent loop and `GoalStore`. It caches
-//! the active goal ID in memory to avoid a round-trip on every turn when no goal is
-//! active, and dispatches `record_turn` as a fire-and-forget background task tracked
-//! by the agent supervisor.
+//! the active goal in memory between the read at the start of a turn and the end of it,
+//! and dispatches `record_turn` as a fire-and-forget background task tracked by the
+//! agent supervisor.
 
 use std::sync::Arc;
 
@@ -25,8 +25,9 @@ struct CachedGoal {
 
 /// Per-turn token accounting service for the active long-horizon goal.
 ///
-/// Wraps `GoalStore` with an in-memory cache of the active goal ID so that
-/// turns without an active goal incur no database round-trips.
+/// Wraps `GoalStore` with an in-memory cache of the active goal. The agent re-reads it at the
+/// start of every turn, so that the prompt, the auto-check and the accounting of one turn see one
+/// goal.
 ///
 /// # Invariant (G4)
 ///
@@ -122,8 +123,11 @@ impl GoalAccounting {
                         tokens_used = updated.tokens_used,
                         "goal accounting: turn recorded"
                     );
-                    // Auto-pause when token budget exceeded.
-                    if let Some(budget) = updated.token_budget {
+                    // Only an active row is paused: another session may have passed the limit
+                    // first.
+                    if updated.status == GoalStatus::Active
+                        && let Some(budget) = updated.token_budget
+                    {
                         let tokens_used = updated.tokens_used;
                         if tokens_used >= budget {
                             tracing::warn!(
@@ -137,6 +141,12 @@ impl GoalAccounting {
                                 .await
                             {
                                 Ok(_) => {}
+                                Err(GoalError::InvalidTransition {
+                                    from: GoalStatus::Paused,
+                                    ..
+                                }) => {
+                                    tracing::debug!(goal_id = %goal_id, "goal already paused");
+                                }
                                 Err(GoalError::StaleUpdate(_)) => {
                                     tracing::warn!(
                                         goal_id = %goal_id,
@@ -175,7 +185,8 @@ impl GoalAccounting {
     }
 }
 
-#[cfg(all(test, feature = "sqlite"))]
+#[cfg(test)]
+#[cfg(feature = "sqlite")]
 mod tests {
     use std::sync::Arc;
 
@@ -280,6 +291,31 @@ mod tests {
             .unwrap();
         assert_eq!(active.tokens_used, 500);
         assert_eq!(active.turns_used, 1);
+    }
+
+    /// #7523: two sessions cache one goal; the one that records after the pause leaves it alone.
+    #[tokio::test]
+    async fn a_paused_goal_is_neither_counted_nor_paused_again() {
+        let store = make_store().await;
+        store.create("budget goal", Some(100), 400).await.unwrap();
+        let first = GoalAccounting::new(Arc::clone(&store));
+        let second = GoalAccounting::new(Arc::clone(&store));
+        first.refresh().await.unwrap();
+        second.refresh().await.unwrap();
+
+        for accounting in [&first, &second] {
+            let mut turn = None;
+            accounting.on_turn_complete(200, |fut| turn = Some(fut));
+            turn.unwrap().await;
+        }
+
+        let goals = store.list(10).await.unwrap();
+        let goal = goals.first().unwrap();
+        assert_eq!(goal.status, GoalStatus::Paused);
+        assert_eq!((goal.turns_used, goal.tokens_used), (1, 200));
+
+        second.refresh().await.unwrap();
+        assert!(second.snapshot().is_none());
     }
 
     #[tokio::test]

@@ -39,7 +39,7 @@
 //! silently overwrite each other's persisted weights (last writer wins) — this is accepted for
 //! MVP single-instance deployments.
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 /// Number of scalar features appended after the two embedding vectors.
 /// Features: [cosine_score, success_rate, log_use_count]
@@ -115,6 +115,26 @@ impl RoutingHeadInner {
         success_rate: f32,
         use_count: u32,
     ) -> f32 {
+        let cache = self.forward(
+            query_embed,
+            skill_embed,
+            cosine_score,
+            success_rate,
+            use_count,
+        );
+        let score = cache.score;
+        self.last_forward = Some(cache);
+        score
+    }
+
+    fn forward(
+        &self,
+        query_embed: &[f32],
+        skill_embed: &[f32],
+        cosine_score: f32,
+        success_rate: f32,
+        use_count: u32,
+    ) -> ForwardCache {
         let input_dim = self.input_dim();
         let mut input = Vec::with_capacity(input_dim);
         input.extend_from_slice(query_embed);
@@ -128,31 +148,37 @@ impl RoutingHeadInner {
         input.push((use_count as f32 + 1.0).ln());
 
         // Hidden layer: h = relu(w1 @ input + b1)
-        let mut pre_relu = vec![0.0f32; self.hidden_dim];
-        for (i, value) in pre_relu.iter_mut().enumerate() {
-            let mut acc = self.b1[i];
-            for (j, feature) in input[..input_dim].iter().enumerate() {
-                acc += self.w1[i * input_dim + j] * feature;
-            }
-            *value = acc;
-        }
+        assert!(
+            input.len() >= input_dim,
+            "embedding dimension does not match the routing head"
+        );
+        let pre_relu: Vec<f32> = self
+            .w1
+            .chunks_exact(input_dim)
+            .zip(&self.b1)
+            .map(|(row, &bias)| {
+                row.iter()
+                    .zip(&input)
+                    .fold(bias, |acc, (weight, feature)| acc + weight * feature)
+            })
+            .collect();
         let hidden: Vec<f32> = pre_relu.iter().map(|&x| x.max(0.0)).collect();
 
         // Output layer: score = sigmoid(w2 @ hidden + b2)
-        let mut logit = self.b2;
-        for (i, activation) in hidden.iter().enumerate() {
-            logit += self.w2[i] * activation;
-        }
-        let score = sigmoid(logit);
+        let logit = self
+            .w2
+            .iter()
+            .zip(&hidden)
+            .fold(self.b2, |acc, (weight, activation)| {
+                acc + weight * activation
+            });
 
-        self.last_forward = Some(ForwardCache {
+        ForwardCache {
             input,
-            pre_relu: pre_relu.clone(),
+            pre_relu,
             hidden,
-            score,
-        });
-
-        score
+            score: sigmoid(logit),
+        }
     }
 
     /// REINFORCE update using cached forward-pass activations.
@@ -176,23 +202,29 @@ impl RoutingHeadInner {
         let d_logit = advantage * (1.0 - score);
 
         // Gradient w.r.t. w2[i] = d_logit * hidden[i]
-        for i in 0..self.hidden_dim {
-            self.w2[i] += learning_rate * d_logit * cache.hidden[i];
+        for (weight, activation) in self.w2.iter_mut().zip(&cache.hidden) {
+            *weight += learning_rate * d_logit * activation;
         }
         self.b2 += learning_rate * d_logit;
 
         // Backprop through ReLU into w1
         // d_hidden[i] = d_logit * w2[i] * relu'(pre_relu[i])
         let input_dim = self.input_dim();
-        for i in 0..self.hidden_dim {
-            if cache.pre_relu[i] <= 0.0 {
+        for (((row, bias), &pre_relu), &out_weight) in self
+            .w1
+            .chunks_exact_mut(input_dim)
+            .zip(&mut self.b1)
+            .zip(&cache.pre_relu)
+            .zip(&self.w2)
+        {
+            if pre_relu <= 0.0 {
                 continue; // ReLU gate closed
             }
-            let d_hidden = d_logit * self.w2[i];
-            for j in 0..input_dim {
-                self.w1[i * input_dim + j] += learning_rate * d_hidden * cache.input[j];
+            let d_hidden = d_logit * out_weight;
+            for (weight, feature) in row.iter_mut().zip(&cache.input) {
+                *weight += learning_rate * d_hidden * feature;
             }
-            self.b1[i] += learning_rate * d_hidden;
+            *bias += learning_rate * d_hidden;
         }
 
         self.update_count = self.update_count.saturating_add(1);
@@ -295,6 +327,14 @@ impl RoutingHead {
         }
     }
 
+    #[expect(
+        clippy::expect_used,
+        reason = "poisoning means an earlier holder panicked mid-update; propagating it is the documented contract"
+    )]
+    fn lock(&self) -> MutexGuard<'_, RoutingHeadInner> {
+        self.inner.lock().expect("RoutingHead mutex poisoned")
+    }
+
     /// Score a single candidate. Caches forward-pass activations for `update()`.
     ///
     /// # Panics
@@ -309,16 +349,13 @@ impl RoutingHead {
         success_rate: f32,
         use_count: u32,
     ) -> f32 {
-        self.inner
-            .lock()
-            .expect("RoutingHead mutex poisoned")
-            .score(
-                query_embed,
-                skill_embed,
-                cosine_score,
-                success_rate,
-                use_count,
-            )
+        self.lock().score(
+            query_embed,
+            skill_embed,
+            cosine_score,
+            success_rate,
+            use_count,
+        )
     }
 
     /// Re-rank candidates using RL scores. Returns the ranked indices plus the warmup state
@@ -345,7 +382,7 @@ impl RoutingHead {
         rl_weight: f32,
         warmup_updates: u32,
     ) -> RerankOutcome {
-        let mut inner = self.inner.lock().expect("RoutingHead mutex poisoned");
+        let mut inner = self.lock();
         let update_count = inner.update_count;
 
         if update_count < warmup_updates {
@@ -358,10 +395,14 @@ impl RoutingHead {
                 .collect();
             ranked.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
             if let Some(&(winner_idx, _)) = ranked.first()
-                && let Some(pos) = candidates.iter().position(|&(i, _, _)| i == winner_idx)
+                && let Some((pos, &(_, skill_embed, cosine))) = candidates
+                    .iter()
+                    .enumerate()
+                    .find(|(_, candidate)| candidate.0 == winner_idx)
             {
-                let (_, skill_embed, cosine) = candidates[pos];
-                let (success_rate, use_count) = stats[pos];
+                let Some(&(success_rate, use_count)) = stats.get(pos) else {
+                    panic!("rerank: stats.len() < candidates.len()");
+                };
                 inner.score(query_embed, skill_embed, cosine, success_rate, use_count);
             }
             return RerankOutcome {
@@ -377,12 +418,8 @@ impl RoutingHead {
         for (&(idx, skill_embed, cosine), &(success_rate, use_count)) in
             candidates.iter().zip(stats.iter())
         {
-            let rl_score = inner.score(query_embed, skill_embed, cosine, success_rate, use_count);
-            let blended = (1.0 - rl_weight) * cosine + rl_weight * rl_score;
-            let cache = inner
-                .last_forward
-                .take()
-                .expect("score() always sets last_forward");
+            let cache = inner.forward(query_embed, skill_embed, cosine, success_rate, use_count);
+            let blended = (1.0 - rl_weight) * cosine + rl_weight * cache.score;
             ranked.push((idx, blended, cache));
         }
 
@@ -414,10 +451,7 @@ impl RoutingHead {
     /// Panics if the mutex is poisoned.
     #[must_use]
     pub fn update(&self, reward: f32, learning_rate: f32) -> bool {
-        self.inner
-            .lock()
-            .expect("RoutingHead mutex poisoned")
-            .update(reward, learning_rate)
+        self.lock().update(reward, learning_rate)
     }
 
     /// Number of weight updates applied so far.
@@ -427,10 +461,7 @@ impl RoutingHead {
     /// Panics if the mutex is poisoned.
     #[must_use]
     pub fn update_count(&self) -> u32 {
-        self.inner
-            .lock()
-            .expect("RoutingHead mutex poisoned")
-            .update_count
+        self.lock().update_count
     }
 
     /// Serialize weights to bytes for SQLite blob storage.
@@ -440,10 +471,7 @@ impl RoutingHead {
     /// Panics if the mutex is poisoned.
     #[must_use]
     pub fn to_bytes(&self) -> Vec<u8> {
-        self.inner
-            .lock()
-            .expect("RoutingHead mutex poisoned")
-            .to_bytes()
+        self.lock().to_bytes()
     }
 
     /// Atomic snapshot of everything needed to persist the routing head: `(embed_dim,
@@ -461,7 +489,7 @@ impl RoutingHead {
     /// Panics if the mutex is poisoned.
     #[must_use]
     pub fn persist_snapshot(&self) -> (usize, Vec<u8>, f32, u32) {
-        let inner = self.inner.lock().expect("RoutingHead mutex poisoned");
+        let inner = self.lock();
         (
             inner.embed_dim,
             inner.to_bytes(),
@@ -485,10 +513,7 @@ impl RoutingHead {
     /// Panics if the mutex is poisoned.
     #[must_use]
     pub fn embed_dim(&self) -> usize {
-        self.inner
-            .lock()
-            .expect("RoutingHead mutex poisoned")
-            .embed_dim
+        self.lock().embed_dim
     }
 
     /// Running reward baseline.
@@ -498,10 +523,7 @@ impl RoutingHead {
     /// Panics if the mutex is poisoned.
     #[must_use]
     pub fn baseline(&self) -> f32 {
-        self.inner
-            .lock()
-            .expect("RoutingHead mutex poisoned")
-            .baseline
+        self.lock().baseline
     }
 }
 
@@ -558,20 +580,14 @@ fn push_f32_slice(buf: &mut Vec<u8>, slice: &[f32]) {
 
 fn read_u32(data: &[u8], cursor: &mut usize) -> Option<u32> {
     let end = cursor.checked_add(4)?;
-    if end > data.len() {
-        return None;
-    }
-    let v = u32::from_le_bytes(data[*cursor..end].try_into().ok()?);
+    let v = u32::from_le_bytes(data.get(*cursor..end)?.try_into().ok()?);
     *cursor = end;
     Some(v)
 }
 
 fn read_f32(data: &[u8], cursor: &mut usize) -> Option<f32> {
     let end = cursor.checked_add(4)?;
-    if end > data.len() {
-        return None;
-    }
-    let v = f32::from_le_bytes(data[*cursor..end].try_into().ok()?);
+    let v = f32::from_le_bytes(data.get(*cursor..end)?.try_into().ok()?);
     *cursor = end;
     Some(v)
 }

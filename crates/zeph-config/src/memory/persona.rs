@@ -9,6 +9,7 @@
 use crate::defaults::default_true;
 use crate::fraction::UnitUpperClosed;
 use crate::providers::ProviderName;
+use crate::{NonNegativeF64, UnitClosed, UnitClosed64};
 use serde::{Deserialize, Serialize};
 
 fn default_sidequest_interval_turns() -> u32 {
@@ -73,7 +74,7 @@ pub struct PersonaConfig {
     /// Should be a cheap/fast model. Falls back to the primary provider when empty.
     pub persona_provider: ProviderName,
     /// Minimum confidence threshold for facts included in context. Default: `0.6`.
-    pub min_confidence: f64,
+    pub min_confidence: UnitClosed64,
     /// Minimum user messages before extraction runs in a session. Default: `3`.
     pub min_messages: usize,
     /// Maximum messages sent to the LLM per extraction pass. Default: `10`.
@@ -89,7 +90,7 @@ impl Default for PersonaConfig {
         Self {
             enabled: false,
             persona_provider: ProviderName::default(),
-            min_confidence: 0.6,
+            min_confidence: const { UnitClosed64::literal(0.6) },
             min_messages: 3,
             max_messages: 10,
             extraction_timeout_secs: 10,
@@ -120,7 +121,7 @@ pub struct TrajectoryConfig {
     /// Number of procedural entries retrieved for context injection. Default: `5`.
     pub recall_top_k: usize,
     /// Minimum confidence score for entries included in context. Default: `0.6`.
-    pub min_confidence: f64,
+    pub min_confidence: UnitClosed64,
 }
 
 impl Default for TrajectoryConfig {
@@ -132,7 +133,7 @@ impl Default for TrajectoryConfig {
             max_messages: 10,
             extraction_timeout_secs: 10,
             recall_top_k: 5,
-            min_confidence: 0.6,
+            min_confidence: const { UnitClosed64::literal(0.6) },
         }
     }
 }
@@ -178,7 +179,7 @@ pub struct TreeConfig {
     /// Maximum leaf nodes loaded per sweep batch. Default: `20`.
     pub batch_size: usize,
     /// Cosine similarity threshold for clustering leaves. Default: `0.8`.
-    pub similarity_threshold: f32,
+    pub similarity_threshold: UnitClosed,
     /// Maximum tree depth (levels above leaves). Default: `3`.
     pub max_level: u32,
     /// Token budget allocated to tree memory in context assembly. Default: `400`.
@@ -196,7 +197,7 @@ impl Default for TreeConfig {
             consolidation_provider: ProviderName::default(),
             sweep_interval_secs: 300,
             batch_size: 20,
-            similarity_threshold: 0.8,
+            similarity_threshold: const { UnitClosed::literal(0.8) },
             max_level: 3,
             context_budget_tokens: 400,
             recall_top_k: 5,
@@ -206,19 +207,6 @@ impl Default for TreeConfig {
 }
 
 // ── TrajectoryRiskAccumulator config (spec 004-19) ─────────────────────────────
-
-fn validate_tra_nonneg_weight<'de, D>(deserializer: D) -> Result<f64, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let value = <f64 as serde::Deserialize>::deserialize(deserializer)?;
-    if value.is_nan() || value.is_infinite() || value < 0.0 {
-        return Err(serde::de::Error::custom(
-            "signal weight and severity multiplier values must be finite and non-negative",
-        ));
-    }
-    Ok(value)
-}
 
 /// Per-signal-type base weights for the trajectory risk accumulator.
 ///
@@ -234,45 +222,33 @@ where
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TrajectorySignalWeights {
     /// Weight for `PolicyViolation` signals. Default: `0.30`.
-    #[serde(
-        default = "default_sw_policy_violation",
-        deserialize_with = "validate_tra_nonneg_weight"
-    )]
-    pub policy_violation: f64,
+    #[serde(default = "default_sw_policy_violation")]
+    pub policy_violation: NonNegativeF64,
     /// Weight for `PromptInjectionPattern` signals. Default: `0.50`.
-    #[serde(
-        default = "default_sw_prompt_injection",
-        deserialize_with = "validate_tra_nonneg_weight"
-    )]
-    pub prompt_injection: f64,
+    #[serde(default = "default_sw_prompt_injection")]
+    pub prompt_injection: NonNegativeF64,
     /// Weight for `ToolChainAnomaly` signals. Default: `0.25`.
-    #[serde(
-        default = "default_sw_tool_chain_anomaly",
-        deserialize_with = "validate_tra_nonneg_weight"
-    )]
-    pub tool_chain_anomaly: f64,
+    #[serde(default = "default_sw_tool_chain_anomaly")]
+    pub tool_chain_anomaly: NonNegativeF64,
     /// Weight for `ConfidenceDrop` signals. Default: `0.15`.
-    #[serde(
-        default = "default_sw_confidence_drop",
-        deserialize_with = "validate_tra_nonneg_weight"
-    )]
-    pub confidence_drop: f64,
+    #[serde(default = "default_sw_confidence_drop")]
+    pub confidence_drop: NonNegativeF64,
 }
 
-fn default_sw_policy_violation() -> f64 {
-    0.30
+fn default_sw_policy_violation() -> NonNegativeF64 {
+    const { NonNegativeF64::literal(0.30) }
 }
 
-fn default_sw_prompt_injection() -> f64 {
-    0.50
+fn default_sw_prompt_injection() -> NonNegativeF64 {
+    const { NonNegativeF64::literal(0.50) }
 }
 
-fn default_sw_tool_chain_anomaly() -> f64 {
-    0.25
+fn default_sw_tool_chain_anomaly() -> NonNegativeF64 {
+    const { NonNegativeF64::literal(0.25) }
 }
 
-fn default_sw_confidence_drop() -> f64 {
-    0.15
+fn default_sw_confidence_drop() -> NonNegativeF64 {
+    const { NonNegativeF64::literal(0.15) }
 }
 
 impl Default for TrajectorySignalWeights {
@@ -297,35 +273,26 @@ impl Default for TrajectorySignalWeights {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TrajectorySeverityMultipliers {
     /// Multiplier for low-severity signals. Default: `0.5`.
-    #[serde(
-        default = "default_sev_low",
-        deserialize_with = "validate_tra_nonneg_weight"
-    )]
-    pub low: f64,
+    #[serde(default = "default_sev_low")]
+    pub low: NonNegativeF64,
     /// Multiplier for medium-severity signals. Default: `1.0`.
-    #[serde(
-        default = "default_sev_medium",
-        deserialize_with = "validate_tra_nonneg_weight"
-    )]
-    pub medium: f64,
+    #[serde(default = "default_sev_medium")]
+    pub medium: NonNegativeF64,
     /// Multiplier for high-severity signals. Default: `2.0`.
-    #[serde(
-        default = "default_sev_high",
-        deserialize_with = "validate_tra_nonneg_weight"
-    )]
-    pub high: f64,
+    #[serde(default = "default_sev_high")]
+    pub high: NonNegativeF64,
 }
 
-fn default_sev_low() -> f64 {
-    0.5
+fn default_sev_low() -> NonNegativeF64 {
+    const { NonNegativeF64::literal(0.5) }
 }
 
-fn default_sev_medium() -> f64 {
-    1.0
+fn default_sev_medium() -> NonNegativeF64 {
+    const { NonNegativeF64::literal(1.0) }
 }
 
-fn default_sev_high() -> f64 {
-    2.0
+fn default_sev_high() -> NonNegativeF64 {
+    const { NonNegativeF64::literal(2.0) }
 }
 
 impl Default for TrajectorySeverityMultipliers {
@@ -362,11 +329,11 @@ pub struct TrajectoryRiskAccumulatorConfig {
     pub enabled: bool,
     /// Block tool execution when `trajectory_risk >= risk_threshold`. Default: `0.75`.
     #[serde(default = "default_tra_risk_threshold")]
-    pub risk_threshold: f64,
+    pub risk_threshold: UnitClosed64,
     /// Escalate to human confirmation when risk is in `[escalation_threshold, risk_threshold)`.
     /// Default: `0.50`.
     #[serde(default = "default_tra_escalation_threshold")]
-    pub escalation_threshold: f64,
+    pub escalation_threshold: UnitClosed64,
     /// Number of turns after which accumulated risk halves (exponential decay). Default: `10`.
     #[serde(default = "default_tra_risk_halflife_turns")]
     pub risk_halflife_turns: u32,
@@ -387,12 +354,12 @@ pub struct TrajectoryRiskAccumulatorConfig {
     pub severity_multipliers: TrajectorySeverityMultipliers,
 }
 
-fn default_tra_risk_threshold() -> f64 {
-    0.75
+fn default_tra_risk_threshold() -> UnitClosed64 {
+    const { UnitClosed64::literal(0.75) }
 }
 
-fn default_tra_escalation_threshold() -> f64 {
-    0.50
+fn default_tra_escalation_threshold() -> UnitClosed64 {
+    const { UnitClosed64::literal(0.50) }
 }
 
 fn default_tra_risk_halflife_turns() -> u32 {

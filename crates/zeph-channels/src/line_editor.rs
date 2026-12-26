@@ -297,19 +297,24 @@ fn navigate_history_up(
             let prefix = &*draft;
             let found = history
                 .iter()
-                .rposition(|e| prefix.is_empty() || e.starts_with(prefix));
-            let Some(idx) = found else { return };
+                .enumerate()
+                .rev()
+                .find(|(_, e)| prefix.is_empty() || e.starts_with(prefix));
+            let Some((idx, entry)) = found else { return };
             *history_index = Some(idx);
-            input.clone_from(&history[idx]);
+            input.clone_from(entry);
         }
         Some(i) => {
             let prefix = &*draft;
-            let found = history[..i]
+            let found = history
                 .iter()
-                .rposition(|e| prefix.is_empty() || e.starts_with(prefix));
-            let Some(idx) = found else { return };
+                .take(i)
+                .enumerate()
+                .rev()
+                .find(|(_, e)| prefix.is_empty() || e.starts_with(prefix));
+            let Some((idx, entry)) = found else { return };
             *history_index = Some(idx);
-            input.clone_from(&history[idx]);
+            input.clone_from(entry);
         }
     }
     *cursor_pos = char_count(input);
@@ -324,13 +329,14 @@ fn navigate_history_down(
 ) {
     let Some(i) = *history_index else { return };
     let prefix = &*draft;
-    let found = history[i + 1..]
+    let found = history
         .iter()
-        .position(|e| prefix.is_empty() || e.starts_with(prefix))
-        .map(|offset| i + 1 + offset);
-    if let Some(idx) = found {
+        .enumerate()
+        .skip(i + 1)
+        .find(|(_, e)| prefix.is_empty() || e.starts_with(prefix));
+    if let Some((idx, entry)) = found {
         *history_index = Some(idx);
-        input.clone_from(&history[idx]);
+        input.clone_from(entry);
     } else {
         *history_index = None;
         *input = std::mem::take(draft);
@@ -364,10 +370,10 @@ fn byte_offset(s: &str, char_idx: usize) -> usize {
 fn prev_word_boundary(s: &str, cursor: usize) -> usize {
     let chars: Vec<char> = s.chars().collect();
     let mut i = cursor;
-    while i > 0 && !chars[i - 1].is_alphanumeric() {
+    while i > 0 && chars.get(i - 1).is_some_and(|c| !c.is_alphanumeric()) {
         i -= 1;
     }
-    while i > 0 && chars[i - 1].is_alphanumeric() {
+    while i > 0 && chars.get(i - 1).is_some_and(|c| c.is_alphanumeric()) {
         i -= 1;
     }
     i

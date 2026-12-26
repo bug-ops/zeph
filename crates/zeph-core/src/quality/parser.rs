@@ -42,7 +42,7 @@ pub enum ChatJsonError {
 )]
 fn find_first_brace_span(s: &str) -> Option<&str> {
     let open = s.find(['{', '['])?;
-    let opener = s.as_bytes()[open];
+    let opener = *s.as_bytes().get(open)?;
     let closer = if opener == b'{' { b'}' } else { b']' };
     let mut depth = 0i32;
     let bytes = s.as_bytes();
@@ -136,7 +136,13 @@ pub async fn chat_json<T: DeserializeOwned>(
                     .map(|v| (v, approx_tokens(&raw2), 2))
                     .map_err(|_| {
                         let truncated = if raw2.len() > 4096 {
-                            format!("{}…", zeph_common::text::truncate_to_bytes_ref(&raw2, 4096))
+                            format!(
+                                "{}…",
+                                zeph_common::text::truncate_to_bytes_ref(
+                                    &raw2,
+                                    zeph_common::text::ByteLimit::new(4096)
+                                )
+                            )
                         } else {
                             raw2.clone()
                         };

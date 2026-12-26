@@ -7,6 +7,7 @@
 //! using the five-signal salience model.
 
 use crate::providers::ProviderName;
+use crate::{NonNegativeF64, UnitClosed, UnitClosed64};
 use serde::{Deserialize, Serialize};
 
 // ── Episodic consolidation daemon config (issue #3799) ────────────────────────
@@ -23,18 +24,18 @@ fn default_episodic_consolidation_min_age_secs() -> u64 {
     300
 }
 
-fn default_episodic_consolidation_dedup_jaccard_threshold() -> f32 {
-    0.6
+fn default_episodic_consolidation_dedup_jaccard_threshold() -> UnitClosed {
+    const { UnitClosed::literal(0.6) }
 }
 
 // ── Five-signal SYNAPSE retrieval config (issue #4374) ────────────────────────
 
-fn default_five_signal_w_recency() -> f64 {
-    0.35
+fn default_five_signal_w_recency() -> NonNegativeF64 {
+    const { NonNegativeF64::literal(0.35) }
 }
 
-fn default_five_signal_w_relevance() -> f64 {
-    0.35
+fn default_five_signal_w_relevance() -> NonNegativeF64 {
+    const { NonNegativeF64::literal(0.35) }
 }
 
 fn default_causal_bfs_max_depth() -> u32 {
@@ -45,8 +46,8 @@ fn default_neutral_causal_distance() -> u32 {
     5
 }
 
-fn default_novelty_decay_rate() -> f64 {
-    0.1
+fn default_novelty_decay_rate() -> NonNegativeF64 {
+    const { NonNegativeF64::literal(0.1) }
 }
 
 fn default_five_signal_interval_seconds() -> u64 {
@@ -61,12 +62,12 @@ fn default_five_signal_daemon_max_runtime_ms() -> u64 {
     30_000
 }
 
-fn default_five_signal_promotion_score_threshold() -> f64 {
-    0.70
+fn default_five_signal_promotion_score_threshold() -> UnitClosed64 {
+    const { UnitClosed64::literal(0.70) }
 }
 
-fn default_five_signal_demotion_score_threshold() -> f64 {
-    0.20
+fn default_five_signal_demotion_score_threshold() -> UnitClosed64 {
+    const { UnitClosed64::literal(0.20) }
 }
 
 fn default_five_signal_top_k_per_run() -> usize {
@@ -101,19 +102,19 @@ pub struct FiveSignalConfig {
     pub enabled: bool,
     /// Weight for the recency signal. Default: `0.35`.
     #[serde(default = "default_five_signal_w_recency")]
-    pub w_recency: f64,
+    pub w_recency: NonNegativeF64,
     /// Weight for the semantic relevance signal. Default: `0.35`.
     #[serde(default = "default_five_signal_w_relevance")]
-    pub w_relevance: f64,
+    pub w_relevance: NonNegativeF64,
     /// Weight for the access frequency signal. Default: `0.0` (baseline-compatible).
-    #[serde(default)]
-    pub w_frequency: f64,
+    #[serde(default = "default_five_signal_zero_weight")]
+    pub w_frequency: NonNegativeF64,
     /// Weight for the causal distance signal. Default: `0.0` (baseline-compatible).
-    #[serde(default)]
-    pub w_causal: f64,
+    #[serde(default = "default_five_signal_zero_weight")]
+    pub w_causal: NonNegativeF64,
     /// Weight for the novelty signal. Default: `0.0` (baseline-compatible).
-    #[serde(default)]
-    pub w_novelty: f64,
+    #[serde(default = "default_five_signal_zero_weight")]
+    pub w_novelty: NonNegativeF64,
     /// Maximum BFS depth for causal distance computation. Default: `10`.
     #[serde(default = "default_causal_bfs_max_depth")]
     pub causal_bfs_max_depth: u32,
@@ -123,10 +124,14 @@ pub struct FiveSignalConfig {
     pub neutral_causal_distance: u32,
     /// Decay rate λ in `exp(-λ × days)` for the novelty signal. Default: `0.1`.
     #[serde(default = "default_novelty_decay_rate")]
-    pub novelty_decay_rate: f64,
+    pub novelty_decay_rate: NonNegativeF64,
     /// Async consolidation daemon that promotes hot episodic facts to Qdrant.
     #[serde(default)]
     pub consolidation_daemon: FiveSignalConsolidationConfig,
+}
+
+fn default_five_signal_zero_weight() -> NonNegativeF64 {
+    const { NonNegativeF64::literal(0.0) }
 }
 
 impl Default for FiveSignalConfig {
@@ -135,9 +140,9 @@ impl Default for FiveSignalConfig {
             enabled: false,
             w_recency: default_five_signal_w_recency(),
             w_relevance: default_five_signal_w_relevance(),
-            w_frequency: 0.0,
-            w_causal: 0.0,
-            w_novelty: 0.0,
+            w_frequency: const { NonNegativeF64::literal(0.0) },
+            w_causal: const { NonNegativeF64::literal(0.0) },
+            w_novelty: const { NonNegativeF64::literal(0.0) },
             causal_bfs_max_depth: default_causal_bfs_max_depth(),
             neutral_causal_distance: default_neutral_causal_distance(),
             novelty_decay_rate: default_novelty_decay_rate(),
@@ -179,10 +184,10 @@ pub struct FiveSignalConsolidationConfig {
     pub daemon_max_runtime_ms: u64,
     /// Five-signal score above which a fact is promoted to Qdrant. Default: `0.70`.
     #[serde(default = "default_five_signal_promotion_score_threshold")]
-    pub promotion_score_threshold: f64,
+    pub promotion_score_threshold: UnitClosed64,
     /// Five-signal score below which a promoted fact is demoted. Default: `0.20`.
     #[serde(default = "default_five_signal_demotion_score_threshold")]
-    pub demotion_score_threshold: f64,
+    pub demotion_score_threshold: UnitClosed64,
     /// Number of episodic facts queried per run (SQL LIMIT). Must be >= `batch_size`.
     /// Default: `500`.
     #[serde(default = "default_five_signal_top_k_per_run")]
@@ -242,7 +247,7 @@ pub struct EpisodicConsolidationConfig {
     /// Jaccard similarity threshold for deduplication against existing key facts.
     /// Facts with token-set Jaccard >= this value are considered duplicates. Default: `0.6`.
     #[serde(default = "default_episodic_consolidation_dedup_jaccard_threshold")]
-    pub dedup_jaccard_threshold: f32,
+    pub dedup_jaccard_threshold: UnitClosed,
 }
 
 impl Default for EpisodicConsolidationConfig {

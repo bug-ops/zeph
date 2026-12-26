@@ -1022,10 +1022,14 @@ fn replace_provider_models(
     if models.is_empty() {
         return;
     }
-    let Some(start) = keys.iter().position(|k| k.starts_with(&prefix)) else {
+    let Some((start, head)) = keys
+        .iter()
+        .enumerate()
+        .find(|(_, k)| k.starts_with(&prefix))
+    else {
         return;
     };
-    let head = keys[start].clone();
+    let head = head.clone();
     let mut block = vec![head.clone()];
     block.extend(
         models

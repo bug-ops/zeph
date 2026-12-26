@@ -25,6 +25,7 @@ use zeph_core::anchor_store::{AgeVaultAnchorStore, run_anchor_sweep};
 use zeph_core::vault::AgeVaultProvider;
 use zeph_llm::provider::{Message, MessageMetadata, Role};
 
+#[expect(clippy::unwrap_used, reason = "test helper: a failure fails the test")]
 fn test_vault(dir: &Path) -> Arc<StdRwLock<AgeVaultProvider>> {
     AgeVaultProvider::init_vault(dir).unwrap();
     let provider =
@@ -43,6 +44,7 @@ fn test_message(role: Role, content: &str) -> Message {
 
 /// Strip every `"chain"` field from a JSONL blob, reproducing a whole-file downgrade strip —
 /// same technique `zeph-subagent`/`zeph-session`'s own whole-strip unit tests use.
+#[expect(clippy::unwrap_used, reason = "test helper: a failure fails the test")]
 fn strip_chain_fields(raw: &str) -> String {
     raw.lines()
         .map(|line| {

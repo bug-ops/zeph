@@ -352,11 +352,12 @@ impl SqliteStore {
         source_kind: Option<&str>,
         trust_level: Option<&str>,
     ) -> Result<MessageId, MemoryError> {
-        const MAX_BYTES: usize = 100 * 1024;
+        const MAX_BYTES: zeph_common::text::ByteLimit =
+            zeph_common::text::ByteLimit::new(100 * 1024);
 
         // Truncate plain-text content only. `parts_json` is skipped because a
         // mid-byte cut produces invalid JSON that breaks downstream deserialization.
-        let content_cow: std::borrow::Cow<'_, str> = if content.len() > MAX_BYTES {
+        let content_cow: std::borrow::Cow<'_, str> = if content.len() > MAX_BYTES.get() {
             tracing::debug!(
                 original_bytes = content.len(),
                 "save_message: content exceeds 100KB, truncating"

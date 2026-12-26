@@ -91,7 +91,13 @@ impl Preset {
     /// because `#[test] all_presets_parse` covers every variant.
     #[must_use]
     pub fn palette(self) -> SemanticPalette {
-        toml::from_str(self.toml_src()).expect("embedded preset TOML is always valid")
+        #[expect(
+            clippy::expect_used,
+            reason = "the TOML is embedded at build time and `all_presets_parse` covers every variant"
+        )]
+        let palette =
+            toml::from_str(self.toml_src()).expect("embedded preset TOML is always valid");
+        palette
     }
 
     /// Return the raw embedded TOML source for this preset.
@@ -170,7 +176,7 @@ fn validate_theme_name(name: &str) -> Result<(), ThemeLoadError> {
         return Err(ThemeLoadError::UnsafeName(name.to_owned()));
     }
     // Reject Windows absolute paths like `C:\`.
-    if name.len() >= 2 && name.as_bytes()[1] == b':' {
+    if name.as_bytes().get(1) == Some(&b':') {
         return Err(ThemeLoadError::UnsafeName(name.to_owned()));
     }
     Ok(())

@@ -1,7 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Andrei G <bug-ops>
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Key and vault file handling of the post-quantum migration (#7266).
-#![expect(clippy::unwrap_used, reason = "fixture failures fail the test")]
 
 mod pq_common;
 

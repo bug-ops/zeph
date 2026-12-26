@@ -30,11 +30,12 @@ Candle-backed ML classifiers for injection detection and PII detection (feature:
 
 | File | Contents |
 |---|---|
-| `crates/zeph-llm/src/classifier/mod.rs` | `ClassifierBackend` trait (injection), `PiiDetector` trait, shared types (`PiiSpan`, `PiiResult`, `ClassificationResult`, `NerSpan`) |
+| `crates/zeph-llm/src/classifier/mod.rs` | `ClassifierBackend` trait, shared types (`ClassificationResult`, `NerSpan`) |
 | `crates/zeph-llm/src/classifier/candle.rs` | `CandleClassifier` — injection detection implementation |
-| `crates/zeph-llm/src/classifier/candle_pii.rs` | `CandlePiiClassifier` — PII detection implementation |
+| `crates/zeph-llm/src/classifier/ner.rs` | `CandleNerClassifier` — PII detection implementation, `download_pii_model` |
+| `crates/zeph-core/src/agent/state/security.rs` | `SecurityState::scrub_pii` — regex and NER union, allowlist, circuit breaker |
 | `crates/zeph-llm/src/classifier/llm.rs` | `LlmClassifier` wrapping `AnyProvider`, returns `FeedbackVerdict` |
-| `crates/zeph-sanitizer/src/sanitizer.rs` | `ContentSanitizer::classify_injection()`, `detect_pii()`, `sanitize()` — consumes the classifiers above |
+| `crates/zeph-sanitizer/src/sanitizer.rs` | `ContentSanitizer::classify_injection()`, `sanitize()` — consumes the injection classifiers above |
 
 ## ClassifierBackend Trait
 
@@ -56,17 +57,19 @@ trait ClassifierBackend: Send + Sync {
 
 ## PII Detection
 
-`CandlePiiClassifier` uses `iiiorg/piiranha-v1-detect-personal-information` (DeBERTa-v2 NER):
-- BIO span extraction with special-token masking
-- 448-token chunked inference with max-confidence overlap merge
-- `PiiSpan { start, end, label, confidence }` — char-level spans
-- SHA-256 hash verification before loading safetensors
+`CandleNerClassifier` uses `iiiorg/piiranha-v1-detect-personal-information` (DeBERTa-v2 NER, `classifiers.pii_model`):
+- BIO/BIOES span decoding with special-token stripping; tokens below `pii_threshold` count as `O`
+- 448-token chunked inference; identical spans of overlapping chunks are deduplicated, higher score wins
+- `NerSpan { label, score, start, end }` — character offsets
+- With `pii_model_sha256` set, the weights are verified before they are loaded
+
+It is attached only when `classifiers.enabled`, `classifiers.pii_enabled` and `security.pii_filter.enabled` are all `true`. `pii_enabled` defaults to `true`; setting only it to `false` logs a warning at startup. `migrate-config` removes a `false` written by the former wizard, recognised by the old `pii_ner_max_chars` key that the following step renames, so it happens once.
 
 ## Unified Sanitization Pipeline
 
-When `pii_enabled = true`, `ContentSanitizer::sanitize()` uses regex+NER union merge:
+`SecurityState::scrub_pii` runs on tool output while the regex `PiiFilter` is enabled:
 1. Regex `PiiFilter::detect_spans()` → span list A
-2. `CandlePiiClassifier` NER → span list B
+2. `CandleNerClassifier` → span list B; input is cut to `pii_ner_max_bytes` bytes. A NER span whose whole text equals a `pii_ner_allowlist` entry (case-insensitive) is dropped here
 3. Merge with O(n) char→byte precompute, dedup overlapping spans
 4. Single-pass redaction
 
@@ -83,8 +86,9 @@ This eliminates double-redaction offset corruption from independent-path design.
 ```toml
 [classifiers]
 enabled = false
-pii_enabled = false
+pii_enabled = true
 pii_threshold = 0.75
+pii_ner_allowlist = ["Zeph", "Rust", "OpenAI", "Ollama", "Claude"]
 
 [skills.learning]
 detector_mode = "model"       # "model" uses LlmClassifier
@@ -125,6 +129,8 @@ Unit test `skip_ml_fires_for_internal_tool_names` in `zeph-core` proves this inv
 - `classify_injection()` is async and separate from sync `sanitize()` — never block the sync path
 - Latency must be traced (`task`, `latency_ms`) on every classifier inference
 - NEVER load models on startup — lazy-load on first use
-- NEVER apply PII redaction when `pii_enabled = false`, even if NER model is loaded
+- NEVER attach the NER PII model when `pii_enabled = false`; the regex filter is governed by `security.pii_filter` alone
+- `pii_ner_allowlist` drops only NER spans, never regex spans
+- NEVER load model weights whose digest differs from a configured `pii_model_sha256`
 - NEVER emit a `WARN` security scan false-positive for `.bundled` skill content
 - NEVER match an MCP-served tool against the internal tool bypass allowlist — only `Native` provenance may match it

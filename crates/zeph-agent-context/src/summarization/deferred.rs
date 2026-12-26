@@ -25,8 +25,7 @@ use zeph_context::manager::CompactionTier;
 fn unsummarized_pairs(messages: &[Message]) -> impl Iterator<Item = (usize, usize)> + '_ {
     let mut i = 1; // skip system prompt
     std::iter::from_fn(move || {
-        while i < messages.len() {
-            let msg = &messages[i];
+        while let Some(msg) = messages.get(i) {
             if !msg.metadata.visibility.is_agent_visible() {
                 i += 1;
                 continue;
@@ -36,22 +35,21 @@ fn unsummarized_pairs(messages: &[Message]) -> impl Iterator<Item = (usize, usiz
                     .parts
                     .iter()
                     .any(|p| matches!(p, MessagePart::ToolUse { .. }));
-            if is_tool_request && i + 1 < messages.len() {
-                let next = &messages[i + 1];
-                if next.metadata.visibility.is_agent_visible()
-                    && next.role == Role::User
-                    && next.parts.iter().any(|p| {
-                        matches!(
-                            p,
-                            MessagePart::ToolResult { .. } | MessagePart::ToolOutput { .. }
-                        )
-                    })
-                    && next.metadata.deferred_summary.is_none()
-                {
-                    let pair = (i, i + 1);
-                    i += 2;
-                    return Some(pair);
-                }
+            if is_tool_request
+                && let Some(next) = messages.get(i + 1)
+                && next.metadata.visibility.is_agent_visible()
+                && next.role == Role::User
+                && next.parts.iter().any(|p| {
+                    matches!(
+                        p,
+                        MessagePart::ToolResult { .. } | MessagePart::ToolOutput { .. }
+                    )
+                })
+                && next.metadata.deferred_summary.is_none()
+            {
+                let pair = (i, i + 1);
+                i += 2;
+                return Some(pair);
             }
             i += 1;
         }
@@ -79,14 +77,15 @@ pub fn count_unsummarized_pairs(messages: &[Message]) -> usize {
 pub fn find_oldest_unsummarized_pair(messages: &[Message]) -> Option<(usize, usize)> {
     unsummarized_pairs(messages).find(|&(_, resp_idx)| {
         // Skip pairs whose response content has been fully pruned (IMP-03).
-        let all_pruned = messages[resp_idx].parts.iter().all(|p| match p {
-            MessagePart::ToolOutput { body, .. } => body.is_empty(),
-            MessagePart::ToolResult { content, .. } => {
-                content.trim() == "[pruned]" || content.is_empty()
-            }
-            _ => true,
-        });
-        !all_pruned
+        messages.get(resp_idx).is_some_and(|resp| {
+            !resp.parts.iter().all(|p| match p {
+                MessagePart::ToolOutput { body, .. } => body.is_empty(),
+                MessagePart::ToolResult { content, .. } => {
+                    content.trim() == "[pruned]" || content.is_empty()
+                }
+                _ => true,
+            })
+        })
     })
 }
 
@@ -129,10 +128,11 @@ pub(crate) async fn maybe_summarize_tool_pair(
         let Some((req_idx, resp_idx)) = find_oldest_unsummarized_pair(summ.messages) else {
             break;
         };
-        let prompt = zeph_context::summarization::build_tool_pair_summary_prompt(
-            &summ.messages[req_idx],
-            &summ.messages[resp_idx],
-        );
+        let (Some(req), Some(resp)) = (summ.messages.get(req_idx), summ.messages.get(resp_idx))
+        else {
+            break;
+        };
+        let prompt = zeph_context::summarization::build_tool_pair_summary_prompt(req, resp);
         let msgs = [Message {
             role: Role::User,
             content: prompt,
@@ -161,7 +161,10 @@ pub(crate) async fn maybe_summarize_tool_pair(
         };
         // DEFERRED: store summary on response metadata — applied lazily by apply_deferred_summaries.
         let summary = zeph_context::slot::cap_summary((summ.scrub)(&summary).into_owned(), 8_000);
-        summ.messages[resp_idx].metadata.deferred_summary = Some(summary.clone());
+        let Some(resp) = summ.messages.get_mut(resp_idx) else {
+            break;
+        };
+        resp.metadata.deferred_summary = Some(summary.clone());
         summarized += 1;
         tracing::debug!(
             pair_count,
@@ -186,31 +189,26 @@ pub(crate) async fn maybe_summarize_tool_pair(
 pub(crate) fn apply_deferred_summaries(summ: &mut ContextSummarizationView<'_>) -> usize {
     // Phase 1: collect (resp_idx, req_idx, summary) for all messages with deferred_summary.
     let mut targets: Vec<(usize, usize, String)> = Vec::new();
-    for i in 1..summ.messages.len() {
-        if summ.messages[i].metadata.deferred_summary.is_none() {
+    for (req_idx, [req, resp]) in summ.messages.array_windows().enumerate() {
+        let resp_idx = req_idx + 1;
+        let Some(summary) = resp.metadata.deferred_summary.as_ref() else {
             continue;
-        }
+        };
         // Verify the structural invariant: tool response preceded by matching tool request.
-        if summ.messages[i].role == Role::User
-            && summ.messages[i].metadata.visibility.is_agent_visible()
-            && i > 0
-            && summ.messages[i - 1].role == Role::Assistant
-            && summ.messages[i - 1].metadata.visibility.is_agent_visible()
-            && summ.messages[i - 1]
+        if resp.role == Role::User
+            && resp.metadata.visibility.is_agent_visible()
+            && req.role == Role::Assistant
+            && req.metadata.visibility.is_agent_visible()
+            && req
                 .parts
                 .iter()
                 .any(|p| matches!(p, MessagePart::ToolUse { .. }))
         {
-            let summary = summ.messages[i]
-                .metadata
-                .deferred_summary
-                .clone()
-                .expect("checked above");
-            targets.push((i, i - 1, summary));
+            targets.push((resp_idx, req_idx, summary.clone()));
         } else {
             tracing::warn!(
-                resp_idx = i,
-                "deferred summary orphaned: req message not found at resp_idx={i}"
+                resp_idx,
+                "deferred summary orphaned: req message not found at resp_idx={resp_idx}"
             );
         }
     }
@@ -225,24 +223,22 @@ pub(crate) fn apply_deferred_summaries(summ: &mut ContextSummarizationView<'_>) 
     let count = targets.len();
     let first_touched = targets.iter().map(|target| target.1).min();
     for (resp_idx, req_idx, summary) in targets {
-        let req_db_id = summ.messages[req_idx].metadata.db_id;
-        let resp_db_id = summ.messages[resp_idx].metadata.db_id;
+        let Ok([req, resp]) = summ.messages.get_disjoint_mut([req_idx, resp_idx]) else {
+            continue;
+        };
+        let req_db_id = req.metadata.db_id;
+        let resp_db_id = resp.metadata.db_id;
         // Issue #6558 follow-up (S3): capture the summarized pair's worst-case trust tag
         // before it's replaced by the summary message below, so both the in-memory summary
         // AND (via deferred_db_trust_levels) the persisted summary row carry it forward. The
         // ToolUse request (req_idx) is always assistant-generated and never tagged in
         // practice, but max()-ing both is defensive against future ToolUse tagging.
-        let trust_level = summ.messages[req_idx]
-            .metadata
-            .trust_level
-            .max(summ.messages[resp_idx].metadata.trust_level);
-        let subgoal_id = summ.messages[resp_idx].metadata.subgoal_id;
+        let trust_level = req.metadata.trust_level.max(resp.metadata.trust_level);
+        let subgoal_id = resp.metadata.subgoal_id;
 
-        summ.messages[req_idx].metadata.visibility =
-            zeph_llm::provider::MessageVisibility::UserOnly;
-        summ.messages[resp_idx].metadata.visibility =
-            zeph_llm::provider::MessageVisibility::UserOnly;
-        summ.messages[resp_idx].metadata.deferred_summary = None;
+        req.metadata.visibility = zeph_llm::provider::MessageVisibility::UserOnly;
+        resp.metadata.visibility = zeph_llm::provider::MessageVisibility::UserOnly;
+        resp.metadata.deferred_summary = None;
 
         if let (Some(req_id), Some(resp_id)) = (req_db_id, resp_db_id) {
             summ.deferred_db_hide_ids.push(req_id);

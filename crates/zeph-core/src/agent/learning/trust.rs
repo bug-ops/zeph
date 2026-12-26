@@ -45,7 +45,9 @@ impl<C: Channel> Agent<C> {
             let total = u32::try_from(metrics.total).unwrap_or(0);
             let posterior = zeph_skills::trust_score::posterior_mean(successes, failures);
 
-            if total >= config.auto_promote_min_uses && posterior > config.auto_promote_threshold {
+            if total >= config.auto_promote_min_uses
+                && posterior > config.auto_promote_threshold.get()
+            {
                 if !cross_session_rollout_ok(
                     memory,
                     skill_name,
@@ -60,7 +62,9 @@ impl<C: Channel> Agent<C> {
                 try_auto_promote(memory, skill_name, posterior, total).await;
             }
 
-            if total >= config.auto_demote_min_uses && posterior < config.auto_demote_threshold {
+            if total >= config.auto_demote_min_uses
+                && posterior < config.auto_demote_threshold.get()
+            {
                 if !cross_session_rollout_ok(
                     memory,
                     skill_name,

@@ -41,7 +41,9 @@ pub(crate) fn cluster_by_cosine_similarity<T>(
         }
 
         for cluster in &mut clusters {
-            let rep = &cluster[0].1;
+            let Some((_, rep)) = cluster.first() else {
+                continue;
+            };
             if rep.is_empty() {
                 continue;
             }

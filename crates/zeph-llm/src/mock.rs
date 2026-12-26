@@ -4,7 +4,7 @@
 //! Test-only mock LLM provider.
 
 use std::collections::VecDeque;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use crate::model_cache::RemoteModelInfo;
 use crate::provider::{
@@ -149,6 +149,11 @@ pub struct MockProvider {
     /// for a provider without thinking-token support. [`MockProvider::with_keepalive`] turns it
     /// on to emulate a thinking-capable cached provider such as Claude.
     supports_thinking_budget: bool,
+}
+
+/// A panic in another test thread must not cascade through the shared mock.
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 impl Default for MockProvider {
@@ -639,10 +644,7 @@ impl LlmProvider for MockProvider {
         self.peak_concurrent.fetch_max(current, AOrdering::SeqCst);
         self.clear_published_usage();
 
-        let call_delay = self
-            .per_call_delays
-            .lock()
-            .unwrap()
+        let call_delay = lock(&self.per_call_delays)
             .pop_front()
             .unwrap_or(self.delay_ms);
         if call_delay > 0 {
@@ -658,17 +660,12 @@ impl LlmProvider for MockProvider {
         }
         let result = if self.fail_chat {
             Err(crate::LlmError::Other("mock LLM error".into()))
-        } else if let Ok(mut errors) = self.errors.lock()
-            && !errors.is_empty()
-        {
-            Err(errors.pop_front().expect("non-empty"))
+        } else if let Some(error) = lock(&self.errors).pop_front() {
+            Err(error)
         } else {
-            let mut responses = self.responses.lock().unwrap();
-            if responses.is_empty() {
-                Ok(self.default_response.clone())
-            } else {
-                Ok(responses.pop_front().expect("non-empty"))
-            }
+            Ok(lock(&self.responses)
+                .pop_front()
+                .unwrap_or_else(|| self.default_response.clone()))
         };
 
         self.publish_usage(result.is_ok());
@@ -710,10 +707,7 @@ impl LlmProvider for MockProvider {
 
         self.embed_call_count
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let call_delay = self
-            .per_call_embed_delays
-            .lock()
-            .unwrap()
+        let call_delay = lock(&self.per_call_embed_delays)
             .pop_front()
             .unwrap_or(self.embed_delay_ms);
         if call_delay > 0 {
@@ -726,10 +720,9 @@ impl LlmProvider for MockProvider {
             }
             tokio::time::sleep(std::time::Duration::from_millis(call_delay)).await;
         }
-        let result = if let Ok(mut errors) = self.errors.lock()
-            && !errors.is_empty()
-        {
-            Err(errors.pop_front().expect("non-empty"))
+        let queued_error = lock(&self.errors).pop_front();
+        let result = if let Some(error) = queued_error {
+            Err(error)
         } else if self.embed_invalid_input {
             Err(crate::LlmError::InvalidInput {
                 provider: self.name().to_owned(),
@@ -771,7 +764,7 @@ impl LlmProvider for MockProvider {
         let Some(script) = &self.keepalive else {
             return Ok(crate::provider::KeepaliveOutcome::Unsupported);
         };
-        script.recorded.lock().unwrap().push(req.clone());
+        lock(&script.recorded).push(req.clone());
         let i = script.next.fetch_add(1, AOrdering::SeqCst);
         let usage = script
             .usages
@@ -811,7 +804,7 @@ impl LlmProvider for MockProvider {
         messages: &[Message],
         tools: &[ToolDefinition],
     ) -> Result<ChatResponse, crate::LlmError> {
-        *self.tool_call_count.lock().unwrap() += 1;
+        *lock(&self.tool_call_count) += 1;
         if let Some(buf) = &self.recorded_tools
             && let Ok(mut guard) = buf.lock()
         {
@@ -823,7 +816,7 @@ impl LlmProvider for MockProvider {
                 message: "invalid message sequence".into(),
             });
         }
-        let queued = self.tool_responses.lock().unwrap().pop_front();
+        let queued = lock(&self.tool_responses).pop_front();
         if let Some(response) = queued {
             if let Some(buf) = &self.recorded
                 && let Ok(mut guard) = buf.lock()

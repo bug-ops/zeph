@@ -44,15 +44,16 @@ pub struct CandidateSignals {
 /// ```
 /// use zeph_memory::five_signal::scoring::{apply_five_signal_scoring, CandidateSignals};
 /// use zeph_memory::five_signal::weights::FiveSignalWeights;
+/// use zeph_config::NonNegativeF64;
 /// use zeph_config::memory::FiveSignalConfig;
 /// use zeph_memory::types::MessageId;
 ///
 /// let mut cfg = FiveSignalConfig::default();
-/// cfg.w_recency = 0.5;
-/// cfg.w_relevance = 0.5;
-/// cfg.w_frequency = 0.0;
-/// cfg.w_causal = 0.0;
-/// cfg.w_novelty = 0.0;
+/// cfg.w_recency = NonNegativeF64::new(0.5)?;
+/// cfg.w_relevance = NonNegativeF64::new(0.5)?;
+/// cfg.w_frequency = NonNegativeF64::new(0.0)?;
+/// cfg.w_causal = NonNegativeF64::new(0.0)?;
+/// cfg.w_novelty = NonNegativeF64::new(0.0)?;
 /// let weights = FiveSignalWeights::normalized(&cfg);
 ///
 /// let id1 = MessageId(1);
@@ -65,6 +66,7 @@ pub struct CandidateSignals {
 ///
 /// apply_five_signal_scoring(&mut ranked, &weights, &signals);
 /// assert_eq!(ranked[0].0, id1);
+/// # Ok::<(), zeph_config::NonNegativeError>(())
 /// ```
 pub fn apply_five_signal_scoring<S: std::hash::BuildHasher>(
     ranked: &mut [(MessageId, f64)],
@@ -92,8 +94,8 @@ mod tests {
 
     fn baseline_weights() -> FiveSignalWeights {
         let cfg = FiveSignalConfig {
-            w_recency: 0.5,
-            w_relevance: 0.5,
+            w_recency: const { zeph_config::NonNegativeF64::literal(0.5) },
+            w_relevance: const { zeph_config::NonNegativeF64::literal(0.5) },
             ..FiveSignalConfig::default()
         };
         FiveSignalWeights::normalized(&cfg)
@@ -130,9 +132,9 @@ mod tests {
     #[test]
     fn frequency_signal_flips_order() {
         let cfg = FiveSignalConfig {
-            w_recency: 0.35,
-            w_relevance: 0.35,
-            w_frequency: 0.30,
+            w_recency: const { zeph_config::NonNegativeF64::literal(0.35) },
+            w_relevance: const { zeph_config::NonNegativeF64::literal(0.35) },
+            w_frequency: const { zeph_config::NonNegativeF64::literal(0.30) },
             ..FiveSignalConfig::default()
         };
         let w = FiveSignalWeights::normalized(&cfg);

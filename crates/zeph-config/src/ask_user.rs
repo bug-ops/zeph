@@ -77,7 +77,7 @@ impl Default for AskUserTimeout {
 }
 
 fn default_max_questions_per_turn() -> NonZeroU8 {
-    NonZeroU8::new(3).expect("3 is non-zero")
+    const { NonZeroU8::new(3).expect("3 is non-zero") }
 }
 
 /// `[tools.ask_user]`: lets the model ask the user a clarifying question mid-turn.

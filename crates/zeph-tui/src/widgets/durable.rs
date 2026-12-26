@@ -121,18 +121,19 @@ pub fn render(
         theme.system_message.add_modifier(Modifier::BOLD),
     ));
     let header = Line::from(header_spans);
-    let splits = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).split(area);
-    frame.render_widget(Paragraph::new(header), splits[0]);
+    let [header_area, body_area] =
+        Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(area);
+    frame.render_widget(Paragraph::new(header), header_area);
 
     match snapshot.status {
         DurableStatus::Unavailable => {
             let msg = Paragraph::new(STATUS_UNAVAILABLE).style(Style::default().fg(Color::Yellow));
-            frame.render_widget(msg, splits[1]);
+            frame.render_widget(msg, body_area);
             return;
         }
         DurableStatus::GateRejected => {
             let msg = Paragraph::new(STATUS_GATE_REJECTED).style(Style::default().fg(Color::Red));
-            frame.render_widget(msg, splits[1]);
+            frame.render_widget(msg, body_area);
             return;
         }
         DurableStatus::Available => {}
@@ -141,7 +142,7 @@ pub fn render(
     if snapshot.executions.is_empty() {
         let msg = Paragraph::new("No durable executions recorded.")
             .style(Style::default().fg(Color::DarkGray));
-        frame.render_widget(msg, splits[1]);
+        frame.render_widget(msg, body_area);
         return;
     }
 
@@ -173,7 +174,7 @@ pub fn render(
     }
 
     let list = List::new(items).highlight_style(Style::default().add_modifier(Modifier::REVERSED));
-    frame.render_stateful_widget(list, splits[1], list_state);
+    frame.render_stateful_widget(list, body_area, list_state);
 }
 
 #[cfg(test)]

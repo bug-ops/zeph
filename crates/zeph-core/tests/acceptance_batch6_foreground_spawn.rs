@@ -3,7 +3,6 @@
 //! Acceptance tests for #7446: a completed foreground `/agent spawn` replies with the whole
 //! scrubbed result, once.
 #![recursion_limit = "256"]
-#![expect(clippy::unwrap_used, reason = "fixture failures fail the test")]
 
 #[expect(dead_code, reason = "shared fixtures, only some are used here")]
 mod billing_common;

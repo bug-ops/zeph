@@ -181,37 +181,36 @@ impl CategoryMatcher {
     /// `SkillMatcher::new`; `embeddings` is the successful subset.
     fn build(skills: &[&SkillMeta], embeddings: &[(usize, SkillEmbedding)]) -> Self {
         // Group embedding positions by category.
-        let mut by_category: HashMap<String, Vec<usize>> = HashMap::new();
+        let mut by_category: HashMap<String, Vec<(usize, &SkillEmbedding)>> = HashMap::new();
         let mut uncategorized: Vec<usize> = Vec::new();
 
-        for (pos, (skill_idx, _)) in embeddings.iter().enumerate() {
-            match skills[*skill_idx]
-                .category
-                .as_ref()
-                .map(zeph_common::SkillCategory::as_str)
-            {
-                Some(cat) => by_category.entry(cat.to_string()).or_default().push(pos),
+        for (pos, (skill_idx, embedding)) in embeddings.iter().enumerate() {
+            #[expect(
+                clippy::indexing_slicing,
+                reason = "`SkillMatcher::new` builds every embedding index by enumerating `skills`"
+            )]
+            let category = skills[*skill_idx].category.as_ref();
+            match category.map(zeph_common::SkillCategory::as_str) {
+                Some(cat) => by_category
+                    .entry(cat.to_string())
+                    .or_default()
+                    .push((pos, embedding)),
                 None => uncategorized.push(pos),
             }
         }
 
-        // Promote singleton categories to uncategorized.
+        // Promote singleton categories to uncategorized; compute centroids for the others.
         let mut categories: HashMap<String, Vec<usize>> = HashMap::new();
-        for (cat, positions) in by_category {
-            if positions.len() >= 2 {
-                categories.insert(cat, positions);
-            } else {
-                uncategorized.extend(positions);
-            }
-        }
-
-        // Compute centroids for multi-skill categories.
         let mut centroids: HashMap<String, SkillEmbedding> = HashMap::new();
-        for (cat, positions) in &categories {
-            let dim = embeddings[positions[0]].1.dim();
-            let mut centroid = vec![0.0f32; dim];
-            for &pos in positions {
-                for (c, v) in centroid.iter_mut().zip(embeddings[pos].1.as_ref()) {
+        for (cat, members) in by_category {
+            let positions = members.iter().map(|&(pos, _)| pos);
+            let [(_, first), _, ..] = members.as_slice() else {
+                uncategorized.extend(positions);
+                continue;
+            };
+            let mut centroid = vec![0.0f32; first.dim()];
+            for (_, embedding) in &members {
+                for (c, v) in centroid.iter_mut().zip(embedding.as_ref()) {
                     *c += v;
                 }
             }
@@ -219,11 +218,12 @@ impl CategoryMatcher {
                 clippy::cast_precision_loss,
                 reason = "n uses approximate floating-point values for ranking, display, or telemetry, where integer precision is not part of the contract"
             )]
-            let n = positions.len() as f32;
+            let n = members.len() as f32;
             for c in &mut centroid {
                 *c /= n;
             }
             centroids.insert(cat.clone(), SkillEmbedding::from_raw(centroid));
+            categories.insert(cat, positions.collect());
         }
 
         Self {
@@ -467,6 +467,10 @@ impl SkillMatcher {
             None
         };
 
+        #[expect(
+            clippy::indexing_slicing,
+            reason = "candidate positions are built from `self.embeddings` in `new`"
+        )]
         let mut scored: Vec<ScoredMatch> = match candidate_positions {
             Some(positions) => positions
                 .iter()
@@ -540,15 +544,20 @@ impl SkillMatcher {
             .map(|(_, m)| m.name.to_string())
             .collect();
 
+        #[expect(
+            clippy::indexing_slicing,
+            reason = "the caller passes the slice the matcher was built from, so embedded indices are in range"
+        )]
+        let name = |idx: usize| skills[idx].name.to_string();
+
         let mut pairs = Vec::new();
-        for i in 0..self.embeddings.len() {
-            for j in (i + 1)..self.embeddings.len() {
-                let sim =
-                    cosine_similarity(self.embeddings[i].1.as_ref(), self.embeddings[j].1.as_ref());
+        for (i, (a_idx, a)) in self.embeddings.iter().enumerate() {
+            for (b_idx, b) in self.embeddings.iter().skip(i + 1) {
+                let sim = cosine_similarity(a.as_ref(), b.as_ref());
                 if sim >= threshold {
                     pairs.push(ConfusabilityPair {
-                        skill_a: skills[self.embeddings[i].0].name.to_string(),
-                        skill_b: skills[self.embeddings[j].0].name.to_string(),
+                        skill_a: name(*a_idx),
+                        skill_b: name(*b_idx),
                         similarity: sim,
                     });
                 }

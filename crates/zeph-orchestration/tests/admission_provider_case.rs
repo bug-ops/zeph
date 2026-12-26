@@ -22,6 +22,10 @@ fn def(name: &str, provider: &str) -> SubAgentDef {
     d
 }
 
+#[expect(
+    clippy::unwrap_used,
+    reason = "test helper: a freshly created two-task graph is always accepted"
+)]
 fn spawn_count(defs: Vec<SubAgentDef>) -> usize {
     let mut graph = TaskGraph::new("goal");
     graph.tasks = (0..2)

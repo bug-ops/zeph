@@ -2,7 +2,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Acceptance tests for #7334 (empty reply notice), #7324 (recap framing) and #7326 (`/model`).
 #![recursion_limit = "256"]
-#![expect(clippy::unwrap_used, reason = "fixture failures fail the test")]
 
 #[expect(dead_code, reason = "shared fixtures, only some are used here")]
 mod billing_common;

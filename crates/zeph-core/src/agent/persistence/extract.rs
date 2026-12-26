@@ -274,7 +274,11 @@ impl<C: Channel> Agent<C> {
             .take(8)
             .map(|m| {
                 if m.content.len() > 2048 {
-                    zeph_common::text::truncate_to_bytes_ref(&m.content, 2048).to_owned()
+                    zeph_common::text::truncate_to_bytes_ref(
+                        &m.content,
+                        zeph_common::text::ByteLimit::new(2048),
+                    )
+                    .to_owned()
                 } else {
                     m.content.clone()
                 }
@@ -340,9 +344,8 @@ impl<C: Channel> Agent<C> {
             return;
         };
 
-        let tail_start = self.msg.messages.len().saturating_sub(cfg.max_messages);
         let turn_messages: Vec<zeph_llm::provider::Message> =
-            self.msg.messages[tail_start..].to_vec();
+            crate::util::last_n(&self.msg.messages, cfg.max_messages).to_vec();
 
         if turn_messages.is_empty() {
             return;
@@ -380,7 +383,7 @@ impl<C: Channel> Agent<C> {
 
                 let mut max_id = last_id;
                 for entry in &entries {
-                    if entry.confidence < min_confidence {
+                    if entry.confidence < min_confidence.get() {
                         continue;
                     }
                     let tools_json = serde_json::to_string(&entry.tools_used)
@@ -439,9 +442,8 @@ impl<C: Channel> Agent<C> {
             return;
         };
 
-        let tail_start = self.msg.messages.len().saturating_sub(cfg.max_messages);
         let turn_messages: Vec<zeph_llm::provider::Message> =
-            self.msg.messages[tail_start..].to_vec();
+            crate::util::last_n(&self.msg.messages, cfg.max_messages).to_vec();
 
         if turn_messages.len() < cfg.min_messages {
             return;

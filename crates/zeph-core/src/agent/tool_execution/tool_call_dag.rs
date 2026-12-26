@@ -56,7 +56,7 @@ impl ToolCallDag {
             .map(|tc| extract_string_values(&tc.input))
             .collect();
 
-        for (i, values) in string_values.iter().enumerate() {
+        for ((i, values), node_deps) in string_values.iter().enumerate().zip(&mut deps) {
             for (j, tc_j) in tool_calls.iter().enumerate() {
                 if i == j {
                     continue;
@@ -64,7 +64,7 @@ impl ToolCallDag {
                 // IMP-01: exact whole-value matching — the string must *equal* the id,
                 // not merely contain it as a substring.
                 if values.iter().any(|v| v == &tc_j.id) {
-                    deps[i].push(j);
+                    node_deps.push(j);
                 }
             }
         }
@@ -82,6 +82,10 @@ impl ToolCallDag {
     /// uses them to check for failed-prerequisite propagation without re-traversing the
     /// input JSON.
     #[must_use]
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "`idx` is a tier index of this DAG, below `len`"
+    )]
     pub(super) fn string_values_for(&self, idx: usize) -> &[String] {
         &self.string_values[idx]
     }
@@ -114,17 +118,25 @@ impl ToolCallDag {
         }
 
         // Kahn's algorithm: compute in-degree for each node.
-        let mut in_degree: Vec<usize> = vec![0; self.len];
+        let mut in_degree: Vec<usize> = self.deps.iter().map(Vec::len).collect();
         // Build reverse adjacency for "who depends on me" lookups.
         let mut rev: Vec<Vec<usize>> = vec![Vec::new(); self.len];
+        #[expect(
+            clippy::indexing_slicing,
+            reason = "`build` stores only positions below `len` in `deps`"
+        )]
         for (i, node_deps) in self.deps.iter().enumerate() {
             for &j in node_deps {
-                in_degree[i] += 1;
                 rev[j].push(i);
             }
         }
 
-        let mut queue: Vec<usize> = (0..self.len).filter(|&i| in_degree[i] == 0).collect();
+        let mut queue: Vec<usize> = in_degree
+            .iter()
+            .enumerate()
+            .filter(|&(_, &degree)| degree == 0)
+            .map(|(i, _)| i)
+            .collect();
 
         let mut tiers: Vec<Tier> = Vec::new();
         let mut processed = 0_usize;
@@ -135,6 +147,10 @@ impl ToolCallDag {
             processed += current.len();
             // Discover next tier: decrement in-degree of dependents.
             let mut next: Vec<usize> = Vec::new();
+            #[expect(
+                clippy::indexing_slicing,
+                reason = "the queue and `rev` hold only positions below `len`"
+            )]
             for &node in &current {
                 for &dep_of_node in &rev[node] {
                     in_degree[dep_of_node] -= 1;

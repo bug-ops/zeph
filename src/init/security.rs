@@ -111,7 +111,7 @@ pub(super) fn step_sandbox(state: &mut WizardState) -> anyhow::Result<()> {
         .items(backends)
         .default(0)
         .interact()?;
-    state.sandbox_backend = match backend_values[bidx] {
+    state.sandbox_backend = match *super::selected(backend_values, bidx)? {
         "seatbelt" => zeph_config::SandboxBackend::Seatbelt,
         "landlock-bwrap" => zeph_config::SandboxBackend::LandlockBwrap,
         "noop" => zeph_config::SandboxBackend::Noop,
@@ -402,7 +402,7 @@ pub(super) fn step_security(state: &mut WizardState) -> anyhow::Result<()> {
                 .items(action_options)
                 .default(0)
                 .interact()?;
-            action_options[action_idx].clone_into(&mut state.guardrail_action);
+            (*super::selected(action_options, action_idx)?).clone_into(&mut state.guardrail_action);
 
             let timeout_str: String = dialoguer::Input::new()
                 .with_prompt("Guardrail timeout in ms (empty = scaled by provider kind)")
@@ -448,8 +448,8 @@ pub(super) fn step_security(state: &mut WizardState) -> anyhow::Result<()> {
 
         if state.classifiers_enabled {
             state.pii_enabled = Confirm::new()
-                .with_prompt("Enable PII detection? (NER-based scan of assistant responses)")
-                .default(false)
+                .with_prompt("Enable PII detection? (NER-based scan of tool output)")
+                .default(true)
                 .interact()?;
         }
     }
@@ -493,7 +493,9 @@ pub(super) fn step_trajectory(state: &mut WizardState) -> anyhow::Result<()> {
         .with_prompt("Critical threshold (score at which all Allow decisions are denied)")
         .default("10.0".to_owned())
         .interact_text()?;
-    state.trajectory_critical_at = critical_raw.parse().unwrap_or(10.0);
+    state.trajectory_critical_at = critical_raw
+        .parse()
+        .unwrap_or(const { zeph_config::NonNegativeF32::literal(10.0) });
 
     let recover_raw: String = Input::new()
         .with_prompt("Auto-recover after N consecutive Critical turns (minimum 4)")

@@ -451,7 +451,8 @@ pub(crate) async fn assemble_serve_deps(
         "serve",
     );
 
-    let session_config = zeph_core::AgentSessionConfig::from_config(config, core.budget_tokens);
+    let mut session_config = zeph_core::AgentSessionConfig::from_config(config, core.budget_tokens);
+    session_config.goal_config.enabled &= !config.cli.bare;
     let max_active_skills = config.skills.max_active_skills.get();
     let history_limit = config.memory.history_limit;
     let recall_limit = config.memory.semantic.recall_limit;
@@ -563,12 +564,12 @@ pub(crate) async fn assemble_serve_deps(
         registry: Arc::clone(&core.registry),
         matcher: core.matcher.clone(),
         max_active_skills,
-        skill_disambiguation_threshold: config.skills.disambiguation_threshold,
+        skill_disambiguation_threshold: config.skills.disambiguation_threshold.get(),
         skill_two_stage_matching: config.skills.two_stage_matching,
-        skill_confusability_threshold: config.skills.confusability_threshold,
+        skill_confusability_threshold: config.skills.confusability_threshold.get(),
         skill_group_structured: config.skills.group_structured,
         skill_support_similarity_threshold: config.skills.support_similarity_threshold.get(),
-        skill_min_injection_score: config.skills.min_injection_score,
+        skill_min_injection_score: config.skills.min_injection_score.get(),
         skill_generation_provider: config.skills.generation_provider.as_str().to_owned(),
         skill_disambiguate_provider: config.skills.disambiguate_provider.as_str().to_owned(),
         semantic_scan: config.skills.semantic_scan,
@@ -577,8 +578,8 @@ pub(crate) async fn assemble_serve_deps(
         interaction: zeph_core::InteractionConfig::from_config(config),
         trust_config: config.skills.trust.clone(),
         rl_routing_enabled: config.skills.rl_routing_enabled,
-        rl_learning_rate: config.skills.rl_learning_rate,
-        rl_weight: config.skills.rl_weight,
+        rl_learning_rate: config.skills.rl_learning_rate.get(),
+        rl_weight: config.skills.rl_weight.get(),
         rl_persist_interval: config.skills.rl_persist_interval,
         rl_warmup_updates: config.skills.rl_warmup_updates,
         rl_head: core.rl_head.clone(),

@@ -399,7 +399,8 @@ impl OpenAiStreamState {
             .saturating_mul(char::MAX_LEN_UTF8)
             .saturating_sub(self.text.len());
         self.text.push_str(zeph_common::text::truncate_to_bytes_ref(
-            fragment, remaining,
+            fragment,
+            zeph_common::text::ByteLimit::new(remaining),
         ));
     }
 
@@ -693,7 +694,10 @@ fn append_capped(buf: &mut String, add: &str, cap: usize) {
         return;
     }
     tracing::warn!(cap, "compaction buffer exceeded cap; discarding excess");
-    buf.push_str(zeph_common::text::truncate_to_bytes_ref(add, remaining));
+    buf.push_str(zeph_common::text::truncate_to_bytes_ref(
+        add,
+        zeph_common::text::ByteLimit::new(remaining),
+    ));
 }
 
 fn parse_openai_sse_event(

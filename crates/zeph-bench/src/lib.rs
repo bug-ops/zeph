@@ -63,6 +63,7 @@
 //! | [`results`] | Result types and [`ResultWriter`] |
 //! | [`runner`] | [`BenchRunner`] that drives the agent loop over a dataset |
 //! | [`scenario`] | Core traits ([`DatasetLoader`], [`Evaluator`]) and scoring helpers |
+//! | [`skill_state`] | A/B comparison of skill execution state against plain tool history |
 
 #![cfg_attr(not(test), warn(clippy::string_slice))]
 
@@ -76,6 +77,7 @@ pub mod loaders;
 pub mod results;
 pub mod runner;
 pub mod scenario;
+pub mod skill_state;
 pub(crate) mod utils;
 
 pub use baseline::{BaselineComparison, ScenarioDelta};
@@ -90,3 +92,4 @@ pub use scenario::{
     DatasetLoader, EvalResult, Evaluator, Role, Scenario, Turn, exact_match,
     gaia_normalized_exact_match, token_f1,
 };
+pub use skill_state::{SkillStateOptions, SkillStateReport, run_skill_state_bench};

@@ -329,7 +329,8 @@ fn token_matches(token: &str, tool_name: &str, tool_key: &ToolMatchKey) -> bool 
 /// Maximum byte length of `ZEPH_TOOL_ARGS_JSON` to avoid `E2BIG` when spawning hook processes.
 ///
 /// OS `ARG_MAX` is ~1 MB on macOS and ~2 MB on Linux; staying well below that avoids `E2BIG`.
-pub const TOOL_ARGS_JSON_LIMIT: usize = 64 * 1024;
+pub const TOOL_ARGS_JSON_LIMIT: zeph_common::text::ByteLimit =
+    zeph_common::text::ByteLimit::new(64 * 1024);
 
 /// Build the common hook environment variables shared by all hook dispatch sites.
 ///
@@ -358,11 +359,11 @@ pub fn make_base_hook_env(
     env.insert("ZEPH_TOOL_NAME".to_owned(), tool_name.to_owned());
 
     let raw = serde_json::to_string(tool_input).unwrap_or_default();
-    let args_json = if raw.len() > TOOL_ARGS_JSON_LIMIT {
+    let args_json = if raw.len() > TOOL_ARGS_JSON_LIMIT.get() {
         tracing::warn!(
             tool = tool_name,
             len = raw.len(),
-            limit = TOOL_ARGS_JSON_LIMIT,
+            limit = TOOL_ARGS_JSON_LIMIT.get(),
             "ZEPH_TOOL_ARGS_JSON truncated for hook dispatch"
         );
         format!(
@@ -1474,11 +1475,11 @@ PreToolUse:
     #[test]
     fn tool_env_truncates_large_payload_on_char_boundary() {
         let mut big = String::from(r#"{"data":""#);
-        while big.len() < TOOL_ARGS_JSON_LIMIT - 3 {
+        while big.len() < TOOL_ARGS_JSON_LIMIT.get() - 3 {
             big.push('a');
         }
         big.push('€');
-        while big.len() < TOOL_ARGS_JSON_LIMIT + 100 {
+        while big.len() < TOOL_ARGS_JSON_LIMIT.get() + 100 {
             big.push('b');
         }
         big.push_str(r#""}"#);

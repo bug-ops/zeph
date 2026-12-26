@@ -14,7 +14,7 @@ use std::sync::Arc;
 
 use tracing::Instrument as _;
 use zeph_commands::CommandError;
-use zeph_common::text::truncate_chars;
+use zeph_common::text::{CharLimit, truncate_chars};
 use zeph_llm::provider::{Message, MessagePart, Role};
 
 use super::Agent;
@@ -24,11 +24,12 @@ use crate::goal::autonomous::SupervisorVerdict;
 use crate::goal::supervisor::{GoalSupervisor, SupervisorError};
 use crate::redact::redact_secrets;
 
-const CONDITION_MAX_CHARS: usize = 500;
+const CONDITION_MAX_CHARS: CharLimit = CharLimit::new(500);
 const RECENT_ACTIONS_MAX: usize = 10;
-const ACTION_ARGS_MAX_CHARS: usize = 100;
+const ACTION_ARGS_MAX_CHARS: CharLimit = CharLimit::new(100);
 pub(super) const STATUS_VERIFYING: &str = "Verifying goal\u{2026}";
-const ACTIVE_GOAL_LOOKUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+pub(super) const ACTIVE_GOAL_LOOKUP_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(5);
 
 /// Where the condition evaluated by `/goal check` came from, in priority order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -439,7 +440,7 @@ mod tests {
 
         let long = tool_use("shell", serde_json::json!({ "cmd": "x".repeat(500) }));
         let a = recent_tool_actions(&[long]);
-        assert!(a[0].len() <= "shell()".len() + ACTION_ARGS_MAX_CHARS);
+        assert!(a[0].len() <= "shell()".len() + ACTION_ARGS_MAX_CHARS.get());
     }
 
     #[test]
@@ -623,7 +624,7 @@ mod tests {
     #[test]
     fn condition_is_scrubbed_before_truncation() {
         let secret = "sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGH";
-        let text = format!("{} {secret}", "a".repeat(CONDITION_MAX_CHARS - 10));
+        let text = format!("{} {secret}", "a".repeat(CONDITION_MAX_CHARS.get() - 10));
         let explicit = ExplicitCondition::parse(&text);
         let (_, cond) = resolve_condition(explicit.as_ref(), None, None).unwrap();
         assert!(!cond.contains("sk-ant"), "{cond}");

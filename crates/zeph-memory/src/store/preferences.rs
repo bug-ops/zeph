@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Andrei G <bug-ops>
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-use zeph_common::text::truncate_to_bytes_ref;
+use zeph_common::text::{ByteLimit, truncate_to_bytes_ref};
 use zeph_db::sql;
 
 use super::SqliteStore;
@@ -51,8 +51,8 @@ impl SqliteStore {
         confidence: f64,
         evidence_count: i64,
     ) -> Result<(), MemoryError> {
-        const MAX_KEY_BYTES: usize = 128;
-        const MAX_VALUE_BYTES: usize = 256;
+        const MAX_KEY_BYTES: ByteLimit = ByteLimit::new(128);
+        const MAX_VALUE_BYTES: ByteLimit = ByteLimit::new(256);
         let key_trunc = truncate_to_bytes_ref(key, MAX_KEY_BYTES);
         let value_trunc = truncate_to_bytes_ref(value, MAX_VALUE_BYTES);
         if key_trunc.len() < key.len() {

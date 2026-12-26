@@ -721,7 +721,7 @@ async fn record_nli_verdict_flagged_emits_injection_flag_event_without_blocking(
     ]));
     let nli_config = NliConfig {
         enabled: true,
-        threshold: 0.75,
+        threshold: const { zeph_config::UnitClosed::literal(0.75) },
         ..NliConfig::default()
     };
     let mut agent =
@@ -777,7 +777,7 @@ async fn record_nli_verdict_clean_emits_no_event() {
     ]));
     let nli_config = NliConfig {
         enabled: true,
-        threshold: 0.75,
+        threshold: const { zeph_config::UnitClosed::literal(0.75) },
         ..NliConfig::default()
     };
     let mut agent =
@@ -855,7 +855,7 @@ async fn sanitize_tool_output_invokes_active_nli_check() {
     ]));
     let nli_config = NliConfig {
         enabled: true,
-        threshold: 0.75,
+        threshold: const { zeph_config::UnitClosed::literal(0.75) },
         ..NliConfig::default()
     };
     let mut agent =

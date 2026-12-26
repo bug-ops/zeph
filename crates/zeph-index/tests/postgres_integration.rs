@@ -23,6 +23,11 @@ mod pg {
     // Generous startup timeout: under concurrent CI load (see #5546/#5547), the
     // default 60s can elapse before Postgres is ready, and testcontainers-rs 0.27.3
     // leaks the container on a startup-timeout cancel (no Drop guard is ever created).
+    #[expect(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        reason = "integration test setup: a failure aborts the test"
+    )]
     async fn start_pg() -> (zeph_db::DbPool, impl Drop) {
         let image = Postgres::default().with_startup_timeout(Duration::from_mins(2));
         let container = image.start().await.expect("docker must be available");
@@ -34,6 +39,10 @@ mod pg {
         (pool, container)
     }
 
+    #[expect(
+        clippy::expect_used,
+        reason = "integration test setup: a failure aborts the test"
+    )]
     fn code_store(pool: zeph_db::DbPool) -> CodeStore {
         // No Qdrant call is made by `existing_hashes`, so an unreachable URL is fine —
         // the client connects lazily and is never used in these tests.

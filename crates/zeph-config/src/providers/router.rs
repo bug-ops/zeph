@@ -9,6 +9,7 @@
 //! reputation ([`ReputationConfig`]), stability index ([`AsiConfig`]), complexity
 //! triage ([`ComplexityRoutingConfig`]), and collaborative entropy ([`CoeConfig`]).
 
+use crate::NonNegativeF32;
 use serde::{Deserialize, Serialize};
 use zeph_common::ProviderName;
 
@@ -91,7 +92,7 @@ pub struct AsiConfig {
     /// For Thompson, this shifts the beta prior: `beta += penalty_weight * (threshold - coherence)`.
     /// For EMA, the score is multiplied by `max(0.5, coherence / threshold)`.
     #[serde(default = "default_asi_penalty_weight")]
-    pub penalty_weight: f32,
+    pub penalty_weight: UnitClosed,
 }
 
 fn default_asi_window() -> usize {
@@ -102,8 +103,8 @@ fn default_asi_coherence_threshold() -> UnitClosed {
     const { UnitClosed::literal(0.7) }
 }
 
-fn default_asi_penalty_weight() -> f32 {
-    0.3
+fn default_asi_penalty_weight() -> UnitClosed {
+    const { UnitClosed::literal(0.3) }
 }
 
 impl Default for AsiConfig {
@@ -279,20 +280,20 @@ pub enum CascadeClassifierMode {
     Judge,
 }
 
-fn default_bandit_alpha() -> f32 {
-    1.0
+fn default_bandit_alpha() -> NonNegativeF32 {
+    const { NonNegativeF32::literal(1.0) }
 }
 
 fn default_bandit_dim() -> usize {
     32
 }
 
-fn default_bandit_cost_weight() -> f32 {
-    0.1
+fn default_bandit_cost_weight() -> UnitClosed {
+    const { UnitClosed::literal(0.1) }
 }
 
-fn default_bandit_decay_factor() -> f32 {
-    1.0
+fn default_bandit_decay_factor() -> UnitUpperClosed {
+    const { UnitUpperClosed::literal(1.0) }
 }
 
 fn default_bandit_embedding_timeout_ms() -> u64 {
@@ -320,7 +321,7 @@ pub struct BanditConfig {
     /// `LinUCB` exploration parameter. Default: 1.0.
     /// Higher values increase exploration; lower values favour exploitation.
     #[serde(default = "default_bandit_alpha")]
-    pub alpha: f32,
+    pub alpha: NonNegativeF32,
 
     /// Feature vector dimension (first `dim` components of the embedding).
     ///
@@ -334,12 +335,12 @@ pub struct BanditConfig {
     /// Cost penalty weight in the reward signal: `reward = quality - cost_weight * cost_fraction`.
     /// Default: 0.1. Increase to penalise expensive providers more aggressively.
     #[serde(default = "default_bandit_cost_weight")]
-    pub cost_weight: f32,
+    pub cost_weight: UnitClosed,
 
     /// Session-level decay applied to arm state on startup: `A = I + decay*(A-I)`, `b = decay*b`.
     /// Values < 1.0 cause re-exploration after provider quality changes. Default: 1.0 (no decay).
     #[serde(default = "default_bandit_decay_factor")]
-    pub decay_factor: f32,
+    pub decay_factor: UnitUpperClosed,
 
     /// Provider name from `[[llm.providers]]` used for query embeddings.
     ///
@@ -373,7 +374,7 @@ pub struct BanditConfig {
     /// the bandit biases toward cheaper providers (the answer is likely in memory).
     /// Set to 1.0 to disable MAR. Default: 0.9.
     #[serde(default = "default_bandit_memory_confidence_threshold")]
-    pub memory_confidence_threshold: f32,
+    pub memory_confidence_threshold: UnitClosed,
 
     /// Minimum number of queries before `LinUCB` takes over from Thompson warmup.
     ///
@@ -384,8 +385,8 @@ pub struct BanditConfig {
     pub warmup_queries: Option<u64>,
 }
 
-fn default_bandit_memory_confidence_threshold() -> f32 {
-    0.9
+fn default_bandit_memory_confidence_threshold() -> UnitClosed {
+    const { UnitClosed::literal(0.9) }
 }
 
 impl Default for BanditConfig {

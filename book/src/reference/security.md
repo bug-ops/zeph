@@ -32,7 +32,7 @@ Every non-empty line of the key file that is not a `#` comment must be an age id
 
 ### Upgrading a Classical Vault
 
-A vault created by an earlier release uses classical X25519. It keeps working for reads and writes, but Zeph logs a warning when it loads it, and `zeph doctor` reports it in the `vault.key_wrap` check. To upgrade it:
+A vault created by an earlier release uses classical X25519. It can still be read, but it is read-only: changing a secret fails, and so do the OAuth login and token refresh of MCP servers, with an error naming `zeph vault migrate-pq`. Zeph logs a warning when it loads such a vault, and `zeph doctor` reports it in the `vault.key_wrap` check. To upgrade it:
 
 1. Stop every running agent. A secret written during the migration can be lost.
 2. Back up the key file and the vault.
@@ -601,13 +601,12 @@ Shell commands executed by the agent run in a scrubbed environment. Variables ma
 
 ### PII Protection
 
-PII detection unions three independent layers before redacting tool outputs, so a gap in one layer is covered by the others:
+PII detection unions two layers before redacting tool outputs, so a gap in one layer is covered by the other:
 
 - **Regex filter** (`[security.pii_filter]`): email, phone, SSN, and credit card patterns, plus an opt-in (`filter_names`, default `false`) capitalized-word-sequence heuristic that flags runs of 2+ consecutive ASCII Titlecase tokens as candidate personal names — a compensating control for cases the NER model misses in free-text prose. This heuristic is high-recall but lower-precision: it also flags common two-word technical/product terms (e.g. "Docker Compose", "Pull Request"), so it defaults off and is not force-enabled on existing installs by `--migrate-config`.
-- **NER classifier** (`[classifiers]`, `pii_enabled`): a configurable `Candle`/DeBERTa-backed model (default `iiiorg/piiranha-v1-detect-personal-information`) that identifies structured and unstructured PII entities. A circuit breaker protects against runaway cost from paginated reads that trigger repeated PII scans.
-- **NER union-merge classifier** (`[classifiers]`, gated on `classifiers.enabled` and `security.pii_filter.enabled`): a second NER pass whose spans are merged with the regex filter's spans before redaction.
+- **NER classifier** (`[classifiers]`): a configurable `Candle`/DeBERTa-backed model (default `iiiorg/piiranha-v1-detect-personal-information`) whose spans are merged with the regex filter's spans before redaction. It runs when `classifiers.enabled`, `classifiers.pii_enabled` and `security.pii_filter.enabled` are all `true`. NER matches listed in `pii_ner_allowlist` are not redacted, and `pii_model_sha256` pins the model weights. A circuit breaker protects against runaway cost from paginated reads that trigger repeated PII scans.
 
-All three layers are wired identically across every entry point — CLI, daemon (`zeph --daemon`), and ACP/IDE sessions — so PII coverage does not silently degrade depending on how the agent is launched.
+Both layers are wired identically across every entry point — CLI, daemon (`zeph --daemon`), and ACP/IDE sessions — so PII coverage does not silently degrade depending on how the agent is launched.
 
 ## Code Security
 

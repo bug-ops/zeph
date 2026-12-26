@@ -456,27 +456,19 @@ pub fn compute_reference_completeness(content: &str) -> f32 {
 /// Avoids false positives from 2-digit numbers like "20 items" or "id=200".
 fn has_4digit_year_anchor(text: &str) -> bool {
     let bytes = text.as_bytes();
-    let len = bytes.len();
-    if len < 4 {
-        return false;
-    }
-    let mut i = 0usize;
-    while i + 3 < len {
-        let c0 = bytes[i];
-        let c1 = bytes[i + 1];
-        if ((c0 == b'1' && c1 == b'9') || (c0 == b'2' && c1 == b'0'))
-            && bytes[i + 2].is_ascii_digit()
-            && bytes[i + 3].is_ascii_digit()
-        {
-            let left_ok = i == 0 || !bytes[i - 1].is_ascii_digit();
-            let right_ok = i + 4 >= len || !bytes[i + 4].is_ascii_digit();
-            if left_ok && right_ok {
-                return true;
-            }
-        }
-        i += 1;
-    }
-    false
+    bytes
+        .array_windows::<4>()
+        .enumerate()
+        .any(|(i, &[c0, c1, c2, c3])| {
+            matches!((c0, c1), (b'1', b'9') | (b'2', b'0'))
+                && c2.is_ascii_digit()
+                && c3.is_ascii_digit()
+                && !i
+                    .checked_sub(1)
+                    .and_then(|left| bytes.get(left))
+                    .is_some_and(u8::is_ascii_digit)
+                && !bytes.get(i + 4).is_some_and(u8::is_ascii_digit)
+        })
 }
 
 /// Compute `contradiction_risk` via graph edge lookup (FR-006).
@@ -557,7 +549,7 @@ fn extract_subject_tokens(content_lower: &str) -> String {
         .iter()
         .position(|t| VERB_MARKERS.contains(t))
         .unwrap_or(2.min(tokens.len()));
-    let subject_tokens = &tokens[..end.min(3)];
+    let subject_tokens: Vec<&str> = tokens.iter().copied().take(end.min(3)).collect();
     subject_tokens.join(" ")
 }
 
@@ -614,17 +606,26 @@ fn parse_llm_score(response: &str) -> f32 {
         clippy::cast_possible_truncation,
         reason = "iv narrows a value whose domain-specific range is bounded at this conversion site"
     )]
-    let iv = val["information_value"].as_f64().unwrap_or(0.5) as f32;
+    let iv = val
+        .get("information_value")
+        .and_then(serde_json::Value::as_f64)
+        .unwrap_or(0.5) as f32;
     #[expect(
         clippy::cast_possible_truncation,
         reason = "rc narrows a value whose domain-specific range is bounded at this conversion site"
     )]
-    let rc = val["reference_completeness"].as_f64().unwrap_or(0.5) as f32;
+    let rc = val
+        .get("reference_completeness")
+        .and_then(serde_json::Value::as_f64)
+        .unwrap_or(0.5) as f32;
     #[expect(
         clippy::cast_possible_truncation,
         reason = "cr narrows a value whose domain-specific range is bounded at this conversion site"
     )]
-    let cr = val["contradiction_risk"].as_f64().unwrap_or(0.0) as f32;
+    let cr = val
+        .get("contradiction_risk")
+        .and_then(serde_json::Value::as_f64)
+        .unwrap_or(0.0) as f32;
 
     // Mirror the rule-based formula with default weights.
     let score =

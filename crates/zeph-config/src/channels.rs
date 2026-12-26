@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Andrei G <bug-ops>
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+use crate::{NonNegativeF64, UnitClosed};
 use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
@@ -1181,7 +1182,7 @@ pub struct ToolDiscoveryConfig {
     /// Number of top-scoring tools to include per turn (embedding strategy only).
     pub top_k: usize,
     /// Minimum cosine similarity for a tool to be included (embedding strategy only).
-    pub min_similarity: f32,
+    pub min_similarity: UnitClosed,
     /// Provider name from `[[llm.providers]]` for embedding computation.
     /// Should reference a fast/cheap embedding model.  Empty = use the agent's
     /// default embedding provider.
@@ -1200,7 +1201,7 @@ impl Default for ToolDiscoveryConfig {
         Self {
             strategy: ToolDiscoveryStrategyConfig::None,
             top_k: 10,
-            min_similarity: 0.2,
+            min_similarity: const { UnitClosed::literal(0.2) },
             embedding_provider: ProviderName::default(),
             always_include: Vec::new(),
             min_tools_to_filter: 10,
@@ -1231,21 +1232,21 @@ pub struct TrustCalibrationConfig {
     pub persist_scores: bool,
     /// Per-day decay rate applied to trust scores above 0.5.
     #[serde(default = "default_decay_rate")]
-    pub decay_rate_per_day: f64,
+    pub decay_rate_per_day: NonNegativeF64,
     /// Score penalty applied when injection is detected.
     #[serde(default = "default_injection_penalty")]
-    pub injection_penalty: f64,
+    pub injection_penalty: NonNegativeF64,
     /// Optional LLM provider for trust verification. Empty = disabled.
     #[serde(default)]
     pub verifier_provider: ProviderName,
 }
 
-fn default_decay_rate() -> f64 {
-    0.01
+fn default_decay_rate() -> NonNegativeF64 {
+    const { NonNegativeF64::literal(0.01) }
 }
 
-fn default_injection_penalty() -> f64 {
-    0.25
+fn default_injection_penalty() -> NonNegativeF64 {
+    const { NonNegativeF64::literal(0.25) }
 }
 
 impl Default for TrustCalibrationConfig {

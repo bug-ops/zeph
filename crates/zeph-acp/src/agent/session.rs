@@ -1663,7 +1663,10 @@ impl ZephAcpAgentState {
                 )
                 .await
                 {
-                    Ok(Ok(t)) => truncate_to_chars(t.trim(), title_max_chars),
+                    Ok(Ok(t)) => truncate_to_chars(
+                        t.trim(),
+                        zeph_common::text::CharLimit::new(title_max_chars),
+                    ),
                     Ok(Err(e)) => {
                         tracing::debug!(error = %e, "title generation LLM call failed");
                         fallback_title

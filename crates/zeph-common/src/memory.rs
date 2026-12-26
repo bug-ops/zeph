@@ -248,7 +248,13 @@ impl AnchoredSummary {
     /// serialization is infallible in practice.
     #[must_use]
     pub fn to_json(&self) -> String {
-        serde_json::to_string(self).expect("AnchoredSummary serialization is infallible")
+        #[expect(
+            clippy::expect_used,
+            reason = "a struct of `String` and `Vec<String>` fields always serializes"
+        )]
+        let json =
+            serde_json::to_string(self).expect("AnchoredSummary serialization is infallible");
+        json
     }
 }
 

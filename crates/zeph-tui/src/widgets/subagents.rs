@@ -216,21 +216,22 @@ pub fn render_interactive(
         .map_or(&[][..], |sa| sa.live_transcript.as_slice());
 
     if live_tail.is_empty() || area.height < 8 {
-        let splits = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).split(area);
-        frame.render_widget(Paragraph::new(vec![header]), splits[0]);
-        frame.render_stateful_widget(List::new(items), splits[1], &mut sidebar.list_state);
+        let [header_area, list_area] =
+            Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(area);
+        frame.render_widget(Paragraph::new(vec![header]), header_area);
+        frame.render_stateful_widget(List::new(items), list_area, &mut sidebar.list_state);
         return;
     }
 
-    let splits = Layout::vertical([
+    let [header_area, list_area, transcript_area] = Layout::vertical([
         Constraint::Length(1),
         Constraint::Percentage(45),
         Constraint::Min(3),
     ])
-    .split(area);
-    frame.render_widget(Paragraph::new(vec![header]), splits[0]);
-    frame.render_stateful_widget(List::new(items), splits[1], &mut sidebar.list_state);
-    render_live_transcript_panel(live_tail, theme, frame, splits[2]);
+    .areas(area);
+    frame.render_widget(Paragraph::new(vec![header]), header_area);
+    frame.render_stateful_widget(List::new(items), list_area, &mut sidebar.list_state);
+    render_live_transcript_panel(live_tail, theme, frame, transcript_area);
 }
 
 /// Render the trailing forwarded-transcript lines for the selected subagent (FR-005).
@@ -305,32 +306,47 @@ impl AgentFormState {
     #[must_use]
     pub fn from_def(def: &SubAgentDef) -> Self {
         let mut form = Self::new_empty();
-        form.fields[0].value.clone_from(&def.name);
-        form.fields[1].value.clone_from(&def.description);
-        form.fields[2].value = def.model.as_ref().map_or("", ModelSpec::as_str).to_string();
-        form.fields[3].value = def.permissions.max_turns.to_string();
+        // Same order as the fields of `new_empty`.
+        let values = [
+            def.name.clone(),
+            def.description.clone(),
+            def.model.as_ref().map_or("", ModelSpec::as_str).to_string(),
+            def.permissions.max_turns.to_string(),
+        ];
+        for (field, value) in form.fields.iter_mut().zip(values) {
+            field.value = value;
+        }
         // Reset focus to beginning; cursor is char-count, not byte offset.
         form.focused = 0;
-        form.cursor = form.fields[0].value.chars().count();
+        form.move_cursor_to_end();
         form
+    }
+
+    fn move_cursor_to_end(&mut self) {
+        if let Some(field) = self.fields.get(self.focused) {
+            self.cursor = field.value.chars().count();
+        }
     }
 
     pub fn focus_next(&mut self) {
         if self.focused + 1 < self.fields.len() {
             self.focused += 1;
-            self.cursor = self.fields[self.focused].value.chars().count();
+            self.move_cursor_to_end();
         }
     }
 
     pub fn focus_prev(&mut self) {
         if self.focused > 0 {
             self.focused -= 1;
-            self.cursor = self.fields[self.focused].value.chars().count();
+            self.move_cursor_to_end();
         }
     }
 
     pub fn insert_char(&mut self, c: char) {
-        let val = &mut self.fields[self.focused].value;
+        let Some(field) = self.fields.get_mut(self.focused) else {
+            return;
+        };
+        let val = &mut field.value;
         // Convert char-count cursor to byte offset before inserting.
         let byte_offset = val
             .char_indices()
@@ -342,9 +358,11 @@ impl AgentFormState {
     }
 
     pub fn delete_char_before_cursor(&mut self) {
-        if self.cursor > 0 {
+        if self.cursor > 0
+            && let Some(field) = self.fields.get_mut(self.focused)
+        {
             self.cursor -= 1;
-            let val = &mut self.fields[self.focused].value;
+            let val = &mut field.value;
             // Convert char-count cursor to byte offset before removing.
             if let Some((byte_offset, _)) = val.char_indices().nth(self.cursor) {
                 val.remove(byte_offset);
@@ -359,8 +377,11 @@ impl AgentFormState {
     ///
     /// Returns `Err(String)` if required fields are empty or `max_turns` is not a valid integer.
     pub fn to_def(&self) -> Result<SubAgentDef, String> {
-        let name = self.fields[0].value.trim().to_owned();
-        let description = self.fields[1].value.trim().to_owned();
+        let [name, description, model, max_turns, ..] = self.fields.as_slice() else {
+            return Err("Form is incomplete".into());
+        };
+        let name = name.value.trim().to_owned();
+        let description = description.value.trim().to_owned();
         if name.is_empty() {
             return Err("Name is required".into());
         }
@@ -372,8 +393,8 @@ impl AgentFormState {
         if description.is_empty() {
             return Err("Description is required".into());
         }
-        let model = self.fields[2].value.trim();
-        let max_turns: u32 = self.fields[3]
+        let model = model.value.trim();
+        let max_turns: u32 = max_turns
             .value
             .trim()
             .parse()
@@ -538,7 +559,9 @@ fn handle_key_detail(
             )
         }
         KeyCode::Char('e') => {
-            let form = AgentFormState::from_def(&definitions[index]);
+            let Some(form) = definitions.get(index).map(AgentFormState::from_def) else {
+                return (false, None);
+            };
             let defs = std::mem::take(definitions);
             (
                 false,
@@ -550,7 +573,10 @@ fn handle_key_detail(
             )
         }
         KeyCode::Char('d') => {
-            let source = definitions[index].source.as_deref().unwrap_or("");
+            let Some(definition) = definitions.get(index) else {
+                return (false, None);
+            };
+            let source = definition.source.as_deref().unwrap_or("");
             let non_project = !source.starts_with("project/");
             let defs = std::mem::take(definitions);
             (
@@ -654,15 +680,17 @@ fn handle_key_form_edit(
         KeyCode::Enter => {
             match form.to_def() {
                 Ok(mut def) => {
-                    if let Some(path) = definitions[index].file_path.as_deref() {
+                    if let Some(current) = definitions.get_mut(index)
+                        && let Some(path) = current.file_path.clone()
+                    {
                         let dir = path.parent().unwrap_or(std::path::Path::new("."));
                         // Preserve file_path on the new def so Detail view can edit/delete.
-                        def.file_path = Some(path.to_path_buf());
-                        def.source.clone_from(&definitions[index].source);
+                        def.file_path = Some(path.clone());
+                        def.source.clone_from(&current.source);
                         match def.save_atomic(dir) {
                             Ok(_) => {
                                 // S2: update in-memory definition after save.
-                                definitions[index] = def;
+                                *current = def;
                                 let defs = std::mem::take(definitions);
                                 return (
                                     false,
@@ -718,7 +746,10 @@ fn handle_key_confirm_delete(
                 *awaiting_second = true;
                 return (false, None);
             }
-            let next = if let Some(path) = definitions[index].file_path.as_deref() {
+            let Some(definition) = definitions.get(index) else {
+                return (false, None);
+            };
+            let next = if let Some(path) = definition.file_path.as_deref() {
                 match SubAgentDef::delete_file(path) {
                     Ok(()) => {
                         // S4: remove deleted entry from list, keep the rest.
@@ -772,7 +803,9 @@ pub fn render_manager(state: &mut AgentManagerState, frame: &mut Frame, area: Re
             list_state,
         } => render_list(definitions, list_state, theme, frame, panel),
         AgentManagerState::Detail { definitions, index } => {
-            render_detail(definitions, *index, theme, frame, panel);
+            if let Some(def) = definitions.get(*index) {
+                render_detail(def, (*index, definitions.len()), theme, frame, panel);
+            }
         }
         AgentManagerState::Create { form, .. } => {
             render_form(form, "Create Sub-Agent", theme, frame, panel);
@@ -845,8 +878,13 @@ fn render_list(
     }
 }
 
-fn render_detail(defs: &[SubAgentDef], index: usize, theme: &Theme, frame: &mut Frame, area: Rect) {
-    let def = &defs[index];
+fn render_detail(
+    def: &SubAgentDef,
+    (index, count): (usize, usize),
+    theme: &Theme,
+    frame: &mut Frame,
+    area: Rect,
+) {
     let tools_str = match &def.tools {
         ToolPolicy::AllowList(v) => format!("allow {v:?}"),
         ToolPolicy::DenyList(v) => format!("deny {v:?}"),
@@ -943,7 +981,7 @@ fn render_detail(defs: &[SubAgentDef], index: usize, theme: &Theme, frame: &mut 
                     " {} ({}/{})  [e] edit  [d] delete  [Esc] back ",
                     def.name,
                     index + 1,
-                    defs.len()
+                    count
                 )),
         )
         .wrap(Wrap { trim: false });
@@ -969,7 +1007,7 @@ fn render_form(form: &AgentFormState, title: &str, theme: &Theme, frame: &mut Fr
         ));
     frame.render_widget(block, area);
 
-    for (i, field) in form.fields.iter().enumerate() {
+    for (i, (field, &chunk)) in form.fields.iter().zip(chunks.iter()).enumerate() {
         let is_focused = i == form.focused;
         let display = if field.value.is_empty() && !is_focused {
             Span::styled(field.placeholder, Style::default().fg(Color::DarkGray))
@@ -987,19 +1025,15 @@ fn render_form(form: &AgentFormState, title: &str, theme: &Theme, frame: &mut Fr
             .title(format!(" {}{} ", field.label, label_suffix));
 
         let para = Paragraph::new(Line::from(vec![display])).block(field_block);
-        if i < chunks.len() {
-            frame.render_widget(para, chunks[i]);
-        }
+        frame.render_widget(para, chunk);
     }
 
     // Error message
-    if let Some(err) = &form.error {
-        let err_idx = form.fields.len();
-        if err_idx < chunks.len() {
-            let err_para =
-                Paragraph::new(format!("  {err}")).style(Style::default().fg(Color::Red));
-            frame.render_widget(err_para, chunks[err_idx]);
-        }
+    if let Some(err) = &form.error
+        && let Some(&err_area) = chunks.get(form.fields.len())
+    {
+        let err_para = Paragraph::new(format!("  {err}")).style(Style::default().fg(Color::Red));
+        frame.render_widget(err_para, err_area);
     }
 }
 
@@ -1012,7 +1046,9 @@ fn render_confirm_delete(
     frame: &mut Frame,
     area: Rect,
 ) {
-    let def = &defs[index];
+    let Some(def) = defs.get(index) else {
+        return;
+    };
     let path_str = def
         .file_path
         .as_ref()
@@ -1059,23 +1095,24 @@ fn render_confirm_delete(
 }
 
 fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
-    let popup_layout = Layout::default()
+    let [_, middle, _] = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Percentage((100 - percent_y) / 2),
             Constraint::Percentage(percent_y),
             Constraint::Percentage((100 - percent_y) / 2),
         ])
-        .split(r);
+        .areas(r);
 
-    Layout::default()
+    let [_, center, _] = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([
             Constraint::Percentage((100 - percent_x) / 2),
             Constraint::Percentage(percent_x),
             Constraint::Percentage((100 - percent_x) / 2),
         ])
-        .split(popup_layout[1])[1]
+        .areas(middle);
+    center
 }
 
 fn truncate_str(s: &str, max: usize) -> String {

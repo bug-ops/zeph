@@ -458,13 +458,17 @@ fn reduce_inner(app: &mut App, action: Action) -> Vec<Effect> {
                 return vec![];
             };
             let prefix = app.sessions.current().draft_input.clone();
-            let found = app.sessions.current().input_history[i + 1..]
+            let found = app
+                .sessions
+                .current()
+                .input_history
                 .iter()
-                .position(|e| prefix.is_empty() || e.starts_with(&prefix))
-                .map(|offset| i + 1 + offset);
-            if let Some(idx) = found {
+                .enumerate()
+                .skip(i + 1)
+                .find(|(_, e)| prefix.is_empty() || e.starts_with(&prefix))
+                .map(|(idx, e)| (idx, e.clone()));
+            if let Some((idx, text)) = found {
                 app.sessions.current_mut().history_index = Some(idx);
-                let text = app.sessions.current().input_history[idx].clone();
                 app.sessions.current_mut().input = text;
             } else {
                 app.sessions.current_mut().history_index = None;

@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
-use zeph_common::text::{estimate_tokens, truncate_chars};
+use zeph_common::text::{CharLimit, estimate_tokens, truncate_chars};
 
 use crate::any::AnyProvider;
 use crate::embed::owned_strs;
@@ -341,7 +341,7 @@ impl TriageRouter {
     /// resolves to, looking through nested routers.
     pub(crate) fn serving_model(&self) -> Option<&str> {
         let idx = self.capability_target_index()?;
-        self.tier_providers[idx].1.serving_model()
+        self.tier_providers.get(idx)?.1.serving_model()
     }
 
     /// Returns a reference to the metrics.
@@ -380,17 +380,18 @@ impl TriageRouter {
         &mut self,
         budget: Option<u32>,
     ) -> Result<(), LlmError> {
-        let idx =
-            self.capability_target_index()
-                .ok_or_else(|| LlmError::ModelCapabilityMismatch {
-                    provider: "triage".to_owned(),
-                    message: "triage router has no configured tier providers".into(),
-                })?;
+        let (idx, (_, provider)) = self
+            .capability_target_index()
+            .and_then(|idx| Some((idx, self.tier_providers.get_mut(idx)?)))
+            .ok_or_else(|| LlmError::ModelCapabilityMismatch {
+                provider: "triage".to_owned(),
+                message: "triage router has no configured tier providers".into(),
+            })?;
         tracing::debug!(
             target_idx = idx,
             "triage: delegating set_thinking_budget to applicable tier provider"
         );
-        self.tier_providers[idx].1.set_thinking_budget(budget)
+        provider.set_thinking_budget(budget)
     }
 
     /// Delegated implementation of [`crate::any::AnyProvider::apply_reasoning_effort`] for
@@ -404,17 +405,18 @@ impl TriageRouter {
         &mut self,
         effort: crate::any::ReasoningEffort,
     ) -> Result<(), LlmError> {
-        let idx =
-            self.capability_target_index()
-                .ok_or_else(|| LlmError::ModelCapabilityMismatch {
-                    provider: "triage".to_owned(),
-                    message: "triage router has no configured tier providers".into(),
-                })?;
+        let (idx, (_, provider)) = self
+            .capability_target_index()
+            .and_then(|idx| Some((idx, self.tier_providers.get_mut(idx)?)))
+            .ok_or_else(|| LlmError::ModelCapabilityMismatch {
+                provider: "triage".to_owned(),
+                message: "triage router has no configured tier providers".into(),
+            })?;
         tracing::debug!(
             target_idx = idx,
             "triage: delegating apply_reasoning_effort to applicable tier provider"
         );
-        self.tier_providers[idx].1.apply_reasoning_effort(effort)
+        provider.apply_reasoning_effort(effort)
     }
 
     /// Delegated implementation of [`crate::any::AnyProvider::current_thinking_budget`] for
@@ -555,32 +557,31 @@ impl TriageRouter {
     /// provider's window, escalate to the smallest provider whose window fits.
     /// When `context_window()` returns `None`, skip the check (MF-3).
     fn maybe_escalate_for_context(&self, idx: usize, context_tokens: usize) -> usize {
-        let Some(window) = self.tier_providers[idx].1.context_window() else {
+        let Some((current_tier, current)) = self.tier_providers.get(idx) else {
+            return idx;
+        };
+        let Some(window) = current.context_window() else {
             return idx;
         };
         if context_tokens <= window * 4 / 5 {
             return idx;
         }
         // Current window too small; find the smallest provider that fits.
-        let mut best = idx;
-        for (i, (_, provider)) in self.tier_providers.iter().enumerate() {
-            if let Some(w) = provider.context_window()
-                && w > window
-                && context_tokens <= w * 4 / 5
-            {
-                best = i;
-                break; // tier_providers is ordered smallest→largest; first fit wins.
-            }
-        }
-        if best != idx {
-            self.metrics.escalations.fetch_add(1, Ordering::Relaxed);
-            tracing::debug!(
-                original_tier = self.tier_providers[idx].0.as_str(),
-                escalated_tier = self.tier_providers[best].0.as_str(),
-                context_tokens,
-                "triage: auto-escalated due to context window overflow"
-            );
-        }
+        // tier_providers is ordered smallest→largest; first fit wins.
+        let fitting = self.tier_providers.iter().enumerate().find(|(_, (_, p))| {
+            p.context_window()
+                .is_some_and(|w| w > window && context_tokens <= w * 4 / 5)
+        });
+        let Some((best, (best_tier, _))) = fitting else {
+            return idx;
+        };
+        self.metrics.escalations.fetch_add(1, Ordering::Relaxed);
+        tracing::debug!(
+            original_tier = current_tier.as_str(),
+            escalated_tier = best_tier.as_str(),
+            context_tokens,
+            "triage: auto-escalated due to context window overflow"
+        );
         best
     }
 
@@ -599,10 +600,11 @@ impl TriageRouter {
     /// Returns `None` when no configured tier supports tool use within the required context
     /// budget.
     fn escalate_for_tool_support(&self, idx: usize, context_tokens: usize) -> Option<usize> {
-        if self.tier_providers[idx].1.supports_tool_use() {
+        let (current_tier, current) = self.tier_providers.get(idx)?;
+        if current.supports_tool_use() {
             return Some(idx);
         }
-        let current_tier = self.tier_providers[idx].0;
+        let current_tier = *current_tier;
         let fits_context = |provider: &AnyProvider| {
             provider
                 .context_window()
@@ -615,6 +617,7 @@ impl TriageRouter {
                 self.tier_providers
                     .iter()
                     .position(|(pt, p)| *pt == t && p.supports_tool_use() && fits_context(p))
+                    .map(|i| (i, t))
             })
             .or_else(|| {
                 ComplexityTier::ascending()
@@ -622,21 +625,24 @@ impl TriageRouter {
                     .rev()
                     .filter(|t| t.index() < current_tier.index())
                     .find_map(|t| {
-                        self.tier_providers.iter().position(|(pt, p)| {
-                            *pt == t && p.supports_tool_use() && fits_context(p)
-                        })
+                        self.tier_providers
+                            .iter()
+                            .position(|(pt, p)| {
+                                *pt == t && p.supports_tool_use() && fits_context(p)
+                            })
+                            .map(|i| (i, t))
                     })
             });
-        if let Some(new_idx) = escalated {
+        if let Some((_, new_tier)) = escalated {
             self.metrics.escalations.fetch_add(1, Ordering::Relaxed);
             tracing::debug!(
                 original_tier = current_tier.as_str(),
-                escalated_tier = self.tier_providers[new_idx].0.as_str(),
+                escalated_tier = new_tier.as_str(),
                 context_tokens,
                 "triage: escalated for tool-use support"
             );
         }
-        escalated
+        escalated.map(|(i, _)| i)
     }
 
     /// Ensure the tier selected for a request carrying tool-result `MessagePart::Image`
@@ -648,10 +654,11 @@ impl TriageRouter {
     /// within the required context/tool-use budget — the caller must then strip the `Image`
     /// parts before dispatch so the request never reaches an incapable tier as a 400/422.
     fn escalate_for_vision_support(&self, idx: usize, context_tokens: usize) -> Option<usize> {
-        if self.tier_providers[idx].1.supports_vision() {
+        let (current_tier, current) = self.tier_providers.get(idx)?;
+        if current.supports_vision() {
             return Some(idx);
         }
-        let current_tier = self.tier_providers[idx].0;
+        let current_tier = *current_tier;
         let fits = |provider: &AnyProvider| {
             provider.supports_vision()
                 && provider.supports_tool_use()
@@ -666,6 +673,7 @@ impl TriageRouter {
                 self.tier_providers
                     .iter()
                     .position(|(pt, p)| *pt == t && fits(p))
+                    .map(|i| (i, t))
             })
             .or_else(|| {
                 ComplexityTier::ascending()
@@ -676,18 +684,19 @@ impl TriageRouter {
                         self.tier_providers
                             .iter()
                             .position(|(pt, p)| *pt == t && fits(p))
+                            .map(|i| (i, t))
                     })
             });
-        if let Some(new_idx) = escalated {
+        if let Some((_, new_tier)) = escalated {
             self.metrics.escalations.fetch_add(1, Ordering::Relaxed);
             tracing::debug!(
                 original_tier = current_tier.as_str(),
-                escalated_tier = self.tier_providers[new_idx].0.as_str(),
+                escalated_tier = new_tier.as_str(),
                 context_tokens,
                 "triage: escalated for vision support"
             );
         }
-        escalated
+        escalated.map(|(i, _)| i)
     }
 }
 
@@ -696,7 +705,7 @@ impl TriageRouter {
 fn build_triage_prompt(messages: &[Message]) -> Option<String> {
     let query = crate::provider::turn_query_message(messages)?;
     // Truncate to keep triage cost minimal (~120 input tokens).
-    let truncated = truncate_chars(query.content.as_str(), 400);
+    let truncated = truncate_chars(query.content.as_str(), CharLimit::new(400));
 
     Some(format!(
         r#"Classify the complexity of the following user request. Consider:
@@ -760,7 +769,8 @@ impl LlmProvider for TriageRouter {
     // `record_quality_outcome`-style attribution already relies on for Router.
     fn effective_model_identifier(&self) -> &str {
         self.capability_target_index()
-            .map_or("", |idx| self.tier_providers[idx].1.model_identifier())
+            .and_then(|idx| self.tier_providers.get(idx))
+            .map_or("", |(_, p)| p.model_identifier())
     }
 
     fn context_window(&self) -> Option<usize> {
@@ -855,7 +865,9 @@ impl LlmProvider for TriageRouter {
             let context_tokens: usize = messages.iter().map(|m| estimate_tokens(&m.content)).sum();
             let idx = router.classify(&messages).await;
             let idx = router.maybe_escalate_for_context(idx, context_tokens);
-            let (tier, provider) = &router.tier_providers[idx];
+            let Some((tier, provider)) = router.tier_providers.get(idx) else {
+                return Err(LlmError::NoProviders);
+            };
             tracing::debug!(
                 tier = tier.as_str(),
                 provider = provider.name(),
@@ -882,7 +894,9 @@ impl LlmProvider for TriageRouter {
             let context_tokens: usize = messages.iter().map(|m| estimate_tokens(&m.content)).sum();
             let idx = router.classify(&messages).await;
             let idx = router.maybe_escalate_for_context(idx, context_tokens);
-            let (tier, provider) = &router.tier_providers[idx];
+            let Some((tier, provider)) = router.tier_providers.get(idx) else {
+                return Err(LlmError::NoProviders);
+            };
             tracing::debug!(
                 tier = tier.as_str(),
                 provider = provider.name(),
@@ -938,7 +952,9 @@ impl LlmProvider for TriageRouter {
                 (idx, strip_image_parts(&messages))
             };
 
-            let (tier, provider) = &router.tier_providers[idx];
+            let Some((tier, provider)) = router.tier_providers.get(idx) else {
+                return Err(LlmError::NoProviders);
+            };
             tracing::debug!(
                 tier = tier.as_str(),
                 provider = provider.name(),

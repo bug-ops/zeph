@@ -149,6 +149,10 @@ THEN a table of supported datasets is printed with name, description, scenario c
 | FR-011 | WHEN an LLM call times out or errors during a scenario THE SYSTEM SHALL mark the scenario as `error` in results and continue to the next scenario without aborting the run | must |
 | FR-012 | WHEN the harness is active THE SYSTEM SHALL never write to SQLite databases used by non-bench agent sessions | must |
 | FR-013 | WHEN `--provider <name>` flag is provided THE SYSTEM SHALL use only that named provider from `[[llm.providers]]` for all LLM calls in the run | should |
+| FR-014 | WHEN `zeph bench skill-state` is invoked THE SYSTEM SHALL run `skill-audit` with `[skills.state]` on and off (same model, prompt, generated fixture and `replace` layout, one continuous session each, temperature 0, arm order alternating) and write per-run records plus per-arm median and range to `results.json` and `summary.md`, with the model, embedding model, skill path and SHA-256, run timeout and repeats ([[086-skill-execution-state/spec]] SC-010) | should |
+| FR-015 | WHEN a `skill-state` run executes tools THE SYSTEM SHALL confine the shell to the run's temporary fixture directory under an OS sandbox with network access off, and refuse to run without one | must |
+| FR-016 | WHEN a `skill-state` run times out, loses an LLM request, never receives the skill body, or is offered `skill_state_patch` against its arm THE SYSTEM SHALL record it as failed and leave it out of the statistics | must |
+| FR-017 | WHEN either arm of a `skill-state` comparison has no completed run THE SYSTEM SHALL write the result files and exit non-zero | must |
 
 ---
 
@@ -241,7 +245,18 @@ zeph bench run --dataset <name> --output <path>
              [--resume]
              [--no-deterministic]
 zeph bench show --results <path>
+zeph bench skill-state --output <path>
+             [--provider <name>]
+             [--embedding-provider <name>]
+             [--repeats <n>]              # per arm, default 5
+             [--skill <path>]             # default .zeph/skills/skill-audit/SKILL.md
+             [--run-timeout-secs <n>]     # default 900
 ```
+
+`skill-state` requires a provider with tool calls and embeddings; without embeddings the skill body
+is not injected. It builds the agent from default settings and takes only providers from the user
+config, so results do not depend on local tuning. It has no TUI or slash-command entry point: it is
+a developer tool like the rest of `bench`.
 
 `bench` is a top-level subcommand of the main `zeph` CLI (clap, behind `bench` feature).
 
@@ -261,6 +276,9 @@ zeph bench show --results <path>
         ├── results.json
         └── summary.md
 ```
+
+`skill-state` writes its own `results.json` (model, repeats, one record per run with the answer
+text) and `summary.md` (median `[min, max]` per arm) to `<output>/`, rewritten after every run.
 
 ---
 

@@ -292,8 +292,8 @@ impl LlmProvider for RouterProvider {
 
             // All providers exhausted by quality gate: return best response seen (M2).
             if let Some((_, response)) = best_response {
-                if let Some(i) = best_idx {
-                    router.state.promote_served(&providers[i]);
+                if let Some(p) = best_idx.and_then(|i| providers.get(i)) {
+                    router.state.promote_served(p);
                 }
                 return Ok(response);
             }

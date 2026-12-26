@@ -99,6 +99,29 @@ plus a delta report:
 `comparison.json` is a `BaselineComparison`: per-scenario `ScenarioDelta` records plus the
 aggregate score difference between the two passes.
 
+### Skill execution state A/B (`skill-state`)
+
+`zeph bench skill-state` runs the `skill-audit` skill with `[skills.state]` on and off (same model,
+prompt and `replace` layout, one continuous session each, arm order alternating) against generated
+skills with planted defects in a temporary directory. The shell is confined to that directory with
+network access off; an OS sandbox is required.
+
+```bash
+zeph bench skill-state --output bench-skill-state --provider local --repeats 5
+```
+
+| Flag | Effect |
+|------|--------|
+| `--provider <name>` | Model under test (default provider if omitted) |
+| `--embedding-provider <name>` | Provider that embeds for skill matching (same as `--provider` if omitted) |
+| `--repeats <n>` | Runs per arm (default 5) |
+| `--skill <path>` | `skill-audit` skill file (default `.zeph/skills/skill-audit/SKILL.md`) |
+| `--run-timeout-secs <n>` | Wall-clock limit of one run (default 900) |
+
+`results.json` and `summary.md` hold, per arm, median and range of tokens, LLM and tool calls,
+accepted and rejected patches, and correct verdicts. A failed run is listed and left out of the
+statistics. The command exits non-zero when either arm has no completed run.
+
 ## Library Usage
 
 ```rust

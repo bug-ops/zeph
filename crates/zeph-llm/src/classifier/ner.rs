@@ -21,6 +21,12 @@
 //! Spans from overlapping regions are deduplicated: when two spans share the same
 //! `(start, end)` position, the one with the higher score wins.
 //!
+//! ## Model strength
+//!
+//! The default piiranha checkpoint flags structured PII (SSNs, addresses, phone numbers) with
+//! high confidence but is weak at free-text names and emails in casual sentences. The same
+//! holds for the `PyTorch` reference implementation (#5457), so it is not a port defect.
+//!
 //! ## `OnceLock` failure caching
 //!
 //! Load failures are permanently cached until process restart (same as
@@ -32,6 +38,7 @@
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use candle_core::{DType, Device, Tensor};
 use candle_nn::VarBuilder;
@@ -41,9 +48,7 @@ use tokenizers::Tokenizer;
 use crate::error::LlmError;
 
 use super::deberta_token_model::DebertaV2TokenClassifier;
-use super::{ClassificationResult, ClassifierBackend, NerSpan};
-
-use super::{CHUNK_OVERLAP_TOKENS, MAX_CHUNK_CONTENT_TOKENS};
+use super::{ClassificationResult, ClassifierBackend, NerSpan, overlapping_chunks, verify_sha256};
 
 struct CandleNerClassifierInner {
     model: DebertaV2TokenClassifier,
@@ -70,9 +75,9 @@ struct CandleNerClassifierInner {
 pub struct CandleNerClassifier {
     repo_id: Arc<str>,
     /// Minimum softmax score a token's argmax label must reach to be treated as an
-    /// entity label; tokens below this are treated as `"O"`. Mirrors
-    /// [`super::candle_pii::CandlePiiClassifier`]'s threshold gate.
+    /// entity label; tokens below this are treated as `"O"`.
     threshold: f32,
+    expected_sha256: Option<Arc<str>>,
     hf_token: Option<Arc<str>>,
     inner: Arc<OnceLock<Result<Arc<CandleNerClassifierInner>, String>>>,
 }
@@ -237,16 +242,35 @@ impl CandleNerClassifier {
     /// Create a new NER classifier that will load `repo_id` from `HuggingFace` Hub on first use.
     ///
     /// `threshold` gates span emission: tokens whose argmax softmax score falls below it are
-    /// treated as `"O"` (no entity), same semantics as
-    /// [`super::candle_pii::CandlePiiClassifier::new`].
+    /// treated as `"O"` (no entity).
     #[must_use]
     pub fn new(repo_id: impl Into<Arc<str>>, threshold: f32) -> Self {
         Self {
             repo_id: repo_id.into(),
             threshold,
+            expected_sha256: None,
             hf_token: None,
             inner: Arc::new(OnceLock::new()),
         }
+    }
+
+    /// Pin the model weights to an expected SHA-256 hex digest of `model.safetensors`.
+    ///
+    /// Weights with another digest are never loaded and every classification fails with
+    /// [`LlmError::ModelLoad`] naming the mismatch. Skip this call when no digest is
+    /// configured: an empty string is not a valid digest.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use zeph_llm::classifier::ner::CandleNerClassifier;
+    ///
+    /// let classifier = CandleNerClassifier::new("org/model", 0.75).with_sha256("9f86d081");
+    /// ```
+    #[must_use]
+    pub fn with_sha256(mut self, hash: impl Into<Arc<str>>) -> Self {
+        self.expected_sha256 = Some(hash.into());
+        self
     }
 
     /// Attach a resolved `HuggingFace` Hub API token for authenticated model downloads.
@@ -262,6 +286,7 @@ impl CandleNerClassifier {
     )]
     fn load_inner(
         repo_id: &str,
+        expected_sha256: Option<&str>,
         hf_token: Option<&str>,
     ) -> Result<CandleNerClassifierInner, LlmError> {
         let client = match hf_token {
@@ -301,6 +326,10 @@ impl CandleNerClassifier {
                     "failed to download model.safetensors from {repo_id}: {e}"
                 ))
             })?;
+
+        if let Some(expected) = expected_sha256 {
+            verify_sha256(&weights_path, expected)?;
+        }
 
         let config_str = std::fs::read_to_string(&config_path)
             .map_err(|e| LlmError::ModelLoad(format!("failed to read DeBERTa config: {e}")))?;
@@ -402,8 +431,7 @@ impl CandleNerClassifier {
     /// - `O` closes any open span.
     ///
     /// Tokens whose `score` falls below `threshold` are treated as `"O"` regardless of their
-    /// argmax label, closing any open span. Mirrors the threshold gate in
-    /// [`super::candle_pii::CandlePiiClassifier`]'s `extract_bio_spans`.
+    /// argmax label, closing any open span.
     fn decode_bio_spans(
         id2label: &[String],
         token_labels: &[(usize, f32)],
@@ -441,10 +469,7 @@ impl CandleNerClassifier {
         text: &str,
         threshold: f32,
     ) -> Result<ClassificationResult, LlmError> {
-        let encoding = inner
-            .tokenizer
-            .encode(text, true)
-            .map_err(|e| LlmError::Inference(format!("tokenizer encode failed: {e}")))?;
+        let encoding = encode_for_ner(&inner.tokenizer, text)?;
 
         let ids = encoding.get_ids();
         let offsets = encoding.get_offsets();
@@ -460,24 +485,20 @@ impl CandleNerClassifier {
 
         // Strip [CLS] and [SEP] added by encode(text, true) — every chunk gets its own framing.
         // Offsets from the tokenizer are absolute (into the original text), so no adjustment needed.
-        let (ids, offsets) = if ids.len() >= 2
-            && ids[0] == inner.cls_token_id
-            && ids[ids.len() - 1] == inner.sep_token_id
-        {
-            (&ids[1..ids.len() - 1], &offsets[1..offsets.len() - 1])
-        } else {
-            (ids, offsets)
+        let (ids, offsets) = match (ids, offsets) {
+            ([first, body @ .., last], [_, body_offsets @ .., _])
+                if *first == inner.cls_token_id && *last == inner.sep_token_id =>
+            {
+                (body, body_offsets)
+            }
+            _ => (ids, offsets),
         };
 
         // Collect all spans from all chunks, then deduplicate.
         let mut all_spans: Vec<NerSpan> = Vec::new();
 
-        let mut start = 0usize;
-        while start < ids.len() {
-            let end = (start + MAX_CHUNK_CONTENT_TOKENS).min(ids.len());
-            let content_ids = &ids[start..end];
-            let chunk_offsets = &offsets[start..end];
-
+        for (content_ids, chunk_offsets) in overlapping_chunks(ids).zip(overlapping_chunks(offsets))
+        {
             // Frame every chunk with [CLS] ... [SEP] as DeBERTa expects.
             let mut framed_ids = Vec::with_capacity(content_ids.len() + 2);
             framed_ids.push(inner.cls_token_id);
@@ -487,19 +508,12 @@ impl CandleNerClassifier {
             let token_labels = Self::run_chunk_tokens(inner, &framed_ids)?;
             // Strip [CLS] and [SEP] labels before BIO decoding — special tokens must not
             // produce entity spans. Use saturating slice to be safe on malformed output.
-            let content_labels = if token_labels.len() >= 2 {
-                &token_labels[1..token_labels.len() - 1]
-            } else {
-                &[]
-            };
+            let content_labels = token_labels
+                .get(1..token_labels.len().saturating_sub(1))
+                .unwrap_or_default();
             let chunk_spans =
                 Self::decode_bio_spans(&inner.id2label, content_labels, chunk_offsets, threshold);
             all_spans.extend(chunk_spans);
-
-            if end == ids.len() {
-                break;
-            }
-            start = end.saturating_sub(CHUNK_OVERLAP_TOKENS);
         }
 
         // Deduplicate: for identical (start, end) positions, keep highest score.
@@ -518,24 +532,19 @@ impl CandleNerClassifier {
             deduped.push(span);
         }
 
-        if deduped.is_empty() {
+        // Aggregate: is_positive = true, label = highest-score entity type.
+        let Some(best) = deduped.iter().max_by(|a, b| {
+            a.score
+                .partial_cmp(&b.score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        }) else {
             return Ok(ClassificationResult {
                 label: "O".into(),
                 score: 0.0,
                 is_positive: false,
                 spans: vec![],
             });
-        }
-
-        // Aggregate: is_positive = true, label = highest-score entity type.
-        let best = deduped
-            .iter()
-            .max_by(|a, b| {
-                a.score
-                    .partial_cmp(&b.score)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            })
-            .expect("deduped is non-empty");
+        };
 
         let unique_labels: std::collections::HashSet<&str> =
             deduped.iter().map(|s| s.label.as_str()).collect();
@@ -562,6 +571,7 @@ impl ClassifierBackend for CandleNerClassifier {
         let text = text.to_owned();
         let inner_lock = Arc::clone(&self.inner);
         let repo_id = Arc::clone(&self.repo_id);
+        let expected_sha256 = self.expected_sha256.clone();
         let hf_token = self.hf_token.clone();
         let threshold = self.threshold;
 
@@ -570,7 +580,8 @@ impl ClassifierBackend for CandleNerClassifier {
                 let loaded = inner_lock.get_or_init(|| {
                     CandleNerClassifier::load_inner(
                         &repo_id,
-                        hf_token.as_deref().map(|s| s as &str),
+                        expected_sha256.as_deref(),
+                        hf_token.as_deref(),
                     )
                     .map(Arc::new)
                     .map_err(|e| e.to_string())
@@ -588,6 +599,37 @@ impl ClassifierBackend for CandleNerClassifier {
     fn backend_name(&self) -> &'static str {
         "candle-deberta-ner"
     }
+}
+
+/// Tokenizes `text` with the offsets counted in characters, as [`NerSpan`] requires.
+fn encode_for_ner(tokenizer: &Tokenizer, text: &str) -> Result<tokenizers::Encoding, LlmError> {
+    tokenizer
+        .encode_char_offsets(text, true)
+        .map_err(|e| LlmError::Inference(format!("tokenizer encode failed: {e}")))
+}
+
+/// Download the NER PII model into the `HuggingFace` Hub cache and check that it loads.
+///
+/// # Errors
+///
+/// Returns [`LlmError::ModelLoad`] if the download or the load fails, or if `timeout` elapses.
+pub fn download_pii_model(
+    repo_id: &str,
+    hf_token: Option<&str>,
+    timeout: Duration,
+) -> Result<(), LlmError> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let repo_id_owned = repo_id.to_owned();
+    let token_owned = hf_token.map(str::to_owned);
+
+    std::thread::spawn(move || {
+        let result = CandleNerClassifier::load_inner(&repo_id_owned, None, token_owned.as_deref())
+            .map(|_| ());
+        let _ = tx.send(result);
+    });
+
+    rx.recv_timeout(timeout)
+        .map_err(|_| LlmError::ModelLoad(format!("PII model download timed out for {repo_id}")))?
 }
 
 /// Validate safetensors file header integrity before mmap.
@@ -759,19 +801,43 @@ mod tests {
 
     #[test]
     fn ner_classifier_new_sets_fields() {
-        // Mirrors candle_pii.rs's `pii_classifier_new_sets_fields` — guards the constructor
+        // Guards the constructor
         // against a swapped-argument or field-not-stored regression on the `threshold` param.
         let c = CandleNerClassifier::new("test/repo", 0.75);
         assert_eq!(&*c.repo_id, "test/repo");
         assert!((c.threshold - 0.75).abs() < 1e-6);
         assert!(c.hf_token.is_none());
+        assert!(c.expected_sha256.is_none());
+    }
+
+    #[test]
+    fn token_offsets_count_characters() {
+        let tokenizer: Tokenizer = r#"{
+            "version": "1.0",
+            "added_tokens": [],
+            "pre_tokenizer": {"type": "Whitespace"},
+            "model": {"type": "WordLevel", "vocab": {"[UNK]": 0}, "unk_token": "[UNK]"}
+        }"#
+        .parse()
+        .unwrap();
+        let text = "héllo wörld Zoë";
+
+        let encoding = encode_for_ner(&tokenizer, text).unwrap();
+
+        let (start, end) = *encoding.get_offsets().last().unwrap();
+        let selected: String = text.chars().skip(start).take(end - start).collect();
+        assert_eq!(selected, "Zoë");
+    }
+
+    #[test]
+    fn with_sha256_pins_the_digest() {
+        let c = CandleNerClassifier::new("test/repo", 0.75).with_sha256("abc123");
+        assert_eq!(c.expected_sha256.as_deref(), Some("abc123"));
     }
 
     #[test]
     fn ner_threshold_filters_low_confidence() {
         // B-ACCOUNTNUM at score 0.60 is below threshold 0.75 → treated as O, no span emitted.
-        // Mirrors candle_pii.rs's `bio_extraction_threshold_filters_low_confidence`, adapted
-        // to CandleNerClassifier's BioDecoderState dispatch shape.
         let id2label = make_id2label(&["O", "B-ACCOUNTNUM"]);
         let token_labels = vec![(1, 0.60_f32)];
         let offsets = make_offsets(&[(0, 18)]);
@@ -901,12 +967,71 @@ mod tests {
         );
     }
 
-    // ── Real-model characterization test (#[ignore]) ────────────────────────
+    // ── Real-model characterization tests (#[ignore]) ───────────────────────
+
+    #[tokio::test]
+    #[ignore = "requires model download (~280MB, cached in HF_HOME)"]
+    async fn real_model_detects_ssn() {
+        let result =
+            CandleNerClassifier::new("iiiorg/piiranha-v1-detect-personal-information", 0.75)
+                .classify("My social security number is 123-45-6789.")
+                .await
+                .unwrap();
+        assert!(
+            result.spans.iter().any(|s| s.label == "SOCIALNUM"),
+            "expected a SOCIALNUM span, got: {:?}",
+            result.spans
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires model download (~280MB, cached in HF_HOME)"]
+    async fn real_model_spans_are_character_offsets() {
+        let text = "Zoë écrit: my social security number is 123-45-6789.";
+        let result =
+            CandleNerClassifier::new("iiiorg/piiranha-v1-detect-personal-information", 0.75)
+                .classify(text)
+                .await
+                .unwrap();
+        assert!(
+            result.spans.iter().any(|s| {
+                let selected: String = text.chars().skip(s.start).take(s.end - s.start).collect();
+                s.label == "SOCIALNUM" && selected.trim_start().starts_with("123")
+            }),
+            "got: {:?}",
+            result.spans
+        );
+    }
+
+    /// Locks in the checkpoint's known weak spot (#5457): the best non-`O` prediction on this
+    /// sentence stays well below the 0.75 threshold.
+    #[tokio::test]
+    #[ignore = "requires model download (~280MB, cached in HF_HOME)"]
+    async fn real_model_free_text_names_yield_no_confident_span() {
+        let result =
+            CandleNerClassifier::new("iiiorg/piiranha-v1-detect-personal-information", 0.75)
+                .classify("Contact John Smith at john@example.com for details.")
+                .await
+                .unwrap();
+        assert!(!result.is_positive, "got: {:?}", result.spans);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires model download (~280MB, cached in HF_HOME)"]
+    async fn real_model_wrong_sha256_is_never_loaded() {
+        let error =
+            CandleNerClassifier::new("iiiorg/piiranha-v1-detect-personal-information", 0.75)
+                .with_sha256("0".repeat(64))
+                .classify("text")
+                .await
+                .unwrap_err();
+        assert!(error.to_string().contains("SHA-256 mismatch"), "{error}");
+    }
 
     /// Characterization test for #5728: a bare Unix epoch timestamp from `date +%s.%N`
     /// tool output (e.g. `1783270023.445901000`) was misclassified as `[PII:ACCOUNTNUM]`
     /// by `CandleNerClassifier` because it had no confidence threshold at all. The fix adds
-    /// a `threshold` gate (mirroring `CandlePiiClassifier`) wired from `classifiers.pii_threshold`
+    /// a `threshold` gate wired from `classifiers.pii_threshold`
     /// (default 0.75). This test proves the fix actually closes the bug against the real
     /// `iiiorg/piiranha-v1-detect-personal-information` checkpoint — the 2 synthetic-score unit
     /// tests above (`ner_threshold_filters_low_confidence`/`_allows_high_confidence`) only prove

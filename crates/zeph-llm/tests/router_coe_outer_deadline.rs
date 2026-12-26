@@ -1,10 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Andrei G <bug-ops>
 // SPDX-License-Identifier: MIT OR Apache-2.0
 #![cfg(feature = "testing")]
-#![expect(
-    clippy::unwrap_used,
-    reason = "Fixture construction failures should fail the test immediately."
-)]
 
 //! Acceptance tests for #7187: the `CoE` shadow stage never outlasts the outer request deadline
 //! (`CoeConfig::request_timeout`) minus a 1 s margin, so a late primary answer is kept.

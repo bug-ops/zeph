@@ -2,7 +2,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Acceptance tests for #7286 (Gemini never follows redirects) and #7284 (`OpenAI` structured
 //! output is retried).
-#![expect(clippy::unwrap_used, reason = "fixture failures fail the test")]
 
 use serde_json::json;
 use wiremock::matchers::method;

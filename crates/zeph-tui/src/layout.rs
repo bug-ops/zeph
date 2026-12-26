@@ -33,19 +33,20 @@ pub(crate) fn truncate_to_width(s: &str, max_width: usize) -> String {
 /// Returns a centered `Rect` with the given percentage width and fixed height.
 #[must_use]
 pub fn centered_rect(percent_x: u16, height: u16, area: Rect) -> Rect {
-    let vertical = Layout::vertical([
+    let [_, middle, _] = Layout::vertical([
         Constraint::Fill(1),
         Constraint::Length(height),
         Constraint::Fill(1),
     ])
-    .split(area);
+    .areas(area);
 
-    Layout::horizontal([
+    let [_, center, _] = Layout::horizontal([
         Constraint::Percentage((100 - percent_x) / 2),
         Constraint::Percentage(percent_x),
         Constraint::Percentage((100 - percent_x) / 2),
     ])
-    .split(vertical[1])[1]
+    .areas(middle);
+    center
 }
 
 /// How much vertical space a side-panel slot wants this frame.
@@ -127,7 +128,7 @@ fn demand_cap(demand: PanelDemand) -> u32 {
 /// Uses `u32` intermediates so `PanelDemand::Rows(u16::MAX)` cannot overflow the arithmetic.
 #[must_use]
 pub fn fit_panel_heights(sizing: &PanelSizing, available: u16) -> [u16; PANEL_SLOTS] {
-    let caps: [u32; PANEL_SLOTS] = core::array::from_fn(|i| demand_cap(sizing.demands[i]));
+    let caps: [u32; PANEL_SLOTS] = sizing.demands.map(demand_cap);
 
     if available < 4 {
         let mut out = [0u16; PANEL_SLOTS];
@@ -147,69 +148,51 @@ pub fn fit_panel_heights(sizing: &PanelSizing, available: u16) -> [u16; PANEL_SL
     let available = u32::from(available);
 
     // Floor stage: every slot whose demand allows it gets its one guaranteed row.
-    let mut grant = [0u32; PANEL_SLOTS];
-    let mut cap_left = [0u32; PANEL_SLOTS];
-    for i in 0..PANEL_SLOTS {
-        if caps[i] >= 1 {
-            grant[i] = 1;
-        }
-        cap_left[i] = caps[i].saturating_sub(grant[i]);
-    }
+    let mut grant: [u32; PANEL_SLOTS] = caps.map(|cap| u32::from(cap >= 1));
+    let mut cap_left: [u32; PANEL_SLOTS] = caps.map(|cap| cap.saturating_sub(1));
     let mut remaining = available.saturating_sub(grant.iter().sum());
-    let mut active: Vec<usize> = (0..PANEL_SLOTS).filter(|&i| cap_left[i] > 0).collect();
 
-    while remaining > 0 && !active.is_empty() {
-        let active_len = u32::try_from(active.len()).unwrap_or(u32::MAX);
-        let share = remaining / active_len;
-        if share == 0 {
-            distribute_remainder(remaining, &active, sizing.focus, &mut grant, &mut cap_left);
+    while remaining > 0 {
+        let active_len = cap_left.iter().filter(|&&left| left > 0).count();
+        if active_len == 0 {
             break;
         }
-        let mut used = 0u32;
-        let mut next_active = Vec::with_capacity(active.len());
-        for &i in &active {
-            let take = share.min(cap_left[i]);
-            grant[i] += take;
-            cap_left[i] -= take;
-            used += take;
-            if cap_left[i] > 0 {
-                next_active.push(i);
-            }
+        let share = remaining / u32::try_from(active_len).unwrap_or(u32::MAX);
+        if share == 0 {
+            distribute_remainder(remaining, sizing.focus, &mut grant, &mut cap_left);
+            break;
         }
-        remaining -= used;
-        active = next_active;
+        for (granted, left) in grant.iter_mut().zip(&mut cap_left) {
+            let take = share.min(*left);
+            *granted += take;
+            *left -= take;
+            remaining -= take;
+        }
     }
 
-    core::array::from_fn(|i| u16::try_from(grant[i]).unwrap_or(u16::MAX))
+    grant.map(|rows| u16::try_from(rows).unwrap_or(u16::MAX))
 }
 
-/// Distribute a residual `remaining < active.len()` rows one at a time: `focus` first (when
-/// still active), then the rest of `active` in ascending (top-down) index order.
+/// Distribute a residual smaller than the number of still-active slots one row at a time:
+/// `focus` first (when still active), then the other active slots in top-down index order.
 fn distribute_remainder(
     mut remaining: u32,
-    active: &[usize],
     focus: Option<usize>,
     grant: &mut [u32; PANEL_SLOTS],
     cap_left: &mut [u32; PANEL_SLOTS],
 ) {
-    let mut order: Vec<usize> = Vec::with_capacity(active.len());
-    if let Some(f) = focus
-        && active.contains(&f)
-    {
-        order.push(f);
-    }
-    for &i in active {
-        if Some(i) != focus {
-            order.push(i);
-        }
-    }
+    let order = focus
+        .into_iter()
+        .chain((0..PANEL_SLOTS).filter(|&i| Some(i) != focus));
     for i in order {
         if remaining == 0 {
             break;
         }
-        if cap_left[i] > 0 {
-            grant[i] += 1;
-            cap_left[i] -= 1;
+        if let (Some(granted), Some(left)) = (grant.get_mut(i), cap_left.get_mut(i))
+            && *left > 0
+        {
+            *granted += 1;
+            *left -= 1;
             remaining -= 1;
         }
     }
@@ -302,7 +285,7 @@ impl AppLayout {
         input_height: u16,
         panels: PanelSizing,
     ) -> Self {
-        let outer = Layout::default()
+        let [header, chat_band, input, status] = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
                 Constraint::Length(1),
@@ -310,34 +293,33 @@ impl AppLayout {
                 Constraint::Length(input_height),
                 Constraint::Length(1),
             ])
-            .split(area);
+            .areas(area);
 
         if !show_side_panels || area.width < 80 {
             return Self {
-                header: outer[0],
-                chat: outer[1],
+                header,
+                chat: chat_band,
                 separator: Rect::default(),
                 side_panel: Rect::default(),
                 skills: Rect::default(),
                 memory: Rect::default(),
                 resources: Rect::default(),
                 subagents: Rect::default(),
-                input: outer[2],
-                status: outer[3],
+                input,
+                status,
             };
         }
 
         // chat | 1-col separator | side panels
-        let main_split = Layout::default()
+        let [chat, separator, side_area] = Layout::default()
             .direction(Direction::Horizontal)
             .constraints([
                 Constraint::Percentage(69),
                 Constraint::Length(1),
                 Constraint::Fill(1),
             ])
-            .split(outer[1]);
+            .areas(chat_band);
 
-        let side_area = main_split[2];
         let heights = fit_panel_heights(&panels, side_area.height);
 
         // Direct y-offset arithmetic rather than a second Layout::split: per-frame-varying
@@ -354,17 +336,19 @@ impl AppLayout {
             y = y.saturating_add(height);
         }
 
+        let [skills, memory, resources, subagents] = side_rects;
+
         Self {
-            header: outer[0],
-            chat: main_split[0],
-            separator: main_split[1],
+            header,
+            chat,
+            separator,
             side_panel: side_area,
-            skills: side_rects[0],
-            memory: side_rects[1],
-            resources: side_rects[2],
-            subagents: side_rects[3],
-            input: outer[2],
-            status: outer[3],
+            skills,
+            memory,
+            resources,
+            subagents,
+            input,
+            status,
         }
     }
 }

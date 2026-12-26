@@ -16,6 +16,11 @@ use zeph_core::config::{
 use zeph_subagent::def::{MemoryScope, PermissionMode};
 use zeroize::Zeroizing;
 
+/// Returns the value a [`Select`] prompt picked from `values`, which parallel its items.
+pub(super) fn selected<T>(values: &[T], index: usize) -> anyhow::Result<&T> {
+    anyhow::Context::context(values.get(index), "selection outside the offered options")
+}
+
 /// Parses a comma-separated list of numeric Telegram user ids; blank entries are skipped.
 ///
 /// # Errors
@@ -362,7 +367,7 @@ pub(crate) struct WizardState {
     // Require the gateway bearer token on /metrics (#6550)
     pub(crate) metrics_require_auth: bool,
     // Trajectory risk sentinel (spec 050)
-    pub(crate) trajectory_critical_at: f32,
+    pub(crate) trajectory_critical_at: zeph_config::NonNegativeF32,
     pub(crate) trajectory_auto_recover: u32,
     // Gonka native provider (#3613)
     pub(crate) gonka_private_key: Option<Zeroizing<String>>,
@@ -578,7 +583,7 @@ impl Default for WizardState {
             #[cfg(feature = "classifiers")]
             classifiers_enabled: false,
             #[cfg(feature = "classifiers")]
-            pii_enabled: false,
+            pii_enabled: true,
             egress_logging_enabled: true,
             vigil_enabled: true,
             vigil_strict_mode: false,
@@ -649,7 +654,7 @@ impl Default for WizardState {
             telemetry_enabled: false,
             prometheus_enabled: false,
             metrics_require_auth: false,
-            trajectory_critical_at: 10.0,
+            trajectory_critical_at: const { zeph_config::NonNegativeF32::literal(10.0) },
             trajectory_auto_recover: 16,
             gonka_private_key: None,
             gonka_address: None,
@@ -700,6 +705,7 @@ pub(crate) enum ChannelChoice {
 }
 
 pub fn run(output: Option<PathBuf>) -> anyhow::Result<()> {
+    crate::exit::record_terminal_mode();
     println!("zeph init - configuration wizard\n");
 
     let mut state = WizardState {
@@ -935,6 +941,39 @@ fn step_vault(state: &mut WizardState) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// What [`provision_history_key`] did.
+#[derive(Debug)]
+enum HistoryKey {
+    Generated,
+    Present,
+    /// An unmigrated vault takes no new secrets (#7290); carries the refusal that says how to
+    /// migrate it.
+    ReadOnlyVault(zeph_core::vault::AgeVaultError),
+}
+
+/// Stores a new `ZEPH_HISTORY_KEY` in the age vault under `dir`, creating the vault if needed.
+fn provision_history_key(dir: &std::path::Path) -> anyhow::Result<HistoryKey> {
+    use zeph_core::vault::{AgeVaultError, AgeVaultProvider};
+
+    if !dir.join("vault-key.txt").exists() {
+        AgeVaultProvider::init_vault(dir)?;
+    }
+    let mut provider =
+        AgeVaultProvider::load(&dir.join("vault-key.txt"), &dir.join("secrets.age"))?;
+    if provider.get("ZEPH_HISTORY_KEY").is_some() {
+        return Ok(HistoryKey::Present);
+    }
+    let key = zeph_core::history_integrity::generate_history_key_b64();
+    let stored = provider
+        .set_secret_mut("ZEPH_HISTORY_KEY".to_owned(), key, false)
+        .and_then(|()| provider.save());
+    match stored {
+        Ok(()) => Ok(HistoryKey::Generated),
+        Err(refusal @ AgeVaultError::ReadOnly) => Ok(HistoryKey::ReadOnlyVault(refusal)),
+        Err(e) => Err(e.into()),
+    }
+}
+
 /// Offer to generate and store `ZEPH_HISTORY_KEY` (issue #6449), the root secret that activates
 /// transcript/session hash-chain tamper-evidence (#6360) and vault-anchor downgrade-resistance
 /// (#6449, `[integrity] anchor = "vault"`, the default). Without this secret, `anchor = "vault"`
@@ -964,27 +1003,25 @@ fn step_integrity(state: &mut WizardState) -> anyhow::Result<()> {
         .interact()?;
 
     if generate {
-        let dir = zeph_core::vault::default_vault_dir();
-        if !dir.join("vault-key.txt").exists() {
-            zeph_core::vault::AgeVaultProvider::init_vault(&dir)?;
-        }
-        let mut provider = zeph_core::vault::AgeVaultProvider::load(
-            &dir.join("vault-key.txt"),
-            &dir.join("secrets.age"),
-        )?;
-        if provider.get("ZEPH_HISTORY_KEY").is_none() {
-            let key = zeph_core::history_integrity::generate_history_key_b64();
-            provider.set_secret_mut("ZEPH_HISTORY_KEY".to_owned(), key, false)?;
-            provider.save()?;
-            println!("ZEPH_HISTORY_KEY generated and stored in the vault.\n");
-        } else {
-            println!("ZEPH_HISTORY_KEY already present in the vault — left unchanged.\n");
+        match provision_history_key(&zeph_core::vault::default_vault_dir())? {
+            HistoryKey::Generated => {
+                println!("ZEPH_HISTORY_KEY generated and stored in the vault.\n");
+            }
+            HistoryKey::Present => {
+                println!("ZEPH_HISTORY_KEY already present in the vault — left unchanged.\n");
+            }
+            HistoryKey::ReadOnlyVault(refusal) => println!(
+                "ZEPH_HISTORY_KEY was not generated: {refusal}. History anchoring stays inactive; \
+                 after migrating, run \
+                 `head -c 32 /dev/urandom | base64 | zeph vault set ZEPH_HISTORY_KEY --stdin`.\n"
+            ),
         }
     } else {
         println!(
             "Skipped. Default `[integrity] anchor = \"vault\"` will stay inactive (chain-only \
              #6453-level protection; `zeph doctor` will show a WARN) until ZEPH_HISTORY_KEY is \
-             provisioned — generate one later with `zeph vault set ZEPH_HISTORY_KEY <base64>`.\n"
+             provisioned — generate one later with \
+             `head -c 32 /dev/urandom | base64 | zeph vault set ZEPH_HISTORY_KEY --stdin`.\n"
         );
     }
     Ok(())
@@ -1071,7 +1108,7 @@ pub(crate) fn build_config(state: &WizardState) -> Config {
         semantic_cache_threshold: state.semantic_cache_threshold,
         semantic_cache_max_candidates: 10,
         router_ema_enabled: state.router_strategy.as_deref().is_some_and(|s| s == "ema"),
-        router_ema_alpha: 0.1,
+        router_ema_alpha: const { zeph_config::UnitUpperClosed64::literal(0.1) },
         router_reorder_interval: 10,
         instruction_file: None,
         summary_model: None,
@@ -1950,7 +1987,7 @@ fn step_acp(state: &mut WizardState) -> anyhow::Result<()> {
             .items(&labels)
             .default(default_idx)
             .interact()?;
-        state.acp_default_temperature_preset = temperature_presets[idx];
+        state.acp_default_temperature_preset = *selected(&temperature_presets, idx)?;
     }
 
     println!();
@@ -2046,12 +2083,13 @@ fn step_logging(state: &mut WizardState) -> anyhow::Result<()> {
             .interact_text()?;
         state.log_level = log_level;
 
+        let rotations = ["daily", "hourly", "never"];
         let rotation_idx = Select::new()
             .with_prompt("Log rotation")
-            .items(["daily", "hourly", "never"])
+            .items(rotations)
             .default(0)
             .interact()?;
-        state.log_rotation = ["daily", "hourly", "never"][rotation_idx].into();
+        state.log_rotation = (*selected(&rotations, rotation_idx)?).into();
 
         if state.log_rotation != "never" {
             let max_files: String = Input::new()
@@ -2500,7 +2538,7 @@ fn step_tui_theme(state: &mut WizardState) -> anyhow::Result<()> {
         .default(0)
         .interact()?;
 
-    preset_names[idx].clone_into(&mut state.tui_theme_name);
+    (*selected(&preset_names, idx)?).clone_into(&mut state.tui_theme_name);
 
     let color_mode_labels = [
         "auto (detect terminal capability)",
@@ -2523,7 +2561,7 @@ fn step_tui_theme(state: &mut WizardState) -> anyhow::Result<()> {
         .default(0)
         .interact()?;
 
-    state.tui_color_mode = color_modes[cm_idx];
+    state.tui_color_mode = *selected(&color_modes, cm_idx)?;
 
     println!();
     Ok(())
@@ -2732,6 +2770,37 @@ mod tests {
     use super::*;
     use std::assert_matches;
 
+    /// #7290: the wizard goes on when the vault it finds is read-only.
+    #[test]
+    fn history_key_is_not_stored_in_an_unmigrated_vault() {
+        let dir = tempfile::tempdir().unwrap();
+        let (key_path, vault_path) = crate::tests::classical_vault(dir.path(), "{}");
+        let before = std::fs::read(&vault_path).unwrap();
+
+        let outcome = provision_history_key(dir.path()).unwrap();
+
+        let HistoryKey::ReadOnlyVault(refusal) = outcome else {
+            panic!("expected a refusal, got {outcome:?}");
+        };
+        assert!(refusal.to_string().contains("migrate-pq"));
+        assert_eq!(std::fs::read(&vault_path).unwrap(), before);
+        assert!(key_path.exists());
+    }
+
+    #[test]
+    fn history_key_is_stored_once() {
+        let dir = tempfile::tempdir().unwrap();
+
+        assert_matches!(
+            provision_history_key(dir.path()).unwrap(),
+            HistoryKey::Generated
+        );
+        assert_matches!(
+            provision_history_key(dir.path()).unwrap(),
+            HistoryKey::Present
+        );
+    }
+
     #[test]
     fn acp_ide_mcp_cap_from_wizard_reaches_config() {
         let state = WizardState {
@@ -2760,6 +2829,15 @@ mod tests {
             semantic_enabled: true,
             ..WizardState::default()
         }
+    }
+
+    #[test]
+    fn default_wizard_config_keeps_ner_pii_on() {
+        assert!(
+            build_config(&single_provider_state())
+                .classifiers
+                .pii_enabled
+        );
     }
 
     #[test]

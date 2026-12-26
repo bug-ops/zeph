@@ -35,7 +35,10 @@ impl<C: Channel> Agent<C> {
                         row.skill_name,
                         row.trust_level,
                         row.source_kind,
-                        zeph_common::text::truncate_to_bytes_ref(&row.blake3_hash, 8)
+                        zeph_common::text::truncate_to_bytes_ref(
+                            &row.blake3_hash,
+                            zeph_common::text::ByteLimit::new(8)
+                        )
                     );
                 }
                 Ok(output)
@@ -62,7 +65,7 @@ impl<C: Channel> Agent<C> {
                     // a security toggle must not silently fail to arm just because the flag
                     // isn't the 3rd token (review finding, #6080).
                     if matches!(level, SkillTrustLevel::Trusted | SkillTrustLevel::Verified) {
-                        let rest = &args[2..];
+                        let rest = args.get(2..).unwrap_or_default();
                         let force_on = rest.contains(&"--require-check");
                         let force_off = rest.contains(&"--no-require-check");
                         let config_default = self

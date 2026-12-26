@@ -436,6 +436,9 @@ pub(crate) struct SecurityState {
     /// `None` when `classifiers` feature is disabled or `classifiers.enabled = false`.
     #[cfg(feature = "classifiers")]
     pub(crate) pii_ner_backend: Option<std::sync::Arc<dyn zeph_llm::classifier::ClassifierBackend>>,
+    /// Lowercased texts that the NER classifier never gets redacted (`classifiers.pii_ner_allowlist`).
+    #[cfg(feature = "classifiers")]
+    pub(crate) pii_ner_allowlist: HashSet<String>,
     /// Per-call timeout for the NER PII classifier in milliseconds.
     #[cfg(feature = "classifiers")]
     pub(crate) pii_ner_timeout_ms: u64,
@@ -444,7 +447,7 @@ pub(crate) struct SecurityState {
     /// Large tool outputs (e.g. `search_code`) can produce 150+ `DeBERTa` chunks and exceed
     /// the per-call timeout. Input is truncated at a valid UTF-8 boundary before classification.
     #[cfg(feature = "classifiers")]
-    pub(crate) pii_ner_max_chars: usize,
+    pub(crate) pii_ner_max_bytes: zeph_common::text::ByteLimit,
     /// Circuit-breaker threshold: number of consecutive timeouts before NER is disabled.
     /// `0` means the circuit breaker is disabled (NER is always attempted).
     #[cfg(feature = "classifiers")]

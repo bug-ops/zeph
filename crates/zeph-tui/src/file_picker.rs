@@ -222,11 +222,11 @@ fn git_modified_set(root: &Path) -> HashSet<String> {
     let mut set = HashSet::new();
     let mut tokens = output.stdout.split(|&b| b == 0).filter(|t| !t.is_empty());
     while let Some(token) = tokens.next() {
-        if token.len() < 3 {
+        let &[index, worktree, _, ref path @ ..] = token else {
             continue;
-        }
-        let status = &token[..2];
-        if let Ok(path) = std::str::from_utf8(&token[3..]) {
+        };
+        let status = [index, worktree];
+        if let Ok(path) = std::str::from_utf8(path) {
             let normalized = path.replace('\\', "/");
             // Paths outside `root`'s subtree (repo-relative but not
             // root-relative) can't match anything `FileIndex` walked; drop

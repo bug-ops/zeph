@@ -383,6 +383,9 @@ impl std::fmt::Debug for ProviderEntry {
     }
 }
 
+/// Model of a Gemini entry that sets no `model`; must be served by the API and have a built-in price.
+pub const DEFAULT_GEMINI_MODEL: &str = "gemini-3.6-flash";
+
 impl ProviderEntry {
     /// Whether this entry's effective name equals `name`, ignoring ASCII case.
     #[must_use]
@@ -411,7 +414,7 @@ impl ProviderEntry {
             ProviderKind::Ollama => "qwen3:8b".to_owned(),
             ProviderKind::Claude => "claude-haiku-4-5-20251001".to_owned(),
             ProviderKind::OpenAi => "gpt-4o-mini".to_owned(),
-            ProviderKind::Gemini => "gemini-2.0-flash".to_owned(),
+            ProviderKind::Gemini => DEFAULT_GEMINI_MODEL.to_owned(),
             // Compatible/Candle return empty because the model is resolved elsewhere.
             // Gonka returns empty because it is a blockchain provider, not an LLM — there is no model concept.
             ProviderKind::Compatible | ProviderKind::Candle | ProviderKind::Gonka => String::new(),

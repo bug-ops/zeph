@@ -1,7 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Andrei G <bug-ops>
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Holdout acceptance tests for #7363.
-#![expect(clippy::expect_used, reason = "fixture failures fail the test")]
 
 use zeph_llm::ThinkingConfig;
 use zeph_llm::any::{AnyProvider, ReasoningEffort};

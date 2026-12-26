@@ -108,7 +108,7 @@ impl ImplicitConflictDetector {
                 continue;
             }
             let sim = Self::normalized_levenshtein(new_predicate, predicate);
-            if sim >= threshold {
+            if sim >= threshold.get() {
                 candidates.push(ConflictCandidate {
                     edge_a_id: new_edge_id,
                     edge_b_id: edge_id,
@@ -263,7 +263,7 @@ mod tests {
     fn detector(enabled: bool) -> ImplicitConflictDetector {
         ImplicitConflictDetector::new(ImplicitConflictConfig {
             enabled,
-            conflict_similarity_threshold: 0.80,
+            conflict_similarity_threshold: const { zeph_config::UnitClosed64::literal(0.80) },
             ..Default::default()
         })
     }

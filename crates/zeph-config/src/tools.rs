@@ -8,6 +8,7 @@
 //! re-exports the types here so existing import paths continue to resolve.
 
 use crate::fraction::{UnitClosed, UnitClosed64};
+use crate::{NonNegativeF32, NonNegativeF64};
 use std::collections::HashMap;
 use std::path::PathBuf;
 
@@ -580,24 +581,24 @@ fn default_utility_exempt_tools() -> Vec<String> {
     vec!["invoke_skill".to_string(), "load_skill".to_string()]
 }
 
-fn default_utility_threshold() -> f32 {
-    0.1
+fn default_utility_threshold() -> NonNegativeF32 {
+    const { NonNegativeF32::literal(0.1) }
 }
 
-fn default_utility_gain_weight() -> f32 {
-    1.0
+fn default_utility_gain_weight() -> NonNegativeF32 {
+    const { NonNegativeF32::literal(1.0) }
 }
 
-fn default_utility_cost_weight() -> f32 {
-    0.5
+fn default_utility_cost_weight() -> NonNegativeF32 {
+    const { NonNegativeF32::literal(0.5) }
 }
 
-fn default_utility_redundancy_weight() -> f32 {
-    0.3
+fn default_utility_redundancy_weight() -> NonNegativeF32 {
+    const { NonNegativeF32::literal(0.3) }
 }
 
-fn default_utility_uncertainty_bonus() -> f32 {
-    0.2
+fn default_utility_uncertainty_bonus() -> NonNegativeF32 {
+    const { NonNegativeF32::literal(0.2) }
 }
 
 /// Configuration for utility-guided tool dispatch.
@@ -608,19 +609,19 @@ pub struct UtilityScoringConfig {
     pub enabled: bool,
     /// Minimum utility score required to execute a tool call. Default: `0.1`.
     #[serde(default = "default_utility_threshold")]
-    pub threshold: f32,
+    pub threshold: NonNegativeF32,
     /// Weight for the estimated gain component. Must be >= 0. Default: `1.0`.
     #[serde(default = "default_utility_gain_weight")]
-    pub gain_weight: f32,
+    pub gain_weight: NonNegativeF32,
     /// Weight for the step cost component. Must be >= 0. Default: `0.5`.
     #[serde(default = "default_utility_cost_weight")]
-    pub cost_weight: f32,
+    pub cost_weight: NonNegativeF32,
     /// Weight for the redundancy penalty. Must be >= 0. Default: `0.3`.
     #[serde(default = "default_utility_redundancy_weight")]
-    pub redundancy_weight: f32,
+    pub redundancy_weight: NonNegativeF32,
     /// Weight for the exploration bonus. Must be >= 0. Default: `0.2`.
     #[serde(default = "default_utility_uncertainty_bonus")]
-    pub uncertainty_bonus: f32,
+    pub uncertainty_bonus: NonNegativeF32,
     /// Tool names that bypass the utility gate unconditionally.
     #[serde(default = "default_utility_exempt_tools")]
     pub exempt_tools: Vec<String>,
@@ -659,33 +660,6 @@ impl Default for UtilityScoringConfig {
     }
 }
 
-impl UtilityScoringConfig {
-    /// Validate that all weights and threshold are non-negative and finite.
-    ///
-    /// # Errors
-    ///
-    /// Returns a description of the first invalid field found.
-    #[must_use = "validation result must be checked"]
-    pub fn validate(&self) -> Result<(), String> {
-        let fields = [
-            ("threshold", self.threshold),
-            ("gain_weight", self.gain_weight),
-            ("cost_weight", self.cost_weight),
-            ("redundancy_weight", self.redundancy_weight),
-            ("uncertainty_bonus", self.uncertainty_bonus),
-        ];
-        for (name, val) in fields {
-            if !val.is_finite() {
-                return Err(format!("[tools.utility] {name} must be finite, got {val}"));
-            }
-            if val < 0.0 {
-                return Err(format!("[tools.utility] {name} must be >= 0, got {val}"));
-            }
-        }
-        Ok(())
-    }
-}
-
 /// Dependency specification for a single tool.
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct ToolDependency {
@@ -697,12 +671,12 @@ pub struct ToolDependency {
     pub prefers: Vec<String>,
 }
 
-fn default_boost_per_dep() -> f32 {
-    0.15
+fn default_boost_per_dep() -> NonNegativeF32 {
+    const { NonNegativeF32::literal(0.15) }
 }
 
-fn default_max_total_boost() -> f32 {
-    0.2
+fn default_max_total_boost() -> NonNegativeF32 {
+    const { NonNegativeF32::literal(0.2) }
 }
 
 /// Configuration for the tool dependency graph feature.
@@ -713,10 +687,10 @@ pub struct DependencyConfig {
     pub enabled: bool,
     /// Similarity boost added per satisfied `prefers` dependency. Default: `0.15`.
     #[serde(default = "default_boost_per_dep")]
-    pub boost_per_dep: f32,
+    pub boost_per_dep: NonNegativeF32,
     /// Maximum total boost applied regardless of how many `prefers` deps are met. Default: `0.2`.
     #[serde(default = "default_max_total_boost")]
-    pub max_total_boost: f32,
+    pub max_total_boost: NonNegativeF32,
     /// Per-tool dependency rules. Key is `tool_id`.
     #[serde(default)]
     pub rules: HashMap<String, ToolDependency>,
@@ -1078,7 +1052,7 @@ pub struct ShellConfig {
     /// When the `RiskChainAccumulator` (zeph-tools) exceeds this score within a single turn,
     /// the command is blocked. Set to `None` to use the built-in default of `0.7`.
     #[serde(default)]
-    pub risk_chain_threshold: Option<f32>,
+    pub risk_chain_threshold: Option<NonNegativeF32>,
     /// Number of turns a recorded tool call stays "live" for `RiskChainAccumulator` cross-turn
     /// multi-step chain detection (#6603). Set to `None` to use the built-in default of `3`
     /// (see `zeph_tools::risk_chain` module docs for the rationale behind that default, and
@@ -1154,8 +1128,8 @@ fn default_max_body_bytes() -> usize {
     4_194_304
 }
 
-fn default_ipi_filter_threshold() -> f32 {
-    0.6
+fn default_ipi_filter_threshold() -> UnitClosed {
+    const { UnitClosed::literal(0.6) }
 }
 
 /// Configuration for the web scrape tool.
@@ -1176,7 +1150,7 @@ pub struct ScrapeConfig {
     /// IPI filter score threshold. Responses with score >= this value get a warning
     /// prepended and injection fragments replaced with `[FILTERED]`. Default: `0.6`.
     #[serde(default = "default_ipi_filter_threshold")]
-    pub ipi_filter_threshold: f32,
+    pub ipi_filter_threshold: UnitClosed,
 }
 
 impl Default for ScrapeConfig {
@@ -1283,7 +1257,7 @@ pub struct SpeculativePatternConfig {
     pub min_observations: u32,
     /// Exponential decay half-life in days for pattern scoring.
     #[serde(default = "default_half_life_days")]
-    pub half_life_days: f64,
+    pub half_life_days: NonNegativeF64,
     /// LLM provider name for optional reranking. Empty = disabled.
     #[serde(default)]
     pub rerank_provider: ProviderName,
@@ -1293,8 +1267,8 @@ fn default_min_observations() -> u32 {
     5
 }
 
-fn default_half_life_days() -> f64 {
-    14.0
+fn default_half_life_days() -> NonNegativeF64 {
+    const { NonNegativeF64::literal(14.0) }
 }
 
 impl Default for SpeculativePatternConfig {

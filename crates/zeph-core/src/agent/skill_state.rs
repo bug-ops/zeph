@@ -426,7 +426,7 @@ impl<C: Channel> Agent<C> {
             Some(AbsorbedBatch::Committed(batch)) => batch,
         };
         let _span = tracing::info_span!("core.skillstate.clear", ids = batch.ids.len()).entered();
-        let holds_batch = self.msg.messages.get(batch.msg_index).is_some_and(|m| {
+        let batch_message = self.msg.messages.get_mut(batch.msg_index).filter(|m| {
             m.role == Role::User
                 && batch.ids.iter().all(|id| {
                     m.parts.iter().any(
@@ -434,12 +434,12 @@ impl<C: Channel> Agent<C> {
                     )
                 })
         });
-        if !holds_batch {
+        let Some(batch_message) = batch_message else {
             tracing::debug!("skill state: recorded batch message moved, nothing cleared");
             return;
-        }
+        };
         let cleared = zeph_context::microcompact::clear_absorbed_tool_results(
-            &mut self.msg.messages[batch.msg_index],
+            batch_message,
             &batch.ids,
             "[cleared \u{2014} absorbed into skill state]",
             chrono::Utc::now().timestamp(),

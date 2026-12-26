@@ -37,6 +37,10 @@ pub fn json_ok(body: &Value) -> ResponseTemplate {
 }
 
 /// Parsed JSON bodies of every request the mock received, in order.
+#[expect(
+    clippy::expect_used,
+    reason = "test helper: a failure must fail the test"
+)]
 pub async fn request_bodies(server: &MockServer) -> Vec<Value> {
     server
         .received_requests()
@@ -48,6 +52,10 @@ pub async fn request_bodies(server: &MockServer) -> Vec<Value> {
 }
 
 /// SSE response built from event objects; the `type` field is also used as the SSE event name.
+#[expect(
+    clippy::expect_used,
+    reason = "test helper: a failure must fail the test"
+)]
 pub fn sse_response(events: &[Value]) -> ResponseTemplate {
     let mut body = String::new();
     for e in events {

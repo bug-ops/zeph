@@ -64,9 +64,8 @@ pub fn migrate_interaction_config(toml_src: &str) -> Result<MigrationResult, Mig
 }
 
 /// Regex matching the `[tui]` section header line (used by step 67).
-static TUI_HEADER_RE: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
-    Regex::new(r"(?m)^[ \t]*\[tui\][ \t]*(?:#[^\r\n]*)?\r?\n").expect("static pattern")
-});
+static TUI_HEADER_RE: std::sync::LazyLock<Regex> =
+    std::sync::LazyLock::new(|| super::section_header_regex("tui"));
 
 /// Inject a commented-out `[tui.delights]` advisory block when absent (#5104).
 ///
@@ -708,9 +707,8 @@ pub fn migrate_knowledge_config(toml_src: &str) -> Result<MigrationResult, Migra
 // `section_header_present`) to place active `name`/`color_mode` keys correctly on
 // subtable-only configs (e.g. `[tui.theme.colors]` without a bare `[tui.theme]`) — do not
 // simplify that guard to `section_header_present` alone without preserving this regex check.
-static TUI_THEME_HEADER_RE: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
-    Regex::new(r"(?m)^[ \t]*\[tui\.theme\][ \t]*(?:#[^\r\n]*)?\r?\n").expect("static pattern")
-});
+static TUI_THEME_HEADER_RE: std::sync::LazyLock<Regex> =
+    std::sync::LazyLock::new(|| super::section_header_regex("tui.theme"));
 
 /// Insert active `name` and `color_mode` defaults into `[tui.theme]` when the section
 /// exists but those keys are absent (#5091).
@@ -1189,9 +1187,8 @@ pub fn migrate_skills_registry(toml_src: &str) -> Result<MigrationResult, Migrat
 }
 
 /// Regex matching the `[skills.trust]` section header line (used by step 80).
-static SKILLS_TRUST_HEADER_RE: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
-    Regex::new(r"(?m)^[ \t]*\[skills\.trust\][ \t]*(?:#[^\r\n]*)?\r?\n").expect("static pattern")
-});
+static SKILLS_TRUST_HEADER_RE: std::sync::LazyLock<Regex> =
+    std::sync::LazyLock::new(|| super::section_header_regex("skills.trust"));
 
 /// Step 80 — add a commented `require_integrity_check_on_promote = true` advisory to an
 /// existing active `[skills.trust]` table (#6087).

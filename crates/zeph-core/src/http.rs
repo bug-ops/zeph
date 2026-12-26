@@ -14,6 +14,10 @@ use std::time::Duration;
 ///
 /// Panics if the TLS backend cannot be initialized (should never happen with rustls).
 #[must_use]
+#[expect(
+    clippy::expect_used,
+    reason = "documented `# Panics`: building fails only when the TLS backend cannot initialise"
+)]
 pub fn default_client() -> reqwest::Client {
     reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(30))

@@ -110,7 +110,7 @@ status: moc
 - [[038-vault/spec|Vault & Secret Management]] — VaultProvider trait, age encryption backend, env backend (testing), zeroize-on-drop guarantee, vault config schema, key invariants, multi-recipient vaults; `zeph-vault` crate
 
 ### ML Classifiers & Content Sanitization
-- [[025-classifiers/spec|Candle-backed ML Classifiers]] — injection detection (CandleClassifier), PII detection (CandlePiiClassifier), LlmClassifier for feedback, unified regex+NER sanitization pipeline; provides signals for [[010-security/spec|Security Framework]]
+- [[025-classifiers/spec|Candle-backed ML Classifiers]] — injection detection (CandleClassifier), PII detection (CandleNerClassifier), LlmClassifier for feedback, unified regex+NER sanitization pipeline; provides signals for [[010-security/spec|Security Framework]]
 - [[040-sanitizer/spec|Content Sanitizer]] — spotlighting pipeline, regex injection detection, PII scrubber, guardrail filter, quarantined summarizer, response verification, exfiltration guards, memory validation, causal analysis; eight-layer defense-in-depth
 
 ---

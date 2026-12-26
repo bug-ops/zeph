@@ -11,7 +11,7 @@
 //! [`GridStep`]: crate::GridStep
 
 use std::collections::HashSet;
-use std::sync::Mutex;
+use std::sync::{Mutex, PoisonError};
 
 use ordered_float::OrderedFloat;
 use rand::RngExt as _;
@@ -91,9 +91,14 @@ impl VariationGenerator for Random {
         if self.search_space.parameters.is_empty() {
             return None;
         }
-        let mut rng = self.rng.lock().expect("rng mutex poisoned");
+        // The mutex only provides `Sync`; a poisoned RNG state is still a usable RNG.
+        let rng = self.rng.get_mut().unwrap_or_else(PoisonError::into_inner);
         for _ in 0..MAX_RETRIES {
             let idx = rng.random_range(0..self.search_space.parameters.len());
+            #[expect(
+                clippy::indexing_slicing,
+                reason = "idx is drawn from 0..parameters.len(), which is not empty here"
+            )]
             let range = &self.search_space.parameters[idx];
             let raw: f64 = rng.random_range(range.min()..=range.max());
             let value = range.quantize(raw);

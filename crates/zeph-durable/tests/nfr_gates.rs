@@ -31,6 +31,10 @@ fn bench_config() -> DurableConfig {
 }
 
 /// Compute the p99 of a sample vector (sorted ascending).
+#[expect(
+    clippy::indexing_slicing,
+    reason = "p99_idx < len: the assert rejects an empty vector"
+)]
 fn p99(mut samples: Vec<Duration>) -> Duration {
     assert!(!samples.is_empty(), "no samples");
     samples.sort_unstable();

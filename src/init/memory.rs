@@ -229,7 +229,7 @@ pub(super) fn step_memory(state: &mut WizardState) -> anyhow::Result<()> {
         .items(strategy_options)
         .default(0)
         .interact()?;
-    strategy_options[strategy_idx].clone_into(&mut state.context_strategy);
+    (*super::selected(&strategy_options, strategy_idx)?).clone_into(&mut state.context_strategy);
 
     let layout_options = ["auto", "replace", "append"];
     let layout_idx = Select::new()
@@ -241,7 +241,7 @@ pub(super) fn step_memory(state: &mut WizardState) -> anyhow::Result<()> {
         .items(layout_options)
         .default(0)
         .interact()?;
-    layout_options[layout_idx].clone_into(&mut state.context_layout);
+    (*super::selected(&layout_options, layout_idx)?).clone_into(&mut state.context_layout);
 
     state.fidelity_enabled = Confirm::new()
         .with_prompt(

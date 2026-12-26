@@ -81,6 +81,7 @@ impl Channel for TestChannel {
         clippy::unused_async_trait_impl,
         reason = "send implements the trait-required async signature while completing synchronously"
     )]
+    #[expect(clippy::unwrap_used, reason = "test helper: a failure fails the test")]
     async fn send(&mut self, text: &str) -> Result<(), ChannelError> {
         self.outbox.lock().unwrap().push(text.to_owned());
         Ok(())
@@ -90,6 +91,7 @@ impl Channel for TestChannel {
         clippy::unused_async_trait_impl,
         reason = "send_chunk implements the trait-required async signature while completing synchronously"
     )]
+    #[expect(clippy::unwrap_used, reason = "test helper: a failure fails the test")]
     async fn send_chunk(&mut self, chunk: &str) -> Result<(), ChannelError> {
         self.outbox.lock().unwrap().push(chunk.to_owned());
         Ok(())
@@ -151,6 +153,7 @@ impl SingleToolExecutor {
 }
 
 impl ToolExecutor for SingleToolExecutor {
+    #[expect(clippy::unwrap_used, reason = "test helper: a failure fails the test")]
     fn execute(
         &self,
         _response: &str,
@@ -165,6 +168,7 @@ impl ToolExecutor for SingleToolExecutor {
 /// Build a minimal [`SkillRegistry`] backed by a temporary directory.
 ///
 /// Caller must keep the `TempDir` alive for the duration of the test.
+#[expect(clippy::expect_used, reason = "test helper: a failure fails the test")]
 fn minimal_registry() -> (SkillRegistry, tempfile::TempDir) {
     let dir = tempfile::tempdir().expect("tempdir");
     let skill_dir = dir.path().join("stub");

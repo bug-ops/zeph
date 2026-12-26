@@ -57,9 +57,8 @@
 //! # Feature Flags
 //!
 //! - **`classifiers`** (optional): enables ML-backed injection detection via
-//!   `ContentSanitizer::classify_injection`] and NER-based PII detection via
-//!   `ContentSanitizer::detect_pii`]. Requires an attached classifier backend.
-//!   See `ContentSanitizer::with_classifier`] and `ContentSanitizer::with_pii_detector`].
+//!   `ContentSanitizer::classify_injection`]. Requires an attached classifier backend.
+//!   See `ContentSanitizer::with_classifier`].
 
 #![cfg_attr(not(test), warn(clippy::string_slice))]
 
@@ -1488,144 +1487,6 @@ mod tests {
                     .await,
                 InjectionVerdict::Blocked,
             );
-        }
-    }
-
-    // --- pii_ner_allowlist filtering ---
-
-    #[cfg(feature = "classifiers")]
-    mod pii_allowlist {
-        use super::*;
-        use std::future::Future;
-        use std::pin::Pin;
-        use std::sync::Arc;
-        use zeph_llm::classifier::{PiiDetector, PiiResult, PiiSpan};
-
-        struct MockPiiDetector {
-            result: PiiResult,
-        }
-
-        impl MockPiiDetector {
-            fn new(spans: Vec<PiiSpan>) -> Self {
-                let has_pii = !spans.is_empty();
-                Self {
-                    result: PiiResult { spans, has_pii },
-                }
-            }
-        }
-
-        impl PiiDetector for MockPiiDetector {
-            fn detect_pii<'a>(
-                &'a self,
-                _text: &'a str,
-            ) -> Pin<Box<dyn Future<Output = Result<PiiResult, zeph_llm::LlmError>> + Send + 'a>>
-            {
-                let result = self.result.clone();
-                Box::pin(async move { Ok(result) })
-            }
-
-            fn backend_name(&self) -> &'static str {
-                "mock"
-            }
-        }
-
-        fn span(start: usize, end: usize) -> PiiSpan {
-            PiiSpan {
-                entity_type: "CITY".to_owned(),
-                start,
-                end,
-                score: 0.99,
-            }
-        }
-
-        // T-A1: allowlist entry filtered from detect_pii result.
-        #[tokio::test]
-        async fn allowlist_entry_is_filtered() {
-            // "Zeph" occupies bytes 6..10 in "Hello Zeph"
-            let text = "Hello Zeph";
-            let mock = Arc::new(MockPiiDetector::new(vec![span(6, 10)]));
-            let s = ContentSanitizer::new(&ContentIsolationConfig::default())
-                .with_pii_detector(mock, 0.5)
-                .with_pii_ner_allowlist(vec!["Zeph".to_owned()]);
-            let result = s.detect_pii(text).await.expect("detect_pii failed");
-            assert!(result.spans.is_empty());
-            assert!(!result.has_pii);
-        }
-
-        // T-A2: matching is case-insensitive ("zeph" in allowlist filters span "Zeph").
-        #[tokio::test]
-        async fn allowlist_is_case_insensitive() {
-            let text = "Hello Zeph";
-            let mock = Arc::new(MockPiiDetector::new(vec![span(6, 10)]));
-            let s = ContentSanitizer::new(&ContentIsolationConfig::default())
-                .with_pii_detector(mock, 0.5)
-                .with_pii_ner_allowlist(vec!["zeph".to_owned()]);
-            let result = s.detect_pii(text).await.expect("detect_pii failed");
-            assert!(result.spans.is_empty());
-            assert!(!result.has_pii);
-        }
-
-        // T-A3: non-allowlist span preserved when another span is filtered.
-        #[tokio::test]
-        async fn non_allowlist_span_preserved() {
-            // text: "Zeph john.doe@example.com"
-            //        0123456789...
-            let text = "Zeph john.doe@example.com";
-            let city_span = span(0, 4);
-            let email_span = PiiSpan {
-                entity_type: "EMAIL".to_owned(),
-                start: 5,
-                end: 25,
-                score: 0.99,
-            };
-            let mock = Arc::new(MockPiiDetector::new(vec![city_span, email_span]));
-            let s = ContentSanitizer::new(&ContentIsolationConfig::default())
-                .with_pii_detector(mock, 0.5)
-                .with_pii_ner_allowlist(vec!["Zeph".to_owned()]);
-            let result = s.detect_pii(text).await.expect("detect_pii failed");
-            assert_eq!(result.spans.len(), 1);
-            assert_eq!(result.spans[0].entity_type, "EMAIL");
-            assert!(result.has_pii);
-        }
-
-        // T-A4: empty allowlist passes all spans through (is_empty() guard is respected).
-        #[tokio::test]
-        async fn empty_allowlist_passes_all_spans() {
-            let text = "Hello Zeph";
-            let mock = Arc::new(MockPiiDetector::new(vec![span(6, 10)]));
-            let s = ContentSanitizer::new(&ContentIsolationConfig::default())
-                .with_pii_detector(mock, 0.5)
-                .with_pii_ner_allowlist(vec![]);
-            let result = s.detect_pii(text).await.expect("detect_pii failed");
-            assert_eq!(result.spans.len(), 1);
-            assert!(result.has_pii);
-        }
-
-        // T-A5: no pii_detector attached returns empty PiiResult.
-        #[tokio::test]
-        async fn no_pii_detector_returns_empty() {
-            let s = ContentSanitizer::new(&ContentIsolationConfig::default());
-            let result = s
-                .detect_pii("sensitive text")
-                .await
-                .expect("detect_pii failed");
-            assert!(result.spans.is_empty());
-            assert!(!result.has_pii);
-        }
-
-        // T-A6: has_pii recalculated to false when all spans are filtered.
-        #[tokio::test]
-        async fn has_pii_recalculated_after_all_spans_filtered() {
-            let text = "Zeph Rust";
-            // Two spans, both matching allowlist entries.
-            let spans = vec![span(0, 4), span(5, 9)];
-            let mock = Arc::new(MockPiiDetector::new(spans));
-            let s = ContentSanitizer::new(&ContentIsolationConfig::default())
-                .with_pii_detector(mock, 0.5)
-                .with_pii_ner_allowlist(vec!["Zeph".to_owned(), "Rust".to_owned()]);
-            let result = s.detect_pii(text).await.expect("detect_pii failed");
-            assert!(result.spans.is_empty());
-            assert!(!result.has_pii);
         }
     }
 }

@@ -179,7 +179,7 @@ The hand-written Claude client is replaced by the official `anthropic` SDK, pinn
 
 - **Clients**: `ClaudeTransport` holds two SDK clients on a `NoRedirectClient` with `max_redirects(0)`, so the key never follows a redirect: `main` (3 retries, per-call middleware) and `keepalive` (0 retries, no middleware). `total_timeout` is the request timeout, so a Claude call never exceeds it, retries included. Response and stream-event size are capped at 32 MiB
 - **Auth**: the key is sent as `x-api-key` through the SDK `default_header` (the SDK `api_key` setter would send `authorization: Bearer`)
-- **Requests**: the internal request DTOs in `claude/types.rs` stay as the representation used by the prefix guard and cache breakpoints, and are converted to SDK `MessageCreateParams` at the transport boundary. Replacing them with SDK types is #7280
+- **Requests**: every Claude request body is an SDK `MessageCreateParams` built directly from SDK types (#7280); there is no hand-written wire DTO. History reaches it only through a `GatedHistory` newtype, which applies the no-prefill gate. The prefix guard hashes the serialized SDK message, including unknown fields and block variants, ignoring `cache_control` and treating string content as one text block. Golden bodies in `claude/golden_tests.rs` pin the wire bytes, key order included
 - **Responses**: decoded with SDK types through `Unvalidated`, field by field and block by block; text is selected by block type, never by position. An invalid block is dropped with a warning; a dropped thinking block drops every thinking block of the reply; a dropped `tool_use` block with `stop_reason: tool_use` is `LlmError::InvalidResponse`. `ApiUsage`, `ResponseSpeed` and `StreamUsage` remain as domain projections filled from SDK types
 - **Streams fail closed**: a stream ends with an error when text or tool input is lost, when an event is oversized or unreadable, when a refusal cannot be decoded (it is recovered from raw JSON and raised) or when it ends before `message_stop`. Only provably harmless failures (unknown event or block kinds, lost thinking) are skipped
 - **Model list** uses the same SDK client with the SDK retry defaults, outside the Zeph middleware
@@ -199,6 +199,13 @@ Live verification against the Claude API passed on 2026-12-22 (HEAD `9fe35592`):
 - A non-streaming OpenAI, Cocoon or Gonka reply with `content: null` and no `refusal` field is billed (usage stored first) and `chat`/`chat_typed` return `LlmError::EmptyResponse`, not `Refused`, so router fallback continues; `content: ""` still returns an empty string
 - An OpenAI-compatible reply with a `refusal` field (tool, chat and streaming paths, `delta.refusal` accumulated up to a cap) is `LlmError::Refused` with the configured provider name, raised after usage is recorded; routers do not fall back on it (#7305)
 - Claude structured output sends a `oneOf` schema as `anyOf`; a union beside `type`/`properties` falls back to the tool path
+
+## Gemini Request Shape (#7511)
+
+- A Gemini entry without `model` uses `zeph_config::providers::DEFAULT_GEMINI_MODEL` (`gemini-3.6-flash`); the constant MUST name a served model with a built-in price
+- `GeminiProvider` keeps the `thoughtSignature` of each `functionCall` in a bounded map (512 entries, oldest evicted) keyed by tool-call id and shared by clones, and replays it on that call. `ToolUseRequest` and `MessagePart` do not carry it, so it does not survive a restart. Signatures are never traced; `debug_request_json` includes them, as it mirrors the sent body
+- A `functionCall.id` from the API becomes the tool-call id and is sent back in both the call and its `functionResponse`; a missing, empty or repeated id (within the response or among remembered signatures) is replaced with a uuid. History calls with foreign ids are sent with those ids
+- Legacy models are `gemini-1.*`, `gemini-2.0*` and `gemini-2.5-flash-lite*`. `gemini-2.5-pro` and `gemini-2.5-flash` are not: since 2026-12-01 the API redirects them to Gemini 3 models. For every other model, unknown ids included, the first `functionCall` of each step without a known signature carries `skip_thought_signature_validator`, a trailing `model` turn is dropped, and a request left without user content is `LlmError::InvalidInput` before it is sent. This applies to plain, streaming and tool requests
 
 ## Shared Retry Policy (#7275, #6531, #6491)
 

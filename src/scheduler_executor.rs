@@ -90,9 +90,9 @@ fn parse_natural(s: &str, now: chrono::DateTime<Utc>) -> Option<chrono::DateTime
     let s = s.trim().to_lowercase();
     if let Some(rest) = s.strip_prefix("in ") {
         let parts: Vec<&str> = rest.split_whitespace().collect();
-        if parts.len() == 2 {
-            let n: i64 = parts[0].parse().ok()?;
-            let secs = match parts[1].trim_end_matches('s') {
+        if let [amount, unit] = parts.as_slice() {
+            let n: i64 = amount.parse().ok()?;
+            let secs = match unit.trim_end_matches('s') {
                 "second" => n,
                 "minute" => n * 60,
                 "hour" => n * 3600,
@@ -109,11 +109,11 @@ fn parse_natural(s: &str, now: chrono::DateTime<Utc>) -> Option<chrono::DateTime
         (0i64, r)
     };
     let parts: Vec<&str> = rest.split(':').collect();
-    if parts.len() != 2 {
+    let [hour, minute] = parts.as_slice() else {
         return None;
-    }
-    let hour: u32 = parts[0].parse().ok()?;
-    let minute: u32 = parts[1].parse().ok()?;
+    };
+    let hour: u32 = hour.parse().ok()?;
+    let minute: u32 = minute.parse().ok()?;
     if hour > 23 || minute > 59 {
         return None;
     }

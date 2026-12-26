@@ -193,28 +193,38 @@ pub fn score_blocks_mig(
             })
             .collect()
     };
-    let texts: Vec<_> = scores
+    apply_mig_redundancy(messages, &mut scores);
+    scores
+}
+
+/// Set `redundancy` and `mig` of each block against the blocks of higher relevance.
+///
+/// Every `msg_index` in `scores` must come from enumerating `messages`.
+fn apply_mig_redundancy(messages: &[Message], scores: &mut [BlockScore]) {
+    let candidates: Vec<_> = scores
         .iter()
         .map(|s| {
-            let tokens = tokenize(&extract_scorable_text(&messages[s.msg_index]));
-            term_frequencies(&tokens)
+            #[expect(
+                clippy::indexing_slicing,
+                reason = "msg_index was produced by enumerating this messages slice"
+            )]
+            let msg = &messages[s.msg_index];
+            (
+                s.relevance,
+                term_frequencies(&tokenize(&extract_scorable_text(msg))),
+            )
         })
         .collect();
-    for i in 0..scores.len() {
-        let mut max_redundancy = 0.0_f32;
-        for j in 0..scores.len() {
-            if i == j {
-                continue;
-            }
-            if scores[j].relevance > scores[i].relevance {
-                let sim = tf_weighted_similarity(&texts[i], &texts[j]);
-                max_redundancy = max_redundancy.max(sim);
-            }
-        }
-        scores[i].redundancy = max_redundancy;
-        scores[i].mig = scores[i].relevance - max_redundancy;
+    for (i, (score, (relevance, text))) in scores.iter_mut().zip(&candidates).enumerate() {
+        let max_redundancy = candidates
+            .iter()
+            .enumerate()
+            .filter(|&(j, (other, _))| i != j && other > relevance)
+            .map(|(_, (_, other_text))| tf_weighted_similarity(text, other_text))
+            .fold(0.0_f32, f32::max);
+        score.redundancy = max_redundancy;
+        score.mig = score.relevance - max_redundancy;
     }
-    scores
 }
 
 /// Score each tool-output message block by subgoal tier membership.
@@ -267,27 +277,7 @@ pub fn score_blocks_subgoal_mig(
     tc: &TokenCounter,
 ) -> Vec<BlockScore> {
     let mut scores = score_blocks_subgoal(messages, registry, tc);
-    let texts: Vec<_> = scores
-        .iter()
-        .map(|s| {
-            let tokens = tokenize(&extract_scorable_text(&messages[s.msg_index]));
-            term_frequencies(&tokens)
-        })
-        .collect();
-    for i in 0..scores.len() {
-        let mut max_redundancy = 0.0_f32;
-        for j in 0..scores.len() {
-            if i == j {
-                continue;
-            }
-            if scores[j].relevance > scores[i].relevance {
-                let sim = tf_weighted_similarity(&texts[i], &texts[j]);
-                max_redundancy = max_redundancy.max(sim);
-            }
-        }
-        scores[i].redundancy = max_redundancy;
-        scores[i].mig = scores[i].relevance - max_redundancy;
-    }
+    apply_mig_redundancy(messages, &mut scores);
     scores
 }
 
@@ -558,7 +548,8 @@ pub async fn run_focus_auto_consolidation(
     }
     let combined: String = window_indices
         .iter()
-        .map(|&i| extract_scorable_text(&messages[i]))
+        .filter_map(|&i| messages.get(i))
+        .map(extract_scorable_text)
         .collect::<Vec<_>>()
         .join("\n---\n");
     let prompt = format!(
@@ -578,7 +569,9 @@ pub async fn run_focus_auto_consolidation(
                 "focus auto-consolidation provider error: {e}"
             ))) as Box<dyn std::error::Error + Send + Sync>
         })?;
-    let truncated = zeph_common::text::truncate_chars(&raw, max_chars).to_owned();
+    let truncated =
+        zeph_common::text::truncate_chars(&raw, zeph_common::text::CharLimit::new(max_chars))
+            .to_owned();
     if truncated.is_empty() {
         return Ok(None);
     }

@@ -165,6 +165,10 @@ impl SecretMaskRegistry {
     /// // Each registry has a unique nonce — placeholders from different sessions never collide.
     /// ```
     #[must_use]
+    #[expect(
+        clippy::expect_used,
+        reason = "without OS entropy the nonce would be guessable, so construction must not continue"
+    )]
     pub fn new() -> Self {
         // Explicit OS-backed CSPRNG, rather than `rand::random`'s default thread-local
         // generator, so the nonce's unguessability requirement is self-evident here.

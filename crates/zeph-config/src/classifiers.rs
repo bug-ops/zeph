@@ -1,8 +1,10 @@
 // SPDX-FileCopyrightText: 2026 Andrei G <bug-ops>
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+use crate::UnitClosed;
 use serde::{Deserialize, Serialize};
 
+use crate::defaults::default_true;
 use crate::fraction::UnitUpperClosed;
 
 fn default_classifier_timeout_ms() -> u64 {
@@ -29,11 +31,11 @@ fn default_pii_model() -> String {
     "iiiorg/piiranha-v1-detect-personal-information".into()
 }
 
-fn default_pii_threshold() -> f32 {
-    0.75
+fn default_pii_threshold() -> UnitClosed {
+    const { UnitClosed::literal(0.75) }
 }
 
-fn default_pii_ner_max_chars() -> usize {
+fn default_pii_ner_max_bytes() -> usize {
     8192
 }
 
@@ -166,11 +168,12 @@ pub struct ClassifiersConfig {
     #[serde(default)]
     pub three_class_model_sha256: Option<String>,
 
-    /// Enable PII detection via the NER model (`pii_model`).
+    /// Enable PII detection via the NER model (`pii_model`). Default `true`.
     ///
-    /// When `true`, `CandlePiiClassifier` runs on user messages in addition to the
-    /// regex-based `PiiFilter`. Both results are merged (union with deduplication).
-    #[serde(default)]
+    /// NER runs on tool output when `enabled`, this flag and `security.pii_filter.enabled` are
+    /// all `true`; its spans are merged with those of the regex filter. Setting this to `false`
+    /// leaves the regex filter in place.
+    #[serde(default = "default_true")]
     pub pii_enabled: bool,
 
     /// `HuggingFace` repo ID for the PII NER model.
@@ -183,9 +186,12 @@ pub struct ClassifiersConfig {
     /// Default `0.75` balances recall on rarer entity types (DRIVERLICENSE, PASSPORT, IBAN)
     /// with precision. Raise to `0.85` to prefer precision over recall.
     #[serde(default = "default_pii_threshold")]
-    pub pii_threshold: f32,
+    pub pii_threshold: UnitClosed,
 
     /// Optional SHA-256 hex digest of the PII model safetensors file.
+    ///
+    /// Weights with another digest are never loaded and NER detection falls back to the regex
+    /// filter. Empty means not pinned.
     #[serde(default)]
     pub pii_model_sha256: Option<String>,
 
@@ -193,15 +199,16 @@ pub struct ClassifiersConfig {
     ///
     /// Input is truncated at a valid UTF-8 boundary before classification to prevent
     /// timeout on large tool outputs (e.g. `search_code`). Default `8192`.
-    #[serde(default = "default_pii_ner_max_chars")]
-    pub pii_ner_max_chars: usize,
+    #[serde(default = "default_pii_ner_max_bytes")]
+    pub pii_ner_max_bytes: usize,
 
     /// Allowlist of tokens that are never redacted by the NER PII classifier, regardless
     /// of model confidence.
     ///
     /// Matching is case-insensitive and exact (whole span text must equal an allowlist entry).
     /// This suppresses common false positives from the piiranha model — for example,
-    /// "Zeph" is misclassified as a city (PII:CITY) by the base model.
+    /// "Zeph" is misclassified as a city (PII:CITY) by the base model. Matches of the regex
+    /// filter are never dropped.
     ///
     /// Default entries: `["Zeph", "Rust", "OpenAI", "Ollama", "Claude"]`.
     /// Set to `[]` to disable the allowlist entirely.
@@ -235,11 +242,11 @@ impl Default for ClassifiersConfig {
             three_class_model: None,
             three_class_threshold: default_three_class_threshold(),
             three_class_model_sha256: None,
-            pii_enabled: false,
+            pii_enabled: true,
             pii_model: default_pii_model(),
             pii_threshold: default_pii_threshold(),
             pii_model_sha256: None,
-            pii_ner_max_chars: default_pii_ner_max_chars(),
+            pii_ner_max_bytes: default_pii_ner_max_bytes(),
             pii_ner_allowlist: default_pii_ner_allowlist(),
             pii_ner_circuit_breaker: default_pii_ner_circuit_breaker(),
         }
@@ -265,7 +272,7 @@ impl std::fmt::Debug for ClassifiersConfig {
             .field("pii_model", &self.pii_model)
             .field("pii_threshold", &self.pii_threshold)
             .field("pii_model_sha256", &self.pii_model_sha256)
-            .field("pii_ner_max_chars", &self.pii_ner_max_chars)
+            .field("pii_ner_max_bytes", &self.pii_ner_max_bytes)
             .field("pii_ner_allowlist", &self.pii_ner_allowlist)
             .field("pii_ner_circuit_breaker", &self.pii_ner_circuit_breaker)
             .finish()
@@ -294,12 +301,12 @@ mod tests {
         assert!(cfg.three_class_model.is_none());
         assert!((cfg.three_class_threshold.get() - 0.7).abs() < 1e-6);
         assert!(cfg.three_class_model_sha256.is_none());
-        assert!(!cfg.pii_enabled);
+        assert!(cfg.pii_enabled);
         assert_eq!(
             cfg.pii_model,
             "iiiorg/piiranha-v1-detect-personal-information"
         );
-        assert!((cfg.pii_threshold - 0.75).abs() < 1e-6);
+        assert!((cfg.pii_threshold.get() - 0.75).abs() < 1e-6);
         assert!(cfg.pii_model_sha256.is_none());
         assert_eq!(
             cfg.pii_ner_allowlist,
@@ -329,8 +336,8 @@ mod tests {
         );
         assert!((cfg.injection_threshold_soft.get() - 0.5).abs() < 1e-6);
         assert!((cfg.injection_threshold.get() - 0.95).abs() < 1e-6);
-        assert!(!cfg.pii_enabled);
-        assert!((cfg.pii_threshold - 0.75).abs() < 1e-6);
+        assert!(cfg.pii_enabled);
+        assert!((cfg.pii_threshold.get() - 0.75).abs() < 1e-6);
     }
 
     #[test]
@@ -350,7 +357,7 @@ mod tests {
         assert!((cfg.injection_threshold_soft.get() - 0.5).abs() < 1e-6);
         assert!((cfg.injection_threshold.get() - 0.9).abs() < 1e-6);
         assert!(cfg.pii_enabled);
-        assert!((cfg.pii_threshold - 0.85).abs() < 1e-6);
+        assert!((cfg.pii_threshold.get() - 0.85).abs() < 1e-6);
     }
 
     #[test]
@@ -381,9 +388,9 @@ mod tests {
             three_class_model_sha256: Some("abc456".into()),
             pii_enabled: true,
             pii_model: "org/pii-model".into(),
-            pii_threshold: 0.80,
+            pii_threshold: const { UnitClosed::literal(0.80) },
             pii_model_sha256: None,
-            pii_ner_max_chars: 4096,
+            pii_ner_max_bytes: 4096,
             pii_ner_allowlist: vec!["MyProject".into(), "Rust".into()],
             pii_ner_circuit_breaker: 3,
         };

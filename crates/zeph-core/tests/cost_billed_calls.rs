@@ -2,7 +2,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Acceptance tests for #7283 and #7288: every billed request reaches the daily spend.
 #![recursion_limit = "256"]
-#![expect(clippy::unwrap_used, reason = "fixture failures fail the test")]
 
 mod billing_common;
 

@@ -134,6 +134,7 @@ impl ToolExecutor for NoopExecutor {
     zeph_tools::tool_executor_no_inner_defaults!();
 }
 
+#[expect(clippy::expect_used, reason = "test helper: a failure fails the test")]
 fn agent() -> (Agent<LoopbackChannel>, tempfile::TempDir) {
     let dir = tempfile::tempdir().expect("tempdir");
     let registry = SkillRegistry::load(&[dir.path().to_path_buf()]);

@@ -231,15 +231,14 @@ impl HistoryChunks {
             };
             return (Self::from_slice(messages), sync);
         }
-        let is_extension = self.len <= messages.len()
-            && self
-                .iter()
+        let tail = messages.get(self.len..).filter(|_| {
+            self.iter()
                 .zip(messages)
-                .all(|(held, new)| wire_eq(held, new));
-        if !is_extension {
+                .all(|(held, new)| wire_eq(held, new))
+        });
+        let Some(tail) = tail else {
             return (Self::from_slice(messages), HistorySync::Rebuilt);
-        }
-        let tail = &messages[self.len..];
+        };
         if tail.is_empty() {
             return (self.clone(), HistorySync::Unchanged);
         }

@@ -134,7 +134,8 @@ where
     }
 }
 
-#[cfg(all(test, feature = "acp-http"))]
+#[cfg(test)]
+#[cfg(feature = "acp-http")]
 mod tests {
     use axum::body::Body;
     use axum::http::{Request, StatusCode};

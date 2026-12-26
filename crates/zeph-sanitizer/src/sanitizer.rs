@@ -4,8 +4,8 @@
 //! [`ContentSanitizer`] — stateless injection-detection and spotlighting pipeline.
 //!
 //! This module contains the core sanitizer struct, its builder methods, and all pipeline
-//! steps (truncate, strip, detect, escape, spotlight). Feature-gated ML-backed detection
-//! methods (`classify_injection`, `detect_pii`) are also defined here.
+//! steps (truncate, strip, detect, escape, spotlight). The feature-gated ML-backed detection
+//! method `classify_injection` is also defined here.
 
 use std::sync::LazyLock;
 
@@ -103,14 +103,6 @@ pub struct ContentSanitizer {
     #[cfg(feature = "classifiers")]
     scan_user_input: bool,
     #[cfg(feature = "classifiers")]
-    pii_detector: Option<std::sync::Arc<dyn zeph_llm::classifier::PiiDetector>>,
-    #[cfg(feature = "classifiers")]
-    pii_threshold: f32,
-    /// Case-folded allowlist — spans whose text (case-insensitive) matches an entry are
-    /// suppressed before the result is returned from `detect_pii()`.
-    #[cfg(feature = "classifiers")]
-    pii_ner_allowlist: Vec<String>,
-    #[cfg(feature = "classifiers")]
     classifier_metrics: Option<std::sync::Arc<zeph_llm::ClassifierMetrics>>,
 }
 
@@ -168,12 +160,6 @@ impl ContentSanitizer {
             three_class_threshold: 0.7,
             #[cfg(feature = "classifiers")]
             scan_user_input: false,
-            #[cfg(feature = "classifiers")]
-            pii_detector: None,
-            #[cfg(feature = "classifiers")]
-            pii_threshold: 0.75,
-            #[cfg(feature = "classifiers")]
-            pii_ner_allowlist: Vec::new(),
             #[cfg(feature = "classifiers")]
             classifier_metrics: None,
         }
@@ -270,37 +256,7 @@ impl ContentSanitizer {
         self.scan_user_input
     }
 
-    /// Attach a PII detector backend for NER-based PII detection.
-    ///
-    /// When attached, `detect_pii()` calls this backend in addition to the regex `PiiFilter`.
-    /// Both results are unioned. The existing regex path is unchanged.
-    #[cfg(feature = "classifiers")]
-    #[must_use]
-    pub fn with_pii_detector(
-        mut self,
-        detector: std::sync::Arc<dyn zeph_llm::classifier::PiiDetector>,
-        threshold: f32,
-    ) -> Self {
-        self.pii_detector = Some(detector);
-        self.pii_threshold = threshold;
-        self
-    }
-
-    /// Set the NER PII allowlist.
-    ///
-    /// Span texts that match any entry (case-insensitive, exact match) are suppressed
-    /// from the `detect_pii()` result. Use this to suppress known false positives such
-    /// as project names misclassified by the base NER model.
-    ///
-    /// Entries are stored case-folded at construction time for fast lookup.
-    #[cfg(feature = "classifiers")]
-    #[must_use]
-    pub fn with_pii_ner_allowlist(mut self, entries: Vec<String>) -> Self {
-        self.pii_ner_allowlist = entries.into_iter().map(|s| s.to_lowercase()).collect();
-        self
-    }
-
-    /// Attach a [`ClassifierMetrics`](zeph_llm::ClassifierMetrics) instance to record injection and PII latencies.
+    /// Attach a [`ClassifierMetrics`](zeph_llm::ClassifierMetrics) instance to record injection latencies.
     #[cfg(feature = "classifiers")]
     #[must_use]
     pub fn with_classifier_metrics(
@@ -309,50 +265,6 @@ impl ContentSanitizer {
     ) -> Self {
         self.classifier_metrics = Some(metrics);
         self
-    }
-
-    /// Run NER-based PII detection on `text`.
-    ///
-    /// Returns an empty result when no `pii_detector` is attached.
-    ///
-    /// Spans whose extracted text matches an allowlist entry (case-insensitive, exact match)
-    /// are removed before returning. This suppresses common false positives from the
-    /// piiranha model (e.g. "Zeph" being misclassified as a city).
-    ///
-    /// # Errors
-    ///
-    /// Returns `LlmError` if the underlying model fails.
-    #[cfg(feature = "classifiers")]
-    #[tracing::instrument(name = "sanitizer.sanitizer.detect_pii", skip_all, err)]
-    pub async fn detect_pii(
-        &self,
-        text: &str,
-    ) -> Result<zeph_llm::classifier::PiiResult, zeph_llm::LlmError> {
-        match &self.pii_detector {
-            Some(detector) => {
-                let t0 = std::time::Instant::now();
-                let mut result = detector.detect_pii(text).await?;
-                if let Some(ref m) = self.classifier_metrics {
-                    m.record(zeph_llm::classifier::ClassifierTask::Pii, t0.elapsed());
-                }
-                if !self.pii_ner_allowlist.is_empty() {
-                    result.spans.retain(|span| {
-                        let span_text = text
-                            .get(span.start..span.end)
-                            .unwrap_or("")
-                            .trim()
-                            .to_lowercase();
-                        !self.pii_ner_allowlist.contains(&span_text)
-                    });
-                    result.has_pii = !result.spans.is_empty();
-                }
-                Ok(result)
-            }
-            None => Ok(zeph_llm::classifier::PiiResult {
-                spans: vec![],
-                has_pii: false,
-            }),
-        }
     }
 
     /// Returns `true` when the sanitizer is active (`enabled = true` in config).
@@ -562,7 +474,10 @@ impl ContentSanitizer {
     // -----------------------------------------------------------------------
 
     fn truncate(content: &str, max_bytes: usize) -> (&str, bool) {
-        let kept = zeph_common::text::truncate_to_bytes_ref(content, max_bytes);
+        let kept = zeph_common::text::truncate_to_bytes_ref(
+            content,
+            zeph_common::text::ByteLimit::new(max_bytes),
+        );
         (kept, kept.len() < content.len())
     }
 

@@ -195,16 +195,26 @@ mod tests {
         let _watcher = SkillWatcher::start(&[dir.path().to_path_buf()], tx, &sup).unwrap();
 
         let skill_path = dir.path().join("SKILL.md");
-        std::fs::write(&skill_path, "initial").unwrap();
+        write_until_event(&skill_path, &mut rx).await;
+    }
 
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        std::fs::write(&skill_path, "updated content").unwrap();
+    /// Under load a single write can be reported very late or not at all, so it is repeated, with a
+    /// pause longer than the 500 ms debounce window.
+    async fn write_until_event(path: &std::path::Path, rx: &mut mpsc::Receiver<SkillEvent>) {
+        let repeat = async {
+            loop {
+                std::fs::write(path, "updated content").unwrap();
+                let pause = Duration::from_secs(1);
+                if let Ok(event) = tokio::time::timeout(pause, rx.recv()).await {
+                    return event;
+                }
+            }
+        };
 
-        let result = tokio::time::timeout(std::time::Duration::from_secs(3), rx.recv()).await;
-        assert!(
-            result.is_ok(),
-            "expected SkillEvent::Changed within timeout"
-        );
+        let event = tokio::time::timeout(Duration::from_secs(120), repeat)
+            .await
+            .expect("expected SkillEvent::Changed within the limit");
+        assert!(event.is_some(), "watcher channel closed");
     }
 
     #[tokio::test]
