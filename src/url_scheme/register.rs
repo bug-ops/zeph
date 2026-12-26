@@ -168,16 +168,21 @@ pub fn handle_url_scheme_status() -> bool {
 // ── Linux ────────────────────────────────────────────────────────────────────
 
 #[cfg(target_os = "linux")]
-fn desktop_file_path() -> std::path::PathBuf {
+fn applications_dir() -> std::path::PathBuf {
     let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_owned());
-    std::path::PathBuf::from(home).join(".local/share/applications/zeph-url.desktop")
+    std::path::PathBuf::from(home).join(".local/share/applications")
+}
+
+#[cfg(target_os = "linux")]
+fn desktop_file_path() -> std::path::PathBuf {
+    applications_dir().join("zeph-url.desktop")
 }
 
 #[cfg(target_os = "linux")]
 fn register_linux(exe_str: &str) -> anyhow::Result<()> {
+    let parent = applications_dir();
+    std::fs::create_dir_all(&parent)?;
     let desktop_path = desktop_file_path();
-    let parent = desktop_path.parent().expect("desktop file path has parent");
-    std::fs::create_dir_all(parent)?;
 
     let content = format!(
         "[Desktop Entry]\n\
@@ -208,7 +213,7 @@ fn register_linux(exe_str: &str) -> anyhow::Result<()> {
     }
 
     let udd_result = std::process::Command::new("update-desktop-database")
-        .arg(parent)
+        .arg(&parent)
         .status();
     match udd_result {
         Ok(s) if s.success() => println!("update-desktop-database: done"),
@@ -236,9 +241,8 @@ fn unregister_linux() -> anyhow::Result<()> {
     } else {
         println!("Not registered (file not found)");
     }
-    let parent = desktop_path.parent().expect("desktop file path has parent");
     let _ = std::process::Command::new("update-desktop-database")
-        .arg(parent)
+        .arg(applications_dir())
         .status();
     println!("Unregistered zeph:// scheme");
     Ok(())
