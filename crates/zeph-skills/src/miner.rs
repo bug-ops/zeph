@@ -418,6 +418,10 @@ impl SkillMiner {
                         nearest_similarity: nearest_sim,
                     }));
                 }
+                #[expect(
+                    clippy::expect_used,
+                    reason = "`decide` runs only for a `Some` nearest_meta; `None` maps to `Add` above"
+                )]
                 let nearest_dir = nearest_meta
                     .expect("nearest_meta is Some whenever decide() returns Merge")
                     .skill_dir
@@ -592,7 +596,11 @@ impl SkillMiner {
 
         let json = read_github_json(resp).await?;
 
-        let items = json["items"].as_array().cloned().unwrap_or_default();
+        let items = json
+            .get("items")
+            .and_then(serde_json::Value::as_array)
+            .cloned()
+            .unwrap_or_default();
         let mut candidates = Vec::with_capacity(items.len());
 
         for item in &items {

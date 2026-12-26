@@ -36,15 +36,12 @@ pub(super) async fn write_skill_file(
 pub(super) fn chrono_parse_sqlite(s: &str) -> Result<u64, ()> {
     // Format: "YYYY-MM-DD HH:MM:SS"
     let parts: Vec<&str> = s.split(&['-', ' ', ':'][..]).collect();
-    if parts.len() < 6 {
+    let &[year, month, day, hour, min, sec, ..] = parts.as_slice() else {
         return Err(());
-    }
-    let year: u64 = parts[0].parse().map_err(|_| ())?;
-    let month: u64 = parts[1].parse().map_err(|_| ())?;
-    let day: u64 = parts[2].parse().map_err(|_| ())?;
-    let hour: u64 = parts[3].parse().map_err(|_| ())?;
-    let min: u64 = parts[4].parse().map_err(|_| ())?;
-    let sec: u64 = parts[5].parse().map_err(|_| ())?;
+    };
+    let number = |part: &str| part.parse::<u64>().map_err(|_| ());
+    let (year, month, day) = (number(year)?, number(month)?, number(day)?);
+    let (hour, min, sec) = (number(hour)?, number(min)?, number(sec)?);
 
     // Rough approximation (sufficient for cooldown comparison)
     let days_approx = (year - 1970) * 365 + (month - 1) * 30 + (day - 1);
@@ -354,7 +351,11 @@ async fn stem_generate_skill(
     }
     let skill_name = format!(
         "stem-{}",
-        zeph_common::text::truncate_to_bytes_ref(&pattern.sequence_hash, 8).to_lowercase()
+        zeph_common::text::truncate_to_bytes_ref(
+            &pattern.sequence_hash,
+            zeph_common::text::ByteLimit::new(8)
+        )
+        .to_lowercase()
     );
     let description = format!("Auto-generated from tool pattern: {seq}");
     let Some(skill_dir) = args.skill_paths.first() else {

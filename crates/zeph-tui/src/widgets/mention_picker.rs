@@ -174,29 +174,20 @@ impl MentionPickerState {
                 .map(Candidate::into_entry)
                 .collect();
         }
-        let mut groups: [Vec<Candidate<'_>>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+        let (mut files, mut skills, mut agents) = (Vec::new(), Vec::new(), Vec::new());
         for c in candidates {
-            let slot = match c.kind {
-                MentionKind::File => 0,
-                MentionKind::Skill => 1,
-                MentionKind::Agent => 2,
-            };
-            groups[slot].push(c);
+            match c.kind {
+                MentionKind::File => files.push(c),
+                MentionKind::Skill => skills.push(c),
+                MentionKind::Agent => agents.push(c),
+            }
         }
-        let max_len = groups.iter().map(Vec::len).max().unwrap_or(0);
+        let max_len = files.len().max(skills.len()).max(agents.len());
+        let mut groups = [files.into_iter(), skills.into_iter(), agents.into_iter()];
         let mut out = Vec::new();
-        'outer: for round in 0..max_len {
+        'outer: for _ in 0..max_len {
             for group in &mut groups {
-                if round < group.len() {
-                    // Swap-free ownership grab: replace with a sentinel-free take via index.
-                    let c = std::mem::replace(
-                        &mut group[round],
-                        Candidate {
-                            kind: MentionKind::File,
-                            name: "",
-                            description: None,
-                        },
-                    );
+                if let Some(c) = group.next() {
                     out.push(Candidate::into_entry(c));
                     if out.len() >= MAX_RESULTS {
                         break 'outer;

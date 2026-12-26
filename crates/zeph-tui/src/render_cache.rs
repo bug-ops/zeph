@@ -130,11 +130,13 @@ impl RenderCache {
         if idx >= self.entries.len() {
             self.entries.resize_with(idx + 1, || None);
         }
-        self.entries[idx] = Some(RenderCacheEntry {
-            key,
-            lines,
-            md_links,
-        });
+        if let Some(slot) = self.entries.get_mut(idx) {
+            *slot = Some(RenderCacheEntry {
+                key,
+                lines,
+                md_links,
+            });
+        }
     }
 
     /// Invalidate the entry at `idx`, forcing a re-render on the next frame.

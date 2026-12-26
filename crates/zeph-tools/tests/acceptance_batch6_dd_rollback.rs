@@ -2,7 +2,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Acceptance tests for #7497: `dd of=` is a write that transactional rollback covers.
 #![cfg(not(target_os = "windows"))]
-#![expect(clippy::unwrap_used, reason = "fixture failures fail the test")]
 
 use zeph_tools::{ShellConfig, ShellExecutor, ToolExecutor};
 

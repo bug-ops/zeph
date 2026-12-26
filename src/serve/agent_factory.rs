@@ -34,6 +34,7 @@ use std::sync::Arc;
 
 use zeph_core::agent::Agent;
 use zeph_core::channel::LoopbackChannel;
+use zeph_llm::any::AnyProvider;
 use zeph_tools::ErasedToolExecutor;
 
 use super::deps::ServeAgentDeps;
@@ -254,6 +255,7 @@ pub(crate) async fn build_agent_factory(
         // Capture before apply_session_config consumes deps.session_config (mirrors
         // spawn_acp_agent's debug_config capture in src/acp.rs).
         let debug_config = deps.session_config.debug_config.clone();
+        let goals_enabled = deps.session_config.goal_config.enabled;
         // #6580/#6582: captured before Agent::new_with_registry_arc below moves deps.provider —
         // the causal-IPI/NLI sanitizers need their own clone of the session's primary provider
         // as a probe-call fallback, mirroring spawn_acp_agent's `provider.clone()` uses.
@@ -389,6 +391,13 @@ pub(crate) async fn build_agent_factory(
         // actually suppresses tool definitions, matching src/runner.rs/src/acp.rs/src/daemon.rs.
         .with_tools_enabled(deps.tools_enabled)
         .with_interaction_config(deps.interaction);
+        agent = crate::agent_setup::apply_goal_accounting(agent, &deps.memory, goals_enabled);
+        if goals_enabled {
+            // A sender of its own: turn tokens of concurrent sessions must not mix (#7523).
+            let (metrics_tx, _) =
+                tokio::sync::watch::channel(zeph_core::metrics::MetricsSnapshot::default());
+            agent = agent.with_metrics(metrics_tx);
+        }
         // #7195: record cost and enforce `[cost] max_daily_cents`, matching src/runner.rs and
         // src/daemon.rs.
         if let Some(tracker) = crate::agent_setup::cost_tracker_from_config(
@@ -398,47 +407,24 @@ pub(crate) async fn build_agent_factory(
         ) {
             agent = agent.with_cost_tracker(tracker);
         }
-        // #6580/#6582: wire the sanitizer/classifier security pipeline — quarantine, guardrail,
-        // ML injection classification, PII detection, causal-IPI, NLI, VIGIL, and secret masking
-        // — onto this session's Agent, using the same `_with_cfg` helpers and ordering
-        // `src/acp.rs`'s `spawn_acp_agent` uses (see its equivalent block for the two hard
-        // ordering constraints: enforcement-mode must follow the injection classifier, and
-        // secret-masking must run after every `with_*_provider` call above it, since it
-        // retroactively wraps each already-set `AnyProvider` field). Previously entirely absent
-        // from `/sessions*` agents — the HTTP/SSE entry point most exposed to untrusted external
-        // input (spec-068 §9) had none of this pipeline.
         agent = crate::agent_setup::apply_topology_advisor(agent, deps.topology_advisor);
-        agent = crate::agent_setup::apply_quarantine_provider(agent, deps.quarantine_provider);
-        agent = crate::agent_setup::apply_guardrail(agent, deps.guardrail_provider);
-        #[cfg(feature = "classifiers")]
-        {
-            agent = crate::agent_setup::apply_three_class_classifier_with_cfg(
-                agent,
-                &deps.classifiers_config,
-            );
-            agent =
-                crate::agent_setup::apply_pii_classifier_with_cfg(agent, &deps.classifiers_config);
-            agent = crate::agent_setup::apply_pii_ner_classifier_with_cfg(
-                agent,
-                &deps.classifiers_config,
-                deps.pii_filter_enabled,
-            );
-        }
-        agent = crate::agent_setup::apply_causal_analyzer_with_cfg(
+        agent = wire_session_sanitizers(
             agent,
-            security_provider.clone(),
-            deps.causal_provider,
-            &deps.causal_ipi_config,
-            deps.secret_registry.as_ref(),
+            SessionSanitizers {
+                quarantine_provider: deps.quarantine_provider,
+                guardrail_provider: deps.guardrail_provider,
+                #[cfg(feature = "classifiers")]
+                classifiers_config: &deps.classifiers_config,
+                #[cfg(feature = "classifiers")]
+                pii_filter_enabled: deps.pii_filter_enabled,
+                provider: security_provider,
+                causal_provider: deps.causal_provider,
+                causal_ipi_config: &deps.causal_ipi_config,
+                nli_provider: deps.nli_provider,
+                nli_config: &deps.nli_config,
+                secret_registry: deps.secret_registry,
+            },
         );
-        agent = crate::agent_setup::apply_nli_sanitizer_with_cfg(
-            agent,
-            security_provider,
-            deps.nli_provider,
-            &deps.nli_config,
-            deps.secret_registry.as_ref(),
-        );
-        agent = crate::agent_setup::apply_secret_masking(agent, deps.secret_registry);
         if !preloaded_messages.is_empty() {
             agent = agent.with_preloaded_messages(preloaded_messages);
         }
@@ -553,6 +539,64 @@ fn gate_serve_session_executor(
         &mcp_ids,
     );
     (gated, mcp_tool_list)
+}
+
+/// What [`wire_session_sanitizers`] takes from the process-wide dependencies.
+struct SessionSanitizers<'a> {
+    quarantine_provider: Option<(AnyProvider, zeph_sanitizer::QuarantineConfig)>,
+    guardrail_provider: Option<(AnyProvider, zeph_sanitizer::guardrail::GuardrailConfig)>,
+    #[cfg(feature = "classifiers")]
+    classifiers_config: &'a zeph_core::config::ClassifiersConfig,
+    #[cfg(feature = "classifiers")]
+    pii_filter_enabled: bool,
+    /// The session's primary provider, the probe fallback of the causal-IPI and NLI sanitizers.
+    provider: AnyProvider,
+    causal_provider: Option<AnyProvider>,
+    causal_ipi_config: &'a zeph_sanitizer::causal_ipi::CausalIpiConfig,
+    nli_provider: Option<AnyProvider>,
+    nli_config: &'a zeph_sanitizer::nli::NliConfig,
+    secret_registry: Option<Arc<zeph_sanitizer::secret_mask::SecretMaskRegistry>>,
+}
+
+/// Wires quarantine, guardrail, classifiers, causal-IPI, NLI and secret masking onto a session's
+/// agent, in the order of `src/acp.rs` (#6580/#6582).
+///
+/// Secret masking is last: it wraps every provider set before it. A function of its own because a
+/// debug build reserves an `Agent`-sized stack slot in the caller for every by-value builder call,
+/// and the frame of `build_agent` must stay within a 2 MiB thread stack.
+fn wire_session_sanitizers(
+    mut agent: Agent<LoopbackChannel>,
+    sanitizers: SessionSanitizers<'_>,
+) -> Agent<LoopbackChannel> {
+    agent = crate::agent_setup::apply_quarantine_provider(agent, sanitizers.quarantine_provider);
+    agent = crate::agent_setup::apply_guardrail(agent, sanitizers.guardrail_provider);
+    #[cfg(feature = "classifiers")]
+    {
+        agent = crate::agent_setup::apply_three_class_classifier_with_cfg(
+            agent,
+            sanitizers.classifiers_config,
+        );
+        agent = crate::agent_setup::apply_pii_ner_classifier_with_cfg(
+            agent,
+            sanitizers.classifiers_config,
+            sanitizers.pii_filter_enabled,
+        );
+    }
+    agent = crate::agent_setup::apply_causal_analyzer_with_cfg(
+        agent,
+        sanitizers.provider.clone(),
+        sanitizers.causal_provider,
+        sanitizers.causal_ipi_config,
+        sanitizers.secret_registry.as_ref(),
+    );
+    agent = crate::agent_setup::apply_nli_sanitizer_with_cfg(
+        agent,
+        sanitizers.provider,
+        sanitizers.nli_provider,
+        sanitizers.nli_config,
+        sanitizers.secret_registry.as_ref(),
+    );
+    crate::agent_setup::apply_secret_masking(agent, sanitizers.secret_registry)
 }
 
 /// Wraps `tool_executor` (the already trust/policy/adversarial-gated tree from

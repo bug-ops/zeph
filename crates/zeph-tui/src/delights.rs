@@ -94,7 +94,7 @@ impl StreamRate {
         if self.samples.len() < 2 {
             return None;
         }
-        let (t0, c0) = &self.samples[0];
+        let (t0, c0) = self.samples.front()?;
         let (tn, cn) = self.samples.back()?;
         let dt = tn.duration_since(*t0).as_secs_f32();
         if dt < 0.001 {

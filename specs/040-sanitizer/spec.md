@@ -220,11 +220,13 @@ Detected PII is redacted, not only reported. The filter is applied to:
 
 User messages are not passed through `PiiFilter`.
 
-With the `classifiers` feature and `classifiers.enabled = true`, a NER pass
-(`classifiers.pii_model`) adds its spans to the regex spans on the tool-output path, and the union
-is redacted once. It runs only while `PiiFilter::is_enabled()` is true. A timeout or error falls
-back to the regex spans, and `pii_ner_circuit_breaker` consecutive timeouts disable NER for the
-session. See [[025-classifiers/spec]].
+With the `classifiers` feature, `classifiers.enabled = true` and `classifiers.pii_enabled = true`
+(default), a NER pass (`classifiers.pii_model`) adds its spans to the regex spans on the
+tool-output path, and the union is redacted once. It runs only while `PiiFilter::is_enabled()` is
+true. NER spans whose whole text equals a `classifiers.pii_ner_allowlist` entry (ignoring case) are
+dropped before the merge. A timeout or error falls back to the regex spans, and
+`pii_ner_circuit_breaker` consecutive timeouts disable NER for the session. See
+[[025-classifiers/spec]].
 
 On this span-based path a custom match becomes `[PII:<label>]`, where `<label>` comes from a
 `[PII:<label>]` replacement and is `pii` otherwise. `scrub` inserts `replacement` as written.

@@ -1,9 +1,5 @@
 // SPDX-FileCopyrightText: 2026 Andrei G <bug-ops>
 // SPDX-License-Identifier: MIT OR Apache-2.0
-#![expect(
-    clippy::unwrap_used,
-    reason = "This integration test uses unwraps to keep setup and assertion failures concise."
-)]
 
 //! Acceptance tests (tests-first) for `ConfirmLoop::run_reply` (plan r2 Track A, M4') and the
 //! guarantee that `run_confirm` keeps its spec-007 behaviour on top of it.

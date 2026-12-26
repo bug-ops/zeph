@@ -872,13 +872,6 @@ impl<C: crate::channel::Channel> Agent<C> {
         let progress_at = Arc::new(AtomicU64::new(zeph_common::monotonic_millis()));
         spawn_ctx.progress_at = Some(Arc::clone(&progress_at));
 
-        let mgr = self
-            .services
-            .orchestration
-            .subagent_manager
-            .as_mut()
-            .expect("subagent_manager checked above");
-
         let budget_stops = self.runtime.metrics.usage_queue.budget_stops();
         let on_done = {
             use zeph_orchestration::{TaskEvent, TaskOutcome};
@@ -933,8 +926,11 @@ impl<C: crate::channel::Channel> Agent<C> {
 
         // An unresolvable provider takes the same failure arm as a spawn error: the task is marked
         // Failed and its pending admission permit is released by `record_spawn_failure`.
-        let spawned = match provider {
-            Ok(provider) => {
+        let spawned = match (
+            provider,
+            self.services.orchestration.subagent_manager.as_mut(),
+        ) {
+            (Ok(provider), Some(mgr)) => {
                 mgr.spawn_for_task(
                     &agent_def_name,
                     &prompt,
@@ -947,7 +943,10 @@ impl<C: crate::channel::Channel> Agent<C> {
                 )
                 .await
             }
-            Err(e) => Err(e),
+            (Err(e), _) => Err(e),
+            (Ok(_), None) => Err(zeph_subagent::SubAgentError::Spawn(
+                "sub-agent manager is not configured".to_owned(),
+            )),
         };
         match spawned {
             Ok(handle_id) => {
@@ -2218,10 +2217,13 @@ impl<C: crate::channel::Channel> Agent<C> {
 pub(super) fn secret_request_prompt(secret_key: &str, reason: Option<&str>) -> String {
     format!(
         "Sub-agent requests secret '{}'. Allow?{}",
-        crate::text::truncate_to_chars(secret_key, 100),
+        crate::text::truncate_to_chars(secret_key, zeph_common::text::CharLimit::new(100)),
         reason.map_or_default(|r| format!(
             " Reason: {}",
-            crate::text::truncate_to_chars(&zeph_common::sanitize::escape_invisible(r), 200)
+            crate::text::truncate_to_chars(
+                &zeph_common::sanitize::escape_invisible(r),
+                zeph_common::text::CharLimit::new(200)
+            )
         ))
     )
 }

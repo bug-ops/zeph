@@ -7,6 +7,7 @@
 //! to `McpConfig` must appear in each as a commented-out default so users can discover it, and
 //! the `[cost]` values must match the code defaults whichever copy they start from.
 
+#[expect(clippy::expect_used, reason = "fixture failures fail the test")]
 fn workspace_root() -> std::path::PathBuf {
     std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent() // zeph-config → crates

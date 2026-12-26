@@ -545,7 +545,12 @@ impl<E: ToolExecutor> ScopedToolExecutor<E> {
             "capability scope widened by tools registered after startup"
         );
         if let Some(ref tx) = self.status_tx {
-            let shown = late[..late.len().min(NOTICE_TOOL_LIMIT)].join(", ");
+            let shown = late
+                .iter()
+                .take(NOTICE_TOOL_LIMIT)
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+                .join(", ");
             let more = match late.len().saturating_sub(NOTICE_TOOL_LIMIT) {
                 0 => String::new(),
                 n => format!(" and {n} more"),

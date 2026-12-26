@@ -47,6 +47,10 @@ impl BetaDist {
         let alpha = self.alpha.max(1e-6);
         let beta = self.beta.max(1e-6);
         // rand_distr::Beta is validated and numerically stable.
+        #[expect(
+            clippy::unwrap_used,
+            reason = "Beta(1, 1) has valid constant parameters"
+        )]
         let dist = Beta::new(alpha, beta).unwrap_or_else(|_| Beta::new(1.0, 1.0).unwrap());
         dist.sample(rng)
     }

@@ -31,7 +31,7 @@ impl<C: Channel> Agent<C> {
             .cast_signed();
         // Skip system prompt (index 0), prune from 1..boundary.
         // Also skip focus-pinned Knowledge block messages (#1850 S1 fix).
-        for msg in &mut self.msg.messages[1..boundary] {
+        for msg in self.msg.messages.iter_mut().take(boundary).skip(1) {
             if msg.metadata.focus_pinned {
                 continue;
             }

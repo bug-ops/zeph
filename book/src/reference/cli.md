@@ -347,7 +347,8 @@ Manage age-encrypted secrets without manual `age` CLI invocations.
 | Subcommand | Description |
 |------------|-------------|
 | `vault init` | Generate an age keypair and empty encrypted vault |
-| `vault set <KEY> <VALUE>` | Encrypt and store a secret |
+| `vault set <KEY> <VALUE>` | Encrypt and store a secret. `VALUE` is visible in the process listing and shell history |
+| `vault set <KEY> --stdin` | Encrypt and store a secret read from a pipe or file on standard input (a terminal is refused); one trailing newline is removed |
 | `vault get <KEY>` | Decrypt and print a secret value |
 | `vault list` | List stored secret keys (values are not printed) |
 | `vault rm <KEY>` | Remove a secret from the vault |

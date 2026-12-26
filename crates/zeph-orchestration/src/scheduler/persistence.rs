@@ -102,11 +102,11 @@ impl DagScheduler {
         outcome: crate::graph::PredicateOutcome,
         max_tasks: usize,
     ) -> Result<(), OrchestrationError> {
-        if task_id.index() >= self.graph.tasks.len() {
+        let Some(task) = self.graph.task_mut(task_id) else {
             return Err(OrchestrationError::TaskNotFound(task_id.to_string()));
-        }
+        };
 
-        self.graph.tasks[task_id.index()].predicate_outcome = Some(outcome.clone());
+        task.predicate_outcome = Some(outcome.clone());
 
         if outcome.passed {
             // Gate cleared — downstream tasks will be unblocked by ready_tasks() on next tick.
@@ -116,7 +116,6 @@ impl DagScheduler {
         }
 
         // Predicate failed — attempt a re-run if budgets allow.
-        let task = &self.graph.tasks[task_id.index()];
         let predicate_rerun_count = task.predicate_rerun_count;
 
         if self.predicate_replans_used < self.max_predicate_replans {
@@ -126,7 +125,6 @@ impl DagScheduler {
                 predicate_replans_used = self.predicate_replans_used,
                 "predicate failed, scheduling re-run"
             );
-            let task = &mut self.graph.tasks[task_id.index()];
             task.predicate_rerun_count += 1;
             task.result = None;
             task.predicate_outcome = None;
@@ -169,7 +167,9 @@ impl DagScheduler {
         max_tasks: usize,
     ) -> Result<(), OrchestrationError> {
         // Per-task replan cap and global cap are both checked by inject_tasks().
-        let task = &self.graph.tasks[failed_task_id.index()];
+        let Some(task) = self.graph.task(failed_task_id) else {
+            return Err(OrchestrationError::TaskNotFound(failed_task_id.to_string()));
+        };
         let title = format!("Remediate: {}", task.title);
         let description = format!(
             "The output of task '{}' failed its verification predicate.\n\
@@ -183,9 +183,7 @@ impl DagScheduler {
         })?;
         let mut remediation = crate::graph::TaskNode::new(task_idx, title, description);
         remediation.depends_on = vec![failed_task_id];
-        remediation
-            .agent_hint
-            .clone_from(&self.graph.tasks[failed_task_id.index()].agent_hint);
+        remediation.agent_hint.clone_from(&task.agent_hint);
 
         let replan_before = self.global_replan_count;
         self.inject_tasks(failed_task_id, vec![remediation], max_tasks)?;

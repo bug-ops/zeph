@@ -213,14 +213,10 @@ fn apply_routing_signals(router: RouterProvider, config: &Config) -> RouterProvi
         && asi_cfg.enabled
     {
         let threshold = asi_cfg.coherence_threshold.get();
-        let penalty = asi_cfg.penalty_weight.clamp(0.0, 1.0);
-        if (penalty - asi_cfg.penalty_weight).abs() > f32::EPSILON {
-            tracing::warn!("asi: penalty_weight clamped to [0.0, 1.0]");
-        }
         router = router.with_asi(AsiRouterConfig {
             window: asi_cfg.window,
             coherence_threshold: threshold,
-            penalty_weight: penalty,
+            penalty_weight: asi_cfg.penalty_weight.get(),
         });
     }
 
@@ -442,15 +438,7 @@ fn create_provider_from_pool(config: &Config) -> Result<AnyProvider, BootstrapEr
     match config.llm.routing {
         LlmRoutingStrategy::Ema => {
             let providers = build_all_pool_providers(pool, config)?;
-            let raw_alpha = config.llm.router_ema_alpha;
-            let alpha = raw_alpha.clamp(f64::MIN_POSITIVE, 1.0);
-            if (alpha - raw_alpha).abs() > f64::EPSILON {
-                tracing::warn!(
-                    raw_alpha,
-                    clamped = alpha,
-                    "router_ema_alpha out of range [MIN_POSITIVE, 1.0], clamped"
-                );
-            }
+            let alpha = config.llm.router_ema_alpha.get();
             let router =
                 RouterProvider::new(providers).with_ema(alpha, config.llm.router_reorder_interval);
             let router = apply_coe(router, config);
@@ -504,14 +492,14 @@ fn create_provider_from_pool(config: &Config) -> Result<AnyProvider, BootstrapEr
                 .unwrap_or_default();
             let state_path = bandit_cfg.state_path.as_deref().map(std::path::Path::new);
             let router_bandit_cfg = BanditRouterConfig {
-                alpha: bandit_cfg.alpha,
+                alpha: bandit_cfg.alpha.get(),
                 dim: bandit_cfg.dim,
-                cost_weight: bandit_cfg.cost_weight.clamp(0.0, 1.0),
+                cost_weight: bandit_cfg.cost_weight.get(),
                 decay_factor: bandit_cfg.decay_factor,
                 warmup_queries: bandit_cfg.warmup_queries.unwrap_or(0),
                 embedding_timeout_ms: bandit_cfg.embedding_timeout_ms,
                 cache_size: bandit_cfg.cache_size,
-                memory_confidence_threshold: bandit_cfg.memory_confidence_threshold.clamp(0.0, 1.0),
+                memory_confidence_threshold: bandit_cfg.memory_confidence_threshold.get(),
             };
             // Resolve embedding provider for feature vectors.
             let embed_provider = if bandit_cfg.embedding_provider.is_empty() {
@@ -703,7 +691,9 @@ pub(crate) fn build_single_provider_from_pool(
     config: &Config,
 ) -> Result<AnyProvider, BootstrapError> {
     let primary_idx = primary_provider_index(pool);
-    let primary = &pool[primary_idx];
+    let primary = pool
+        .get(primary_idx)
+        .ok_or_else(|| BootstrapError::Provider("no LLM provider configured".to_owned()))?;
     match build_provider_from_entry(primary, config, None) {
         Ok(p) => Ok(p),
         Err(e) => {

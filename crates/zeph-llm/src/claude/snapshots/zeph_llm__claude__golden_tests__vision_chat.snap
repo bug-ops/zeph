@@ -1,0 +1,6 @@
+---
+source: crates/zeph-llm/src/claude/golden_tests.rs
+expression: sent(& server).await
+---
+anthropic-beta: -
+{"model":"claude-sonnet-4-6","messages":[{"role":"user","content":[{"type":"text","text":"look"},{"type":"image","source":{"type":"base64","data":"/9j/","media_type":"image/png"}},{"type":"image","source":{"type":"base64","data":"/9j/","media_type":"image/bmp"}}]},{"role":"assistant","content":"seen"},{"role":"user","content":[{"type":"text","text":"again","cache_control":{"type":"ephemeral"}}]}],"max_tokens":4096,"system":[{"type":"text","text":"describe images"}]}

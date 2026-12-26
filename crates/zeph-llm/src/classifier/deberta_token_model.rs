@@ -1,14 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Andrei G <bug-ops>
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Shared bias-correct DeBERTa-v2 token-classification model.
-//!
-//! Used by both `CandlePiiClassifier` (trait `PiiDetector`, in `candle_pii.rs`) and
-//! `CandleNerClassifier` (trait `ClassifierBackend`, in `ner.rs`) — the two NER-style
-//! classifiers differ in download orchestration, chunking, and span decoding, but both need the
-//! same backbone-plus-head forward pass, so that single model implementation lives here to avoid
-//! the two call sites drifting out of sync (see the bias-tensor rationale below, which is exactly
-//! how they drifted before this module existed).
+//! Bias-correct DeBERTa-v2 token-classification model behind `CandleNerClassifier`.
 
 use candle_core::{Module, Tensor};
 use candle_nn::VarBuilder;

@@ -3,7 +3,6 @@
 //! Holdout for #7495: several servers that ignore EOF do not starve the shell release, also with
 //! file logging disabled and piped stdio.
 #![cfg(unix)]
-#![expect(clippy::unwrap_used, reason = "fixture failures fail the test")]
 
 use std::io::Write as _;
 use std::os::unix::process::ExitStatusExt as _;

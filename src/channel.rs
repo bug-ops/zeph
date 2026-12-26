@@ -262,8 +262,9 @@ pub(crate) async fn create_channel_inner(
         return Ok((AnyChannel::Slack(channel), None));
     }
 
-    if let Some(token) = config.telegram.as_ref().and_then(|t| t.token.clone()) {
-        let tg_cfg = config.telegram.as_ref().unwrap();
+    if let Some(tg_cfg) = config.telegram.as_ref()
+        && let Some(token) = tg_cfg.token.clone()
+    {
         let allowlist = TelegramAllowlist::from_config(tg_cfg);
         let stream_interval = std::time::Duration::from_millis(tg_cfg.stream_interval_ms);
         let mut tg = TelegramChannel::new(token, allowlist)
@@ -335,7 +336,31 @@ pub(crate) async fn create_channel(config: &Config) -> anyhow::Result<AnyChannel
     Ok(ch)
 }
 
-#[cfg(all(test, feature = "tui"))]
+pub(crate) async fn build_cli_history(
+    memory: &zeph_memory::semantic::SemanticMemory,
+) -> Option<CliHistory> {
+    let entries = memory
+        .sqlite()
+        .load_input_history(1000)
+        .await
+        .unwrap_or_default();
+    let store = memory.sqlite().clone();
+    let persist: Box<dyn Fn(&str) + Send> = Box::new(move |text: &str| {
+        let store = store.clone();
+        let text = text.to_owned();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                if let Err(e) = store.save_input_entry(&text).await {
+                    tracing::warn!("failed to persist input history entry: {e}");
+                }
+            });
+        }
+    });
+    Some((entries, persist))
+}
+
+#[cfg(test)]
+#[cfg(feature = "tui")]
 mod tests {
     use super::*;
     use std::assert_matches;
@@ -619,27 +644,4 @@ mod tests {
             other => panic!("expected AgentEvent::SkillCatalog, got {other:?}"),
         }
     }
-}
-
-pub(crate) async fn build_cli_history(
-    memory: &zeph_memory::semantic::SemanticMemory,
-) -> Option<CliHistory> {
-    let entries = memory
-        .sqlite()
-        .load_input_history(1000)
-        .await
-        .unwrap_or_default();
-    let store = memory.sqlite().clone();
-    let persist: Box<dyn Fn(&str) + Send> = Box::new(move |text: &str| {
-        let store = store.clone();
-        let text = text.to_owned();
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            handle.spawn(async move {
-                if let Err(e) = store.save_input_entry(&text).await {
-                    tracing::warn!("failed to persist input history entry: {e}");
-                }
-            });
-        }
-    });
-    Some((entries, persist))
 }

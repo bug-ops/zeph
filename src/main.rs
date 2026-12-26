@@ -240,7 +240,7 @@ fn main() -> anyhow::Result<()> {
             }
         })?
         .join()
-        .expect("zeph-main thread panicked")
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
 }
 
 #[cfg(test)]

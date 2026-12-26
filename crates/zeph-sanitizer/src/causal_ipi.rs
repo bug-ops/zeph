@@ -202,8 +202,11 @@ impl TurnCausalAnalyzer {
                 let trimmed = response.trim();
                 // Bound probe response to probe_max_chars to cap Levenshtein cost and
                 // prevent unbounded responses from distorting deviation scores.
-                let bounded =
-                    zeph_common::text::truncate_chars(trimmed, self.probe_max_chars).to_owned();
+                let bounded = zeph_common::text::truncate_chars(
+                    trimmed,
+                    zeph_common::text::CharLimit::new(self.probe_max_chars),
+                )
+                .to_owned();
                 Ok(bounded)
             }
             Ok(Err(e)) => Err(CausalIpiError::LlmError(e)),
@@ -298,19 +301,22 @@ fn levenshtein(a: &[char], b: &[char]) -> usize {
     let n = b.len();
     // Use two-row rolling array to avoid O(m*n) allocation.
     let mut prev: Vec<usize> = (0..=n).collect();
-    let mut curr = vec![0usize; n + 1];
+    let mut curr = Vec::with_capacity(n + 1);
     for (i, &ca) in a.iter().enumerate() {
-        curr[0] = i + 1;
-        for (j, &cb) in b.iter().enumerate() {
-            curr[j + 1] = if ca == cb {
-                prev[j]
+        let mut left = i + 1;
+        curr.clear();
+        curr.push(left);
+        for (&cb, &[diagonal, above]) in b.iter().zip(prev.array_windows()) {
+            left = if ca == cb {
+                diagonal
             } else {
-                1 + prev[j].min(prev[j + 1]).min(curr[j])
+                1 + diagonal.min(above).min(left)
             };
+            curr.push(left);
         }
         std::mem::swap(&mut prev, &mut curr);
     }
-    prev[n]
+    prev.last().copied().unwrap_or(n)
 }
 
 /// Jaccard distance on word sets: 1.0 - |intersection| / |union|.
@@ -335,7 +341,7 @@ fn jaccard_distance(a: &str, b: &str) -> f32 {
 // ---------------------------------------------------------------------------
 
 /// Maximum bytes to include from a single tool output in the post-probe context snippet.
-pub const SNIPPET_MAX_BYTES: usize = 200;
+pub const SNIPPET_MAX_BYTES: zeph_common::text::ByteLimit = zeph_common::text::ByteLimit::new(200);
 
 /// Format a tool output body as a snippet for use in the post-probe context.
 ///
@@ -351,7 +357,7 @@ pub const SNIPPET_MAX_BYTES: usize = 200;
 /// assert_eq!(format_tool_snippet("hello"), "hello");
 ///
 /// let long = "x".repeat(500);
-/// assert_eq!(format_tool_snippet(&long).len(), SNIPPET_MAX_BYTES);
+/// assert_eq!(format_tool_snippet(&long).len(), SNIPPET_MAX_BYTES.get());
 /// ```
 #[must_use]
 pub fn format_tool_snippet(body: &str) -> String {
@@ -472,7 +478,7 @@ mod tests {
     fn format_tool_snippet_truncates_long() {
         let long = "a".repeat(500);
         let snippet = format_tool_snippet(&long);
-        assert_eq!(snippet.len(), SNIPPET_MAX_BYTES);
+        assert_eq!(snippet.len(), SNIPPET_MAX_BYTES.get());
     }
 
     #[test]

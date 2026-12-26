@@ -1735,9 +1735,8 @@ impl<C: Channel> Agent<C> {
                     .filter_map(|s| all_meta.get(s.index).map(|m| m.name.to_string()))
                     .collect();
 
-                if scored.len() >= 2
-                    && (scored[0].score - scored[1].score)
-                        < self.services.skill.disambiguation_threshold
+                if let [first, second, ..] = scored.as_slice()
+                    && (first.score - second.score) < self.services.skill.disambiguation_threshold
                 {
                     match self.disambiguate_skills(query, all_meta, &scored).await {
                         Some(reordered) => (reordered, false),
@@ -2403,8 +2402,8 @@ impl<C: Channel> Agent<C> {
                         dep_graph.apply(
                             &mut result,
                             &self.services.tool_state.completed_tool_ids,
-                            dep_config.boost_per_dep,
-                            dep_config.max_total_boost,
+                            dep_config.boost_per_dep.get(),
+                            dep_config.max_total_boost.get(),
                             &self.services.tool_state.dependency_always_on,
                         );
                         if !result.dependency_exclusions.is_empty() {

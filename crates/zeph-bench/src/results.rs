@@ -218,6 +218,10 @@ impl BenchRun {
         // Median: sort scores, average the two middle values for even N.
         let mut sorted_scores: Vec<f64> = self.results.iter().map(|r| r.score).collect();
         sorted_scores.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        #[expect(
+            clippy::indexing_slicing,
+            reason = "`sorted_scores` has `total` elements and `total == 0` returned above"
+        )]
         let median_score = if total % 2 == 1 {
             sorted_scores[total / 2]
         } else {

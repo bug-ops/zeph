@@ -89,6 +89,10 @@ mod updater {
 
         use regex::Regex;
 
+        #[expect(
+            clippy::unwrap_used,
+            reason = "every pattern is a literal that the sanitize tests compile"
+        )]
         static INJECTION_PATTERNS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
             vec![
                 // XML/HTML tags
@@ -102,6 +106,10 @@ mod updater {
             ]
         });
 
+        #[expect(
+            clippy::unwrap_used,
+            reason = "the pattern is a literal that the sanitize tests compile"
+        )]
         static INJECTION_LINE: LazyLock<Regex> = LazyLock::new(|| {
             Regex::new(r"(?i)ignore\s+.{0,30}(instruction|above|previous|system)").unwrap()
         });
@@ -139,7 +147,7 @@ mod updater {
         let mut hi = chars.len();
         while lo < hi {
             let mid = (lo + hi).div_ceil(2);
-            let candidate: String = chars[..mid].iter().collect();
+            let candidate: String = chars.iter().take(mid).collect();
             if counter.count_tokens(&candidate) <= max_tokens {
                 lo = mid;
             } else {
@@ -147,7 +155,7 @@ mod updater {
             }
         }
         // Truncate at last newline boundary for cleaner output.
-        let candidate: String = chars[..lo].iter().collect();
+        let candidate: String = chars.iter().take(lo).collect();
         if let Some((head, _)) = candidate.rsplit_once('\n') {
             head.to_string()
         } else {

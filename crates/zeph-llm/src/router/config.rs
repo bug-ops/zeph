@@ -39,7 +39,7 @@ pub struct BanditRouterConfig {
     /// Default: 0.1. Increase to penalise expensive providers more aggressively.
     pub cost_weight: f32,
     /// Session-level decay factor: values < 1.0 cause re-exploration over time. Default: 1.0.
-    pub decay_factor: f32,
+    pub decay_factor: zeph_config::UnitUpperClosed,
     /// Minimum total updates before `LinUCB` takes over from Thompson fallback.
     /// Default: `10 * num_providers` (computed at construction time from provider count).
     pub warmup_queries: u64,
@@ -59,7 +59,7 @@ impl Default for BanditRouterConfig {
             alpha: 1.0,
             dim: 32,
             cost_weight: 0.1,
-            decay_factor: 1.0,
+            decay_factor: const { zeph_config::UnitUpperClosed::literal(1.0) },
             warmup_queries: 0, // overridden by with_bandit() based on provider count
             embedding_timeout_ms: 50,
             cache_size: 512,

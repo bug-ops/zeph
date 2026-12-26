@@ -358,7 +358,11 @@ Zeph routes `bash` tool calls through the IDE terminal only when the client adve
 
 ### Messages between turns
 
-Messages the agent sends on its own, such as a finished experiment or an update notification, arrive as agent message chunks outside any prompt. The goal auto-check does not run in ACP sessions.
+Messages the agent sends on its own, such as a finished experiment or an update notification, arrive as agent message chunks outside any prompt.
+
+### Goals
+
+With `[goals] enabled = true`, turns of ACP sessions count against the active goal and its token budget, and the goal text is part of their system prompt. With `auto_check = true` the check report arrives between turns. Goals are created and changed in the CLI or TUI; `/goal` is refused over ACP, and a change made there applies to the next ACP turn.
 
 ## Providers API
 

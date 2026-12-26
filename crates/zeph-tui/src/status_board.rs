@@ -99,15 +99,25 @@ impl StatusBoard {
     /// Show `text` on `lane`, replacing that lane's previous text only.
     pub(crate) fn set(&mut self, lane: StatusLane, text: impl Into<String>) {
         self.seq += 1;
-        self.slots[lane.index()] = Some(Slot {
+        let slot = Slot {
             seq: self.seq,
             text: text.into(),
-        });
+        };
+        *self.slot_mut(lane) = Some(slot);
     }
 
     /// Clear `lane`; every other lane keeps its text.
     pub(crate) fn clear(&mut self, lane: StatusLane) {
-        self.slots[lane.index()] = None;
+        *self.slot_mut(lane) = None;
+    }
+
+    fn slot_mut(&mut self, lane: StatusLane) -> &mut Option<Slot> {
+        #[expect(
+            clippy::indexing_slicing,
+            reason = "`StatusLane::index` is below `LANES` for every variant"
+        )]
+        let slot = &mut self.slots[lane.index()];
+        slot
     }
 
     /// Apply an external producer update to its lane.
@@ -130,7 +140,11 @@ impl StatusBoard {
     /// What the board's occupied lanes say about the agent: a set turn lane means a turn is
     /// running, any other lane is background work only.
     pub(crate) fn activity(&self) -> BoardActivity {
-        if self.slots[StatusLane::Turn.index()].is_some() {
+        if self
+            .slots
+            .get(StatusLane::Turn.index())
+            .is_some_and(Option::is_some)
+        {
             BoardActivity::Turn
         } else if self.slots.iter().any(Option::is_some) {
             BoardActivity::Background

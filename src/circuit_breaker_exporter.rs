@@ -10,13 +10,14 @@
 #![cfg(feature = "otel")]
 
 use std::fmt;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use opentelemetry_sdk::error::OTelSdkResult;
 use opentelemetry_sdk::trace::SpanData;
 use opentelemetry_sdk::trace::SpanExporter;
+use parking_lot::Mutex;
 
 /// Back-off durations indexed by `open_count - 1` (clamped at the last entry).
 const BACKOFFS: [Duration; 3] = [
@@ -52,12 +53,12 @@ impl<E: SpanExporter> CircuitBreakerExporter<E> {
     }
 
     fn is_open(&self) -> bool {
-        let guard = self.circuit_open_until.lock().expect("mutex poisoned");
+        let guard = self.circuit_open_until.lock();
         guard.is_some_and(|until| Instant::now() < until)
     }
 
     fn maybe_close_circuit(&self) {
-        let mut guard = self.circuit_open_until.lock().expect("mutex poisoned");
+        let mut guard = self.circuit_open_until.lock();
         if guard.is_some_and(|until| Instant::now() >= until) {
             tracing::info!("OTLP circuit breaker: circuit closing, resuming export attempts");
             *guard = None;
@@ -66,9 +67,13 @@ impl<E: SpanExporter> CircuitBreakerExporter<E> {
 
     fn open_circuit(&self) {
         let count = self.open_count.fetch_add(1, Ordering::Relaxed) as usize;
+        #[expect(
+            clippy::indexing_slicing,
+            reason = "the index is clamped to the last element of a non-empty constant array"
+        )]
         let backoff = BACKOFFS[count.min(BACKOFFS.len() - 1)];
         let until = Instant::now() + backoff;
-        *self.circuit_open_until.lock().expect("mutex poisoned") = Some(until);
+        *self.circuit_open_until.lock() = Some(until);
         tracing::warn!(
             backoff_secs = backoff.as_secs(),
             "OTLP circuit breaker: 3 consecutive failures, circuit open for {}s",
@@ -189,7 +194,7 @@ mod tests {
         assert!(cb.is_open());
         // Force-close by expiring the window.
         {
-            let mut guard = cb.circuit_open_until.lock().unwrap();
+            let mut guard = cb.circuit_open_until.lock();
             *guard = Instant::now().checked_sub(Duration::from_secs(1));
         }
         assert!(!cb.is_open());
@@ -210,7 +215,7 @@ mod tests {
         assert!(cb.is_open());
         // Expire the back-off window.
         {
-            let mut guard = cb.circuit_open_until.lock().unwrap();
+            let mut guard = cb.circuit_open_until.lock();
             *guard = Instant::now().checked_sub(Duration::from_secs(1));
         }
         cb.maybe_close_circuit();
@@ -228,13 +233,13 @@ mod tests {
             cb.consecutive_failures.store(0, Ordering::Relaxed);
             // Expire any existing window so export goes through.
             {
-                let mut guard = cb.circuit_open_until.lock().unwrap();
+                let mut guard = cb.circuit_open_until.lock();
                 *guard = None;
             }
             for _ in 0..3 {
                 let _ = cb.export(vec![]).await;
             }
-            let until = cb.circuit_open_until.lock().unwrap().unwrap();
+            let until = cb.circuit_open_until.lock().unwrap();
             let remaining = until.duration_since(Instant::now());
             // Allow ±1s tolerance for test timing.
             assert!(
@@ -255,7 +260,7 @@ mod tests {
         assert_eq!(cb.open_count.load(Ordering::Relaxed), 1);
         // Expire window.
         {
-            let mut guard = cb.circuit_open_until.lock().unwrap();
+            let mut guard = cb.circuit_open_until.lock();
             *guard = None;
         }
         // Success resets open_count.

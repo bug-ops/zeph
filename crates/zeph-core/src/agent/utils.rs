@@ -703,7 +703,7 @@ impl<C: Channel> Agent<C> {
 
         // Truncate to max_chars before redaction to bound redaction work.
         let truncated: &str = if raw.chars().count() > max_chars {
-            zeph_common::text::truncate_chars(raw, max_chars)
+            zeph_common::text::truncate_chars(raw, zeph_common::text::CharLimit::new(max_chars))
         } else {
             raw
         };
@@ -747,11 +747,8 @@ impl<C: Channel> Agent<C> {
         const LIMIT: usize = 2048;
         const SUFFIX: &str = "…[truncated]";
 
-        let len = self.msg.messages.len();
-        if len <= 2 {
-            return;
-        }
-        for msg in &mut self.msg.messages[..len - 2] {
+        let stale = self.msg.messages.len().saturating_sub(2);
+        for msg in self.msg.messages.iter_mut().take(stale) {
             for part in &mut msg.parts {
                 match part {
                     MessagePart::ToolResult { content, .. } if content.len() > LIMIT => {

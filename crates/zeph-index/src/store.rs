@@ -302,8 +302,7 @@ impl CodeStore {
         VectorStore::upsert(&self.ops, &self.collection, points).await?;
 
         let mut tx = self.pool.begin().await?;
-        for (idx, (chunk, _)) in chunks.iter().enumerate() {
-            let point_id = &point_ids[idx];
+        for ((chunk, _), point_id) in chunks.iter().zip(&point_ids) {
             let line_start = i64::try_from(chunk.line_start)?;
             let line_end = i64::try_from(chunk.line_end)?;
 

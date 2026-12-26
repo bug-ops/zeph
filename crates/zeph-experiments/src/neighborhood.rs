@@ -86,6 +86,10 @@ impl VariationGenerator for Neighborhood {
         }
         for _ in 0..MAX_RETRIES {
             let idx = self.rng.random_range(0..self.search_space.parameters.len());
+            #[expect(
+                clippy::indexing_slicing,
+                reason = "idx is drawn from 0..parameters.len(), which is not empty here"
+            )]
             let range = &self.search_space.parameters[idx];
             let current = baseline.get(range.kind());
             let step = range.effective_step();

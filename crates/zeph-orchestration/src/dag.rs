@@ -200,13 +200,12 @@ fn validate_route_to(
             "task {i} sets recovery.route_to to itself — self-reroute is not allowed"
         )));
     }
-    if target.index() >= tasks.len() {
+    let Some(target_task) = tasks.get(target.index()) else {
         return Err(OrchestrationError::InvalidGraph(format!(
             "task {i} sets recovery.route_to to non-existent task {target}"
         )));
-    }
+    };
 
-    let target_task = &tasks[target.index()];
     if !target_task.depends_on.is_empty() {
         return Err(OrchestrationError::InvalidGraph(format!(
             "task {i} routes to task {target}, but {target} has a non-empty depends_on \
@@ -249,13 +248,18 @@ fn validate_route_to(
 /// Returns `OrchestrationError::CycleDetected` if the graph contains a cycle.
 pub fn toposort(tasks: &[TaskNode]) -> Result<Vec<TaskId>, OrchestrationError> {
     let n = tasks.len();
+    let out_of_range =
+        |id: TaskId| OrchestrationError::InvalidGraph(format!("task id {id} is out of range"));
 
     // in_degree[i] = number of dependencies task i has (number of predecessors)
     let mut in_degree = vec![0u32; n];
     for task in tasks {
-        in_degree[task.id.index()] = u32::try_from(task.depends_on.len()).map_err(|_| {
+        let degree = u32::try_from(task.depends_on.len()).map_err(|_| {
             OrchestrationError::InvalidGraph("dependency count overflows u32".to_string())
         })?;
+        *in_degree
+            .get_mut(task.id.index())
+            .ok_or_else(|| out_of_range(task.id))? = degree;
     }
 
     let mut queue: VecDeque<TaskId> = in_degree
@@ -270,16 +274,22 @@ pub fn toposort(tasks: &[TaskNode]) -> Result<Vec<TaskId>, OrchestrationError> {
     let mut dependents: Vec<Vec<TaskId>> = vec![Vec::new(); n];
     for task in tasks {
         for dep in &task.depends_on {
-            dependents[dep.index()].push(task.id);
+            dependents
+                .get_mut(dep.index())
+                .ok_or_else(|| out_of_range(*dep))?
+                .push(task.id);
         }
     }
 
     let mut order = Vec::with_capacity(n);
     while let Some(id) = queue.pop_front() {
         order.push(id);
-        for &dep_id in &dependents[id.index()] {
-            in_degree[dep_id.index()] -= 1;
-            if in_degree[dep_id.index()] == 0 {
+        for &dep_id in dependents.get(id.index()).into_iter().flatten() {
+            let degree = in_degree
+                .get_mut(dep_id.index())
+                .ok_or_else(|| out_of_range(dep_id))?;
+            *degree -= 1;
+            if *degree == 0 {
                 queue.push_back(dep_id);
             }
         }
@@ -303,14 +313,15 @@ pub fn toposort(tasks: &[TaskNode]) -> Result<Vec<TaskId>, OrchestrationError> {
 /// `predicate_outcome` field on `TaskNode`.
 fn all_parents_predicate_clear(task: &TaskNode, graph: &TaskGraph) -> bool {
     task.depends_on.iter().all(|parent_id| {
-        let parent = &graph.tasks[parent_id.index()];
-        matches!(
-            (&parent.verify_predicate, &parent.predicate_outcome),
-            // No gate on this parent — pass through.
-            (None, _)
-            // Gate present and outcome explicitly passed.
-            | (Some(_), Some(PredicateOutcome { passed: true, .. }))
-        )
+        graph.tasks.get(parent_id.index()).is_some_and(|parent| {
+            matches!(
+                (&parent.verify_predicate, &parent.predicate_outcome),
+                // No gate on this parent — pass through.
+                (None, _)
+                // Gate present and outcome explicitly passed.
+                | (Some(_), Some(PredicateOutcome { passed: true, .. }))
+            )
+        })
     })
 }
 
@@ -356,7 +367,7 @@ pub fn ready_tasks(graph: &TaskGraph) -> Vec<TaskId> {
                     let all_deps_done = task
                         .depends_on
                         .iter()
-                        .all(|dep_id| graph.tasks[dep_id.index()].status == TaskStatus::Completed);
+                        .all(|dep_id| graph.status_of(*dep_id) == Some(TaskStatus::Completed));
                     if all_deps_done && all_parents_predicate_clear(task, graph) {
                         Some(task.id)
                     } else {
@@ -381,14 +392,16 @@ pub fn ready_tasks(graph: &TaskGraph) -> Vec<TaskId> {
 /// Mutates synchronously with no `.await` — this is what makes the same-tick snapshot
 /// atomicity durability guarantee hold (spec-075 FR-016).
 fn try_recover(graph: &mut TaskGraph, failed_id: TaskId) -> bool {
-    let Some(injection) = graph.tasks[failed_id.index()]
+    let Some(node) = graph.tasks.get_mut(failed_id.index()) else {
+        return false;
+    };
+    let Some(injection) = node
         .recovery
         .as_ref()
         .and_then(|r| r.state_injection.clone())
     else {
         return false;
     };
-    let node = &mut graph.tasks[failed_id.index()];
     node.status = TaskStatus::Completed;
     node.result = Some(TaskResult {
         output: injection,
@@ -423,8 +436,9 @@ pub(crate) fn mark_dormant_route_to_targets(graph: &mut TaskGraph) {
         .filter_map(|t| t.recovery.as_ref().and_then(|r| r.route_to))
         .collect();
     for target in targets {
-        let node = &mut graph.tasks[target.index()];
-        if node.status == TaskStatus::Pending {
+        if let Some(node) = graph.tasks.get_mut(target.index())
+            && node.status == TaskStatus::Pending
+        {
             node.status = TaskStatus::Dormant;
         }
     }
@@ -445,23 +459,26 @@ pub(crate) fn mark_dormant_route_to_targets(graph: &mut TaskGraph) {
 /// Mutates synchronously with no `.await` — preserves the same-tick snapshot atomicity
 /// durability guarantee (FR-016), same as [`try_recover`].
 fn try_reroute(graph: &mut TaskGraph, failed_id: TaskId) -> bool {
-    let Some(target) = graph.tasks[failed_id.index()]
-        .recovery
-        .as_ref()
+    let Some(target) = graph
+        .tasks
+        .get(failed_id.index())
+        .and_then(|t| t.recovery.as_ref())
         .and_then(|r| r.route_to)
     else {
         return false;
     };
-    if graph.tasks[target.index()].status != TaskStatus::Dormant {
+    let Some(node) = graph.tasks.get_mut(target.index()) else {
+        return false;
+    };
+    if node.status != TaskStatus::Dormant {
         tracing::warn!(
             task_id = %failed_id,
             target = %target,
-            target_status = %graph.tasks[target.index()].status,
+            target_status = %node.status,
             "orchestration.dag.try_reroute: route_to target is not Dormant, skipping activation"
         );
         return false;
     }
-    let node = &mut graph.tasks[target.index()];
     node.status = TaskStatus::Ready;
     node.routed_from = Some(failed_id);
     tracing::info!(
@@ -569,7 +586,10 @@ pub fn try_handoff(
 
     let target = validate_handoff_target(graph, source, goto)?;
 
-    let node = &mut graph.tasks[target.index()];
+    let node = graph
+        .tasks
+        .get_mut(target.index())
+        .ok_or_else(|| OrchestrationError::TaskNotFound(target.to_string()))?;
     if matches!(node.status, TaskStatus::Dormant | TaskStatus::Pending) {
         node.status = TaskStatus::Ready;
     }
@@ -623,7 +643,10 @@ pub fn validate_handoff_target(
     goto: &TaskRef,
 ) -> Result<TaskId, OrchestrationError> {
     let target = resolve_task_ref(graph, goto)?;
-    let target_task = &graph.tasks[target.index()];
+    let target_task = graph
+        .tasks
+        .get(target.index())
+        .ok_or_else(|| OrchestrationError::TaskNotFound(target.to_string()))?;
 
     if target_task.status == TaskStatus::Completed {
         return Err(OrchestrationError::InvalidHandoffTarget(format!(
@@ -634,7 +657,7 @@ pub fn validate_handoff_target(
     if !target_task
         .depends_on
         .iter()
-        .all(|dep| graph.tasks[dep.index()].status == TaskStatus::Completed)
+        .all(|dep| graph.status_of(*dep) == Some(TaskStatus::Completed))
     {
         return Err(OrchestrationError::InvalidHandoffTarget(format!(
             "task {target} has unsatisfied depends_on — a Command.goto target must have \
@@ -682,11 +705,13 @@ fn skip_subtree(graph: &mut TaskGraph, seed: TaskId, rev_adj: &[Vec<TaskId>]) ->
     while let Some(current) = queue.pop_front() {
         let dependents = rev_adj.get(current.index()).map_or(&[] as &[TaskId], |v| v);
         for &dep_id in dependents {
-            if !graph.tasks[dep_id.index()].status.is_terminal() {
-                if graph.tasks[dep_id.index()].status == TaskStatus::Running {
+            if let Some(dependent) = graph.tasks.get_mut(dep_id.index())
+                && !dependent.status.is_terminal()
+            {
+                if dependent.status == TaskStatus::Running {
                     to_cancel.push(dep_id);
                 }
-                graph.tasks[dep_id.index()].status = TaskStatus::Skipped;
+                dependent.status = TaskStatus::Skipped;
                 queue.push_back(dep_id);
             }
         }
@@ -745,7 +770,7 @@ pub(crate) fn cancel_dangling_commanded_targets(
             "orchestration.dag.cancel_dangling_commanded_targets: skipping Command-handoff \
              target whose source was corrected Completed -> Failed post-hoc (#6394)"
         );
-        graph.tasks[target.index()].status = TaskStatus::Skipped;
+        graph.set_status(target, TaskStatus::Skipped);
         to_cancel.extend(skip_subtree(graph, target, rev_adj));
     }
     to_cancel
@@ -785,8 +810,8 @@ pub(crate) fn resolve_dormant_after_terminal(
 
     let mut resolved = Vec::new();
     for (target, source) in dormant_sources {
-        if graph.tasks[source.index()].status.is_terminal() {
-            graph.tasks[target.index()].status = TaskStatus::Skipped;
+        if graph.status_of(source).is_some_and(TaskStatus::is_terminal) {
+            graph.set_status(target, TaskStatus::Skipped);
             resolved.push(target);
             skip_subtree(graph, target, rev_adj);
         }
@@ -814,18 +839,20 @@ pub fn propagate_failure(
     rev_adj: &[Vec<TaskId>],
 ) -> Vec<TaskId> {
     // If the task is already terminal (not Failed), this is a no-op
-    if graph.tasks[failed_id.index()].status != TaskStatus::Failed {
+    let Some(failed) = graph
+        .tasks
+        .get(failed_id.index())
+        .filter(|t| t.status == TaskStatus::Failed)
+    else {
         return Vec::new();
-    }
+    };
 
     // Determine effective strategy
-    let strategy = graph.tasks[failed_id.index()]
+    let strategy = failed
         .failure_strategy
         .unwrap_or(graph.default_failure_strategy);
 
-    let max_retries = graph.tasks[failed_id.index()]
-        .max_retries
-        .unwrap_or(graph.default_max_retries);
+    let max_retries = failed.max_retries.unwrap_or(graph.default_max_retries);
 
     match strategy {
         FailureStrategy::Abort => {
@@ -851,15 +878,18 @@ pub fn propagate_failure(
             // `depends_on`-dependents of the failed task (validate invariant), and
             // route_to is rejected under an effective Skip strategy at graph
             // construction time.
-            graph.tasks[failed_id.index()].status = TaskStatus::Skipped;
+            graph.set_status(failed_id, TaskStatus::Skipped);
             skip_subtree(graph, failed_id, rev_adj)
         }
 
         FailureStrategy::Retry => {
-            let retry_count = graph.tasks[failed_id.index()].retry_count;
-            if retry_count < max_retries {
-                graph.tasks[failed_id.index()].retry_count += 1;
-                graph.tasks[failed_id.index()].status = TaskStatus::Ready;
+            if let Some(node) = graph
+                .tasks
+                .get_mut(failed_id.index())
+                .filter(|t| t.retry_count < max_retries)
+            {
+                node.retry_count += 1;
+                node.status = TaskStatus::Ready;
                 Vec::new()
             } else {
                 // Retry exhausted — try Mode-1 recovery, then Mode-2 reroute, before
@@ -942,7 +972,7 @@ pub(crate) fn propagate_failure_forced_terminal(
     graph: &mut TaskGraph,
     failed_id: TaskId,
 ) -> Vec<TaskId> {
-    if graph.tasks[failed_id.index()].status != TaskStatus::Failed {
+    if graph.status_of(failed_id) != Some(TaskStatus::Failed) {
         return Vec::new();
     }
     graph.status = GraphStatus::Failed;
@@ -1017,8 +1047,10 @@ pub fn reset_for_retry(
     while let Some(current) = queue.pop_front() {
         let dependents = rev_adj.get(current.index()).map_or(&[] as &[TaskId], |v| v);
         for &dep_id in dependents {
-            if graph.tasks[dep_id.index()].status == TaskStatus::Skipped {
-                graph.tasks[dep_id.index()].status = TaskStatus::Pending;
+            if let Some(dependent) = graph.tasks.get_mut(dep_id.index())
+                && dependent.status == TaskStatus::Skipped
+            {
+                dependent.status = TaskStatus::Pending;
                 queue.push_back(dep_id);
             }
         }
@@ -1035,15 +1067,18 @@ pub fn reset_for_retry(
     // invariant forces the target's `depends_on` empty), so the Skipped-BFS provably
     // never reaches it — walking `rev_adj` from the target's own subtree is required.
     for s_id in seeds_for_reroute {
-        let Some(target) = graph.tasks[s_id.index()]
-            .recovery
-            .as_ref()
+        let Some(target) = graph
+            .tasks
+            .get(s_id.index())
+            .and_then(|t| t.recovery.as_ref())
             .and_then(|r| r.route_to)
         else {
             continue;
         };
 
-        let target_node = &mut graph.tasks[target.index()];
+        let Some(target_node) = graph.tasks.get_mut(target.index()) else {
+            continue;
+        };
         target_node.status = TaskStatus::Dormant;
         target_node.routed_from = None;
         target_node.retry_count = 0;
@@ -1058,8 +1093,9 @@ pub fn reset_for_retry(
         while let Some(current) = re_arm_queue.pop_front() {
             let dependents = rev_adj.get(current.index()).map_or(&[] as &[TaskId], |v| v);
             for &dep_id in dependents {
-                let dep = &mut graph.tasks[dep_id.index()];
-                if dep.status != TaskStatus::Pending {
+                if let Some(dep) = graph.tasks.get_mut(dep_id.index())
+                    && dep.status != TaskStatus::Pending
+                {
                     dep.status = TaskStatus::Pending;
                     dep.retry_count = 0;
                     dep.result = None;
@@ -1127,7 +1163,9 @@ pub fn lookahead_tools(graph: &TaskGraph, depth: u8) -> Vec<PlannedToolHint> {
     let mut forward_adj: Vec<Vec<usize>> = vec![Vec::new(); n];
     for task in tasks {
         for dep in &task.depends_on {
-            forward_adj[dep.index()].push(task.id.index());
+            if let Some(children) = forward_adj.get_mut(dep.index()) {
+                children.push(task.id.index());
+            }
         }
     }
 
@@ -1136,8 +1174,10 @@ pub fn lookahead_tools(graph: &TaskGraph, depth: u8) -> Vec<PlannedToolHint> {
     let mut queue: VecDeque<(usize, u8)> = VecDeque::new();
 
     for task in tasks {
-        if matches!(task.status, TaskStatus::Running | TaskStatus::Ready) {
-            visited[task.id.index()] = true;
+        if matches!(task.status, TaskStatus::Running | TaskStatus::Ready)
+            && let Some(seen) = visited.get_mut(task.id.index())
+        {
+            *seen = true;
             queue.push_back((task.id.index(), 0));
         }
     }
@@ -1149,14 +1189,17 @@ pub fn lookahead_tools(graph: &TaskGraph, depth: u8) -> Vec<PlannedToolHint> {
     let mut hints: Vec<PlannedToolHint> = Vec::new();
 
     while let Some((idx, dist)) = queue.pop_front() {
-        for &child_idx in &forward_adj[idx] {
-            if visited[child_idx] {
+        for &child_idx in forward_adj.get(idx).into_iter().flatten() {
+            let Some(seen) = visited.get_mut(child_idx) else {
+                continue;
+            };
+            if std::mem::replace(seen, true) {
                 continue;
             }
-            visited[child_idx] = true;
             let child_dist = dist + 1;
-            if child_dist <= depth {
-                let child = &tasks[child_idx];
+            if child_dist <= depth
+                && let Some(child) = tasks.get(child_idx)
+            {
                 let tool_name = child.agent_hint.as_deref().unwrap_or(&child.title);
                 hints.push(PlannedToolHint::new(
                     tool_name,
@@ -1179,7 +1222,10 @@ pub fn lookahead_tools(graph: &TaskGraph, depth: u8) -> Vec<PlannedToolHint> {
 /// lowercased, filtered for stopwords and minimum length, deduplicated, capped
 /// at 10 total entries.
 fn extract_keywords(tool_name: &str, description: &str) -> Vec<String> {
-    let desc_prefix = zeph_common::text::truncate_to_bytes_ref(description, 200);
+    let desc_prefix = zeph_common::text::truncate_to_bytes_ref(
+        description,
+        zeph_common::text::ByteLimit::new(200),
+    );
     let combined = format!("{tool_name} {desc_prefix}");
 
     let mut seen = std::collections::HashSet::new();
@@ -1260,12 +1306,13 @@ pub fn inject_tasks(
 
     let n = graph.tasks.len();
     for i in existing_len..n {
-        let all_deps_done = graph.tasks[i]
-            .depends_on
-            .iter()
-            .all(|dep| graph.tasks[dep.index()].status == TaskStatus::Completed);
-        if all_deps_done {
-            graph.tasks[i].status = TaskStatus::Ready;
+        let all_deps_done = graph.tasks.get(i).is_some_and(|task| {
+            task.depends_on
+                .iter()
+                .all(|dep| graph.status_of(*dep) == Some(TaskStatus::Completed))
+        });
+        if all_deps_done && let Some(task) = graph.tasks.get_mut(i) {
+            task.status = TaskStatus::Ready;
         }
     }
 

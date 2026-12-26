@@ -88,26 +88,18 @@ impl ElicitationDialogState {
 
     /// Handle a character input for the current field.
     pub fn push_char(&mut self, c: char) {
-        let idx = self.field_idx;
-        if idx >= self.request.fields.len() {
-            return;
-        }
-        if matches!(
-            self.request.fields[idx].field_type,
-            ElicitationFieldType::String
-                | ElicitationFieldType::Integer
-                | ElicitationFieldType::Number
-        ) {
-            self.text_buffers[idx].push(c);
-        }
         // Boolean and Enum fields do not accept character input
+        if self.focused_accepts_text()
+            && let Some(buffer) = self.text_buffers.get_mut(self.field_idx)
+        {
+            buffer.push(c);
+        }
     }
 
     /// Delete last char in the current text buffer.
     pub fn pop_char(&mut self) {
-        let idx = self.field_idx;
-        if idx < self.text_buffers.len() {
-            self.text_buffers[idx].pop();
+        if let Some(buffer) = self.text_buffers.get_mut(self.field_idx) {
+            buffer.pop();
         }
     }
 
@@ -115,48 +107,51 @@ impl ElicitationDialogState {
     /// `MultiSelect` list.
     pub fn toggle_bool(&mut self) {
         let idx = self.field_idx;
-        if idx >= self.request.fields.len() {
+        let Some(field) = self.request.fields.get(idx) else {
             return;
-        }
-        if matches!(
-            self.request.fields[idx].field_type,
-            ElicitationFieldType::MultiSelect(_)
-        ) {
-            let cursor = self.enum_selections[idx];
-            if let Some(mark) = self.multi_marks[idx].get_mut(cursor) {
+        };
+        if matches!(field.field_type, ElicitationFieldType::MultiSelect(_)) {
+            if let Some(&cursor) = self.enum_selections.get(idx)
+                && let Some(mark) = self
+                    .multi_marks
+                    .get_mut(idx)
+                    .and_then(|m| m.get_mut(cursor))
+            {
                 *mark = !*mark;
             }
-        } else {
-            self.bool_values[idx] = !self.bool_values[idx];
+        } else if let Some(value) = self.bool_values.get_mut(idx) {
+            *value = !*value;
         }
     }
 
     /// Move enum selection down for current field.
     pub fn enum_next(&mut self) {
         let idx = self.field_idx;
-        if idx >= self.request.fields.len() {
+        let Some(field) = self.request.fields.get(idx) else {
             return;
-        }
+        };
         if let ElicitationFieldType::Enum(opts) | ElicitationFieldType::MultiSelect(opts) =
-            &self.request.fields[idx].field_type
+            &field.field_type
             && !opts.is_empty()
+            && let Some(selection) = self.enum_selections.get_mut(idx)
         {
-            self.enum_selections[idx] = (self.enum_selections[idx] + 1) % opts.len();
+            *selection = (*selection + 1) % opts.len();
         }
     }
 
     /// Move enum selection up for current field.
     pub fn enum_prev(&mut self) {
         let idx = self.field_idx;
-        if idx >= self.request.fields.len() {
+        let Some(field) = self.request.fields.get(idx) else {
             return;
-        }
+        };
         if let ElicitationFieldType::Enum(opts) | ElicitationFieldType::MultiSelect(opts) =
-            &self.request.fields[idx].field_type
+            &field.field_type
             && !opts.is_empty()
+            && let Some(selection) = self.enum_selections.get_mut(idx)
         {
             let n = opts.len();
-            self.enum_selections[idx] = (self.enum_selections[idx] + n - 1) % n;
+            *selection = (*selection + n - 1) % n;
         }
     }
 
@@ -167,14 +162,14 @@ impl ElicitationDialogState {
         for (i, field) in self.request.fields.iter().enumerate() {
             let value = match &field.field_type {
                 ElicitationFieldType::String => {
-                    let v = sanitize_field_value(&self.text_buffers[i]);
+                    let v = sanitize_field_value(self.text_buffers.get(i)?);
                     if v.is_empty() && field.required {
                         return None;
                     }
                     serde_json::Value::String(v)
                 }
                 ElicitationFieldType::Integer => {
-                    let v = self.text_buffers[i].trim();
+                    let v = self.text_buffers.get(i)?.trim();
                     if v.is_empty() {
                         if field.required {
                             return None;
@@ -185,7 +180,7 @@ impl ElicitationDialogState {
                     serde_json::Value::Number(n.into())
                 }
                 ElicitationFieldType::Number => {
-                    let v = self.text_buffers[i].trim();
+                    let v = self.text_buffers.get(i)?.trim();
                     if v.is_empty() {
                         if field.required {
                             return None;
@@ -197,22 +192,22 @@ impl ElicitationDialogState {
                         serde_json::Number::from_f64(n).unwrap_or(0i64.into()),
                     )
                 }
-                ElicitationFieldType::Boolean => serde_json::Value::Bool(self.bool_values[i]),
+                ElicitationFieldType::Boolean => serde_json::Value::Bool(*self.bool_values.get(i)?),
                 ElicitationFieldType::Enum(opts) => {
-                    let sel = self.enum_selections[i];
+                    let sel = *self.enum_selections.get(i)?;
                     if opts.is_empty() {
                         if field.required {
                             return None;
                         }
                         continue;
                     }
-                    serde_json::Value::String(sanitize_field_value(&opts[sel]))
+                    serde_json::Value::String(sanitize_field_value(opts.get(sel)?))
                 }
                 // An empty array is submitted as is: the question owner rejects it and asks again,
                 // so Enter on an empty list never silently cancels the dialog.
                 ElicitationFieldType::MultiSelect(opts) => serde_json::Value::Array(
                     opts.iter()
-                        .zip(&self.multi_marks[i])
+                        .zip(self.multi_marks.get(i)?)
                         .filter(|(_, marked)| **marked)
                         .map(|(opt, _)| serde_json::Value::String(sanitize_field_value(opt)))
                         .collect(),
@@ -314,7 +309,7 @@ pub fn render(state: &ElicitationDialogState, frame: &mut Frame, area: Rect, the
 
     // Split inner area: message, fields, buttons
     let field_rows = fields_total_height(&state.request);
-    let chunks = Layout::default()
+    let [message_area, _, fields_area, _, hint_area] = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Length(message_rows), // server message
@@ -323,17 +318,17 @@ pub fn render(state: &ElicitationDialogState, frame: &mut Frame, area: Rect, the
             Constraint::Length(1),            // blank
             Constraint::Length(1),            // hint line
         ])
-        .split(inner);
+        .areas(inner);
 
     // Server message
     let msg_para = Paragraph::new(message.as_str())
         .style(theme.assistant_message)
         .wrap(Wrap { trim: false });
-    frame.render_widget(msg_para, chunks[0]);
+    frame.render_widget(msg_para, message_area);
 
     // Fields
     if !state.request.fields.is_empty() {
-        render_fields(state, frame, chunks[2], theme);
+        render_fields(state, frame, fields_area, theme);
     }
 
     // Key hint
@@ -361,7 +356,7 @@ pub fn render(state: &ElicitationDialogState, frame: &mut Frame, area: Rect, the
     ]);
     let hint = Line::from(hint_spans);
     let hint_para = Paragraph::new(hint).alignment(Alignment::Center);
-    frame.render_widget(hint_para, chunks[4]);
+    frame.render_widget(hint_para, hint_area);
 }
 
 /// One line per checklist entry (`> [x] label`), cut with an ellipsis at `width` columns so a
@@ -415,11 +410,15 @@ fn render_fields(state: &ElicitationDialogState, frame: &mut Frame, area: Rect, 
         .collect();
     let rows = Layout::vertical(constraints).split(area);
 
-    for (i, field) in state.request.fields.iter().enumerate() {
-        if i >= rows.len() {
-            break;
-        }
-        let row = rows[i];
+    for (i, (field, &row)) in state.request.fields.iter().zip(rows.iter()).enumerate() {
+        let (Some(buffer), Some(&bool_value), Some(&selection), Some(marks)) = (
+            state.text_buffers.get(i),
+            state.bool_values.get(i),
+            state.enum_selections.get(i),
+            state.multi_marks.get(i),
+        ) else {
+            continue;
+        };
         let is_focused = i == state.field_idx;
 
         let name = sanitize_field_value(&field.name);
@@ -436,28 +435,24 @@ fn render_fields(state: &ElicitationDialogState, frame: &mut Frame, area: Rect, 
             ElicitationFieldType::String
             | ElicitationFieldType::Integer
             | ElicitationFieldType::Number => {
-                let buf = &state.text_buffers[i];
                 if is_focused {
-                    format!("{buf}▌")
+                    format!("{buffer}▌")
                 } else {
-                    buf.clone()
+                    buffer.clone()
                 }
             }
             ElicitationFieldType::Boolean => {
-                if state.bool_values[i] {
+                if bool_value {
                     "[x] Yes".to_owned()
                 } else {
                     "[ ] No".to_owned()
                 }
             }
             ElicitationFieldType::Enum(opts) => {
-                if opts.is_empty() {
-                    "(none)".to_owned()
-                } else {
-                    let sel = state.enum_selections[i];
-                    let opt = sanitize_field_value(&opts[sel.min(opts.len() - 1)]);
-                    format!("▼ {opt}")
-                }
+                opts.get(selection).or_else(|| opts.last()).map_or_else(
+                    || "(none)".to_owned(),
+                    |opt| format!("▼ {}", sanitize_field_value(opt)),
+                )
             }
             // MultiSelect is drawn line by line below, not as one string.
             _ => String::new(),
@@ -469,11 +464,11 @@ fn render_fields(state: &ElicitationDialogState, frame: &mut Frame, area: Rect, 
             reason = "label_width narrows a value whose domain-specific range is bounded at this conversion site"
         )]
         let label_width = (label.len() as u16).min(row.width / 2);
-        let field_chunks =
-            Layout::horizontal([Constraint::Length(label_width), Constraint::Min(1)]).split(row);
+        let [label_area, value_area] =
+            Layout::horizontal([Constraint::Length(label_width), Constraint::Min(1)]).areas(row);
 
         let label_para = Paragraph::new(Span::styled(label, label_style));
-        frame.render_widget(label_para, field_chunks[0]);
+        frame.render_widget(label_para, label_area);
 
         let value_style = if is_focused {
             Style::default().add_modifier(Modifier::UNDERLINED)
@@ -483,13 +478,13 @@ fn render_fields(state: &ElicitationDialogState, frame: &mut Frame, area: Rect, 
         let value_text = match &field.field_type {
             ElicitationFieldType::MultiSelect(opts) => Text::from(checklist_lines(
                 opts,
-                &state.multi_marks[i],
-                is_focused.then_some(state.enum_selections[i]),
-                usize::from(field_chunks[1].width),
+                marks,
+                is_focused.then_some(selection),
+                usize::from(value_area.width),
             )),
             _ => Text::from(Span::styled(value_str, value_style)),
         };
-        frame.render_widget(Paragraph::new(value_text), field_chunks[1]);
+        frame.render_widget(Paragraph::new(value_text), value_area);
     }
 }
 

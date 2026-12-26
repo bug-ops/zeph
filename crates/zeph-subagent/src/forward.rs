@@ -329,7 +329,8 @@ fn split_off_safe_prefix(buf: &mut String, holdback: usize) -> Option<String> {
         let natural_target = buf.floor_char_boundary(buf.len().saturating_sub(holdback));
         pem_safe_flush_target(buf, natural_target)
     };
-    let prefix = zeph_common::text::truncate_to_bytes_ref(buf, target);
+    let prefix =
+        zeph_common::text::truncate_to_bytes_ref(buf, zeph_common::text::ByteLimit::new(target));
     if prefix.is_empty() {
         return None;
     }

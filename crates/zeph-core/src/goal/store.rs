@@ -330,7 +330,8 @@ impl GoalRow {
 }
 
 /// In-memory `GoalStore` with the production schema, shared by tests across the crate.
-#[cfg(all(test, feature = "sqlite"))]
+#[cfg(test)]
+#[cfg(feature = "sqlite")]
 pub(crate) async fn in_memory_store() -> GoalStore {
     let pool = sqlx::SqlitePool::connect(":memory:").await.unwrap();
     sqlx::query(
@@ -355,7 +356,8 @@ pub(crate) async fn in_memory_store() -> GoalStore {
     }
 }
 
-#[cfg(all(test, feature = "sqlite"))]
+#[cfg(test)]
+#[cfg(feature = "sqlite")]
 mod tests {
     use std::assert_matches;
 

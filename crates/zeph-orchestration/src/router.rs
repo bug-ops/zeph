@@ -116,7 +116,7 @@ impl AgentRouter for RuleBasedRouter {
         }
 
         // Step 3: first available agent (unconditional fallback).
-        Some(available[0].name.clone())
+        available.first().map(|def| def.name.clone())
     }
 }
 

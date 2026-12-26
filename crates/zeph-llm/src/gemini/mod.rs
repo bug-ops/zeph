@@ -1,13 +1,14 @@
 // SPDX-FileCopyrightText: 2026 Andrei G <bug-ops>
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::sync::Arc;
 use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 use zeph_common::ToolCallId;
+use zeph_config::providers::DEFAULT_GEMINI_MODEL;
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 
@@ -31,6 +32,62 @@ const DEFAULT_BASE_URL: &str = "https://generativelanguage.googleapis.com";
 
 use zeph_config::GeminiThinkingLevel as ThinkingLevel;
 
+/// Documented value that skips validation for a `functionCall` whose signature is not known.
+const SKIP_SIGNATURE_VALIDATION: &str = "skip_thought_signature_validator";
+
+/// Bounds the signature store; an evicted call is sent with [`SKIP_SIGNATURE_VALIDATION`].
+const MAX_THOUGHT_SIGNATURES: usize = 512;
+
+/// Opaque signature Gemini attaches to a `functionCall`. It has no `Debug`, so it is never logged.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(transparent)]
+struct ThoughtSignature(String);
+
+/// Signatures of recent function calls by tool-call id, oldest evicted first.
+#[derive(Default)]
+struct ThoughtSignatures(parking_lot::Mutex<VecDeque<(ToolCallId, ThoughtSignature)>>);
+
+impl ThoughtSignatures {
+    fn record(&self, id: ToolCallId, signature: ThoughtSignature) {
+        let mut entries = self.0.lock();
+        if entries.len() == MAX_THOUGHT_SIGNATURES {
+            entries.pop_front();
+        }
+        entries.push_back((id, signature));
+    }
+
+    fn get(&self, id: &ToolCallId) -> Option<ThoughtSignature> {
+        let entries = self.0.lock();
+        let found = entries.iter().rev().find(|(known, _)| known == id);
+        found.map(|(_, signature)| signature.clone())
+    }
+}
+
+/// Gemini 3 and later reject a trailing model turn and an unsigned first `functionCall`. Only
+/// models still served by an older generation accept both: the API redirects `gemini-2.5-pro`
+/// and `gemini-2.5-flash` to Gemini 3, and unknown ids count as current.
+fn accepts_prefill_and_unsigned_calls(model: &str) -> bool {
+    ["gemini-1.", "gemini-2.0", "gemini-2.5-flash-lite"]
+        .iter()
+        .any(|prefix| model.starts_with(prefix))
+}
+
+/// The API's own call id, or a fresh one when it is missing or empty, or already taken: a repeated
+/// id would replay another call's signature and tool name.
+fn call_id(
+    api_id: Option<ToolCallId>,
+    taken: &[ToolUseRequest],
+    signatures: &ThoughtSignatures,
+) -> ToolCallId {
+    api_id
+        .filter(|id| {
+            !id.as_str().is_empty()
+                && taken.iter().all(|call| call.id != *id)
+                && signatures.get(id).is_none()
+        })
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string().into())
+}
+
 pub struct GeminiProvider {
     client: crate::http::NoRedirectClient,
     api_key: String,
@@ -51,6 +108,8 @@ pub struct GeminiProvider {
     /// tracking and provider selection can distinguish between multiple configured Gemini
     /// instances (#5892).
     provider_name: String,
+    /// Shared by clones, so a call recorded by one of them is replayed by all.
+    thought_signatures: Arc<ThoughtSignatures>,
 }
 
 impl fmt::Debug for GeminiProvider {
@@ -70,6 +129,7 @@ impl fmt::Debug for GeminiProvider {
             .field("thinking_budget", &self.thinking_budget)
             .field("include_thoughts", &self.include_thoughts)
             .field("provider_name", &self.provider_name)
+            .field("thought_signatures", &"<redacted>")
             .finish()
     }
 }
@@ -91,6 +151,7 @@ impl Clone for GeminiProvider {
             thinking_budget: self.thinking_budget,
             include_thoughts: self.include_thoughts,
             provider_name: self.provider_name.clone(),
+            thought_signatures: Arc::clone(&self.thought_signatures),
         }
     }
 }
@@ -113,6 +174,7 @@ impl GeminiProvider {
             thinking_budget: None,
             include_thoughts: None,
             provider_name: "gemini".to_owned(),
+            thought_signatures: Arc::default(),
         }
     }
 
@@ -250,7 +312,7 @@ impl GeminiProvider {
     /// use zeph_llm::gemini::GeminiProvider;
     /// use zeph_llm::http::llm_client;
     ///
-    /// let provider = GeminiProvider::new("key".into(), "gemini-2.5-flash".into(), 1024)
+    /// let provider = GeminiProvider::new("key".into(), "gemini-3.6-flash".into(), 1024)
     ///     .with_client(llm_client(60));
     /// ```
     #[must_use]
@@ -309,23 +371,65 @@ impl GeminiProvider {
         }
     }
 
-    fn build_request(&self, messages: &[Message]) -> GenerateContentRequest {
-        let (system_instruction, contents) = convert_messages(messages);
-        GenerateContentRequest {
+    /// [`convert_messages`] adjusted to what the configured model accepts.
+    fn build_contents(
+        &self,
+        messages: &[Message],
+    ) -> Result<(Option<GeminiContent>, Vec<GeminiContent>), LlmError> {
+        let (system_instruction, mut contents) = convert_messages(messages);
+        let current = !accepts_prefill_and_unsigned_calls(&self.model);
+        if current {
+            contents.pop_if(|c| c.role.as_deref() == Some("model"));
+            if contents.iter().all(GeminiContent::is_blank) {
+                return Err(LlmError::InvalidInput {
+                    provider: "gemini".into(),
+                    message: "no content to send: the request has no user turn".into(),
+                });
+            }
+        }
+        self.replay_thought_signatures(&mut contents, current);
+        Ok((system_instruction, contents))
+    }
+
+    /// Put each recorded signature back on its call. Only the first call of a step is validated,
+    /// so only that one gets [`SKIP_SIGNATURE_VALIDATION`] when its signature is unknown.
+    fn replay_thought_signatures(&self, contents: &mut [GeminiContent], required: bool) {
+        for content in contents {
+            let mut first_call = true;
+            for part in &mut content.parts {
+                let Some(call) = &part.function_call else {
+                    continue;
+                };
+                let recorded = call
+                    .id
+                    .as_ref()
+                    .and_then(|id| self.thought_signatures.get(id));
+                part.thought_signature = recorded.or_else(|| {
+                    (first_call && required)
+                        .then(|| ThoughtSignature(SKIP_SIGNATURE_VALIDATION.to_owned()))
+                });
+                first_call = false;
+            }
+        }
+    }
+
+    fn build_request(&self, messages: &[Message]) -> Result<GenerateContentRequest, LlmError> {
+        let (system_instruction, contents) = self.build_contents(messages)?;
+        Ok(GenerateContentRequest {
             system_instruction,
             contents,
             generation_config: Some(self.make_gen_config()),
             tools: None,
             tool_config: None,
-        }
+        })
     }
 
     fn build_tool_request(
         &self,
         messages: &[Message],
         tools: &[ToolDefinition],
-    ) -> GenerateContentRequest {
-        let (system_instruction, contents) = convert_messages(messages);
+    ) -> Result<GenerateContentRequest, LlmError> {
+        let (system_instruction, contents) = self.build_contents(messages)?;
         let declarations = convert_tool_definitions(tools);
         let (tools_field, tool_config) = if declarations.is_empty() {
             (None, None)
@@ -341,17 +445,17 @@ impl GeminiProvider {
                 }),
             )
         };
-        GenerateContentRequest {
+        Ok(GenerateContentRequest {
             system_instruction,
             contents,
             generation_config: Some(self.make_gen_config()),
             tools: tools_field,
             tool_config,
-        }
+        })
     }
 
     async fn send_request(&self, messages: &[Message]) -> Result<String, LlmError> {
-        let request = self.build_request(messages);
+        let request = self.build_request(messages)?;
         // Serialize once before the retry loop — avoids re-serializing on each attempt.
         let body_bytes = serde_json::to_vec(&request)?;
         let url = format!(
@@ -417,13 +521,14 @@ impl GeminiProvider {
             return Ok(ChatResponse::text(self.send_request(messages).await?));
         }
 
-        let request = self.build_tool_request(messages, tools);
+        let request = self.build_tool_request(messages, tools)?;
 
         // If declarations were all filtered out (e.g. unsupported schemas), fall back.
         let has_tools = request
             .tools
             .as_ref()
-            .is_some_and(|t| !t.is_empty() && !t[0].function_declarations.is_empty());
+            .and_then(|t| t.first())
+            .is_some_and(|t| !t.function_declarations.is_empty());
         if !has_tools {
             return Ok(ChatResponse::text(self.send_request(messages).await?));
         }
@@ -466,14 +571,14 @@ impl GeminiProvider {
             self.usage.record(Some(u.into()));
         }
 
-        parse_tool_response(resp)
+        parse_tool_response(resp, &self.thought_signatures)
     }
 
     async fn send_stream_request(
         &self,
         messages: &[Message],
     ) -> Result<reqwest::Response, LlmError> {
-        let request = self.build_request(messages);
+        let request = self.build_request(messages)?;
         let body_bytes = serde_json::to_vec(&request)?;
         let url = format!(
             "{}/v1beta/models/{}:streamGenerateContent?alt=sse",
@@ -592,7 +697,10 @@ fn parse_gemini_error(body: &str, status: reqwest::StatusCode) -> LlmError {
 // Tool response parsing
 // ---------------------------------------------------------------------------
 
-fn parse_tool_response(resp: GenerateContentResponse) -> Result<ChatResponse, LlmError> {
+fn parse_tool_response(
+    resp: GenerateContentResponse,
+    signatures: &ThoughtSignatures,
+) -> Result<ChatResponse, LlmError> {
     // Known limitation: only the first candidate is processed (issue #1640).
     // Gemini supports `candidateCount > 1`, but Zeph never requests multiple
     // candidates, so the remaining entries are unreachable in normal operation.
@@ -626,8 +734,12 @@ fn parse_tool_response(resp: GenerateContentResponse) -> Result<ChatResponse, Ll
             text_parts.push(text.to_owned());
         }
         if let Some(fc) = part.function_call {
+            let id = call_id(fc.id, &tool_calls, signatures);
+            if let Some(signature) = part.thought_signature {
+                signatures.record(id.clone(), signature);
+            }
             tool_calls.push(ToolUseRequest {
-                id: uuid::Uuid::new_v4().to_string().into(),
+                id,
                 name: fc.name.into(),
                 input: fc
                     .args
@@ -766,9 +878,9 @@ impl crate::schema::SchemaVisitor for GeminiNormalizeVisitor {
                     .iter()
                     .filter(|v| v.get("type").and_then(|t| t.as_str()) != Some("null"))
                     .collect();
-                if non_null.len() == 1 {
+                if let [only] = non_null.as_slice() {
                     // Option<T> pattern: replace node with non-null variant + nullable: true
-                    let mut replacement = non_null[0].clone();
+                    let mut replacement = (*only).clone();
                     if let Some(r) = replacement.as_object_mut() {
                         r.remove("anyOf");
                         r.remove("oneOf");
@@ -1059,9 +1171,10 @@ fn convert_message_parts(
                     content,
                 )));
             }
-            MessagePart::ToolUse { name, input, .. } => {
+            MessagePart::ToolUse { id, name, input } => {
                 result.push(GeminiPart {
                     function_call: Some(GeminiFunctionCall {
+                        id: Some(id.clone()),
                         name: name.clone(),
                         args: Some(input.clone()),
                     }),
@@ -1083,7 +1196,11 @@ fn convert_message_parts(
                 let key = if *is_error { "error" } else { "result" };
                 let response = serde_json::json!({ key: content });
                 result.push(GeminiPart {
-                    function_response: Some(GeminiFunctionResponse { name, response }),
+                    function_response: Some(GeminiFunctionResponse {
+                        id: Some(tool_use_id.clone()),
+                        name,
+                        response,
+                    }),
                     ..GeminiPart::default()
                 });
             }
@@ -1178,6 +1295,13 @@ struct GeminiContent {
     parts: Vec<GeminiPart>,
 }
 
+impl GeminiContent {
+    /// Only empty text, like the placeholder turn [`convert_messages`] puts before a model turn.
+    fn is_blank(&self) -> bool {
+        self.parts.iter().all(|p| p.text.as_deref() == Some(""))
+    }
+}
+
 #[derive(Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct GeminiPart {
@@ -1192,6 +1316,8 @@ struct GeminiPart {
     function_call: Option<GeminiFunctionCall>,
     #[serde(skip_serializing_if = "Option::is_none")]
     function_response: Option<GeminiFunctionResponse>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    thought_signature: Option<ThoughtSignature>,
 }
 
 impl GeminiPart {
@@ -1210,6 +1336,9 @@ struct GeminiInlineData {
 
 #[derive(Serialize, Deserialize)]
 struct GeminiFunctionCall {
+    /// Sent back in the call and in its response; also the key of the call's signature.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    id: Option<ToolCallId>,
     name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     args: Option<serde_json::Value>,
@@ -1217,6 +1346,8 @@ struct GeminiFunctionCall {
 
 #[derive(Serialize, Deserialize)]
 struct GeminiFunctionResponse {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    id: Option<ToolCallId>,
     name: String,
     response: serde_json::Value,
 }
@@ -1558,10 +1689,9 @@ impl LlmProvider for GeminiProvider {
 
     fn list_models(&self) -> Vec<String> {
         let mut models = vec![
-            "gemini-2.5-pro".to_owned(),
-            "gemini-2.0-flash".to_owned(),
-            "gemini-1.5-pro".to_owned(),
-            "gemini-1.5-flash".to_owned(),
+            DEFAULT_GEMINI_MODEL.to_owned(),
+            "gemini-3.8-flash".to_owned(),
+            "gemini-3.5-flash-lite".to_owned(),
         ];
         if let Some(ref em) = self.embedding_model {
             models.push(em.clone());
@@ -1583,13 +1713,15 @@ impl LlmProvider for GeminiProvider {
         tools: &[ToolDefinition],
         _stream: bool,
     ) -> serde_json::Value {
-        if tools.is_empty() {
-            let request = self.build_request(messages);
-            serde_json::to_value(&request).unwrap_or(serde_json::Value::Null)
+        let request = if tools.is_empty() {
+            self.build_request(messages)
         } else {
-            let request = self.build_tool_request(messages, tools);
-            serde_json::to_value(&request).unwrap_or(serde_json::Value::Null)
-        }
+            self.build_tool_request(messages, tools)
+        };
+        request
+            .ok()
+            .and_then(|request| serde_json::to_value(&request).ok())
+            .unwrap_or(serde_json::Value::Null)
     }
 }
 

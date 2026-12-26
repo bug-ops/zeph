@@ -30,9 +30,7 @@ use tokenizers::Tokenizer;
 use crate::error::LlmError;
 
 use super::candle::validate_safetensors;
-use super::{
-    CHUNK_OVERLAP_TOKENS, ClassificationResult, ClassifierBackend, MAX_CHUNK_CONTENT_TOKENS,
-};
+use super::{ClassificationResult, ClassifierBackend, overlapping_chunks};
 
 struct ThreeClassInner {
     model: DebertaV2SeqClassificationModel,
@@ -202,22 +200,19 @@ impl CandleThreeClassClassifier {
             });
         }
 
-        let ids = if ids.len() >= 2
-            && ids[0] == inner.cls_token_id
-            && ids[ids.len() - 1] == inner.sep_token_id
-        {
-            &ids[1..ids.len() - 1]
-        } else {
-            ids
+        let ids = match ids {
+            [first, body @ .., last]
+                if *first == inner.cls_token_id && *last == inner.sep_token_id =>
+            {
+                body
+            }
+            _ => ids,
         };
 
         // Aggregate: most-misaligned chunk wins (same logic as binary classifier's positive win).
         let mut best_positive: Option<ClassificationResult> = None;
         let mut best_overall: Option<ClassificationResult> = None;
-        let mut start = 0usize;
-        while start < ids.len() {
-            let end = (start + MAX_CHUNK_CONTENT_TOKENS).min(ids.len());
-            let content = &ids[start..end];
+        for content in overlapping_chunks(ids) {
             let mut framed = Vec::with_capacity(content.len() + 2);
             framed.push(inner.cls_token_id);
             framed.extend_from_slice(content);
@@ -237,10 +232,6 @@ impl CandleThreeClassClassifier {
             if is_better_overall {
                 best_overall = Some(result);
             }
-            if end == ids.len() {
-                break;
-            }
-            start = end.saturating_sub(CHUNK_OVERLAP_TOKENS);
         }
 
         Ok(best_positive

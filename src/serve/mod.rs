@@ -519,7 +519,8 @@ fn check_acp_http_port_clash(http_addr: SocketAddr, acp_http_bind: &str) -> anyh
     Ok(())
 }
 
-#[cfg(all(test, feature = "acp-http"))]
+#[cfg(test)]
+#[cfg(feature = "acp-http")]
 mod guard_tests {
     use super::{check_acp_auth_guard, check_acp_http_port_clash};
 

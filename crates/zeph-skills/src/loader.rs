@@ -320,20 +320,14 @@ fn collect_block_scalar<'a>(
         // join non-blank runs with spaces and blank lines become paragraph breaks.
         let parts: Vec<&str> = raw_parts.iter().map(|s| s.trim()).collect();
         let mut result = String::new();
-        let mut i = 0;
-        while i < parts.len() {
-            if parts[i].is_empty() {
+        for run in parts.chunk_by(|a, b| !a.is_empty() && !b.is_empty()) {
+            if run == [""] {
                 result.push('\n');
-                i += 1;
             } else {
-                let start = i;
-                while i < parts.len() && !parts[i].is_empty() {
-                    i += 1;
-                }
                 if !result.is_empty() && !result.ends_with('\n') {
                     result.push(' ');
                 }
-                result.push_str(&parts[start..i].join(" "));
+                result.push_str(&run.join(" "));
             }
         }
         result.trim().to_string()

@@ -376,7 +376,7 @@ impl<C: Channel> Agent<C> {
         let provider_temperature = entry
             .candle
             .as_ref()
-            .map(|c| c.generation.temperature as f32);
+            .map(|c| c.generation.temperature.get() as f32);
         #[expect(
             clippy::cast_possible_truncation,
             reason = "provider_top_p narrows a value whose domain-specific range is bounded at this conversion site"

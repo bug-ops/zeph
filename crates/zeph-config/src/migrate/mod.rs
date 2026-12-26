@@ -7,6 +7,7 @@
 //! Missing sections and keys are added as `# key = default_value` comments so users can discover
 //! and enable them without hunting through documentation.
 
+use regex::Regex;
 use toml_edit::{Array, DocumentMut, Item, Table, Value};
 
 // ── Submodules: migration steps grouped by subsystem (#4874) ─────────────────────────────────────
@@ -23,6 +24,20 @@ mod serve;
 mod session;
 mod subagent;
 mod tools;
+
+/// Regex matching the `[section]` header line with its optional comment and line break, so that
+/// subtables such as `[section.sub]` do not match.
+#[expect(
+    clippy::expect_used,
+    reason = "a constant frame around an escaped name always compiles"
+)]
+fn section_header_regex(section: &str) -> Regex {
+    Regex::new(&format!(
+        r"(?m)^[ \t]*\[{}\][ \t]*(?:#[^\r\n]*)?\r?\n",
+        regex::escape(section)
+    ))
+    .expect("static pattern")
+}
 
 pub use acp_models::migrate_acp_model_keys;
 pub use features::{
@@ -80,8 +95,9 @@ pub use memory::{
 };
 pub use plugins::migrate_plugins_reputation_config;
 pub use security::{
-    migrate_security_provider_refs, migrate_trajectory_inheritance_factor,
-    migrate_trajectory_tool_pairs, migrate_unattended_confirmation,
+    migrate_pii_ner_max_bytes, migrate_pii_wizard_opt_out, migrate_security_provider_refs,
+    migrate_trajectory_inheritance_factor, migrate_trajectory_tool_pairs,
+    migrate_unattended_confirmation,
 };
 pub use serve::migrate_serve_config;
 pub use session::{
@@ -245,11 +261,6 @@ impl ConfigMigrator {
     ///
     /// Returns `MigrateError::Parse` if the user's TOML is invalid.
     /// Returns `MigrateError::Reference` if the embedded reference TOML cannot be parsed.
-    ///
-    /// # Panics
-    ///
-    /// Never panics in practice; `.expect("checked")` is unreachable because `is_table()` is
-    /// verified on the same `ref_item` immediately before calling `as_table()`.
     pub fn migrate(&self, user_toml: &str) -> Result<MigrationResult, MigrateError> {
         let reference_doc = self
             .reference_src
@@ -265,8 +276,7 @@ impl ConfigMigrator {
 
         // Walk the reference top-level keys.
         for (key, ref_item) in reference_doc.as_table() {
-            if ref_item.is_table() {
-                let ref_table = ref_item.as_table().expect("is_table checked above");
+            if let Some(ref_table) = ref_item.as_table() {
                 if user_doc.contains_key(key) {
                     // Section exists — merge missing sub-keys.
                     if let Some(user_table) = user_doc.get_mut(key).and_then(Item::as_table_mut) {
@@ -725,7 +735,7 @@ fn reorder_sections(toml_str: &str, canonical_order: &[&str]) -> String {
     let mut emitted: Vec<bool> = vec![false; section_map.len()];
 
     for &canon in canonical_order {
-        for (idx, &(header, content)) in section_map.iter().enumerate() {
+        for (&(header, content), done) in section_map.iter().zip(&mut emitted) {
             let section_name = extract_section_name(header);
             let top_level = section_name
                 .split('.')
@@ -733,16 +743,16 @@ fn reorder_sections(toml_str: &str, canonical_order: &[&str]) -> String {
                 .unwrap_or("")
                 .trim_start_matches('#')
                 .trim();
-            if top_level == canon && !emitted[idx] {
+            if top_level == canon && !*done {
                 out.push_str(content);
-                emitted[idx] = true;
+                *done = true;
             }
         }
     }
 
     // Append sections not in canonical order.
-    for (idx, &(_, content)) in section_map.iter().enumerate() {
-        if !emitted[idx] {
+    for (&(_, content), &done) in section_map.iter().zip(&emitted) {
+        if !done {
             out.push_str(content);
         }
     }
@@ -869,24 +879,24 @@ use steps::{
     MigrateOrchestrationAssetSensitivity, MigrateOrchestrationCommandConfig,
     MigrateOrchestrationEnsemble, MigrateOrchestrationIdleTimeout, MigrateOrchestrationPersistence,
     MigrateOrchestrationWholePlanVerifierTimeout, MigrateOrchestratorProvider, MigrateOtelFilter,
-    MigrateOverflowMaxPerCallOverride, MigratePiiFilterNames, MigratePlannerMaxTokensDefault,
-    MigratePlannerModelToProvider, MigratePluginsReputationConfig,
-    MigratePolicyProviderAndUtilityWindow, MigrateProviderMaxConcurrent, MigrateQdrantApiKey,
-    MigrateQdrantTimeoutSecs, MigrateQualityConfig, MigrateRateLimitAdvisory,
-    MigrateRetiredClaudeSonnetModel, MigrateSandboxConfig, MigrateSandboxEgressFilter,
-    MigrateSchedulerDaemon, MigrateSearchConfig, MigrateSecretMaskingConfig,
-    MigrateSecurityProviderRefs, MigrateServeConfig, MigrateSessionPersistProviderOverrides,
-    MigrateSessionPersistenceConfig, MigrateSessionProviderPersistence, MigrateSessionRecapConfig,
-    MigrateSessionResumeConfig, MigrateShadowSentinelConfig, MigrateShellCheckpointsConfig,
-    MigrateShellRiskChainWindowTurns, MigrateShellTransactional, MigrateSkillStateConfig,
-    MigrateSkillTrustRequireCheck, MigrateSkillsRegistry, MigrateSttToProvider,
-    MigrateSupervisorConfig, MigrateTelegramAllowedUserIds,
-    MigrateTelegramExpandableBlockquoteConfig, MigrateTelemetryConfig,
-    MigrateToolsCompressionConfig, MigrateTraceMetadata, MigrateTrajectoryInheritanceFactor,
-    MigrateTrajectoryToolPairs, MigrateTuiDelights, MigrateTuiMouse, MigrateTuiPanelSizing,
-    MigrateTuiThemeConfig, MigrateTuiThemeDefaults, MigrateUnattendedConfirmation,
-    MigrateUtilityHighGainTools, MigrateVigilConfig, MigrateWorktreeConfig,
-    MigrateWorktreeGitTimeout, MigrateWorktreeQuotaFields,
+    MigrateOverflowMaxPerCallOverride, MigratePiiFilterNames, MigratePiiNerMaxBytes,
+    MigratePiiWizardOptOut, MigratePlannerMaxTokensDefault, MigratePlannerModelToProvider,
+    MigratePluginsReputationConfig, MigratePolicyProviderAndUtilityWindow,
+    MigrateProviderMaxConcurrent, MigrateQdrantApiKey, MigrateQdrantTimeoutSecs,
+    MigrateQualityConfig, MigrateRateLimitAdvisory, MigrateRetiredClaudeSonnetModel,
+    MigrateSandboxConfig, MigrateSandboxEgressFilter, MigrateSchedulerDaemon, MigrateSearchConfig,
+    MigrateSecretMaskingConfig, MigrateSecurityProviderRefs, MigrateServeConfig,
+    MigrateSessionPersistProviderOverrides, MigrateSessionPersistenceConfig,
+    MigrateSessionProviderPersistence, MigrateSessionRecapConfig, MigrateSessionResumeConfig,
+    MigrateShadowSentinelConfig, MigrateShellCheckpointsConfig, MigrateShellRiskChainWindowTurns,
+    MigrateShellTransactional, MigrateSkillStateConfig, MigrateSkillTrustRequireCheck,
+    MigrateSkillsRegistry, MigrateSttToProvider, MigrateSupervisorConfig,
+    MigrateTelegramAllowedUserIds, MigrateTelegramExpandableBlockquoteConfig,
+    MigrateTelemetryConfig, MigrateToolsCompressionConfig, MigrateTraceMetadata,
+    MigrateTrajectoryInheritanceFactor, MigrateTrajectoryToolPairs, MigrateTuiDelights,
+    MigrateTuiMouse, MigrateTuiPanelSizing, MigrateTuiThemeConfig, MigrateTuiThemeDefaults,
+    MigrateUnattendedConfirmation, MigrateUtilityHighGainTools, MigrateVigilConfig,
+    MigrateWorktreeConfig, MigrateWorktreeGitTimeout, MigrateWorktreeQuotaFields,
 };
 
 /// Ordered registry of all sequential migration steps.
@@ -1161,6 +1171,11 @@ pub static MIGRATIONS: std::sync::LazyLock<Vec<Box<dyn Migration + Send + Sync>>
             Box::new(MigrateUnattendedConfirmation),
             // Step 127 — remove the dead [security.trajectory] subagent_inheritance_factor
             Box::new(MigrateTrajectoryInheritanceFactor),
+            // Step 128 — remove the wizard-written pii_enabled = false (#7516).
+            // Must stay before the rename below, which removes the key this step looks for.
+            Box::new(MigratePiiWizardOptOut),
+            // Step 129 — rename [classifiers] pii_ner_max_chars to pii_ner_max_bytes (#7053)
+            Box::new(MigratePiiNerMaxBytes),
         ]
     });
 

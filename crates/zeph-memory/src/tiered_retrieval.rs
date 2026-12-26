@@ -254,11 +254,16 @@ async fn escalation_loop(
             && let Some(next_tier) = intent.escalate()
         {
             let (evidence_len, _) = budget_prefix(&candidates, effective_budget);
+            #[expect(
+                clippy::indexing_slicing,
+                reason = "budget_prefix returns a count of leading candidates"
+            )]
+            let evidence = &candidates[..evidence_len];
             let sufficient = validate_evidence(
                 validator_provider,
                 query,
-                &candidates[..evidence_len],
-                config.validation_threshold,
+                evidence,
+                config.validation_threshold.get(),
                 config.validator_timeout_secs,
             )
             .await;
@@ -382,11 +387,11 @@ async fn score_candidates(
         return Ok(candidates);
     }
 
-    let total_weight = config.similarity_weight
-        + config.recency_weight
-        + config.tfidf_weight
-        + config.cognitive_signal_weight
-        + config.tier_boost_weight;
+    let total_weight = config.similarity_weight.get()
+        + config.recency_weight.get()
+        + config.tfidf_weight.get()
+        + config.cognitive_signal_weight.get()
+        + config.tier_boost_weight.get();
 
     if total_weight < f64::EPSILON {
         tracing::debug!("score_candidates: all signal weights are zero, returning original order");
@@ -401,14 +406,14 @@ async fn score_candidates(
     // Fetch timestamps and tiers only when their respective signals are active.
     let (timestamps_res, tiers_res) = tokio::join!(
         async {
-            if config.recency_weight > 0.0 {
+            if config.recency_weight.get() > 0.0 {
                 memory.sqlite().message_timestamps(&ids).await
             } else {
                 Ok(HashMap::new())
             }
         },
         async {
-            if config.tier_boost_weight > 0.0 {
+            if config.tier_boost_weight.get() > 0.0 {
                 memory.sqlite().fetch_tiers(&ids).await
             } else {
                 Ok(HashMap::new())
@@ -425,7 +430,7 @@ async fn score_candidates(
     });
 
     // Fetch access counts for cognitive signal.
-    let access_counts: HashMap<MessageId, i64> = if config.cognitive_signal_weight > 0.0 {
+    let access_counts: HashMap<MessageId, i64> = if config.cognitive_signal_weight.get() > 0.0 {
         memory
             .sqlite()
             .message_access_counts(&ids)
@@ -438,7 +443,7 @@ async fn score_candidates(
         HashMap::new()
     };
 
-    let tfidf_scores = if config.tfidf_weight > 0.0 {
+    let tfidf_scores = if config.tfidf_weight.get() > 0.0 {
         compute_tfidf_scores(query, &candidates)
     } else {
         vec![0.0_f64; candidates.len()]
@@ -457,14 +462,14 @@ async fn score_candidates(
             let msg_id = MessageId(recalled.message.metadata.db_id.unwrap_or(0));
 
             let similarity = f64::from(recalled.score);
-            let recency = if config.recency_weight > 0.0 && config.recency_half_life_days > 0 {
+            let recency = if config.recency_weight.get() > 0.0 && config.recency_half_life_days > 0 {
                 let ts = timestamps.get(&msg_id).copied().unwrap_or(now_secs);
                 compute_recency(ts, now_secs, config.recency_half_life_days)
             } else {
                 0.0
             };
 
-            let cognitive = if config.cognitive_signal_weight > 0.0 && max_access > 0 {
+            let cognitive = if config.cognitive_signal_weight.get() > 0.0 && max_access > 0 {
                 let count = access_counts.get(&msg_id).copied().unwrap_or(0);
                 // Both are i64; precision loss is acceptable for a normalized ratio.
                 #[expect(clippy::cast_precision_loss, reason = "ratio uses approximate floating-point values for ranking, display, or telemetry, where integer precision is not part of the contract")]
@@ -474,10 +479,10 @@ async fn score_candidates(
                 0.0
             };
 
-            let tier_signal = if config.tier_boost_weight > 0.0 {
+            let tier_signal = if config.tier_boost_weight.get() > 0.0 {
                 let tier = tiers.get(&msg_id).map_or("episodic", String::as_str);
                 if tier == "semantic" {
-                    config.semantic_tier_boost
+                    config.semantic_tier_boost.get()
                 } else {
                     0.0
                 }
@@ -485,11 +490,11 @@ async fn score_candidates(
                 0.0
             };
 
-            let final_score = config.similarity_weight * similarity
-                + config.recency_weight * recency
-                + config.tfidf_weight * tfidf
-                + config.cognitive_signal_weight * cognitive
-                + config.tier_boost_weight * tier_signal;
+            let final_score = config.similarity_weight.get() * similarity
+                + config.recency_weight.get() * recency
+                + config.tfidf_weight.get() * tfidf
+                + config.cognitive_signal_weight.get() * cognitive
+                + config.tier_boost_weight.get() * tier_signal;
 
             RecalledMessage {
                 // f64 → f32: deliberate truncation, score precision is adequate.
@@ -583,7 +588,7 @@ fn compute_tfidf_scores(query: &str, candidates: &[RecalledMessage]) -> Vec<f64>
         // IDF with smoothing.
         let idf = ((n - df + 0.5) / (df + 0.5) + 1.0).ln();
 
-        for (i, doc) in docs.iter().enumerate() {
+        for (score, doc) in scores.iter_mut().zip(&docs) {
             #[expect(
                 clippy::cast_precision_loss,
                 reason = "dl uses approximate floating-point values for ranking, display, or telemetry, where integer precision is not part of the contract"
@@ -595,7 +600,7 @@ fn compute_tfidf_scores(query: &str, candidates: &[RecalledMessage]) -> Vec<f64>
             )]
             let tf = doc.iter().filter(|t| *t == term).count() as f64;
             let bm25_tf = (tf * (K1 + 1.0)) / (tf + K1 * (1.0 - B + B * dl / avg_dl));
-            scores[i] += idf * bm25_tf;
+            *score += idf * bm25_tf;
         }
     }
 
@@ -888,7 +893,7 @@ mod tests {
             // similarity_weight = 1.0 activates the scoring formula; candidates provided in
             // ascending score order to verify that sort_by reorders them descending.
             let config = TieredRetrievalConfig {
-                similarity_weight: 1.0,
+                similarity_weight: const { zeph_config::NonNegativeF64::literal(1.0) },
                 ..TieredRetrievalConfig::default()
             };
             let candidates = vec![
@@ -943,11 +948,11 @@ mod tests {
                 .expect("mock_semantic_memory");
             // All weights zero: score_candidates must return candidates unchanged.
             let config = TieredRetrievalConfig {
-                similarity_weight: 0.0,
-                recency_weight: 0.0,
-                tfidf_weight: 0.0,
-                cognitive_signal_weight: 0.0,
-                tier_boost_weight: 0.0,
+                similarity_weight: const { zeph_config::NonNegativeF64::literal(0.0) },
+                recency_weight: const { zeph_config::NonNegativeF64::literal(0.0) },
+                tfidf_weight: const { zeph_config::NonNegativeF64::literal(0.0) },
+                cognitive_signal_weight: const { zeph_config::NonNegativeF64::literal(0.0) },
+                tier_boost_weight: const { zeph_config::NonNegativeF64::literal(0.0) },
                 ..TieredRetrievalConfig::default()
             };
             let candidates = vec![
@@ -972,13 +977,13 @@ mod tests {
     #[test]
     fn tiered_retrieval_config_signal_weight_defaults() {
         let cfg = TieredRetrievalConfig::default();
-        assert!((cfg.similarity_weight - 1.0).abs() < f64::EPSILON);
-        assert!(cfg.recency_weight.abs() < f64::EPSILON);
+        assert!((cfg.similarity_weight.get() - 1.0).abs() < f64::EPSILON);
+        assert!(cfg.recency_weight.get().abs() < f64::EPSILON);
         assert_eq!(cfg.recency_half_life_days, 7);
-        assert!(cfg.tfidf_weight.abs() < f64::EPSILON);
-        assert!(cfg.cognitive_signal_weight.abs() < f64::EPSILON);
-        assert!(cfg.tier_boost_weight.abs() < f64::EPSILON);
-        assert!((cfg.semantic_tier_boost - 1.0).abs() < f64::EPSILON);
+        assert!(cfg.tfidf_weight.get().abs() < f64::EPSILON);
+        assert!(cfg.cognitive_signal_weight.get().abs() < f64::EPSILON);
+        assert!(cfg.tier_boost_weight.get().abs() < f64::EPSILON);
+        assert!((cfg.semantic_tier_boost.get() - 1.0).abs() < f64::EPSILON);
     }
 
     #[test]
@@ -1285,7 +1290,7 @@ mod tests {
         let config = TieredRetrievalConfig {
             enabled: true,
             validation_enabled: true,
-            validation_threshold: 0.6,
+            validation_threshold: const { zeph_config::UnitClosed::literal(0.6) },
             max_escalations: 2,
             ..TieredRetrievalConfig::default()
         };
@@ -1346,7 +1351,7 @@ mod tests {
         let config = TieredRetrievalConfig {
             enabled: true,
             validation_enabled: true,
-            validation_threshold: 0.6,
+            validation_threshold: const { zeph_config::UnitClosed::literal(0.6) },
             max_escalations: 1,
             validator_timeout_secs: 5,
             ..TieredRetrievalConfig::default()
@@ -1402,7 +1407,7 @@ mod tests {
         let config = TieredRetrievalConfig {
             enabled: true,
             validation_enabled: true,
-            validation_threshold: 0.6,
+            validation_threshold: const { zeph_config::UnitClosed::literal(0.6) },
             max_escalations: 1,
             ..TieredRetrievalConfig::default()
         };
@@ -1517,7 +1522,7 @@ mod tests {
         let config = TieredRetrievalConfig {
             enabled: true,
             validation_enabled: true,
-            validation_threshold: 0.6,
+            validation_threshold: const { zeph_config::UnitClosed::literal(0.6) },
             max_escalations: 1,
             ..TieredRetrievalConfig::default()
         };

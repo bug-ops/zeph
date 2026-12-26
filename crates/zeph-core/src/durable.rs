@@ -380,22 +380,23 @@ impl PayloadCipher for XChaCha20Poly1305Cipher {
     }
 
     fn open(&self, sealed: &[u8], aad: &PayloadAad) -> Result<Vec<u8>, CipherError> {
+        let too_short = || CipherError::Malformed {
+            context: "sealed blob shorter than key-id + nonce + tag",
+        };
         if sealed.len() < MIN_SEALED_LEN {
-            return Err(CipherError::Malformed {
-                context: "sealed blob shorter than key-id + nonce + tag",
-            });
+            return Err(too_short());
         }
-        let key_id = sealed[0];
+        let (header, ciphertext) = sealed.split_at_checked(NONCE_END).ok_or_else(too_short)?;
+        let (&[key_id], nonce) = header
+            .split_first_chunk::<KEY_ID_LEN>()
+            .ok_or_else(too_short)?;
         let cipher = self
             .select(key_id)
             .ok_or(CipherError::UnknownKeyId { key_id })?;
 
-        let nonce = XNonce::try_from(&sealed[KEY_ID_LEN..NONCE_END]).map_err(|_| {
-            CipherError::Malformed {
-                context: "nonce slice is not exactly NONCE_LEN bytes",
-            }
+        let nonce = XNonce::try_from(nonce).map_err(|_| CipherError::Malformed {
+            context: "nonce slice is not exactly NONCE_LEN bytes",
         })?;
-        let ciphertext = &sealed[NONCE_END..];
         let aad_bytes = aad.canonical_bytes();
 
         cipher

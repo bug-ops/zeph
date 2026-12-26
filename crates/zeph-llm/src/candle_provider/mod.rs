@@ -72,7 +72,7 @@ pub use candle_core::Device;
 
 use std::time::Duration;
 use tokenizers::Tokenizer;
-use zeph_common::text::truncate_to_bytes_ref;
+use zeph_common::text::{ByteLimit, truncate_to_bytes_ref};
 
 use crate::error::LlmError;
 
@@ -332,7 +332,7 @@ impl LlmProvider for CandleProvider {
         let mut chunks: Vec<Result<StreamChunk, LlmError>> = Vec::new();
         let mut rest = text.as_str();
         while !rest.is_empty() {
-            let chunk = truncate_to_bytes_ref(rest, 32);
+            let chunk = truncate_to_bytes_ref(rest, ByteLimit::new(32));
             chunks.push(Ok(StreamChunk::Content(chunk.to_string())));
             rest = rest.get(chunk.len()..).unwrap_or_default();
         }

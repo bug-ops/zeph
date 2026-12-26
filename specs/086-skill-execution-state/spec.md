@@ -619,7 +619,34 @@ sufficient.
 | SC-007 | Turn-boundary test | `last_batch_tool_call_ids` empty at iteration 0 of a new turn; a patch there cannot clear a prior turn's batch |
 | SC-008 | Render identity-skip test | No `push_message`/`recompute_prompt_tokens` call when the rendered block is unchanged from the installed one |
 | SC-009 | Multi-active-skill test | Exactly one `SkillExecutionState` exists when 2+ state-declaring skills are active; excluded skills are logged |
-| SC-010 | `zeph-bench` A/B gate (**deferred**, D9/T010) | `skill-audit` in state mode vs. history mode: cumulative tokens and task success measured within a single continuous session (not across a reload); **includes at least one local-model (Ollama) run**, replace layout only; ships with `[skills.state] enabled = false`, so the gate stays open until this runs |
+| SC-010 | `zeph-bench` A/B gate (D9/T010, **not met**: no improvement) | `skill-audit` in state mode vs. history mode: cumulative tokens and task success measured within a single continuous session (not across a reload); **includes at least one local-model (Ollama) run**, replace layout only; ships with `[skills.state] enabled = false`, and the default changes only if this gate shows an improvement |
+
+### SC-010 measurement (#6879, 2026-12-26)
+
+Verdict: **no improvement**. `[skills.state] enabled` stays `false`.
+
+Setup: `zeph bench skill-state`, model `mimo-v2.6:9b` on local Ollama, embeddings
+`embeddinggemma-2:740m`, `replace` layout, temperature 0, 5 runs per arm (10 in total), run
+timeout 1500 s, `skill-audit` `SKILL.md` SHA-256
+`2db7124e1d72cc5b9519b90036c42cd90fde4ae290a5e988c62d7ceb893d591e`, 20 verdicts per run.
+
+| median [min, max] | state (4/5 runs completed) | history (5/5 runs completed) |
+|---|---|---|
+| input tokens | 61533 [51397, 63568] | 22300 [22245, 26500] |
+| output tokens | 4699 [4010, 4983] | 2199 [2138, 3050] |
+| LLM calls | 9 [8, 9] | 5 [5, 5] |
+| tool calls | 17 [16, 20] | 13 [13, 22] |
+| accepted patches | 1 [1, 2] | 0 [0, 0] |
+| rejected patches | 0 [0, 2] | 0 [0, 0] |
+| cleared tool results | 1 [1, 2] | 0 [0, 0] |
+| correct verdicts | 16 [7, 17] | 16 [13, 17] |
+| all skills audited | 3/4 | 5/5 |
+
+- The failed state run lost a model request (600 s request timeout, shared machine). It was not
+  rerun and is left out of the medians
+- The arms differ in completed runs, so the medians alone would not support a token saving; here
+  the state arm used more tokens and more LLM calls in any case
+- This covers one local model and one skill. It says nothing about other models
 
 ---
 
@@ -816,11 +843,18 @@ sufficient.
 - Add the coverage-status row (status `Untested`)
 - Dependencies: T001, T005, T006, T007
 
-### T010: `zeph-bench` A/B harness (gating) — deferred (D9, user decision)
+### T010: `zeph-bench` A/B harness (gating) — done (#6879), gate not met
 
 - Implement the state-mode-vs-history-mode A/B for `skill-audit` (cumulative tokens, task
   success), single continuous session per run, at least one local-model (Ollama) run (SC-010)
 - Dependencies: T009
+- Harness: `zeph bench skill-state` ([[034-zeph-bench/spec]] FR-014 to FR-017). Ten generated
+  skills with planted defects give 20 verdicts per run (spec `PASS` or not, security
+  `SAFE`/`WARN`/`FAIL`)
+- Both arms start from default settings with tool-pair summarization disabled
+  (`tool_call_cutoff` out of reach), because it adds model calls whose output neither arm reads
+- One model is one data point: it does not close SC-010 for other models, and a model that fails
+  in both arms leaves the result inconclusive
 
 ---
 

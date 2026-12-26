@@ -238,7 +238,10 @@ impl FilterStats {
             if trimmed.len() > 60 {
                 format!(
                     " `{}…`",
-                    zeph_common::text::truncate_to_bytes_ref(trimmed, 57)
+                    zeph_common::text::truncate_to_bytes_ref(
+                        trimmed,
+                        zeph_common::text::ByteLimit::new(57)
+                    )
                 )
             } else {
                 format!(" `{trimmed}`")

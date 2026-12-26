@@ -1,11 +1,5 @@
 // SPDX-FileCopyrightText: 2026 Andrei G <bug-ops>
 // SPDX-License-Identifier: MIT OR Apache-2.0
-#![expect(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    reason = "Fixture failures should fail the test immediately."
-)]
-
 //! Holdout acceptance tests for the Claude SDK migration (#7277, #7275, #7276, #7034).
 //! Merge into `crates/zeph-llm/tests/` after the developer's first green run.
 

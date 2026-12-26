@@ -54,12 +54,14 @@ pub fn doom_loop_hash(content: &str) -> u64 {
     reason = "start and bracket offsets come from find on the same string"
 )]
 fn hash_tool_result_in_place(hasher: &mut impl std::hash::Hasher, rest: &mut &str, start: usize) {
-    hasher.write(&rest.as_bytes()[..start]);
-    if let Some(end) = rest[start..].find(']') {
+    let current: &str = rest;
+    let (head, tag) = current.split_at(start);
+    hasher.write(head.as_bytes());
+    if let Some(end) = tag.find(']') {
         hasher.write(b"[tool_result]");
-        *rest = &rest[start + end + 1..];
+        *rest = &tag[end + 1..];
     } else {
-        hasher.write(&rest.as_bytes()[start..]);
+        hasher.write(tag.as_bytes());
         *rest = "";
     }
 }
@@ -69,27 +71,30 @@ fn hash_tool_result_in_place(hasher: &mut impl std::hash::Hasher, rest: &mut &st
     reason = "start and bracket offsets come from find on the same string"
 )]
 fn hash_tool_use_in_place(hasher: &mut impl std::hash::Hasher, rest: &mut &str, start: usize) {
-    hasher.write(&rest.as_bytes()[..start]);
-    let tag = &rest[start..];
+    let current: &str = rest;
+    let (head, tag) = current.split_at(start);
+    hasher.write(head.as_bytes());
     // Format: "[tool_use: name(id)]" or "[tool_use: name]"
     // We want to emit "[tool_use: name]" stripping the ID.
     if let Some(paren) = tag.find('(') {
         if let Some(bracket) = tag.find(']') {
             // Emit "[tool_use: name]" (name is between ": " and "(")
             hasher.write(b"[tool_use: ");
-            hasher.write(&tag.as_bytes()["[tool_use: ".len()..paren]);
+            let name = &tag["[tool_use: ".len()..paren];
+            hasher.write(name.as_bytes());
             hasher.write(b"]");
-            *rest = &rest[start + bracket + 1..];
+            *rest = &tag[bracket + 1..];
         } else {
-            hasher.write(&rest.as_bytes()[start..]);
+            hasher.write(tag.as_bytes());
             *rest = "";
         }
     } else if let Some(bracket) = tag.find(']') {
         // No parens — already in canonical form
-        hasher.write(&tag.as_bytes()[..=bracket]);
-        *rest = &rest[start + bracket + 1..];
+        let canonical = &tag[..=bracket];
+        hasher.write(canonical.as_bytes());
+        *rest = &tag[bracket + 1..];
     } else {
-        hasher.write(&rest.as_bytes()[start..]);
+        hasher.write(tag.as_bytes());
         *rest = "";
     }
 }

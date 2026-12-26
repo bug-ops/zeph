@@ -372,9 +372,10 @@ impl CompactionPersistence for AgentPersistence {
                 .oldest_message_ids(cid, u32::try_from(compacted_count + 1).unwrap_or(u32::MAX))
                 .await;
             let sqlite_failed = match ids {
-                Ok(ids) if ids.len() >= 2 => {
-                    let start = ids[1];
-                    let end = ids[compacted_count.min(ids.len() - 1)];
+                Ok(ids)
+                    if let &[_, start, ..] = ids.as_slice()
+                        && let Some(&end) = ids.get(compacted_count.min(ids.len() - 1)) =>
+                {
                     if let Err(e) = sqlite
                         .replace_conversation(
                             cid,

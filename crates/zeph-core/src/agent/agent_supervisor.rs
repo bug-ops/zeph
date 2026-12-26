@@ -51,10 +51,26 @@ pub(crate) enum TaskClass {
 }
 
 impl TaskClass {
+    #[cfg(test)]
     pub(crate) fn index(self) -> usize {
         match self {
             TaskClass::Enrichment => 0,
             TaskClass::Telemetry => 1,
+        }
+    }
+
+    /// This class's entry of a per-class array.
+    fn of<T>(self, [enrichment, telemetry]: &[T; NUM_CLASSES]) -> &T {
+        match self {
+            TaskClass::Enrichment => enrichment,
+            TaskClass::Telemetry => telemetry,
+        }
+    }
+
+    fn of_mut<T>(self, [enrichment, telemetry]: &mut [T; NUM_CLASSES]) -> &mut T {
+        match self {
+            TaskClass::Enrichment => enrichment,
+            TaskClass::Telemetry => telemetry,
         }
     }
 
@@ -176,22 +192,23 @@ impl BackgroundSupervisor {
         name: &'static str,
         fut: impl Future<Output = ()> + Send + 'static,
     ) -> bool {
-        let idx = class.index();
-        let current = self.class_inflight[idx].load(Ordering::Relaxed);
-        if current >= self.class_limits[idx] {
+        let inflight = class.of(&self.class_inflight);
+        let limit = *class.of(&self.class_limits);
+        let metrics = class.of_mut(&mut self.class_metrics);
+        if inflight.load(Ordering::Relaxed) >= limit {
             tracing::debug!(
                 class = class.name(),
                 task = name,
-                limit = self.class_limits[idx],
+                limit,
                 "background task dropped: concurrency limit reached"
             );
-            self.class_metrics[idx].dropped += 1;
+            metrics.dropped += 1;
             return false;
         }
 
-        self.class_inflight[idx].fetch_add(1, Ordering::Relaxed);
-        let guard = inflight_guard(Arc::clone(&self.class_inflight[idx]));
-        self.class_metrics[idx].spawned += 1;
+        inflight.fetch_add(1, Ordering::Relaxed);
+        let guard = inflight_guard(Arc::clone(inflight));
+        metrics.spawned += 1;
         let spawned_at = Instant::now();
 
         let span = tracing::info_span!("bg_task", class = class.name(), task = name);
@@ -203,7 +220,7 @@ impl BackgroundSupervisor {
             }
             .instrument(span),
         );
-        self.class_handles[idx].push(handle);
+        class.of_mut(&mut self.class_handles).push(handle);
 
         tracing::debug!(class = class.name(), task = name, "background task spawned");
         true
@@ -220,22 +237,23 @@ impl BackgroundSupervisor {
         fut: impl Future<Output = bool> + Send + 'static,
     ) -> bool {
         let class = TaskClass::Enrichment;
-        let idx = class.index();
-        let current = self.class_inflight[idx].load(Ordering::Relaxed);
-        if current >= self.class_limits[idx] {
+        let inflight = class.of(&self.class_inflight);
+        let limit = *class.of(&self.class_limits);
+        let metrics = class.of_mut(&mut self.class_metrics);
+        if inflight.load(Ordering::Relaxed) >= limit {
             tracing::debug!(
                 class = class.name(),
                 task = name,
-                limit = self.class_limits[idx],
+                limit,
                 "summarization task dropped: concurrency limit reached"
             );
-            self.class_metrics[idx].dropped += 1;
+            metrics.dropped += 1;
             return false;
         }
 
-        self.class_inflight[idx].fetch_add(1, Ordering::Relaxed);
-        let guard = inflight_guard(Arc::clone(&self.class_inflight[idx]));
-        self.class_metrics[idx].spawned += 1;
+        inflight.fetch_add(1, Ordering::Relaxed);
+        let guard = inflight_guard(Arc::clone(inflight));
+        metrics.spawned += 1;
         let spawned_at = Instant::now();
 
         let span = tracing::info_span!("bg_task", class = class.name(), task = name);
@@ -251,7 +269,7 @@ impl BackgroundSupervisor {
             }
             .instrument(span),
         );
-        self.class_handles[idx].push(handle);
+        class.of_mut(&mut self.class_handles).push(handle);
 
         tracing::debug!(
             class = class.name(),
@@ -267,9 +285,9 @@ impl BackgroundSupervisor {
     /// task's handle is a no-op, so no special-casing is needed. The `InflightGuard` drop
     /// inside the task decrements the inflight counter when the abort is processed.
     pub(crate) fn abort_class(&mut self, class: TaskClass) {
-        let idx = class.index();
-        let aborted = self.class_handles[idx].len();
-        for handle in self.class_handles[idx].drain(..) {
+        let handles = class.of_mut(&mut self.class_handles);
+        let aborted = handles.len();
+        for handle in handles.drain(..) {
             handle.abort();
         }
         if aborted > 0 {
@@ -293,14 +311,15 @@ impl BackgroundSupervisor {
         while let Some(result) = self.tasks.try_join_next() {
             match result {
                 Ok(TaskResult::Done(class, elapsed)) => {
-                    let idx = class.index();
-                    self.class_metrics[idx].completed += 1;
+                    class.of_mut(&mut self.class_metrics).completed += 1;
                     if let Some(ref rec) = self.histogram_recorder {
                         rec.observe_bg_task(class.name(), elapsed);
                     }
                 }
                 Ok(TaskResult::SummarizationDone(elapsed)) => {
-                    self.class_metrics[TaskClass::Enrichment.index()].completed += 1;
+                    TaskClass::Enrichment
+                        .of_mut(&mut self.class_metrics)
+                        .completed += 1;
                     if let Some(ref rec) = self.histogram_recorder {
                         rec.observe_bg_task(TaskClass::Enrichment.name(), elapsed);
                     }
@@ -378,8 +397,10 @@ impl BackgroundSupervisor {
 
     /// Snapshot of current metrics.
     pub(crate) fn metrics_snapshot(&self) -> SupervisorMetrics {
-        let class_inflight =
-            std::array::from_fn(|i| self.class_inflight[i].load(Ordering::Relaxed));
+        let class_inflight = self
+            .class_inflight
+            .each_ref()
+            .map(|c| c.load(Ordering::Relaxed));
         SupervisorMetrics {
             classes: self.class_metrics,
             inflight: self.inflight(),

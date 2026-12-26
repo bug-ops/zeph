@@ -13,13 +13,16 @@
 use std::collections::VecDeque;
 use std::hash::{Hash, Hasher};
 
+use anthropic::Nullable;
+use anthropic::types::beta::messages::{
+    BetaMessageContentParam, BetaMessageParam, BetaTextBlockParam,
+};
 use parking_lot::Mutex;
 
 use crate::provider::ConversationKey;
 
-use super::types::{
-    AnthropicContentBlock, StructuredApiMessage, StructuredContent, SystemContentBlock,
-};
+use super::cache::cache_control_mut;
+use super::request::content_mut;
 
 /// Conversations tracked at once; the oldest is evicted first.
 const CAPACITY: usize = 16;
@@ -67,69 +70,46 @@ fn hash_one(value: &impl Hash) -> u64 {
     hasher.finish()
 }
 
-/// Hash a JSON value structurally, without serializing it. Object members hash in document
-/// order, which `preserve_order` keeps stable for a given value.
-fn hash_value(value: &serde_json::Value, hasher: &mut impl Hasher) {
-    use serde_json::Value;
-    match value {
-        Value::Null => 0u8.hash(hasher),
-        Value::Bool(b) => (1u8, b).hash(hasher),
-        Value::Number(n) => (2u8, n.to_string()).hash(hasher),
-        Value::String(s) => (3u8, s).hash(hasher),
-        Value::Array(items) => {
-            (4u8, items.len()).hash(hasher);
-            for item in items {
-                hash_value(item, hasher);
-            }
-        }
-        Value::Object(map) => {
-            (5u8, map.len()).hash(hasher);
-            for (key, item) in map {
-                key.hash(hasher);
-                hash_value(item, hasher);
-            }
-        }
+/// Feeds serialized JSON into a [`Hasher`] without buffering it.
+struct HashWriter<'a, H>(&'a mut H);
+
+impl<H: Hasher> std::io::Write for HashWriter<'_, H> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.write(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
     }
 }
 
-fn hash_block(block: &AnthropicContentBlock, hasher: &mut impl Hasher) {
-    match block {
-        AnthropicContentBlock::Text { text, .. } => (0u8, text).hash(hasher),
-        AnthropicContentBlock::ToolUse { id, name, input } => {
-            (1u8, id, name).hash(hasher);
-            hash_value(input, hasher);
+/// Hash of the wire JSON of `message`, unknown fields and block variants included.
+///
+/// `cache_control` is left out, and string content hashes like a single text block: both move
+/// with the cache breakpoint and neither changes the prefix the API reads.
+#[expect(
+    clippy::expect_used,
+    reason = "SDK params have string keys only and the writer never fails"
+)]
+fn hash_message(message: &BetaMessageParam) -> u64 {
+    let mut normalized = message.clone();
+    if let Some(content) = content_mut(&mut normalized) {
+        match content {
+            BetaMessageContentParam::Text(text) => {
+                let block = BetaTextBlockParam::new(std::mem::take(text));
+                *content = BetaMessageContentParam::Blocks(vec![block.into()]);
+            }
+            BetaMessageContentParam::Blocks(blocks) => {
+                for slot in blocks.iter_mut().filter_map(cache_control_mut) {
+                    *slot = Nullable::Unset;
+                }
+            }
+            _ => {}
         }
-        AnthropicContentBlock::ToolResult {
-            tool_use_id,
-            content,
-            is_error,
-            ..
-        } => (2u8, tool_use_id, content, is_error).hash(hasher),
-        AnthropicContentBlock::Image { source } => {
-            (3u8, &source.source_type, &source.media_type, &source.data).hash(hasher);
-        }
-        AnthropicContentBlock::Thinking {
-            thinking,
-            signature,
-        } => (4u8, thinking, signature).hash(hasher),
-        AnthropicContentBlock::RedactedThinking { data } => (5u8, data).hash(hasher),
-        AnthropicContentBlock::Compaction { content } => (6u8, content).hash(hasher),
     }
-}
-
-/// Hash a message by role and blocks. Plain text hashes like a single text block, so adding a
-/// cache breakpoint (which turns text into a block) does not change the hash.
-fn hash_message(message: &StructuredApiMessage) -> u64 {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    message.role.hash(&mut hasher);
-    match &message.content {
-        StructuredContent::Text(text) => (0u8, text).hash(&mut hasher),
-        StructuredContent::Blocks(blocks) => {
-            for block in blocks {
-                hash_block(block, &mut hasher);
-            }
-        }
-    }
+    serde_json::to_writer(HashWriter(&mut hasher), &normalized).expect("wire message serializes");
     hasher.finish()
 }
 
@@ -138,9 +118,9 @@ impl WireFingerprint {
     /// ([`super::cache::tool_cache_key`]).
     #[tracing::instrument(name = "llm.claude.prefix_fingerprint", skip_all, fields(messages = messages.len()))]
     pub(super) fn of(
-        system: Option<&[SystemContentBlock]>,
+        system: Option<&[BetaTextBlockParam]>,
         tools: u64,
-        messages: &[StructuredApiMessage],
+        messages: &[BetaMessageParam],
     ) -> Self {
         let system_texts: Vec<&str> = system
             .unwrap_or_default()
@@ -217,19 +197,15 @@ impl PrefixGuard {
 mod tests {
     use super::*;
 
-    fn text_message(role: &str, text: &str) -> StructuredApiMessage {
-        StructuredApiMessage {
-            role: role.to_owned(),
-            content: StructuredContent::Text(text.to_owned()),
+    fn text_message(role: &str, text: &str) -> BetaMessageParam {
+        match role {
+            "assistant" => BetaMessageParam::assistant(text),
+            _ => BetaMessageParam::user(text),
         }
     }
 
-    fn fp(system: &str, tools: u64, messages: &[StructuredApiMessage]) -> WireFingerprint {
-        let blocks = [SystemContentBlock {
-            block_type: "text",
-            text: system.to_owned(),
-            cache_control: None,
-        }];
+    fn fp(system: &str, tools: u64, messages: &[BetaMessageParam]) -> WireFingerprint {
+        let blocks = [BetaTextBlockParam::new(system)];
         WireFingerprint::of(Some(&blocks), tools, messages)
     }
 
@@ -290,14 +266,26 @@ mod tests {
     #[test]
     fn cache_control_and_text_shape_do_not_change_the_hash() {
         let plain = text_message("user", "a");
-        let block = StructuredApiMessage {
-            role: "user".to_owned(),
-            content: StructuredContent::Blocks(vec![AnthropicContentBlock::Text {
-                text: "a".to_owned(),
-                cache_control: Some(super::super::cache::build_cache_control(None)),
-            }]),
-        };
+        let marked = BetaTextBlockParam::new("a")
+            .cache_control(super::super::cache::build_cache_control(None));
+        let block = BetaMessageParam::user(vec![marked]);
         assert_eq!(hash_message(&plain), hash_message(&block));
+    }
+
+    #[test]
+    fn unknown_fields_and_block_variants_change_the_hash() {
+        let parse = |content: serde_json::Value| {
+            serde_json::from_value::<BetaMessageParam>(serde_json::json!({
+                "role": "user",
+                "content": [content]
+            }))
+            .unwrap()
+        };
+        let plain = parse(serde_json::json!({"type": "text", "text": "a"}));
+        let extra = parse(serde_json::json!({"type": "text", "text": "a", "extra": 1}));
+        let unknown = |v: u8| parse(serde_json::json!({"type": "new_kind", "v": v}));
+        assert_ne!(hash_message(&plain), hash_message(&extra));
+        assert_ne!(hash_message(&unknown(1)), hash_message(&unknown(2)));
     }
 
     #[test]

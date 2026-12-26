@@ -288,7 +288,7 @@ impl<C: Channel> Agent<C> {
             } else {
                 metrics.successes as f64 / metrics.total as f64
             };
-            if rate >= config.improve_threshold {
+            if rate >= config.improve_threshold.get() {
                 return Ok(false);
             }
         }
@@ -523,7 +523,7 @@ impl<C: Channel> Agent<C> {
             metrics.successes as f64 / metrics.total as f64
         };
 
-        if rate >= config.rollback_threshold {
+        if rate >= config.rollback_threshold.get() {
             return;
         }
 

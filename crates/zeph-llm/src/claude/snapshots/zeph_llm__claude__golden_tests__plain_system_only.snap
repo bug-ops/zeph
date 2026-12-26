@@ -1,0 +1,6 @@
+---
+source: crates/zeph-llm/src/claude/golden_tests.rs
+expression: sent(& server).await
+---
+anthropic-beta: -
+{"model":"claude-sonnet-4-6","messages":[],"max_tokens":4096,"system":[{"type":"text","text":"only system"}]}

@@ -65,6 +65,10 @@ seconds) before reactivating it, and answer `503` if it has not finished by then
 
 Nobody can be asked to confirm a tool call over the REST API, so by default every call that needs confirmation is declined. With the default `supervised` autonomy level and no `[tools.permissions]`, that covers file writes and edits, memory tools, web search, and most other tools that change something. Opt in with `[security] unattended_confirmation = "approve"`, or allow single tools with permission rules. See [Confirmations in Serve and Daemon Mode](../reference/security.md#confirmations-in-serve-and-daemon-mode) for the full list and examples. Sessions on the `--acp` listener are not affected.
 
+## Goals
+
+With `[goals] enabled = true`, turns of REST sessions count against the active goal and its token budget, and the goal text is part of their system prompt. The goal auto-check does not run here, and `/goal` is refused; create and change goals in the CLI or TUI. Every session of this server shares the one active goal of the database.
+
 ## Stopping the Server
 
 On SIGTERM or Ctrl-C the server cancels the running turns, drops queued prompts and waits for

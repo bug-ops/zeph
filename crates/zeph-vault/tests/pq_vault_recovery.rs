@@ -1,7 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Andrei G <bug-ops>
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Holdout for #7266: interrupted and failing migrations leave a readable vault.
-#![expect(clippy::unwrap_used, reason = "fixture failures fail the test")]
 
 mod pq_common;
 

@@ -715,8 +715,8 @@ async fn create_skill_matcher_when_semantic_disabled() {
         &tmp_path,
         provider.clone(),
         &config.llm.embedding_model,
-        config.memory.semantic.vector_weight,
-        config.memory.semantic.keyword_weight,
+        config.memory.semantic.vector_weight.get(),
+        config.memory.semantic.keyword_weight.get(),
         1,
     )
     .await

@@ -166,7 +166,7 @@ impl TaskManager {
                 let len = task.history.len();
                 let limit = limit as usize;
                 if len > limit {
-                    task.history = task.history[len - limit..].to_vec();
+                    task.history.drain(..len - limit);
                 }
                 task
             } else {

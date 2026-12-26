@@ -26,7 +26,7 @@ impl<C: Channel> Agent<C> {
                 .sqlite()
                 .load_skill_heuristics(
                     skill_name.as_str(),
-                    config.erl_min_confidence,
+                    config.erl_min_confidence.get(),
                     config.erl_max_heuristics_per_skill,
                 )
                 .await
@@ -88,7 +88,7 @@ impl<C: Channel> Agent<C> {
             skill_name: skill_name.to_string(),
             task_summary,
             tool_calls_str: tool_names.join(", "),
-            dedup_threshold: config.erl_dedup_threshold,
+            dedup_threshold: config.erl_dedup_threshold.get(),
         };
         self.try_spawn_learning_task_scoped(status, erl_reflection_task(args));
     }

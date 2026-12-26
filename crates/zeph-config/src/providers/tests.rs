@@ -193,7 +193,7 @@ fn effective_model_gemini_default_when_none() {
         model: None,
         ..Default::default()
     };
-    assert_eq!(entry.effective_model(), "gemini-2.0-flash");
+    assert_eq!(entry.effective_model(), DEFAULT_GEMINI_MODEL);
 }
 
 // ─── LlmConfig::check_legacy_format ──────────────────────────────────────

@@ -6,11 +6,11 @@ expression: json
   "edits": [
     {
       "type": "compact_20260112",
+      "pause_after_compaction": false,
       "trigger": {
         "type": "input_tokens",
         "value": 140000
-      },
-      "pause_after_compaction": false
+      }
     }
   ]
 }

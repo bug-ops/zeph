@@ -690,11 +690,8 @@ pub async fn process_turn(
 
     // Narrow the message window to reduce noise from session digests and welcome-back
     // messages that span prior sessions, which can confuse the self-judge classifier.
-    let judge_messages = if messages.len() > self_judge_window {
-        &messages[messages.len() - self_judge_window..]
-    } else {
-        messages
-    };
+    let skipped = messages.len().saturating_sub(self_judge_window);
+    let judge_messages = messages.get(skipped..).unwrap_or(messages);
 
     // Skip self-judge when the last assistant response is too short to be meaningful.
     let last_assistant_chars = judge_messages
@@ -781,7 +778,8 @@ pub async fn process_turn(
 ///
 /// Prevents unbounded prompt growth when long tool outputs or code blocks are present
 /// in the turn history (S-Med2 fix).
-const MAX_TRANSCRIPT_MESSAGE_CHARS: usize = 2000;
+const MAX_TRANSCRIPT_MESSAGE_CHARS: zeph_common::text::CharLimit =
+    zeph_common::text::CharLimit::new(2000);
 
 /// Build a turn transcript prompt from the message slice.
 ///
@@ -831,17 +829,16 @@ fn parse_self_judge_response(response: &str) -> Option<SelfJudgeOutcome> {
 /// Sentence boundaries are detected by `.`, `!`, `?` followed by whitespace or end-of-string.
 /// The hard 512-char cap truncates at the nearest char boundary below the limit.
 fn trim_to_three_sentences(text: &str) -> String {
-    const MAX_CHARS: usize = 512;
+    const MAX_CHARS: zeph_common::text::CharLimit = zeph_common::text::CharLimit::new(512);
     const MAX_SENTENCES: usize = 3;
 
     let text = text.trim();
     let mut sentence_ends: Vec<usize> = Vec::new();
     let chars: Vec<char> = text.chars().collect();
-    let len = chars.len();
 
     for (i, &ch) in chars.iter().enumerate() {
         if matches!(ch, '.' | '!' | '?') {
-            let next_is_boundary = i + 1 >= len || chars[i + 1].is_whitespace();
+            let next_is_boundary = chars.get(i + 1).is_none_or(|c| c.is_whitespace());
             if next_is_boundary {
                 sentence_ends.push(i + 1); // exclusive byte position (chars)
                 if sentence_ends.len() >= MAX_SENTENCES {
@@ -852,9 +849,9 @@ fn trim_to_three_sentences(text: &str) -> String {
     }
 
     let char_limit = if let Some(&end) = sentence_ends.last() {
-        end.min(MAX_CHARS)
+        end.min(MAX_CHARS.get())
     } else {
-        text.chars().count().min(MAX_CHARS)
+        text.chars().count().min(MAX_CHARS.get())
     };
 
     let result: String = text.chars().take(char_limit).collect();

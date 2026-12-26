@@ -5,7 +5,9 @@
 
 use std::sync::{Arc, RwLock};
 
-use rmcp::transport::auth::{AuthError, CredentialStore, StoredCredentials};
+use rmcp::transport::auth::{
+    AuthError, CredentialRefreshGuard, CredentialStore, StoredCredentials,
+};
 use zeroize::Zeroizing;
 
 use zeph_core::vault::AgeVaultProvider;
@@ -65,6 +67,17 @@ impl CredentialStore for VaultCredentialStore {
         }
     }
 
+    /// A read-only vault cannot store a refreshed token, so the refresh is refused before the
+    /// request that would spend the old refresh token.
+    async fn acquire_refresh_guard(&self) -> Result<Option<CredentialRefreshGuard>, AuthError> {
+        self.vault
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .ensure_writable()
+            .map_err(|e| AuthError::CredentialStoreError(e.to_string()))?;
+        Ok(None)
+    }
+
     async fn save(&self, credentials: StoredCredentials) -> Result<(), AuthError> {
         let json = serde_json::to_string(&credentials)
             .map_err(|e| AuthError::InternalError(format!("vault serialize: {e}")))?;
@@ -84,16 +97,15 @@ impl CredentialStore for VaultCredentialStore {
                 .map_err(|e| AuthError::InternalError(format!("vault save: {e}")))?;
             guard.save().map_err(|e| {
                 // The disk still holds the previous refresh token; keep memory in step.
-                match previous {
+                let restored = match previous {
                     Some(mut previous) => {
                         let value = std::mem::take(&mut *previous);
-                        if let Err(restore) = guard.set_secret_mut(key, value, true) {
-                            tracing::warn!(error = %restore, "failed to restore OAuth credentials");
-                        }
+                        guard.set_secret_mut(key, value, true)
                     }
-                    None => {
-                        guard.remove_secret_mut(&key);
-                    }
+                    None => guard.remove_secret_mut(&key).map(drop),
+                };
+                if let Err(restore) = restored {
+                    tracing::warn!(error = %restore, "failed to restore OAuth credentials");
                 }
                 AuthError::InternalError(format!("vault save: {e}"))
             })
@@ -109,7 +121,9 @@ impl CredentialStore for VaultCredentialStore {
             let mut guard = vault
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard.remove_secret_mut(&key);
+            guard
+                .remove_secret_mut(&key)
+                .map_err(|e| AuthError::InternalError(format!("vault clear: {e}")))?;
             guard
                 .save()
                 .map_err(|e| AuthError::InternalError(format!("vault clear: {e}")))
@@ -121,9 +135,10 @@ impl CredentialStore for VaultCredentialStore {
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
     use std::sync::{Arc, RwLock};
 
-    use rmcp::transport::auth::{CredentialStore as _, StoredCredentials};
+    use rmcp::transport::auth::{AuthError, CredentialStore as _, StoredCredentials};
     use zeph_config::oauth_vault_key;
     use zeph_core::vault::AgeVaultProvider;
 
@@ -151,6 +166,35 @@ mod tests {
         assert!(store.save(issued_to("third")).await.is_err());
         let kept = store.load().await.unwrap().unwrap();
         assert_eq!(kept.client_id, "second");
+    }
+
+    fn store_for((key_path, vault_path): &(PathBuf, PathBuf)) -> VaultCredentialStore {
+        let vault = AgeVaultProvider::load(key_path, vault_path).unwrap();
+        VaultCredentialStore::new("srv", Arc::new(RwLock::new(vault)))
+    }
+
+    #[tokio::test]
+    async fn token_refresh_is_refused_only_on_a_read_only_vault() {
+        let classical = tempfile::tempdir().unwrap();
+        let store = store_for(&crate::tests::classical_vault(classical.path(), "{}"));
+
+        let error = store
+            .acquire_refresh_guard()
+            .await
+            .err()
+            .expect("a read-only vault must refuse the refresh");
+        assert!(
+            matches!(&error, AuthError::CredentialStoreError(m) if m.contains("migrate-pq")),
+            "{error}"
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        AgeVaultProvider::init_vault(dir.path()).unwrap();
+        let store = store_for(&(
+            dir.path().join("vault-key.txt"),
+            dir.path().join("secrets.age"),
+        ));
+        assert!(store.acquire_refresh_guard().await.unwrap().is_none());
     }
 
     #[test]

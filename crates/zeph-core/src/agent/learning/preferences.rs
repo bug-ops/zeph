@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 use super::super::{Agent, Channel};
+use crate::util::literal_regex;
 use std::sync::OnceLock;
 
 /// Minimum evidence count required before a preference is emitted.
@@ -48,38 +49,28 @@ fn count_evidence(
     corrections: &[zeph_memory::store::corrections::UserCorrectionRow],
 ) -> EvidenceCounts {
     let concise_re = CONCISE_RE.get_or_init(|| {
-        regex::Regex::new(
-            r"(?i)\b(too\s+long|too\s+verbose|be\s+concise|be\s+brief|shorter\s+response|more\s+concise|less\s+verbose|tldr|tl;dr)\b",
-        )
-        .expect("static regex")
+        literal_regex(r"(?i)\b(too\s+long|too\s+verbose|be\s+concise|be\s+brief|shorter\s+response|more\s+concise|less\s+verbose|tldr|tl;dr)\b")
     });
     let verbose_re = VERBOSE_RE.get_or_init(|| {
-        regex::Regex::new(
+        literal_regex(
             r"(?i)\b(more\s+detail|explain\s+more|elaborate|expand\s+on|give\s+more\s+context)\b",
         )
-        .expect("static regex")
     });
     let bullet_re = BULLET_RE.get_or_init(|| {
-        regex::Regex::new(r"(?i)\b(use\s+bullet\s+points?|bullet\s+list|as\s+a\s+list)\b")
-            .expect("static regex")
+        literal_regex(r"(?i)\b(use\s+bullet\s+points?|bullet\s+list|as\s+a\s+list)\b")
     });
     let no_md_re = NO_MD_RE.get_or_init(|| {
-        regex::Regex::new(
+        literal_regex(
             r"(?i)\b(no\s+markdown|plain\s+text|without\s+markdown|remove\s+formatting)\b",
         )
-        .expect("static regex")
     });
-    let headers_re = HEADERS_RE.get_or_init(|| {
-        regex::Regex::new(r"(?i)\b(use\s+headers?|add\s+headers?|with\s+headers?)\b")
-            .expect("static regex")
-    });
+    let headers_re = HEADERS_RE
+        .get_or_init(|| literal_regex(r"(?i)\b(use\s+headers?|add\s+headers?|with\s+headers?)\b"));
     let code_only_re = CODE_ONLY_RE.get_or_init(|| {
-        regex::Regex::new(r"(?i)\b(code\s+only|just\s+the\s+code|only\s+code|no\s+explanation)\b")
-            .expect("static regex")
+        literal_regex(r"(?i)\b(code\s+only|just\s+the\s+code|only\s+code|no\s+explanation)\b")
     });
     let lang_re = LANG_RE.get_or_init(|| {
-        regex::Regex::new(r"(?i)\b(respond|answer|reply|write|speak)\s+in\s+([a-z]+)\b")
-            .expect("static regex")
+        literal_regex(r"(?i)\b(respond|answer|reply|write|speak)\s+in\s+([a-z]+)\b")
     });
 
     let mut counts = EvidenceCounts {

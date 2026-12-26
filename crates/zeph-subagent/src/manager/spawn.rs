@@ -574,7 +574,10 @@ pub(crate) fn apply_context_injection(
                     // full content into the sub-agent's task prompt unbounded. A zero cap falls
                     // back to the bare task prompt, consistent with `Summary` mode's
                     // `summary.is_empty()` fallback below, rather than emitting an empty header.
-                    let truncated = zeph_common::text::truncate_chars(content, summary_max_chars);
+                    let truncated = zeph_common::text::truncate_chars(
+                        content,
+                        zeph_common::text::CharLimit::new(summary_max_chars),
+                    );
                     format!(
                         "Parent agent context (last response):\n{truncated}\n\n---\n\nTask: \
                          {task_prompt}"
@@ -596,8 +599,8 @@ pub(crate) fn apply_context_injection(
 }
 
 pub(crate) fn build_context_summary(parent_messages: &[Message], max_chars: usize) -> String {
-    const GOAL_CHARS: usize = 80;
-    const DECISION_CHARS: usize = 60;
+    const GOAL_CHARS: zeph_common::text::CharLimit = zeph_common::text::CharLimit::new(80);
+    const DECISION_CHARS: zeph_common::text::CharLimit = zeph_common::text::CharLimit::new(60);
     const MAX_DECISIONS: usize = 3;
 
     let mut parts: Vec<String> = Vec::with_capacity(MAX_DECISIONS + 1);
@@ -645,7 +648,8 @@ pub(crate) fn build_context_summary(parent_messages: &[Message], max_chars: usiz
     }
 
     let joined = parts.join("; ");
-    zeph_common::text::truncate_chars(&joined, max_chars).to_owned()
+    zeph_common::text::truncate_chars(&joined, zeph_common::text::CharLimit::new(max_chars))
+        .to_owned()
 }
 
 /// The reasoning effort `provider` will run with, for the transcript and the spawn span.
@@ -1128,6 +1132,9 @@ impl SubAgentManager {
             provider: Some(provider_name),
         };
 
+        let permission_mode = handle.def.permissions.permission_mode;
+        let effort = handle.def.effort;
+        let provider = handle.provider.clone();
         self.agents.insert(task_id.clone(), handle);
         self.register_ask_user_questions(&task_id, ask_user_rx);
         // Commit point for the session-wide spawn budget (issue #6545): the handle is now
@@ -1153,9 +1160,9 @@ impl SubAgentManager {
         tracing::info!(
             task_id,
             def_name,
-            permission_mode = ?self.agents[&task_id].def.permissions.permission_mode,
-            provider = ?self.agents[&task_id].provider,
-            effort = ?self.agents[&task_id].def.effort,
+            permission_mode = ?permission_mode,
+            provider = ?provider,
+            effort = ?effort,
             "sub-agent spawned"
         );
 
@@ -1690,11 +1697,6 @@ impl SubAgentManager {
     /// # Errors
     ///
     /// Same error conditions as [`spawn`][Self::spawn].
-    ///
-    /// # Panics
-    ///
-    /// Panics if the internal agent entry is missing after a successful `spawn` call.
-    /// This is a programming error and should never occur in normal operation.
     #[tracing::instrument(name = "subagent.manager.spawn_for_task", skip_all)]
     #[expect(
         clippy::too_many_arguments,
@@ -1729,10 +1731,10 @@ impl SubAgentManager {
         let original_join = self
             .agents
             .get_mut(&handle_id)
-            .expect("just spawned agent must exist")
-            .join_handle
-            .take()
-            .expect("just spawned agent must have a join handle");
+            .and_then(|handle| handle.join_handle.take())
+            .ok_or_else(|| {
+                SubAgentError::Spawn(format!("spawned agent '{handle_id}' has no join handle"))
+            })?;
 
         let handle_id_clone = handle_id.clone();
         let wrapped_join = self.spawn_agent_task(
@@ -1770,7 +1772,7 @@ impl SubAgentManager {
 
         self.agents
             .get_mut(&handle_id)
-            .expect("just spawned agent must exist")
+            .ok_or_else(|| SubAgentError::NotFound(handle_id.clone()))?
             .join_handle = Some(wrapped_join);
 
         Ok(handle_id)

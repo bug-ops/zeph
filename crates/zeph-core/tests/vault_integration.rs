@@ -11,6 +11,7 @@ use age::secrecy::ExposeSecret;
 use zeph_core::config::SecretResolver;
 use zeph_vault::AgeVaultProvider;
 
+#[expect(clippy::expect_used, reason = "test helper: a failure fails the test")]
 fn encrypt_json(identity: &age::pq::Identity, json: &serde_json::Value) -> Vec<u8> {
     let recipient = identity.to_public();
     let encryptor =
@@ -25,6 +26,7 @@ fn encrypt_json(identity: &age::pq::Identity, json: &serde_json::Value) -> Vec<u
     encrypted
 }
 
+#[expect(clippy::expect_used, reason = "test helper: a failure fails the test")]
 fn write_temp_files(
     identity: &age::pq::Identity,
     ciphertext: &[u8],

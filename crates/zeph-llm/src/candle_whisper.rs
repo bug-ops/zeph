@@ -116,10 +116,12 @@ impl CandleWhisperProvider {
                 )));
             }
         };
-        let mut mel_filters = vec![0f32; mel_bytes.len() / 4];
-        for (i, chunk) in mel_bytes.as_chunks::<4>().0.iter().enumerate() {
-            mel_filters[i] = f32::from_le_bytes(*chunk);
-        }
+        let mel_filters: Vec<f32> = mel_bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|chunk| f32::from_le_bytes(*chunk))
+            .collect();
 
         tracing::info!("candle whisper model loaded");
 
@@ -178,14 +180,16 @@ impl CandleWhisperProvider {
 
         let audio_features = model.encoder.forward(&mel, true)?;
 
-        let mut tokens = vec![sot, language_token, transcribe, no_timestamps];
+        let prompt = [sot, language_token, transcribe, no_timestamps];
+        let mut tokens = prompt.to_vec();
 
         for _ in 0..MAX_DECODE_TOKENS {
             let token_tensor = Tensor::new(tokens.as_slice(), &self.device)?.unsqueeze(0)?;
-            let logits =
-                model
-                    .decoder
-                    .forward(&token_tensor, &audio_features, tokens.len() == 4)?;
+            let logits = model.decoder.forward(
+                &token_tensor,
+                &audio_features,
+                tokens.len() == prompt.len(),
+            )?;
 
             let (_, seq_len, _) = logits.dims3()?;
             let next_logits = logits.i((0, seq_len - 1))?;
@@ -200,7 +204,7 @@ impl CandleWhisperProvider {
         }
 
         // Decode only generated tokens (skip prompt tokens)
-        let generated = &tokens[4..];
+        let (_, generated) = tokens.split_at(prompt.len());
         let text = self
             .tokenizer
             .decode(generated, true)

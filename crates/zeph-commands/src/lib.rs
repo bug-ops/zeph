@@ -351,18 +351,12 @@ impl<Ctx: ?Sized> CommandRegistry<Ctx> {
             return None;
         }
 
-        let mut best_len: usize = 0;
-        let mut best_idx: Option<usize> = None;
-        for (idx, handler) in self.handlers.iter().enumerate() {
-            let name = handler.name();
-            let matched = matches_command_name(trimmed, name);
-            if matched && name.len() >= best_len {
-                best_len = name.len();
-                best_idx = Some(idx);
-            }
-        }
-
-        let handler = &self.handlers[best_idx?];
+        // Longest matching name wins; `max_by_key` keeps the last one on a tie.
+        let handler = self
+            .handlers
+            .iter()
+            .filter(|handler| matches_command_name(trimmed, handler.name()))
+            .max_by_key(|handler| handler.name().len())?;
         if !trusted && handler.requires_auth() {
             return Some(Err(CommandError::new(
                 "this command requires a trusted (local) session",

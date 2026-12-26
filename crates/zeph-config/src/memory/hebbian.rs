@@ -8,6 +8,7 @@
 
 use crate::fraction::UnitClosed;
 use crate::providers::ProviderName;
+use crate::{NonNegativeF32, NonNegativeF64};
 use serde::{Deserialize, Serialize};
 use zeph_common::memory::EdgeType;
 
@@ -141,7 +142,7 @@ pub struct HebbianConfig {
     ///
     /// Typical range: `0.01`–`0.5`. A value of `0.0` is accepted but logs a `WARN` at
     /// startup when `enabled = true`. Default: `0.1`.
-    pub hebbian_lr: f32,
+    pub hebbian_lr: NonNegativeF32,
     /// How often the consolidation sweep runs, in seconds (HL-F3, #3345).
     ///
     /// Set to `0` to disable the consolidation loop while keeping Hebbian updates active.
@@ -149,7 +150,7 @@ pub struct HebbianConfig {
     pub consolidation_interval_secs: u64,
     /// Minimum `degree × avg_weight` score for an entity to qualify as a consolidation
     /// candidate (HL-F3, #3345). Default: `5.0`.
-    pub consolidation_threshold: f64,
+    pub consolidation_threshold: NonNegativeF64,
     /// Provider name (from `[[llm.providers]]`) used for cluster distillation (HL-F4, #3345).
     ///
     /// Falls back to the main provider when `None` or unresolvable.
@@ -197,9 +198,9 @@ impl Default for HebbianConfig {
     fn default() -> Self {
         Self {
             enabled: false,
-            hebbian_lr: 0.1,
+            hebbian_lr: const { NonNegativeF32::literal(0.1) },
             consolidation_interval_secs: 3600,
-            consolidation_threshold: 5.0,
+            consolidation_threshold: const { NonNegativeF64::literal(5.0) },
             consolidate_provider: None,
             max_candidates_per_sweep: 10,
             consolidation_cooldown_secs: 86_400,

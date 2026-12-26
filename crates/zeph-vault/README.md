@@ -59,7 +59,7 @@ zeph vault rm ZEPH_CLAUDE_API_KEY
 zeph vault migrate-pq                                  # upgrade a classical X25519 vault
 ```
 
-New vaults use the post-quantum ML-KEM-768 + X25519 recipient, and every non-comment line of the key file must be an age identity. Older releases cannot read such vaults. `AgeVaultProvider::key_wrap` reports how a vault is wrapped, and `AgeVaultProvider::migrate_to_pq` converts a classical one; stop other writers first and rotate the secrets afterwards.
+New vaults use the post-quantum ML-KEM-768 + X25519 recipient, and every non-comment line of the key file must be an age identity. Older releases cannot read such vaults. `AgeVaultProvider::key_wrap` reports how a vault is wrapped. A classical vault is read-only: changes fail with `AgeVaultError::ReadOnly` (checkable with `ensure_writable`) until `AgeVaultProvider::migrate_to_pq` converts it; stop other writers first and rotate the secrets afterwards.
 
 > [!NOTE]
 > Both `zeph vault init` and `zeph vault set` refuse to clobber existing state unless `--force` is

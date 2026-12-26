@@ -410,8 +410,9 @@ fn check_vault_key_wrap(key_path: &Path, vault_path: &Path) -> CheckResult {
         ),
         Ok(KeyWrap::ClassicalX25519) => CheckResult::warn(
             NAME,
-            "a classical recipient, no post-quantum protection — stop running agents, run \
-             `zeph vault migrate-pq`, then rotate your secrets",
+            "a classical recipient, no post-quantum protection and read-only: secret changes, \
+             OAuth token refresh, durable keys and history anchors are not saved — stop running \
+             agents, run `zeph vault migrate-pq`, then rotate your secrets",
             elapsed_ms(start),
         ),
         Err(e) => CheckResult::warn(
@@ -1713,6 +1714,25 @@ mod tests {
         );
 
         assert_eq!(result.status, CheckStatus::Ok);
+    }
+
+    #[test]
+    fn check_vault_key_wrap_names_what_a_classical_vault_does_not_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let (key_path, vault_path) = crate::tests::classical_vault(dir.path(), "{}");
+
+        let result = check_vault_key_wrap(&key_path, &vault_path);
+
+        assert_eq!(result.status, CheckStatus::Warn);
+        for named in [
+            "read-only",
+            "OAuth",
+            "durable keys",
+            "history anchors",
+            "migrate-pq",
+        ] {
+            assert!(result.detail.contains(named), "{}", result.detail);
+        }
     }
 
     #[test]

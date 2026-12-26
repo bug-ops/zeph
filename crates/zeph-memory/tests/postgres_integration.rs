@@ -102,6 +102,11 @@ mod pg {
     // Generous startup timeout: under concurrent CI load (see #5546/#5547), the
     // default 60s can elapse before Postgres is ready, and testcontainers-rs 0.27.3
     // leaks the container on a startup-timeout cancel (no Drop guard is ever created).
+    #[expect(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        reason = "integration test setup: a failure aborts the test"
+    )]
     async fn start_pg() -> (zeph_db::DbPool, impl Drop) {
         let image = Postgres::default().with_startup_timeout(Duration::from_mins(2));
         let container = image.start().await.expect("docker must be available");
@@ -1003,6 +1008,10 @@ mod pg {
 
     /// Minimal placeholder `Edge` for tests that only need `edge.id` populated
     /// (the only field `annotate_conflicts` reads from `ActivatedFact`).
+    #[expect(
+        clippy::expect_used,
+        reason = "integration test setup: a failure aborts the test"
+    )]
     fn dummy_edge(id: zeph_memory::EdgeId) -> zeph_memory::graph::types::Edge {
         zeph_memory::graph::types::Edge {
             id,
@@ -1714,14 +1723,14 @@ mod pg {
         // (defaulted to `NOW()` by the schema) yields novelty ~= 1.0 once correctly decoded.
         let session_start = chrono::Utc::now().timestamp() - 5;
         let signal_config = FiveSignalConfig {
-            w_recency: 0.0,
-            w_relevance: 0.0,
-            w_frequency: 0.0,
-            w_causal: 0.0,
-            w_novelty: 1.0,
+            w_recency: const { zeph_config::NonNegativeF64::literal(0.0) },
+            w_relevance: const { zeph_config::NonNegativeF64::literal(0.0) },
+            w_frequency: const { zeph_config::NonNegativeF64::literal(0.0) },
+            w_causal: const { zeph_config::NonNegativeF64::literal(0.0) },
+            w_novelty: const { zeph_config::NonNegativeF64::literal(1.0) },
             consolidation_daemon: FiveSignalConsolidationConfig {
                 enabled: true,
-                promotion_score_threshold: 0.5,
+                promotion_score_threshold: const { zeph_config::UnitClosed64::literal(0.5) },
                 ..FiveSignalConsolidationConfig::default()
             },
             ..FiveSignalConfig::default()
@@ -2078,6 +2087,10 @@ mod pg {
     /// `Dialect::epoch_from_col` cast used in production code (`semantic::recall`'s
     /// `created_at_map` fetch, `five_signal_consolidation_promotes_fresh_fact` above) to
     /// decode a `TIMESTAMPTZ` column without requiring sqlx's `chrono` feature.
+    #[expect(
+        clippy::unwrap_used,
+        reason = "integration test setup: a failure aborts the test"
+    )]
     async fn fetch_lock_expires_at_epoch(pool: &zeph_db::DbPool, entity_name: &str) -> i64 {
         let epoch_expr =
             <zeph_db::ActiveDialect as zeph_db::dialect::Dialect>::epoch_from_col("expires_at");

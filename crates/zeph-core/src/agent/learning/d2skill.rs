@@ -104,8 +104,11 @@ impl<C: Channel> Agent<C> {
             .find(|m| m.role == Role::User)
             .map_or_default(|m| m.content.clone());
         let ctx_bytes = blake3::hash(user_msg.chars().take(256).collect::<String>().as_bytes());
-        let context_hash =
-            zeph_common::text::truncate_to_bytes_ref(&ctx_bytes.to_hex(), 16).to_owned();
+        let context_hash = zeph_common::text::truncate_to_bytes_ref(
+            &ctx_bytes.to_hex(),
+            zeph_common::text::ByteLimit::new(16),
+        )
+        .to_owned();
         let outcome_owned = if outcome == "success" {
             "success"
         } else {
@@ -127,7 +130,7 @@ impl<C: Channel> Agent<C> {
             outcome: outcome_owned,
             conv_id: self.services.memory.persistence.conversation_id,
             min_occurrences: config.stem_min_occurrences,
-            min_success_rate: config.stem_min_success_rate,
+            min_success_rate: config.stem_min_success_rate.get(),
             window_days: config.stem_pattern_window_days,
             retention_days: config.stem_retention_days,
             max_auto_sections: config.max_auto_sections,

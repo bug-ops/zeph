@@ -95,9 +95,13 @@ See [Instruction Files](../concepts/instruction-files.md) for provider-specific 
 
 #### Automatic check after a turn
 
-Set `[goals] enabled = true` and `auto_check = true` to get the same advisory report automatically in the background after a turn that used tools while a goal is active. It judges the active goal only, skips scheduler and `/loop` turns, and shows `Verifying goal…` while it runs. It costs one supervisor call per such turn and is not shown in ACP, daemon (A2A and loopback gateway) or `--json` sessions.
+Set `[goals] enabled = true` and `auto_check = true` to get the same advisory report automatically in the background after a turn that used tools while a goal is active. It judges the active goal only, skips scheduler and `/loop` turns, and shows `Verifying goal…` while it runs. It costs one supervisor call per such turn and is not shown in `serve-sessions`, daemon (A2A and loopback gateway) or `--json` sessions.
+
+The active goal is also used by [ACP sessions](../advanced/acp.md#goals) and [`serve-sessions`](../advanced/serve-mode.md#goals), whose turns count against it. The daemon never reads or changes goals on its own.
 
 Type `exit`, `quit`, or press Ctrl-D to stop the agent.
+
+When Zeph is stopped by `SIGTERM`, or because its terminal was closed, it saves the interrupted turn and the session state for up to 5 seconds, without further model calls, and then exits. A second `SIGTERM` ends it at once.
 
 ## Next Steps
 

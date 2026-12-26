@@ -534,9 +534,8 @@ pub fn migrate_worktree_git_timeout(toml_src: &str) -> Result<MigrationResult, M
     // Anchored multiline pattern: matches `[worktree]` with optional inline comment,
     // followed by LF or CRLF. Does NOT match subtables (`[worktree.foo]`) so the
     // replacement target and the guard stay aligned.
-    static WORKTREE_HEADER_RE: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
-        Regex::new(r"(?m)^[ \t]*\[worktree\][ \t]*(?:#[^\r\n]*)?\r?\n").expect("static pattern")
-    });
+    static WORKTREE_HEADER_RE: std::sync::LazyLock<Regex> =
+        std::sync::LazyLock::new(|| super::section_header_regex("worktree"));
 
     if toml_src.contains("git_timeout_secs") || !WORKTREE_HEADER_RE.is_match(toml_src) {
         return Ok(MigrationResult {
@@ -585,9 +584,8 @@ pub fn migrate_worktree_git_timeout(toml_src: &str) -> Result<MigrationResult, M
 /// This function is infallible in practice; the `Result` return type matches the
 /// migration function convention for use in chained pipelines.
 pub fn migrate_worktree_quota_fields(toml_src: &str) -> Result<MigrationResult, MigrateError> {
-    static WORKTREE_HEADER_RE: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
-        Regex::new(r"(?m)^[ \t]*\[worktree\][ \t]*(?:#[^\r\n]*)?\r?\n").expect("static pattern")
-    });
+    static WORKTREE_HEADER_RE: std::sync::LazyLock<Regex> =
+        std::sync::LazyLock::new(|| super::section_header_regex("worktree"));
 
     if toml_src.contains("auto_reconcile_secs") || !WORKTREE_HEADER_RE.is_match(toml_src) {
         return Ok(MigrationResult {
@@ -729,9 +727,8 @@ fn warn_if_unsafe_shared_topology(toml_src: &str) -> Result<(), MigrateError> {
 pub fn migrate_durable_shared_db(toml_src: &str) -> Result<MigrationResult, MigrateError> {
     // Anchored multiline pattern: matches `[durable]` with optional inline comment, followed by
     // LF or CRLF. Does NOT match `[durable.retention]` so the replacement target stays aligned.
-    static DURABLE_HEADER_RE: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
-        Regex::new(r"(?m)^[ \t]*\[durable\][ \t]*(?:#[^\r\n]*)?\r?\n").expect("static pattern")
-    });
+    static DURABLE_HEADER_RE: std::sync::LazyLock<Regex> =
+        std::sync::LazyLock::new(|| super::section_header_regex("durable"));
 
     if !section_header_present(toml_src, "durable") {
         return Ok(MigrationResult {
@@ -798,9 +795,8 @@ pub fn migrate_durable_shared_db(toml_src: &str) -> Result<MigrationResult, Migr
 pub fn migrate_durable_hwm_advisory(toml_src: &str) -> Result<MigrationResult, MigrateError> {
     // Anchored multiline pattern: matches `[durable]` with optional inline comment, followed by
     // LF or CRLF. Does NOT match `[durable.retention]` so the replacement target stays aligned.
-    static DURABLE_HEADER_RE: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
-        Regex::new(r"(?m)^[ \t]*\[durable\][ \t]*(?:#[^\r\n]*)?\r?\n").expect("static pattern")
-    });
+    static DURABLE_HEADER_RE: std::sync::LazyLock<Regex> =
+        std::sync::LazyLock::new(|| super::section_header_regex("durable"));
 
     if !section_header_present(toml_src, "durable") {
         return Ok(MigrationResult {
@@ -860,10 +856,7 @@ pub fn migrate_durable_stale_running_after_secs(
     // Anchored multiline pattern: matches `[durable.retention]` with optional inline comment,
     // followed by LF or CRLF.
     static DURABLE_RETENTION_HEADER_RE: std::sync::LazyLock<Regex> =
-        std::sync::LazyLock::new(|| {
-            Regex::new(r"(?m)^[ \t]*\[durable\.retention\][ \t]*(?:#[^\r\n]*)?\r?\n")
-                .expect("static pattern")
-        });
+        std::sync::LazyLock::new(|| super::section_header_regex("durable.retention"));
 
     if !section_header_present(toml_src, "durable.retention") {
         return Ok(MigrationResult {
@@ -925,9 +918,8 @@ pub fn migrate_durable_stale_running_after_secs(
 ///
 /// Returns [`MigrateError`] if the source is not valid TOML.
 pub fn migrate_durable_key_rotation(toml_src: &str) -> Result<MigrationResult, MigrateError> {
-    static DURABLE_HEADER_RE: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
-        Regex::new(r"(?m)^[ \t]*\[durable\][ \t]*(?:#[^\r\n]*)?\r?\n").expect("static pattern")
-    });
+    static DURABLE_HEADER_RE: std::sync::LazyLock<Regex> =
+        std::sync::LazyLock::new(|| super::section_header_regex("durable"));
 
     if !section_header_present(toml_src, "durable") {
         return Ok(MigrationResult {
@@ -1066,10 +1058,8 @@ pub fn migrate_secret_masking_config(toml_src: &str) -> Result<MigrationResult, 
 pub fn migrate_pii_filter_names(toml_src: &str) -> Result<MigrationResult, MigrateError> {
     // Anchored multiline pattern: matches `[security.pii_filter]` with optional inline comment,
     // followed by LF or CRLF. Does NOT match subtables so the replacement target stays aligned.
-    static PII_FILTER_HEADER_RE: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
-        Regex::new(r"(?m)^[ \t]*\[security\.pii_filter\][ \t]*(?:#[^\r\n]*)?\r?\n")
-            .expect("static pattern")
-    });
+    static PII_FILTER_HEADER_RE: std::sync::LazyLock<Regex> =
+        std::sync::LazyLock::new(|| super::section_header_regex("security.pii_filter"));
 
     if !section_header_present(toml_src, "security.pii_filter") {
         return Ok(MigrationResult {

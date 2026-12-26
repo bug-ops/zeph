@@ -3,6 +3,11 @@
 
 //! Criterion benchmarks for `zeph-durable` — all 10 groups from spec-064 §Benchmarks.
 
+#![expect(
+    clippy::unwrap_used,
+    reason = "bench harness: a failed setup or operation must abort the run"
+)]
+
 use std::hint::black_box;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -65,23 +70,22 @@ impl PayloadCipher for BenchCipher {
     }
 
     fn open(&self, sealed: &[u8], aad: &PayloadAad) -> Result<Vec<u8>, CipherError> {
-        if sealed.len() < 25 {
+        let Some((&key_id, (nonce, ciphertext))) = sealed
+            .split_first()
+            .and_then(|(key_id, rest)| Some((key_id, rest.split_first_chunk::<24>()?)))
+        else {
             return Err(CipherError::Malformed {
                 context: "blob shorter than key_id + nonce",
             });
-        }
-        let key_id = sealed[0];
+        };
         if key_id != 0 {
             return Err(CipherError::UnknownKeyId { key_id });
         }
-        let nonce = XNonce::try_from(&sealed[1..25]).map_err(|_| CipherError::Malformed {
-            context: "nonce slice is not exactly 24 bytes",
-        })?;
         self.inner
             .decrypt(
-                &nonce,
+                &XNonce::from(*nonce),
                 chacha20poly1305::aead::Payload {
-                    msg: &sealed[25..],
+                    msg: ciphertext,
                     aad: &aad.canonical_bytes(),
                 },
             )

@@ -65,15 +65,17 @@ pub async fn reconcile_projection(
 
     let message_events: Vec<&SessionEventEnvelope> =
         events.iter().filter(|e| is_message(&e.kind)).collect();
-    if message_events.len() <= committed {
+    let Some(missing) = message_events.get(committed..) else {
         return Ok(());
-    }
-    let missing = &message_events[committed..];
+    };
+    let Some(first) = missing.first() else {
+        return Ok(());
+    };
 
     // Bail if any non-message event appears at or after the first un-committed message's
     // position — a mixed gap (tool call, condensation, fork, ...) is too complex to safely
     // auto-reconcile from message events alone.
-    let first_missing_seq = missing[0].seq;
+    let first_missing_seq = first.seq;
     if events
         .iter()
         .any(|e| e.seq >= first_missing_seq && !is_message(&e.kind))

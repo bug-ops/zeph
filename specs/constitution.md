@@ -73,7 +73,7 @@ related:
 ## IV. Code Style
 
 - `cargo +nightly fmt` for formatting; clippy pedantic + all = warn, -D warnings
-- No `unwrap()` / `expect()` in production code — use `?` and proper error types
+- No `unwrap()` / `expect()` or unchecked indexing in production code — use `?`, `get` or slice patterns and proper error types; `clippy::unwrap_used`, `expect_used` and `indexing_slicing` are warned workspace-wide and exempt only test code through `clippy.toml` (#7298)
 - Lint suppressions are `#[expect(lint, reason = "...")]` only; `#[allow(...)]` is warned by `clippy::allow_attributes` and a stale `#[expect]` is a warning (#7150)
 - Builders: fluent API with `#[must_use]`, accept `impl Into<String>` for string params
 - Public APIs must have doc comments; internal logic comments only where non-obvious

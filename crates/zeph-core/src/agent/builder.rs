@@ -223,12 +223,12 @@ fn warn_if_compaction_trigger_above_stop_line(
 impl From<&SkillsConfig> for SkillConfigParams {
     fn from(skills: &SkillsConfig) -> Self {
         Self {
-            disambiguation_threshold: skills.disambiguation_threshold,
+            disambiguation_threshold: skills.disambiguation_threshold.get(),
             two_stage_matching: skills.two_stage_matching,
-            confusability_threshold: skills.confusability_threshold,
+            confusability_threshold: skills.confusability_threshold.get(),
             group_structured: skills.group_structured,
             support_similarity_threshold: skills.support_similarity_threshold.get(),
-            min_injection_score: skills.min_injection_score,
+            min_injection_score: skills.min_injection_score.get(),
             generation_provider_name: skills.generation_provider.as_str().to_owned(),
             disambiguate_provider_name: skills.disambiguate_provider.as_str().to_owned(),
             semantic_scan: skills.semantic_scan,
@@ -943,6 +943,10 @@ impl<C: Channel> Agent<C> {
             .subagent_manager
             .as_ref()
             .map_or_default(|mgr| crate::metrics::AgentDefSummary::build_all(mgr.definitions()));
+        #[expect(
+            clippy::expect_used,
+            reason = "documented `# Panics` contract: the builder is used after `with_metrics`"
+        )]
         let tx = self
             .runtime
             .metrics
@@ -1467,60 +1471,31 @@ impl<C: Channel> Agent<C> {
         self
     }
 
-    /// Attach a PII detector backend to the sanitizer.
-    ///
-    /// When attached, `detect_pii()` is called on outgoing assistant responses when
-    /// `classifiers.pii_enabled = true`. On error it falls back to returning no spans.
-    #[cfg(feature = "classifiers")]
-    #[must_use]
-    pub fn with_pii_detector(
-        mut self,
-        detector: std::sync::Arc<dyn zeph_llm::classifier::PiiDetector>,
-        threshold: f32,
-    ) -> Self {
-        let old = std::mem::replace(
-            &mut self.services.security.sanitizer,
-            zeph_sanitizer::ContentSanitizer::new(
-                &zeph_sanitizer::ContentIsolationConfig::default(),
-            ),
-        );
-        self.services.security.sanitizer = old.with_pii_detector(detector, threshold);
-        self
-    }
-
-    /// Set the NER PII allowlist on the sanitizer.
-    ///
-    /// Span texts matching any allowlist entry (case-insensitive, exact) are suppressed
-    /// from `detect_pii()` results. Must be called after `with_pii_detector`.
-    #[cfg(feature = "classifiers")]
-    #[must_use]
-    pub fn with_pii_ner_allowlist(mut self, entries: Vec<String>) -> Self {
-        let old = std::mem::replace(
-            &mut self.services.security.sanitizer,
-            zeph_sanitizer::ContentSanitizer::new(
-                &zeph_sanitizer::ContentIsolationConfig::default(),
-            ),
-        );
-        self.services.security.sanitizer = old.with_pii_ner_allowlist(entries);
-        self
-    }
-
     /// Attach a NER classifier backend for PII detection in the union merge pipeline.
     ///
     /// When attached, `sanitize_tool_output()` runs both regex and NER, merges spans, and
-    /// redacts from the merged list in a single pass. References `classifiers.ner_model`.
+    /// redacts from the merged list in a single pass. References `classifiers.pii_model`.
+    ///
+    /// A NER span whose whole text equals an `allowlist` entry (ignoring case) is not
+    /// redacted. Spans found by the regex filter are never dropped. The backend sees at
+    /// most `max_bytes` bytes of each tool output.
     #[cfg(feature = "classifiers")]
     #[must_use]
     pub fn with_pii_ner_classifier(
         mut self,
         backend: std::sync::Arc<dyn zeph_llm::classifier::ClassifierBackend>,
         timeout_ms: u64,
-        max_chars: usize,
+        max_bytes: usize,
         circuit_breaker_threshold: u32,
+        allowlist: Vec<String>,
     ) -> Self {
+        self.services.security.pii_ner_allowlist = allowlist
+            .into_iter()
+            .map(|entry| entry.to_lowercase())
+            .collect();
         self.services.security.pii_ner_backend = Some(backend);
         self.services.security.pii_ner_timeout_ms = timeout_ms;
-        self.services.security.pii_ner_max_chars = max_chars;
+        self.services.security.pii_ner_max_bytes = zeph_common::text::ByteLimit::new(max_bytes);
         self.services.security.pii_ner_circuit_breaker_threshold = circuit_breaker_threshold;
         self
     }
@@ -2545,6 +2520,10 @@ impl<C: Channel> Agent<C> {
     /// Panics if called before [`with_metrics`][Self::with_metrics] (no sender is wired yet).
     #[must_use]
     pub fn with_static_metrics(self, init: StaticMetricsInit) -> Self {
+        #[expect(
+            clippy::expect_used,
+            reason = "documented `# Panics` contract: the builder is used after `with_metrics`"
+        )]
         let tx = self
             .runtime
             .metrics
@@ -2895,7 +2874,9 @@ impl<C: Channel> Agent<C> {
             .iter()
             .rev()
             .find(|m| m.role == zeph_llm::provider::Role::Assistant)
-            .map_or_default(|m| super::context::truncate_chars(&m.content, 500))
+            .map_or_default(|m| {
+                super::context::truncate_chars(&m.content, zeph_common::text::CharLimit::new(500))
+            })
     }
 
     /// Apply all config-derived settings from [`AgentSessionConfig`] in a single call.
@@ -4095,12 +4076,12 @@ mod tests {
     #[test]
     fn skill_config_params_from_skills_config_maps_fields() {
         let mut skills = crate::config::Config::default().skills;
-        skills.disambiguation_threshold = 0.11;
+        skills.disambiguation_threshold = const { zeph_config::UnitClosed::literal(0.11) };
         skills.two_stage_matching = true;
-        skills.confusability_threshold = 0.22;
+        skills.confusability_threshold = const { zeph_config::UnitClosed::literal(0.22) };
         skills.group_structured = true;
         skills.support_similarity_threshold = zeph_config::UnitClosed::literal(0.33);
-        skills.min_injection_score = 0.44;
+        skills.min_injection_score = const { zeph_config::FiniteF32::literal(0.44) };
         skills.generation_provider = "gen".into();
         skills.disambiguate_provider = "dis".into();
         skills.semantic_scan = true;

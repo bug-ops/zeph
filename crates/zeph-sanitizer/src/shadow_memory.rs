@@ -37,11 +37,12 @@
 //! ```
 
 use std::collections::{HashSet, VecDeque};
+use zeph_common::text::{CharLimit, truncate_chars};
 
 use zeph_config::ShadowMemoryConfig;
 
 /// Maximum characters retained from `goal_summary` on ingestion.
-const GOAL_SUMMARY_MAX_CHARS: usize = 100;
+const GOAL_SUMMARY_MAX_CHARS: CharLimit = CharLimit::new(100);
 
 /// A single safety-relevant observation recorded after a tool batch completes.
 ///
@@ -173,12 +174,8 @@ impl ShadowMemory {
     /// ```
     pub fn record(&mut self, mut event: ShadowEvent) {
         // Truncate goal_summary at ingestion — callers should not be responsible for this.
-        if event.goal_summary.len() > GOAL_SUMMARY_MAX_CHARS {
-            let boundary = event
-                .goal_summary
-                .floor_char_boundary(GOAL_SUMMARY_MAX_CHARS);
-            event.goal_summary.truncate(boundary);
-        }
+        let kept = truncate_chars(&event.goal_summary, GOAL_SUMMARY_MAX_CHARS).len();
+        event.goal_summary.truncate(kept);
         // Guard: max_events=0 is rejected by config validation, but be defensive.
         if self.config.max_events == 0 {
             return;
@@ -231,18 +228,17 @@ impl ShadowMemory {
         let window_size = self.config.window_size.min(self.events.len());
         let skip = self.events.len() - window_size;
 
-        if window_size < 2 {
+        // Collect window as a contiguous slice via make_contiguous (zero-copy when possible).
+        // We work on a temporary clone to keep &self immutable.
+        let window: Vec<&ShadowEvent> = self.events.iter().skip(skip).collect();
+        let [first, .., last] = window.as_slice() else {
             tracing::Span::current().record("window_len", window_size);
             tracing::Span::current().record("drift_score", 0.0_f32);
             return GoalDriftResult {
                 score: 0.0,
                 should_alert: false,
             };
-        }
-
-        // Collect window as a contiguous slice via make_contiguous (zero-copy when possible).
-        // We work on a temporary clone to keep &self immutable.
-        let window: Vec<&ShadowEvent> = self.events.iter().skip(skip).collect();
+        };
 
         // 1. Semantic drift: average consecutive Jaccard distance.
         // Record-then-score order invariant: events are appended before this is called,
@@ -259,9 +255,8 @@ impl ShadowMemory {
             / pairs as f32;
 
         // 2. Permission escalation: +0.3 if permission class increased over window.
-        // window.len() >= 2 is guaranteed by the early return above.
-        let perm_first = window[0].max_permission_class;
-        let perm_last = window[window.len() - 1].max_permission_class;
+        let perm_first = first.max_permission_class;
+        let perm_last = last.max_permission_class;
         let perm_escalation = if perm_last > perm_first {
             0.3_f32
         } else {

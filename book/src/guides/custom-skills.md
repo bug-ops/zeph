@@ -149,6 +149,18 @@ zeph skill state schema skill-audit   # print the skill_state_patch input schema
 
 or `/skill state [name]` in a session to print the live state values.
 
+#### Comparing with plain history
+
+To see whether skill execution state pays off for your model, run the bundled comparison (requires a build with the `bench` feature; run it from the repository root or pass `--skill`):
+
+```bash
+zeph bench skill-state --output bench-skill-state --provider local --repeats 5
+```
+
+It runs `skill-audit` with the state on and off, using the same model, prompt and `replace` layout at temperature 0, against generated skills with planted defects in a temporary directory. The shell is confined to that directory with network access off, and an OS sandbox is required. `results.json` and `summary.md` report, per arm, the median and range of input and output tokens, LLM and tool calls, accepted and rejected state patches, and the share of correct verdicts. A run that times out or loses a model request is listed as failed and left out of the statistics, so compare the completed-run counts of both arms before reading a saving into the medians; the command exits non-zero when either arm has no completed run.
+
+The provider must support tool calls, and the skill description has to be embedded: set `embedding_model` on the provider entry or pass `--embedding-provider <name>`. A result for one model says nothing about other models.
+
 ### Channel Allowlist
 
 Restrict a skill to specific I/O channels with `x-channels`. When set, the skill is excluded from matching on channels not in the list:

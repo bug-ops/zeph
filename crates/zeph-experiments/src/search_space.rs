@@ -286,6 +286,10 @@ pub struct SearchSpace {
 }
 
 impl Default for SearchSpace {
+    #[expect(
+        clippy::expect_used,
+        reason = "the built-in ranges are constants that satisfy ParameterRange::new"
+    )]
     fn default() -> Self {
         Self {
             parameters: vec![

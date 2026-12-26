@@ -148,16 +148,16 @@ impl TrajectoryRiskAccumulator {
         let Some(config) = &self.config else { return };
 
         let base_weight = match signal_type {
-            AuditSignalType::PolicyViolation => config.signal_weights.policy_violation,
-            AuditSignalType::PromptInjectionPattern => config.signal_weights.prompt_injection,
-            AuditSignalType::ToolChainAnomaly => config.signal_weights.tool_chain_anomaly,
-            AuditSignalType::ConfidenceDrop => config.signal_weights.confidence_drop,
+            AuditSignalType::PolicyViolation => config.signal_weights.policy_violation.get(),
+            AuditSignalType::PromptInjectionPattern => config.signal_weights.prompt_injection.get(),
+            AuditSignalType::ToolChainAnomaly => config.signal_weights.tool_chain_anomaly.get(),
+            AuditSignalType::ConfidenceDrop => config.signal_weights.confidence_drop.get(),
             _ => 0.0,
         };
         let severity_mult = match severity {
-            Severity::Low => config.severity_multipliers.low,
-            Severity::Medium => config.severity_multipliers.medium,
-            Severity::High => config.severity_multipliers.high,
+            Severity::Low => config.severity_multipliers.low.get(),
+            Severity::Medium => config.severity_multipliers.medium.get(),
+            Severity::High => config.severity_multipliers.high.get(),
             _ => 1.0,
         };
         let raw_score = base_weight * severity_mult;
@@ -217,7 +217,7 @@ impl TrajectoryRiskAccumulator {
         let Some(config) = &self.config else {
             return false;
         };
-        self.trajectory_risk >= config.risk_threshold
+        self.trajectory_risk >= config.risk_threshold.get()
     }
 
     /// Returns `true` when risk is in `[escalation_threshold, risk_threshold)`.
@@ -228,8 +228,8 @@ impl TrajectoryRiskAccumulator {
         let Some(config) = &self.config else {
             return false;
         };
-        self.trajectory_risk >= config.escalation_threshold
-            && self.trajectory_risk < config.risk_threshold
+        self.trajectory_risk >= config.escalation_threshold.get()
+            && self.trajectory_risk < config.risk_threshold.get()
     }
 
     /// Returns the top `n` signals by `raw_score` descending from recent history.
@@ -279,8 +279,8 @@ mod tests {
     fn enabled_config() -> TrajectoryRiskAccumulatorConfig {
         TrajectoryRiskAccumulatorConfig {
             enabled: true,
-            risk_threshold: 0.75,
-            escalation_threshold: 0.50,
+            risk_threshold: const { zeph_config::UnitClosed64::literal(0.75) },
+            escalation_threshold: const { zeph_config::UnitClosed64::literal(0.50) },
             risk_halflife_turns: 10,
             signal_history_cap: 200,
             tui_show_risk_gauge: true,
@@ -468,7 +468,7 @@ mod tests {
         // type's defining module) rather than relying on a signal combination landing exactly
         // on the boundary by coincidence.
         let mut acc = TrajectoryRiskAccumulator::new(enabled_config());
-        acc.trajectory_risk = enabled_config().escalation_threshold;
+        acc.trajectory_risk = enabled_config().escalation_threshold.get();
         assert!(
             acc.should_escalate(),
             "risk exactly at escalation_threshold must escalate (inclusive lower bound)"
@@ -481,7 +481,7 @@ mod tests {
         // The escalation band's upper bound is exclusive — risk exactly at risk_threshold must
         // hard-block instead, not escalate.
         let mut acc = TrajectoryRiskAccumulator::new(enabled_config());
-        acc.trajectory_risk = enabled_config().risk_threshold;
+        acc.trajectory_risk = enabled_config().risk_threshold.get();
         assert!(
             !acc.should_escalate(),
             "risk exactly at risk_threshold must not escalate (exclusive upper bound)"

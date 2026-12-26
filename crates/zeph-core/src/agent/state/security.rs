@@ -9,6 +9,8 @@
 use std::sync::Arc;
 
 use parking_lot::RwLock;
+#[cfg(feature = "classifiers")]
+use zeph_common::text::{ByteLimit, truncate_to_bytes_ref};
 
 use super::SecurityState;
 
@@ -33,9 +35,11 @@ impl Default for SecurityState {
             #[cfg(feature = "classifiers")]
             pii_ner_backend: None,
             #[cfg(feature = "classifiers")]
+            pii_ner_allowlist: std::collections::HashSet::new(),
+            #[cfg(feature = "classifiers")]
             pii_ner_timeout_ms: 5000,
             #[cfg(feature = "classifiers")]
-            pii_ner_max_chars: 8192,
+            pii_ner_max_bytes: ByteLimit::new(8192),
             #[cfg(feature = "classifiers")]
             pii_ner_circuit_breaker_threshold: 2,
             #[cfg(feature = "classifiers")]
@@ -202,11 +206,7 @@ impl SecurityState {
         }
 
         let timeout_ms = self.pii_ner_timeout_ms;
-        let ner_input = if text.len() > self.pii_ner_max_chars {
-            zeph_common::text::truncate_to_bytes_ref(text, self.pii_ner_max_chars)
-        } else {
-            text
-        };
+        let ner_input = truncate_to_bytes_ref(text, self.pii_ner_max_bytes);
         match tokio::time::timeout(
             std::time::Duration::from_millis(timeout_ms),
             backend.classify(ner_input),
@@ -230,7 +230,8 @@ impl SecurityState {
                     };
                     let start = byte_start + (raw.len() - raw.trim_start().len());
                     let end = byte_start + raw.trim_end().len();
-                    if end > start {
+                    let allowed = self.pii_ner_allowlist.contains(&raw.trim().to_lowercase());
+                    if end > start && !allowed {
                         spans.push(zeph_sanitizer::pii::PiiSpan {
                             label: ner_span.label.clone(),
                             start,
@@ -372,15 +373,63 @@ mod tests {
     }
 
     async fn scrub(text: &str, spans: Vec<(usize, usize)>) -> String {
+        scrub_allowing(text, spans, &[]).await
+    }
+
+    async fn scrub_allowing(text: &str, spans: Vec<(usize, usize)>, allowlist: &[&str]) -> String {
         let mut security = SecurityState {
             pii_filter: PiiFilter::new(PiiFilterConfig {
                 enabled: true,
                 ..Default::default()
             }),
             pii_ner_backend: Some(Arc::new(FixedSpans(spans))),
+            pii_ner_allowlist: allowlist.iter().map(|entry| entry.to_lowercase()).collect(),
             ..Default::default()
         };
         security.scrub_pii(text, "read").await.text
+    }
+
+    #[tokio::test]
+    async fn allowlist_matches_the_whole_span_ignoring_case() {
+        let text = "ZEPH and Zephyr";
+        assert_eq!(
+            scrub_allowing(text, vec![(0, 4), (9, 15)], &["zeph"]).await,
+            "ZEPH and [PII:USERNAME]"
+        );
+    }
+
+    #[tokio::test]
+    async fn allowlist_matches_a_span_with_a_leading_space() {
+        assert_eq!(
+            scrub_allowing("hello Zeph", vec![(5, 10)], &["Zeph"]).await,
+            "hello Zeph"
+        );
+    }
+
+    #[tokio::test]
+    async fn every_span_allowlisted_leaves_the_text_unchanged() {
+        assert_eq!(
+            scrub_allowing("Zeph Rust", vec![(0, 4), (5, 9)], &["Zeph", "Rust"]).await,
+            "Zeph Rust"
+        );
+    }
+
+    #[tokio::test]
+    async fn ner_spans_are_character_offsets() {
+        let text = "héllo wörld Zoë";
+        assert_eq!(
+            scrub(text, vec![(12, 15)]).await,
+            "héllo wörld [PII:USERNAME]"
+        );
+        assert_eq!(scrub_allowing(text, vec![(12, 15)], &["zoë"]).await, text);
+    }
+
+    #[tokio::test]
+    async fn allowlist_never_drops_a_regex_span() {
+        assert_eq!(
+            scrub_allowing("mail a@b.io", vec![(5, 11)], &["a@b.io"]).await,
+            "mail [PII:email]"
+        );
     }
 
     /// #7370: the space in front of an entity is part of the tokenizer span.

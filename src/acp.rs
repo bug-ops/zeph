@@ -1080,7 +1080,8 @@ async fn build_acp_deps(
         }
     };
 
-    let session_config = zeph_core::AgentSessionConfig::from_config(config, budget_tokens);
+    let mut session_config = zeph_core::AgentSessionConfig::from_config(config, budget_tokens);
+    session_config.goal_config.enabled &= !config.cli.bare;
     // D-13 (spec-068 §8.1, N3): built once here, where the full `Config` is still in scope —
     // see the `resume_condenser` field's doc comment on `SharedAgentDeps`.
     let (resume_condenser_built, resume_token_counter_built) =
@@ -1104,12 +1105,12 @@ async fn build_acp_deps(
         registry,
         matcher,
         max_active_skills: config.skills.max_active_skills.get(),
-        skill_disambiguation_threshold: config.skills.disambiguation_threshold,
+        skill_disambiguation_threshold: config.skills.disambiguation_threshold.get(),
         skill_two_stage_matching: config.skills.two_stage_matching,
-        skill_confusability_threshold: config.skills.confusability_threshold,
+        skill_confusability_threshold: config.skills.confusability_threshold.get(),
         skill_group_structured: config.skills.group_structured,
         skill_support_similarity_threshold: config.skills.support_similarity_threshold.get(),
-        skill_min_injection_score: config.skills.min_injection_score,
+        skill_min_injection_score: config.skills.min_injection_score.get(),
         skill_generation_provider: config.skills.generation_provider.as_str().to_owned(),
         skill_disambiguate_provider: config.skills.disambiguate_provider.as_str().to_owned(),
         semantic_scan: config.skills.semantic_scan,
@@ -1117,8 +1118,8 @@ async fn build_acp_deps(
         skill_state_enabled: config.skills.state.enabled,
         trust_config: config.skills.trust.clone(),
         rl_routing_enabled: config.skills.rl_routing_enabled,
-        rl_learning_rate: config.skills.rl_learning_rate,
-        rl_weight: config.skills.rl_weight,
+        rl_learning_rate: config.skills.rl_learning_rate.get(),
+        rl_weight: config.skills.rl_weight.get(),
         rl_persist_interval: config.skills.rl_persist_interval,
         rl_warmup_updates: config.skills.rl_warmup_updates,
         rl_head,
@@ -1775,6 +1776,7 @@ async fn spawn_acp_agent(
     let debug_config = session_config.debug_config.clone();
     let memory_validation_config = session_config.security.memory_validation.clone();
     let consent_gate_config = session_config.consent_gate.clone();
+    let goals_enabled = session_config.goal_config.enabled;
 
     // Write-time memory-consent gate (issue #6490, MemGhost): the slot is created here and
     // shared with the `Agent` via `with_memory_consent_trust_slot` below.
@@ -2293,6 +2295,13 @@ async fn spawn_acp_agent(
             recall_limit,
             summarization_threshold,
         );
+        agent = agent_setup::apply_goal_accounting(agent, &memory, goals_enabled);
+        if goals_enabled {
+            // A sender of its own: turn tokens of concurrent sessions must not mix (#7523).
+            let (metrics_tx, _) =
+                tokio::sync::watch::channel(zeph_core::metrics::MetricsSnapshot::default());
+            agent = agent.with_metrics(metrics_tx);
+        }
     }
 
     // Attach the session log/history computed above, before `channel` was moved into
@@ -2357,7 +2366,6 @@ async fn spawn_acp_agent(
     #[cfg(feature = "classifiers")]
     {
         agent = agent_setup::apply_three_class_classifier_with_cfg(agent, &classifiers_config);
-        agent = agent_setup::apply_pii_classifier_with_cfg(agent, &classifiers_config);
         agent = agent_setup::apply_pii_ner_classifier_with_cfg(
             agent,
             &classifiers_config,
@@ -3214,7 +3222,8 @@ fn acp_session_task_supervisor(
 #[cfg(all(test, feature = "acp"))]
 mod session_scope_tests;
 
-#[cfg(all(test, feature = "acp"))]
+#[cfg(test)]
+#[cfg(feature = "acp")]
 mod tests {
     use super::*;
 
@@ -5146,12 +5155,12 @@ mod tests {
             ..Default::default()
         }];
         config.memory.sqlite_path = ":memory:".to_owned();
-        config.skills.disambiguation_threshold = 0.55;
+        config.skills.disambiguation_threshold = const { zeph_config::UnitClosed::literal(0.55) };
         config.skills.two_stage_matching = true;
-        config.skills.confusability_threshold = 0.65;
+        config.skills.confusability_threshold = const { zeph_config::UnitClosed::literal(0.65) };
         config.skills.group_structured = true;
         config.skills.support_similarity_threshold = zeph_config::UnitClosed::literal(0.73);
-        config.skills.min_injection_score = 0.35;
+        config.skills.min_injection_score = const { zeph_config::FiniteF32::literal(0.35) };
         config.skills.generation_provider = zeph_common::ProviderName::new("gen-test");
         config.skills.disambiguate_provider = zeph_common::ProviderName::new("disamb-test");
         config.skills.semantic_scan = true;
@@ -5159,8 +5168,8 @@ mod tests {
         config.skills.trust.default_level = zeph_common::SkillTrustLevel::Quarantined;
         config.skills.trust.local_level = zeph_common::SkillTrustLevel::Trusted;
         config.skills.rl_routing_enabled = true;
-        config.skills.rl_learning_rate = 0.05;
-        config.skills.rl_weight = 0.3;
+        config.skills.rl_learning_rate = const { zeph_config::NonNegativeF32::literal(0.05) };
+        config.skills.rl_weight = const { zeph_config::UnitClosed::literal(0.3) };
         config.skills.rl_persist_interval = 5;
         config.skills.rl_warmup_updates = 3;
         // Explicit dim avoids a live embedding-provider probe (resolve_rl_embed_dim falls back
@@ -5376,7 +5385,8 @@ mod tests {
         config.security.causal_ipi.enabled = true;
         config.security.causal_ipi.threshold = zeph_config::UnitUpperClosed::literal(0.42);
         config.security.content_isolation.nli.enabled = true;
-        config.security.content_isolation.nli.threshold = 0.33;
+        config.security.content_isolation.nli.threshold =
+            const { zeph_config::UnitClosed::literal(0.33) };
         config.security.pii_filter.enabled = true;
         // `detector_mode = Model` with an empty `feedback_provider` falls back to the session's
         // primary provider (see `AppBuilder::build_feedback_classifier`), so no extra provider
@@ -5431,7 +5441,7 @@ mod tests {
                 "config.security.content_isolation.nli.enabled must flow into {label}"
             );
             assert!(
-                (nli.threshold - 0.33).abs() < f32::EPSILON,
+                (nli.threshold.get() - 0.33).abs() < f32::EPSILON,
                 "config.security.content_isolation.nli.threshold must flow into {label}"
             );
         }
@@ -6144,12 +6154,12 @@ mod tests {
             ))),
             clock: Arc::new(zeph_common::SystemClock),
             session_config,
-            skill_disambiguation_threshold: config.skills.disambiguation_threshold,
+            skill_disambiguation_threshold: config.skills.disambiguation_threshold.get(),
             skill_two_stage_matching: config.skills.two_stage_matching,
-            skill_confusability_threshold: config.skills.confusability_threshold,
+            skill_confusability_threshold: config.skills.confusability_threshold.get(),
             skill_group_structured: config.skills.group_structured,
             skill_support_similarity_threshold: config.skills.support_similarity_threshold.get(),
-            skill_min_injection_score: config.skills.min_injection_score,
+            skill_min_injection_score: config.skills.min_injection_score.get(),
             skill_generation_provider: config.skills.generation_provider.as_str().to_owned(),
             skill_disambiguate_provider: config.skills.disambiguate_provider.as_str().to_owned(),
             semantic_scan: config.skills.semantic_scan,
@@ -6160,8 +6170,8 @@ mod tests {
             turn_trust_floor: zeph_common::TurnTrustFloor::default(),
             quality_pipeline: None,
             rl_routing_enabled: config.skills.rl_routing_enabled,
-            rl_learning_rate: config.skills.rl_learning_rate,
-            rl_weight: config.skills.rl_weight,
+            rl_learning_rate: config.skills.rl_learning_rate.get(),
+            rl_weight: config.skills.rl_weight.get(),
             rl_persist_interval: config.skills.rl_persist_interval,
             rl_warmup_updates: config.skills.rl_warmup_updates,
             working_dir: PathBuf::from("."),
@@ -6226,9 +6236,9 @@ mod tests {
         use zeph_commands::SkillAccess as _;
 
         let mut config = zeph_core::config::Config::default();
-        config.skills.disambiguation_threshold = 0.77;
+        config.skills.disambiguation_threshold = const { zeph_config::UnitClosed::literal(0.77) };
         config.skills.two_stage_matching = true;
-        config.skills.confusability_threshold = 0.42;
+        config.skills.confusability_threshold = const { zeph_config::UnitClosed::literal(0.42) };
 
         let skill_meta = zeph_skills::loader::SkillMeta::new(
             zeph_common::SkillName::parse("solo-skill").unwrap(),

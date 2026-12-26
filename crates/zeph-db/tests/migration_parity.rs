@@ -25,6 +25,7 @@ fn migrations_dir(dialect: &str) -> PathBuf {
 }
 
 /// Sorted list of `*.sql` file names in a dialect directory.
+#[expect(clippy::expect_used, reason = "fixture failures fail the test")]
 fn sql_file_names(dialect: &str) -> Vec<String> {
     let mut names: Vec<String> = fs::read_dir(migrations_dir(dialect))
         .expect("migrations directory must exist")
@@ -51,6 +52,7 @@ fn strip_comments(sql: &str) -> String {
 /// Set of table names defined across all migrations of a dialect, excluding transient
 /// `*_new`/`*_v2` tables that `SQLite` creates only as part of the copy-and-rename rebuild
 /// pattern.
+#[expect(clippy::expect_used, reason = "fixture failures fail the test")]
 fn defined_tables(dialect: &str) -> BTreeSet<String> {
     let pattern = regex::RegexBuilder::new(
         r#"create\s+(?:virtual\s+)?table\s+(?:if\s+not\s+exists\s+)?["`]?([a-z_][a-z0-9_]*)"#,

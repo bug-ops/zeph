@@ -7,6 +7,7 @@
 //! [`LlmConfig`] is the root of the LLM subsystem config; it owns the provider pool
 //! ([`super::ProviderEntry`]) and references the routing, candle, and STT config types.
 
+use crate::UnitUpperClosed64;
 use serde::{Deserialize, Serialize};
 use zeph_common::ProviderName;
 
@@ -32,8 +33,8 @@ fn default_semantic_cache_max_candidates() -> u32 {
     10
 }
 
-fn default_router_ema_alpha() -> f64 {
-    0.1
+fn default_router_ema_alpha() -> UnitUpperClosed64 {
+    const { UnitUpperClosed64::literal(0.1) }
 }
 
 fn default_router_reorder_interval() -> u64 {
@@ -63,7 +64,7 @@ pub(crate) fn get_default_response_cache_ttl_secs() -> u64 {
 
 /// Returns the default EMA alpha for the router latency estimator.
 #[must_use]
-pub(crate) fn get_default_router_ema_alpha() -> f64 {
+pub(crate) fn get_default_router_ema_alpha() -> UnitUpperClosed64 {
     default_router_ema_alpha()
 }
 
@@ -267,7 +268,7 @@ pub struct LlmConfig {
     #[serde(default)]
     pub router_ema_enabled: bool,
     #[serde(default = "default_router_ema_alpha")]
-    pub router_ema_alpha: f64,
+    pub router_ema_alpha: UnitUpperClosed64,
     #[serde(default = "default_router_reorder_interval")]
     pub router_reorder_interval: u64,
     /// Routing configuration for Thompson/Cascade strategies.
@@ -313,7 +314,12 @@ fn default_embedding_model_opt() -> String {
 
 impl Default for LlmConfig {
     fn default() -> Self {
-        toml::from_str("").expect("empty TOML produces valid LlmConfig defaults")
+        #[expect(
+            clippy::expect_used,
+            reason = "every field has a serde default, so an empty document always parses"
+        )]
+        let config = toml::from_str("").expect("empty TOML produces valid LlmConfig defaults");
+        config
     }
 }
 

@@ -658,7 +658,8 @@ mod tests {
     }
 }
 
-#[cfg(all(test, feature = "ibct"))]
+#[cfg(test)]
+#[cfg(feature = "ibct")]
 mod ibct_middleware_tests {
     use axum::Router;
     use axum::body::Body;

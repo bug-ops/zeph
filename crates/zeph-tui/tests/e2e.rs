@@ -5,6 +5,11 @@ use std::time::Duration;
 
 use expectrl::{Expect, Regex, session::OsSession, spawn};
 
+#[expect(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "test setup: a missing workspace root or a failed spawn must abort the test"
+)]
 fn spawn_tui() -> OsSession {
     let manifest_dir = env!("CARGO_MANIFEST_DIR");
     let workspace_root = std::path::Path::new(manifest_dir)

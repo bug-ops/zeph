@@ -179,7 +179,8 @@ where
 ///
 /// Returns a new `String`; does not modify the original.
 fn truncate_to_byte_limit(s: &str, max_bytes: usize) -> String {
-    zeph_common::text::truncate_to_bytes_ref(s, max_bytes).to_string()
+    zeph_common::text::truncate_to_bytes_ref(s, zeph_common::text::ByteLimit::new(max_bytes))
+        .to_string()
 }
 
 struct FidelityScore {
@@ -304,16 +305,18 @@ impl FidelityScorer {
             } else {
                 n
             };
-            let embeddings = embed_prepass_dyn(
-                &messages[..score_end],
-                &ProviderEmbed(p),
-                config,
-                inserted_count,
-            )
-            .instrument(info_span!("context.fidelity.embed_prepass"))
-            .await;
+            #[expect(
+                clippy::indexing_slicing,
+                reason = "score_end is messages.len() or a saturating subtraction from it"
+            )]
+            let scored = &messages[..score_end];
+            let embeddings = embed_prepass_dyn(scored, &ProviderEmbed(p), config, inserted_count)
+                .instrument(info_span!("context.fidelity.embed_prepass"))
+                .await;
             for (i, emb) in embeddings {
-                messages[i].metadata.embedding = Some(emb);
+                if let Some(msg) = messages.get_mut(i) {
+                    msg.metadata.embedding = Some(emb);
+                }
             }
             let _ = q_emb; // used below in compute_scores
         }
@@ -373,12 +376,12 @@ fn compute_scores(
     };
 
     // Compute the active weight sum (INV-05).
-    let mut weight_sum = config.w_temporal + config.w_importance;
+    let mut weight_sum = config.w_temporal.get() + config.w_importance.get();
     if semantic_active {
-        weight_sum += config.w_semantic;
+        weight_sum += config.w_semantic.get();
     }
     if plan_active {
-        weight_sum += config.w_plan;
+        weight_sum += config.w_plan.get();
     }
     if weight_sum <= 0.0 {
         weight_sum = 1.0;
@@ -393,7 +396,7 @@ fn compute_scores(
     let mut scores: Vec<Option<FidelityScore>> = Vec::from_fn(n, |_| None);
     let floor = context_floor(messages);
 
-    for (i, msg) in messages.iter().enumerate().take(score_end) {
+    for (i, (msg, slot)) in messages.iter().zip(&mut scores).enumerate().take(score_end) {
         if is_exempt(msg, i, floor, inserted_count) {
             continue;
         }
@@ -436,15 +439,15 @@ fn compute_scores(
             0.0
         };
 
-        let raw = config.w_temporal * temporal
-            + config.w_importance * importance
+        let raw = config.w_temporal.get() * temporal
+            + config.w_importance.get() * importance
             + if semantic_active {
-                config.w_semantic * semantic
+                config.w_semantic.get() * semantic
             } else {
                 0.0
             }
             + if plan_active {
-                config.w_plan * plan
+                config.w_plan.get() * plan
             } else {
                 0.0
             };
@@ -472,7 +475,7 @@ fn compute_scores(
             }
         };
 
-        scores[i] = Some(FidelityScore {
+        *slot = Some(FidelityScore {
             score,
             level,
             original_tokens,
@@ -494,8 +497,8 @@ async fn apply_scores(
     let (mut full_count, mut compressed_count, mut placeholder_count, mut tokens_saved) =
         (0u32, 0u32, 0u32, 0u32);
 
-    for (i, msg) in messages.iter_mut().enumerate() {
-        let Some(ref fs) = scores[i] else { continue };
+    for (msg, score) in messages.iter_mut().zip(scores) {
+        let Some(fs) = score else { continue };
         match fs.level {
             ContextFidelity::Compressed => {
                 let original_tokens = fs.original_tokens;
@@ -639,34 +642,33 @@ fn apply_tool_pair_atomicity(
             if let MessagePart::ToolUse { id, .. } = part
                 && let Some(&result_idx) = tool_result_map.get(id.as_str())
             {
-                let score_a = scores[i].as_ref().map_or(1.0, |s| s.score);
-                let score_b = scores[result_idx].as_ref().map_or(1.0, |s| s.score);
+                let read = |idx: usize| {
+                    scores
+                        .get(idx)
+                        .and_then(Option::as_ref)
+                        .map_or((1.0, ContextFidelity::Full, 0), |s| {
+                            (s.score, s.level, s.original_tokens)
+                        })
+                };
+                let (score_a, level_a, tokens_a) = read(i);
+                let (score_b, level_b, tokens_b) = read(result_idx);
                 let min_score = score_a.min(score_b);
 
                 // The level is the more restrictive of the two already-floored levels.
                 // Taking min(float) alone would bypass the floor invariant for the pair
                 // because score_to_level(min_score) ignores persisted fidelity tags.
-                let level_a = scores[i]
-                    .as_ref()
-                    .map_or(ContextFidelity::Full, |s| s.level);
-                let level_b = scores[result_idx]
-                    .as_ref()
-                    .map_or(ContextFidelity::Full, |s| s.level);
                 let float_level = score_to_level(min_score, config);
                 let min_level = more_restrictive(more_restrictive(level_a, level_b), float_level);
 
-                let tokens_a = scores[i].as_ref().map_or(0, |s| s.original_tokens);
-                let tokens_b = scores[result_idx].as_ref().map_or(0, |s| s.original_tokens);
-                scores[i] = Some(FidelityScore {
-                    score: min_score,
-                    level: min_level,
-                    original_tokens: tokens_a,
-                });
-                scores[result_idx] = Some(FidelityScore {
-                    score: min_score,
-                    level: min_level,
-                    original_tokens: tokens_b,
-                });
+                for (idx, original_tokens) in [(i, tokens_a), (result_idx, tokens_b)] {
+                    if let Some(slot) = scores.get_mut(idx) {
+                        *slot = Some(FidelityScore {
+                            score: min_score,
+                            level: min_level,
+                            original_tokens,
+                        });
+                    }
+                }
             }
         }
     }
@@ -827,21 +829,21 @@ fn render_placeholder(msg: &mut Message, score: f32, original_tokens: u32) {
 fn merge_consecutive_placeholders(messages: &mut Vec<Message>) -> usize {
     let mut merged_count = 0usize;
     let mut i = context_floor(messages);
-    while i < messages.len() {
-        if messages[i].metadata.fidelity_tag != Some(ContextFidelity::Placeholder)
-            || messages[i].role == Role::System
+    while let Some(msg) = messages.get(i) {
+        if msg.metadata.fidelity_tag != Some(ContextFidelity::Placeholder)
+            || msg.role == Role::System
         {
             i += 1;
             continue;
         }
-        let role = messages[i].role;
-        let mut j = i + 1;
-        while j < messages.len()
-            && messages[j].metadata.fidelity_tag == Some(ContextFidelity::Placeholder)
-            && messages[j].role == role
-        {
-            j += 1;
-        }
+        let role = msg.role;
+        let j = i + messages
+            .iter()
+            .skip(i)
+            .take_while(|m| {
+                m.metadata.fidelity_tag == Some(ContextFidelity::Placeholder) && m.role == role
+            })
+            .count();
         if j - i <= 1 {
             i += 1;
             continue;
@@ -849,7 +851,7 @@ fn merge_consecutive_placeholders(messages: &mut Vec<Message>) -> usize {
         let count = j - i;
         let mut total_tokens = 0u32;
         let mut importance_sum = 0.0f32;
-        for msg in &messages[i..j] {
+        for msg in messages.iter().take(j).skip(i) {
             total_tokens += parse_placeholder_tokens(&msg.content);
             importance_sum += parse_placeholder_importance(&msg.content);
         }
@@ -871,8 +873,9 @@ fn merge_consecutive_placeholders(messages: &mut Vec<Message>) -> usize {
         let merged_content = format!(
             "[placeholder: {count} messages, role={role_str}, total_tokens={total_tokens}, avg_importance={avg_importance:.2}]"
         );
-        let first = messages[i].clone();
-        messages.drain(i..j);
+        let Some(first) = messages.drain(i..j).next() else {
+            break;
+        };
         messages.insert(
             i,
             Message {
@@ -1001,14 +1004,14 @@ mod tests {
     fn make_cfg() -> FidelityConfig {
         FidelityConfig {
             enabled: true,
-            w_semantic: 0.3,
-            w_temporal: 0.3,
-            w_importance: 0.2,
-            w_plan: 0.2,
+            w_semantic: const { zeph_config::NonNegativeF32::literal(0.3) },
+            w_temporal: const { zeph_config::NonNegativeF32::literal(0.3) },
+            w_importance: const { zeph_config::NonNegativeF32::literal(0.2) },
+            w_plan: const { zeph_config::NonNegativeF32::literal(0.2) },
             full_threshold: zeph_config::UnitClosed::literal(0.7),
             compressed_threshold: zeph_config::UnitClosed::literal(0.3),
             compressed_max_tokens: 50,
-            regrade_threshold: 0.6,
+            regrade_threshold: const { zeph_config::UnitClosed::literal(0.6) },
             min_query_length: 8,
             max_scored_messages: 500,
             exempt_tail_messages: 0,
@@ -1320,14 +1323,14 @@ mod tests {
         let scorer = FidelityScorer;
         let cfg = FidelityConfig {
             enabled: true,
-            w_semantic: 0.0,
-            w_temporal: 0.0,
-            w_importance: 0.0,
-            w_plan: 0.0,
+            w_semantic: const { zeph_config::NonNegativeF32::literal(0.0) },
+            w_temporal: const { zeph_config::NonNegativeF32::literal(0.0) },
+            w_importance: const { zeph_config::NonNegativeF32::literal(0.0) },
+            w_plan: const { zeph_config::NonNegativeF32::literal(0.0) },
             full_threshold: zeph_config::UnitClosed::literal(0.7),
             compressed_threshold: zeph_config::UnitClosed::literal(0.3),
             compressed_max_tokens: 50,
-            regrade_threshold: 0.6,
+            regrade_threshold: const { zeph_config::UnitClosed::literal(0.6) },
             min_query_length: 0,
             max_scored_messages: 500,
             exempt_tail_messages: 0,
@@ -2106,10 +2109,10 @@ mod tests {
             // Use extreme thresholds so all messages pass through as Full.
             full_threshold: zeph_config::UnitClosed::literal(0.0),
             compressed_threshold: zeph_config::UnitClosed::literal(0.0),
-            w_semantic: 1.0,
-            w_temporal: 0.0,
-            w_importance: 0.0,
-            w_plan: 0.0,
+            w_semantic: const { zeph_config::NonNegativeF32::literal(1.0) },
+            w_temporal: const { zeph_config::NonNegativeF32::literal(0.0) },
+            w_importance: const { zeph_config::NonNegativeF32::literal(0.0) },
+            w_plan: const { zeph_config::NonNegativeF32::literal(0.0) },
             ..make_cfg()
         };
         let tc = FixedTc(4);
@@ -2222,10 +2225,10 @@ mod tests {
         // Only w_plan is active: all other weights zero so plan signal is isolated.
         // full_threshold = 0.5 so that a non-zero plan score reaches Full.
         let cfg = FidelityConfig {
-            w_semantic: 0.0,
-            w_temporal: 0.0,
-            w_importance: 0.0,
-            w_plan: 1.0,
+            w_semantic: const { zeph_config::NonNegativeF32::literal(0.0) },
+            w_temporal: const { zeph_config::NonNegativeF32::literal(0.0) },
+            w_importance: const { zeph_config::NonNegativeF32::literal(0.0) },
+            w_plan: const { zeph_config::NonNegativeF32::literal(1.0) },
             full_threshold: zeph_config::UnitClosed::literal(0.5),
             compressed_threshold: zeph_config::UnitClosed::literal(0.1),
             min_query_length: 100, // disable semantic signal

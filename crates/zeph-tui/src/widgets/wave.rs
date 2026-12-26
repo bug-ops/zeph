@@ -210,7 +210,7 @@ pub fn band_value(state: WaveState, band_idx: u32, t: u64) -> f32 {
         let omegas: [f32; 3] = [1.0, std::f32::consts::GOLDEN_RATIO, 2.414_214];
         let count = p.sines as usize;
         let mut sum = 0.0_f32;
-        for (i, &om) in omegas[..count].iter().enumerate() {
+        for (i, &om) in omegas.iter().take(count).enumerate() {
             let phase = (band_idx as f32 * (0.618_034 + i as f32 * 0.381_966)).fract() * TAU;
             sum += (p.omega * om * tf + phase).sin();
         }
@@ -240,6 +240,22 @@ pub fn sample(state: WaveState, x: u32, t: u64) -> usize {
 // ---------------------------------------------------------------------------
 // Glyph row builder
 // ---------------------------------------------------------------------------
+
+/// Glyph bucket of column `x` at tick `t` and the glyph that draws it.
+fn bucket_glyph(
+    ramp: &[&'static str; 8],
+    state: WaveState,
+    x: u32,
+    t: u64,
+) -> (usize, &'static str) {
+    let bucket = sample(state, x, t);
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "sample() clamps the bucket to 0..=7 and the ramp has 8 entries"
+    )]
+    let glyph = ramp[bucket];
+    (bucket, glyph)
+}
 
 /// Render a wave row of `width` columns into `buf`, then return the spans.
 ///
@@ -281,8 +297,7 @@ pub fn glyphs<'a>(
         EffectiveColorMode::Truecolor => {
             // Per-column gradient: colour derived from bucket height.
             for x in 0..width {
-                let b = sample(state, x, t);
-                let glyph = ramp[b];
+                let (b, glyph) = bucket_glyph(ramp, state, x, t);
                 let color = bucket_to_rgb(state, b);
                 buf.push(Span::styled(glyph, Style::default().fg(color)));
             }
@@ -296,8 +311,7 @@ pub fn glyphs<'a>(
             };
             let mut row = String::with_capacity(width as usize * 3); // 3 bytes per block glyph
             for x in 0..width {
-                let b = sample(state, x, t);
-                row.push_str(ramp[b]);
+                row.push_str(bucket_glyph(ramp, state, x, t).1);
             }
             // Owned String satisfies the 'static bound — dropped with the Span next frame.
             buf.push(Span::styled(std::borrow::Cow::Owned(row), style));
@@ -306,8 +320,7 @@ pub fn glyphs<'a>(
             // Modifiers only — no colour. Single span.
             let mut row = String::with_capacity(width as usize * 3);
             for x in 0..width {
-                let b = sample(state, x, t);
-                row.push_str(ramp[b]);
+                row.push_str(bucket_glyph(ramp, state, x, t).1);
             }
             buf.push(Span::raw(std::borrow::Cow::Owned(row)));
         }
@@ -411,16 +424,19 @@ impl Widget for EqualizerWidget<'_> {
             for sy in top..=bot {
                 let row = usize::from(sy / 4);
                 let sub_row = usize::from(sy % 4);
-                cells[row * w + col] |= BRAILLE_DOT[sub_col][sub_row];
+                if let Some(cell) = cells.get_mut(row * w + col)
+                    && let Some(&dot) = BRAILLE_DOT.get(sub_col).and_then(|dots| dots.get(sub_row))
+                {
+                    *cell |= dot;
+                }
             }
         }
 
         // Brightness rises toward the wave extremes (peaks = brightest accent).
         let mid_row = (f32::from(area.height) - 1.0) / 2.0;
         let mut utf8 = [0u8; 4];
-        for row in 0..area.height {
-            for col in 0..area.width {
-                let bits = cells[usize::from(row) * w + usize::from(col)];
+        for (row, line) in (0..area.height).zip(cells.chunks(w)) {
+            for (col, &bits) in (0..area.width).zip(line) {
                 if bits == 0 {
                     continue;
                 }

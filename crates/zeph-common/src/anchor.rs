@@ -254,9 +254,9 @@ fn decode_file_id(segment: &str) -> Option<Vec<u8>> {
         }
         let mut out = Vec::with_capacity(hex.len() / 2);
         let bytes = hex.as_bytes();
-        for chunk in bytes.chunks(2) {
-            let hi = (chunk[0] as char).to_digit(16)?;
-            let lo = (chunk[1] as char).to_digit(16)?;
+        for &[hi, lo] in bytes.as_chunks::<2>().0 {
+            let hi = (hi as char).to_digit(16)?;
+            let lo = (lo as char).to_digit(16)?;
             out.push(u8::try_from(hi * 16 + lo).ok()?);
         }
         Some(out)

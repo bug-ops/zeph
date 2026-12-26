@@ -15,6 +15,7 @@ use zeph_tools::executor::{ToolCall, ToolExecutor};
 
 const NAME: &str = "res-skill";
 
+#[expect(clippy::expect_used, reason = "test helper: a failure fails the test")]
 fn registry(dir: &Path, doc: &[u8]) -> SkillRegistry {
     let skill = dir.join(NAME);
     std::fs::create_dir_all(skill.join("references")).expect("mkdir");
@@ -40,6 +41,11 @@ fn executor(reg: SkillRegistry, level: SkillTrustLevel) -> SkillLoaderExecutor {
     SkillLoaderExecutor::new(Arc::new(RwLock::new(reg)), Arc::new(RwLock::new(snapshot)))
 }
 
+#[expect(
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    reason = "test helper: a failure fails the test"
+)]
 fn call(path: Option<&str>) -> ToolCall {
     let mut params = serde_json::json!({ "skill_name": NAME });
     if let Some(p) = path {
@@ -54,6 +60,7 @@ fn call(path: Option<&str>) -> ToolCall {
     }
 }
 
+#[expect(clippy::expect_used, reason = "test helper: a failure fails the test")]
 async fn summary(exec: &SkillLoaderExecutor, path: Option<&str>) -> String {
     exec.execute_tool_call(&call(path))
         .await

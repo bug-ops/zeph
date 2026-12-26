@@ -25,24 +25,25 @@
 /// ```
 #[must_use]
 pub fn levenshtein_distance(a: &str, b: &str) -> usize {
-    let a_chars: Vec<char> = a.chars().collect();
     let b_chars: Vec<char> = b.chars().collect();
-    let m = a_chars.len();
     let n = b_chars.len();
 
     let mut prev: Vec<usize> = (0..=n).collect();
-    let mut curr = vec![0usize; n + 1];
+    let mut curr = Vec::with_capacity(n + 1);
 
-    for i in 1..=m {
-        curr[0] = i;
-        for j in 1..=n {
-            let cost = usize::from(a_chars[i - 1] != b_chars[j - 1]);
-            curr[j] = (prev[j] + 1).min(curr[j - 1] + 1).min(prev[j - 1] + cost);
+    for (i, a_char) in a.chars().enumerate() {
+        curr.clear();
+        let mut left = i + 1;
+        curr.push(left);
+        for (&b_char, &[diagonal, above]) in b_chars.iter().zip(prev.array_windows::<2>()) {
+            let cost = usize::from(a_char != b_char);
+            left = (above + 1).min(left + 1).min(diagonal + cost);
+            curr.push(left);
         }
         std::mem::swap(&mut prev, &mut curr);
     }
 
-    prev[n]
+    prev.last().copied().unwrap_or(n)
 }
 
 /// Normalized Levenshtein similarity between two strings, in `[0.0, 1.0]`.

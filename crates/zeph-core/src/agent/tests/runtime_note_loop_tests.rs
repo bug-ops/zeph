@@ -166,7 +166,7 @@ async fn window_exhaustion_hint_is_delivered_by_the_loop_exit_flush() {
         .tool_orchestrator
         .set_utility_config(zeph_tools::UtilityScoringConfig {
             enabled: true,
-            threshold: 1.0,
+            threshold: const { zeph_config::NonNegativeF32::literal(1.0) },
             utility_window: 2,
             ..zeph_tools::UtilityScoringConfig::default()
         });

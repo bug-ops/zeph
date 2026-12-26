@@ -6,8 +6,8 @@
 //! [`ClassifierMetrics`] stores the last N latency samples per [`ClassifierTask`]
 //! and computes p50/p95 percentiles on demand. Thread-safe via `Mutex`.
 
+use parking_lot::Mutex;
 use std::collections::VecDeque;
-use std::sync::Mutex;
 use std::time::Duration;
 
 use super::ClassifierTask;
@@ -55,7 +55,7 @@ impl TaskBuffer {
         )]
         let idx = ((sorted.len() as f64 - 1.0) * p).round() as usize;
         let idx = idx.min(sorted.len() - 1);
-        Some(sorted[idx])
+        sorted.get(idx).copied()
     }
 
     fn snapshot(&self) -> TaskMetricsSnapshot {
@@ -115,13 +115,9 @@ impl ClassifierMetrics {
     }
 
     /// Record a latency sample for `task` and emit a structured tracing event.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the internal mutex is poisoned (i.e., another thread panicked while holding it).
     pub fn record(&self, task: ClassifierTask, latency: Duration) {
         let snapshot = {
-            let mut inner = self.inner.lock().expect("classifier metrics lock poisoned");
+            let mut inner = self.inner.lock();
             let buf = match task {
                 ClassifierTask::Injection => &mut inner.injection,
                 ClassifierTask::Pii => &mut inner.pii,
@@ -149,13 +145,9 @@ impl ClassifierMetrics {
     }
 
     /// Take a point-in-time snapshot of all metrics for TUI consumption.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the internal mutex is poisoned (i.e., another thread panicked while holding it).
     #[must_use]
     pub fn snapshot(&self) -> ClassifierMetricsSnapshot {
-        let inner = self.inner.lock().expect("classifier metrics lock poisoned");
+        let inner = self.inner.lock();
         ClassifierMetricsSnapshot {
             injection: inner.injection.snapshot(),
             pii: inner.pii.snapshot(),

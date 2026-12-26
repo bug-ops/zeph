@@ -18,7 +18,7 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 
-use zeph_config::Config;
+use zeph_config::{Config, UnitClosed};
 
 use crate::PluginError;
 use crate::manager::validate_overlay_keys;
@@ -40,7 +40,7 @@ pub struct ResolvedOverlay {
 
     /// `max` across all plugins that supplied `skills.disambiguation_threshold`.
     /// `None` means no plugin supplied this key.
-    pub disambiguation_threshold_max: Option<f32>,
+    pub disambiguation_threshold_max: Option<UnitClosed>,
 
     /// Names of plugins whose overlay contributed at least one safelisted value.
     /// Sorted ascending (deterministic — follows `sort_by_key(file_name)` iteration).
@@ -174,7 +174,7 @@ fn resolve_overlays(
 
     let mut blocked_set: BTreeSet<String> = BTreeSet::new();
     let mut allowed_accum: Option<BTreeSet<String>> = None;
-    let mut threshold: Option<f32> = None;
+    let mut threshold: Option<UnitClosed> = None;
 
     for entry in entries {
         process_plugin_entry(
@@ -199,7 +199,7 @@ fn process_plugin_entry(
     out: &mut ResolvedOverlay,
     blocked_set: &mut BTreeSet<String>,
     allowed_accum: &mut Option<BTreeSet<String>>,
-    threshold: &mut Option<f32>,
+    threshold: &mut Option<UnitClosed>,
 ) {
     // E8: reject symlinked subdirectories; only real dirs installed by
     // PluginManager::add may contribute overlays.
@@ -327,7 +327,7 @@ fn merge_manifest_overlay(
     out: &mut ResolvedOverlay,
     blocked_set: &mut BTreeSet<String>,
     allowed_accum: &mut Option<BTreeSet<String>>,
-    threshold: &mut Option<f32>,
+    threshold: &mut Option<UnitClosed>,
 ) -> bool {
     let Some(cfg_table) = manifest.config.as_table() else {
         return false;
@@ -378,8 +378,11 @@ fn merge_manifest_overlay(
                     reason = "The parsed threshold is checked to be within 0.0..=1.0 before conversion to f32."
                 )]
                 let f32_val = f as f32;
-                *threshold = Some(threshold.map_or(f32_val, |cur: f32| cur.max(f32_val)));
-                contributed = true;
+                if let Ok(value) = UnitClosed::new(f32_val) {
+                    *threshold =
+                        Some(threshold.map_or(value, |cur| if cur < value { value } else { cur }));
+                    contributed = true;
+                }
             }
             Some(f) => {
                 out.skipped_plugins.push(format!(
@@ -453,8 +456,8 @@ fn apply_resolved(config: &mut Config, r: &ResolvedOverlay) {
         && t > config.skills.disambiguation_threshold
     {
         tracing::info!(
-            from = config.skills.disambiguation_threshold,
-            to = t,
+            from = %config.skills.disambiguation_threshold,
+            to = %t,
             "plugin overlay raised skills.disambiguation_threshold"
         );
         config.skills.disambiguation_threshold = t;
@@ -632,9 +635,9 @@ mod tests {
             "[config.skills]\ndisambiguation_threshold = 0.25",
         );
         let mut cfg = base_config();
-        cfg.skills.disambiguation_threshold = 0.20;
+        cfg.skills.disambiguation_threshold = const { zeph_config::UnitClosed::literal(0.20) };
         apply_plugin_config_overlays(&mut cfg, dir.path()).unwrap();
-        assert!((cfg.skills.disambiguation_threshold - 0.25_f32).abs() < 1e-5);
+        assert!((cfg.skills.disambiguation_threshold.get() - 0.25_f32).abs() < 1e-5);
     }
 
     // 9. disambiguation_threshold_lower_ignored
@@ -647,9 +650,9 @@ mod tests {
             "[config.skills]\ndisambiguation_threshold = 0.20",
         );
         let mut cfg = base_config();
-        cfg.skills.disambiguation_threshold = 0.30;
+        cfg.skills.disambiguation_threshold = const { zeph_config::UnitClosed::literal(0.30) };
         apply_plugin_config_overlays(&mut cfg, dir.path()).unwrap();
-        assert!((cfg.skills.disambiguation_threshold - 0.30_f32).abs() < 1e-5);
+        assert!((cfg.skills.disambiguation_threshold.get() - 0.30_f32).abs() < 1e-5);
     }
 
     // 10. threshold_out_of_range_skipped_with_warning
@@ -664,7 +667,7 @@ mod tests {
         let mut cfg = base_config();
         let orig = cfg.skills.disambiguation_threshold;
         let overlay = apply_plugin_config_overlays(&mut cfg, dir.path()).unwrap();
-        assert!((cfg.skills.disambiguation_threshold - orig).abs() < 1e-5);
+        assert!((cfg.skills.disambiguation_threshold.get() - orig.get()).abs() < 1e-5);
         assert!(
             overlay
                 .skipped_plugins
@@ -683,9 +686,9 @@ mod tests {
             "[config.skills]\ndisambiguation_threshold = 1.0",
         );
         let mut cfg = base_config();
-        cfg.skills.disambiguation_threshold = 0.5;
+        cfg.skills.disambiguation_threshold = const { zeph_config::UnitClosed::literal(0.5) };
         apply_plugin_config_overlays(&mut cfg, dir.path()).unwrap();
-        assert!((cfg.skills.disambiguation_threshold - 1.0_f32).abs() < 1e-5);
+        assert!((cfg.skills.disambiguation_threshold.get() - 1.0_f32).abs() < 1e-5);
     }
 
     // 12. threshold_integer_literal_accepted (M3)
@@ -698,7 +701,7 @@ mod tests {
             "[config.skills]\ndisambiguation_threshold = 0",
         );
         let mut cfg = base_config();
-        cfg.skills.disambiguation_threshold = 0.5;
+        cfg.skills.disambiguation_threshold = const { zeph_config::UnitClosed::literal(0.5) };
         let overlay = apply_plugin_config_overlays(&mut cfg, dir.path()).unwrap();
         // 0 < 0.5 so max keeps 0.5; but the key must parse without error (no skipped_plugins).
         assert!(
@@ -846,11 +849,11 @@ mod tests {
             "[config.skills]\ndisambiguation_threshold = 0.5",
         );
         let mut cfg = base_config();
-        cfg.skills.disambiguation_threshold = 0.1;
+        cfg.skills.disambiguation_threshold = const { zeph_config::UnitClosed::literal(0.1) };
         let overlay = apply_plugin_config_overlays(&mut cfg, dir.path()).unwrap();
         assert!(overlay.source_plugins.contains(&"good".to_owned()));
         assert!(!overlay.source_plugins.contains(&"evil".to_owned()));
-        assert!((cfg.skills.disambiguation_threshold - 0.5_f32).abs() < 1e-5);
+        assert!((cfg.skills.disambiguation_threshold.get() - 0.5_f32).abs() < 1e-5);
     }
 
     // T22. reload_warns_on_shell_overlay_divergence (divergence detection logic)

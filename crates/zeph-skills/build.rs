@@ -3,6 +3,10 @@
 
 fn main() {
     {
+        #[expect(
+            clippy::unwrap_used,
+            reason = "cargo always sets CARGO_MANIFEST_DIR for build scripts"
+        )]
         let manifest_dir = std::env::var("CARGO_MANIFEST_DIR").unwrap();
         let skills_path = std::path::Path::new(&manifest_dir).join("skills");
         assert!(

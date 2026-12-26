@@ -1,10 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Andrei G <bug-ops>
 // SPDX-License-Identifier: MIT OR Apache-2.0
 #![cfg(feature = "testing")]
-#![expect(
-    clippy::unwrap_used,
-    reason = "Fixture construction failures should fail the test immediately."
-)]
 
 //! Acceptance tests for #7163 (explicit quality target), #7164 (tool-path escalation
 //! attribution), #7165 (no shadow sampling without logprobs on the tool path) and #7166

@@ -190,10 +190,8 @@ impl ContextService {
         let mut total = 0usize;
         let mut keep_from = window.messages.len();
 
-        for i in (history_start..window.messages.len()).rev() {
-            let msg_tokens = window
-                .token_counter
-                .count_message_tokens(&window.messages[i]);
+        for (i, msg) in window.messages.iter().enumerate().skip(history_start).rev() {
+            let msg_tokens = window.token_counter.count_message_tokens(msg);
             if total + msg_tokens > token_budget {
                 break;
             }
@@ -1421,7 +1419,7 @@ impl ContextService {
             && summ.soft_tier_gate == crate::state::SoftTierGate::Open
             && summ.context_manager.should_proactively_regrade(
                 *summ.cached_prompt_tokens,
-                fidelity_cfg.regrade_threshold,
+                fidelity_cfg.regrade_threshold.get(),
                 summ.server_compaction_active,
             )
         {
@@ -4911,7 +4909,7 @@ mod tests {
 
             let cfg = zeph_config::FidelityConfig {
                 enabled: true,
-                regrade_threshold: 0.1,
+                regrade_threshold: const { zeph_config::UnitClosed::literal(0.1) },
                 full_threshold: zeph_config::UnitClosed::literal(1.0),
                 compressed_threshold: zeph_config::UnitClosed::literal(1.0),
                 ..Default::default()
@@ -4925,10 +4923,11 @@ mod tests {
                 .maybe_compact(&mut view, &NoopStatus)
                 .await
                 .unwrap();
-            let regraded =
-                !view
-                    .context_manager
-                    .should_proactively_regrade(700, cfg.regrade_threshold, false);
+            let regraded = !view.context_manager.should_proactively_regrade(
+                700,
+                cfg.regrade_threshold.get(),
+                false,
+            );
             (regraded, view.messages.clone())
         }
 

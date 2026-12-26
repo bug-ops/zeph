@@ -5,6 +5,9 @@
 use std::ops::ControlFlow;
 #[cfg(feature = "tui")]
 use std::time::Duration;
+
+#[cfg(feature = "tui")]
+use anyhow::Context as _;
 #[cfg(feature = "tui")]
 use tokio_util::sync::CancellationToken;
 
@@ -65,6 +68,8 @@ pub(crate) struct TuiRunParams<'a> {
     pub(crate) task_supervisor: Option<zeph_common::task_supervisor::TaskSupervisor>,
     /// Fleet session ID to mark completed/failed when the TUI session exits.
     pub(crate) fleet_session_id: String,
+    /// Cancelled when a signal stops the process.
+    pub(crate) stopped: CancellationToken,
     /// URI that triggered this session via `url-open` deep-link dispatch.
     ///
     /// When `Some`, a one-shot status notification is emitted in the TUI status area within
@@ -245,14 +250,15 @@ async fn stop_tui(
 /// Index progress forwarding is wired separately via `forward_index_progress_to_tui` once
 /// `index_progress_rx` becomes available (after `apply_code_indexer`).
 ///
-/// # Panics
+/// # Errors
 ///
-/// Panics if `tui_handle.agent_rx` is `None` (already taken by a previous call).
+/// Returns an error if `tui_handle.agent_rx` was already taken by a previous call, or if the
+/// rendering thread cannot be spawned.
 #[cfg(feature = "tui")]
 pub(crate) fn start_tui_early(
     tui_handle: &mut TuiHandle,
     config: &zeph_core::config::Config,
-) -> (EarlyTuiHandle, TuiStopper) {
+) -> anyhow::Result<(EarlyTuiHandle, TuiStopper)> {
     let (event_tx, event_rx) = tokio::sync::mpsc::channel(256);
     let reader = zeph_tui::EventReader::new(event_tx, Duration::from_millis(100));
     std::thread::spawn(move || reader.run());
@@ -260,7 +266,7 @@ pub(crate) fn start_tui_early(
     let agent_rx = tui_handle
         .agent_rx
         .take()
-        .expect("agent_rx already taken by start_tui_early");
+        .context("agent_rx already taken by start_tui_early")?;
     let (tui_theme, tui_theme_name, tui_color_mode) = build_tui_theme(config);
     let mut tui_app = zeph_tui::App::new(tui_handle.user_tx.clone(), agent_rx)
         .with_command_tx(tui_handle.command_tx.clone())
@@ -287,24 +293,26 @@ pub(crate) fn start_tui_early(
         .name("zeph-tui".into())
         .spawn(move || {
             let _exit_guard = exit_guard;
-            let rt = tokio::runtime::Builder::new_current_thread()
+            let result = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
-                .expect("tui runtime");
-            let result = rt.block_on(async move {
-                zeph_tui::run_tui(tui_app, event_rx).await?;
-                Ok(())
-            });
+                .context("tui runtime")
+                .and_then(|rt| {
+                    rt.block_on(async move {
+                        zeph_tui::run_tui(tui_app, event_rx).await?;
+                        Ok(())
+                    })
+                });
             let _ = done_tx.send(result);
         })
-        .expect("spawn tui thread");
+        .context("spawn tui thread")?;
 
     let stopper = TuiStopper::new(agent_tx.clone(), exited);
     let early = EarlyTuiHandle {
         tui_done: done_rx,
         agent_tx,
     };
-    (early, stopper)
+    Ok((early, stopper))
 }
 
 /// Warms up the provider, signals readiness, then shows embed backfill status until done.
@@ -382,7 +390,7 @@ fn spawn_tui_thread(
     task_supervisor: Option<zeph_common::task_supervisor::TaskSupervisor>,
     index_progress_rx: Option<tokio::sync::watch::Receiver<zeph_index::IndexProgress>>,
     agent_tx: tokio::sync::mpsc::Sender<zeph_tui::AgentEvent>,
-) -> tokio::sync::oneshot::Receiver<anyhow::Result<()>> {
+) -> anyhow::Result<tokio::sync::oneshot::Receiver<anyhow::Result<()>>> {
     let (event_tx, event_rx) = tokio::sync::mpsc::channel(256);
     let reader = zeph_tui::EventReader::new(event_tx, Duration::from_millis(100));
     std::thread::spawn(move || reader.run());
@@ -417,19 +425,21 @@ fn spawn_tui_thread(
     std::thread::Builder::new()
         .name("zeph-tui".into())
         .spawn(move || {
-            let rt = tokio::runtime::Builder::new_current_thread()
+            let result = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
-                .expect("tui runtime");
-            let result = rt.block_on(async move {
-                zeph_tui::run_tui(tui_app, event_rx)
-                    .await
-                    .map_err(anyhow::Error::from)
-            });
+                .context("tui runtime")
+                .and_then(|rt| {
+                    rt.block_on(async move {
+                        zeph_tui::run_tui(tui_app, event_rx)
+                            .await
+                            .map_err(anyhow::Error::from)
+                    })
+                });
             let _ = done_tx.send(result);
         })
-        .expect("spawn tui thread");
-    done_rx
+        .context("spawn tui thread")?;
+    Ok(done_rx)
 }
 
 #[cfg(feature = "tui")]
@@ -508,7 +518,7 @@ pub(crate) async fn run_tui_agent<C: Channel + 'static>(
         let (legacy_theme, legacy_theme_name, legacy_color_mode) = build_tui_theme(params.config);
         let done_rx = spawn_tui_thread(
             user_tx,
-            agent_rx.expect("agent_rx not set in TuiHandle"),
+            agent_rx.context("agent_rx not set in TuiHandle")?,
             command_tx,
             agent.cancel_signal(),
             params.config.tui.show_source_labels,
@@ -525,7 +535,7 @@ pub(crate) async fn run_tui_agent<C: Channel + 'static>(
             params.task_supervisor.take(),
             params.index_progress_rx.take(),
             handle_agent_tx.clone(),
-        );
+        )?;
         (done_rx, handle_agent_tx)
     };
 
@@ -584,32 +594,43 @@ pub(crate) async fn run_tui_agent<C: Channel + 'static>(
     let mut agent = agent.with_warmup_ready(warmup_rx);
     let agent_future = agent.run();
 
-    let run_result: anyhow::Result<()> = tokio::select! {
+    // `None` when a signal stopped the process.
+    let run_result: Option<anyhow::Result<()>> = tokio::select! {
+        biased;
+        () = params.stopped.cancelled() => {
+            // The interrupted turn is saved as it is; the caller stops the TUI and MCP servers.
+            agent.shutdown_session(zeph_core::ShutdownLlmWork::Skip).await;
+            None
+        }
         result = &mut tui_done => {
             forwarders.abort_all();
             agent.shutdown().await;
-            result.map_err(|_| anyhow::anyhow!("TUI thread exited without sending result"))?
+            Some(result.map_err(|_| anyhow::anyhow!("TUI thread exited without sending result"))?)
         }
         result = agent_future => {
             // Forwarders stay up so shutdown progress still reaches the screen.
             agent.shutdown().await;
             stop_tui(agent_tx, tui_done).await;
             forwarders.abort_all();
-            result.map_err(anyhow::Error::from)
+            Some(result.map_err(anyhow::Error::from))
         }
     };
 
     let db_path = params.config.memory.sqlite_path.clone();
     match zeph_memory::store::SqliteStore::new(&db_path).await {
         Ok(store) => {
-            crate::fleet_session::end_session(&store, &params.fleet_session_id, &run_result).await;
+            let outcome = run_result.as_ref().map_or(
+                crate::fleet_session::SessionOutcome::Stopped,
+                crate::fleet_session::SessionOutcome::from,
+            );
+            crate::fleet_session::end_session(&store, &params.fleet_session_id, outcome).await;
         }
         Err(e) => {
             tracing::warn!(error = %e, "fleet: failed to open DB for end_session on TUI exit");
         }
     }
 
-    run_result
+    run_result.unwrap_or(Ok(()))
 }
 
 /// Emits a deep-link launch notification in the TUI status bar, then clears it after 3 s.
@@ -795,7 +816,231 @@ pub(crate) async fn forward_tool_events_to_tui(
     }
 }
 
-#[cfg(all(test, feature = "tui"))]
+#[cfg(feature = "tui")]
+pub(crate) async fn forward_index_progress_to_tui(
+    mut rx: tokio::sync::watch::Receiver<zeph_index::IndexProgress>,
+    tx: tokio::sync::mpsc::Sender<zeph_tui::AgentEvent>,
+) {
+    let mut indexing_completed = false;
+    while rx.changed().await.is_ok() {
+        let p = rx.borrow_and_update().clone();
+        if p.files_total == 0 {
+            continue;
+        }
+        let msg = if p.files_done >= p.files_total {
+            indexing_completed = true;
+            format!(
+                "Index ready ({} files, {} chunks)",
+                p.files_total, p.chunks_created
+            )
+        } else {
+            let pct = p.files_done * 100 / p.files_total;
+            format!(
+                "Indexing codebase... {}/{} files ({}%)",
+                p.files_done, p.files_total, pct
+            )
+        };
+        if tx
+            .send(lane_set(ProducerLane::CodeIndex, msg))
+            .await
+            .is_err()
+        {
+            break;
+        }
+    }
+    // Keep the final message visible briefly so the user can read it, then clear.
+    // Use a shorter delay when indexing finished normally vs. when the sender was
+    // dropped unexpectedly (e.g. error path) so the status bar does not stall.
+    let delay = if indexing_completed {
+        Duration::from_secs(1)
+    } else {
+        Duration::from_millis(200)
+    };
+    tokio::time::sleep(delay).await;
+    let _ = tx.send(lane_clear(ProducerLane::CodeIndex)).await;
+}
+
+/// Periodically poll the database for fleet session data and forward snapshots to the TUI.
+///
+/// Runs until the `agent_tx` channel closes (agent exited). The interval is controlled by
+/// [`zeph_config::FleetConfig::refresh_interval_secs`].
+#[cfg(feature = "tui")]
+pub(crate) async fn fleet_poll_task(
+    db_path: String,
+    cfg: zeph_config::FleetConfig,
+    tx: tokio::sync::mpsc::Sender<zeph_tui::AgentEvent>,
+) {
+    let interval_secs = cfg.refresh_interval_secs.max(1);
+    let limit = cfg.max_sessions;
+
+    let store = match zeph_memory::store::SqliteStore::new(&db_path).await {
+        Ok(s) => s,
+        Err(e) => {
+            tracing::warn!(error = %e, "fleet poll: failed to open DB; fleet panel will be empty");
+            return;
+        }
+    };
+
+    let mut ticker = tokio::time::interval(Duration::from_secs(interval_secs));
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    loop {
+        ticker.tick().await;
+
+        if tx
+            .send(lane_set(ProducerLane::Refresh, "Refreshing fleet..."))
+            .await
+            .is_err()
+        {
+            break;
+        }
+
+        let sessions = match store.list_agent_sessions(limit, None).await {
+            Ok(s) => s,
+            Err(e) => {
+                tracing::debug!(error = %e, "fleet poll: list_agent_sessions failed");
+                let _ = tx.send(lane_clear(ProducerLane::Refresh)).await;
+                continue;
+            }
+        };
+
+        let _ = tx.send(lane_clear(ProducerLane::Refresh)).await;
+
+        let snapshot = zeph_tui::widgets::fleet::FleetSnapshot { sessions };
+        if tx
+            .send(zeph_tui::AgentEvent::FleetSnapshot(snapshot))
+            .await
+            .is_err()
+        {
+            break;
+        }
+    }
+}
+
+/// Refresh interval for the TUI durable executions panel, in seconds.
+#[cfg(feature = "tui")]
+const DURABLE_REFRESH_SECS: u64 = 5;
+
+/// Periodically poll the durable journal and forward snapshots to the TUI (spec-064, #4949).
+///
+/// Read-only: it never mutates the journal. Runs until the `tx` channel closes (agent exited). Spawned
+/// only when `[durable] enabled = true`; otherwise the panel keeps its default state and renders the
+/// "non-durable mode" message.
+///
+/// First evaluates the INV-8 `encryption_gate` security policy (same as the `zeph durable` CLI's
+/// `open_backend`, `src/commands/durable.rs`): a declared/detected shared database combined with
+/// `encrypt_payload = false` must be rejected here too, or the TUI panel would happily render a
+/// journal the CLI refuses to open — a cross-mode divergence (#5996). Unlike the CLI, this is a
+/// best-effort background poller with no user waiting on an error message, so a gate rejection
+/// degrades gracefully to a `GateRejected` snapshot (distinct from a failed backend open, #6041)
+/// rather than panicking or looping forever.
+#[cfg(feature = "tui")]
+pub(crate) async fn durable_poll_task(
+    db_url: String,
+    cfg: zeph_config::DurableConfig,
+    tx: tokio::sync::mpsc::Sender<zeph_tui::AgentEvent>,
+) {
+    use zeph_tui::widgets::durable::{DurableRow, DurableSnapshot, DurableStatus};
+
+    if let Err(e) = crate::commands::durable::enforce_encryption_gate(&cfg, &db_url) {
+        tracing::warn!(
+            error = %e,
+            "durable poll: encryption policy rejected this deployment; panel shows gate-rejected status"
+        );
+        let _ = tx
+            .send(zeph_tui::AgentEvent::DurableSnapshot(DurableSnapshot {
+                status: DurableStatus::GateRejected,
+                executions: Vec::new(),
+                key_id: cfg.key_id,
+                previous_key_id: cfg.previous_key_id,
+            }))
+            .await;
+        return;
+    }
+
+    let backend = match zeph_durable::LocalBackend::open(&db_url, cfg.max_payload_bytes).await {
+        Ok(b) => b,
+        Err(e) => {
+            tracing::warn!(error = %e, "durable poll: failed to open journal; panel shows non-durable mode");
+            let _ = tx
+                .send(zeph_tui::AgentEvent::DurableSnapshot(DurableSnapshot {
+                    status: DurableStatus::Unavailable,
+                    executions: Vec::new(),
+                    key_id: cfg.key_id,
+                    previous_key_id: cfg.previous_key_id,
+                }))
+                .await;
+            return;
+        }
+    };
+    if let Err(e) = backend.init().await {
+        tracing::warn!(error = %e, "durable poll: schema init failed");
+    }
+
+    let mut ticker = tokio::time::interval(Duration::from_secs(DURABLE_REFRESH_SECS));
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    loop {
+        ticker.tick().await;
+
+        if tx
+            .send(lane_set(
+                ProducerLane::Refresh,
+                "Refreshing durable journal...",
+            ))
+            .await
+            .is_err()
+        {
+            break;
+        }
+
+        let rows = match backend.list_executions(None, None, 200).await {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::debug!(error = %e, "durable poll: list_executions failed");
+                let _ = tx.send(lane_clear(ProducerLane::Refresh)).await;
+                continue;
+            }
+        };
+
+        let _ = tx.send(lane_clear(ProducerLane::Refresh)).await;
+
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let executions: Vec<DurableRow> = rows
+            .into_iter()
+            .map(|r| DurableRow {
+                id_short: r
+                    .execution_id
+                    .as_uuid()
+                    .to_string()
+                    .chars()
+                    .take(8)
+                    .collect(),
+                kind: r.kind,
+                status: r.status.as_str().to_owned(),
+                step_count: r.step_count,
+                age_secs: ((now_ms - r.created_at_ms).max(0) / 1000).cast_unsigned(),
+            })
+            .collect();
+
+        let snapshot = DurableSnapshot {
+            status: DurableStatus::Available,
+            executions,
+            key_id: cfg.key_id,
+            previous_key_id: cfg.previous_key_id,
+        };
+        if tx
+            .send(zeph_tui::AgentEvent::DurableSnapshot(snapshot))
+            .await
+            .is_err()
+        {
+            break;
+        }
+    }
+}
+
+#[cfg(test)]
+#[cfg(feature = "tui")]
 mod tests {
     use super::*;
     use std::assert_matches;
@@ -1192,229 +1437,6 @@ mod tests {
                 assert_eq!(snapshot.previous_key_id, Some(8));
             }
             other => panic!("expected DurableSnapshot event, got {other:?}"),
-        }
-    }
-}
-
-#[cfg(feature = "tui")]
-pub(crate) async fn forward_index_progress_to_tui(
-    mut rx: tokio::sync::watch::Receiver<zeph_index::IndexProgress>,
-    tx: tokio::sync::mpsc::Sender<zeph_tui::AgentEvent>,
-) {
-    let mut indexing_completed = false;
-    while rx.changed().await.is_ok() {
-        let p = rx.borrow_and_update().clone();
-        if p.files_total == 0 {
-            continue;
-        }
-        let msg = if p.files_done >= p.files_total {
-            indexing_completed = true;
-            format!(
-                "Index ready ({} files, {} chunks)",
-                p.files_total, p.chunks_created
-            )
-        } else {
-            let pct = p.files_done * 100 / p.files_total;
-            format!(
-                "Indexing codebase... {}/{} files ({}%)",
-                p.files_done, p.files_total, pct
-            )
-        };
-        if tx
-            .send(lane_set(ProducerLane::CodeIndex, msg))
-            .await
-            .is_err()
-        {
-            break;
-        }
-    }
-    // Keep the final message visible briefly so the user can read it, then clear.
-    // Use a shorter delay when indexing finished normally vs. when the sender was
-    // dropped unexpectedly (e.g. error path) so the status bar does not stall.
-    let delay = if indexing_completed {
-        Duration::from_secs(1)
-    } else {
-        Duration::from_millis(200)
-    };
-    tokio::time::sleep(delay).await;
-    let _ = tx.send(lane_clear(ProducerLane::CodeIndex)).await;
-}
-
-/// Periodically poll the database for fleet session data and forward snapshots to the TUI.
-///
-/// Runs until the `agent_tx` channel closes (agent exited). The interval is controlled by
-/// [`zeph_config::FleetConfig::refresh_interval_secs`].
-#[cfg(feature = "tui")]
-pub(crate) async fn fleet_poll_task(
-    db_path: String,
-    cfg: zeph_config::FleetConfig,
-    tx: tokio::sync::mpsc::Sender<zeph_tui::AgentEvent>,
-) {
-    let interval_secs = cfg.refresh_interval_secs.max(1);
-    let limit = cfg.max_sessions;
-
-    let store = match zeph_memory::store::SqliteStore::new(&db_path).await {
-        Ok(s) => s,
-        Err(e) => {
-            tracing::warn!(error = %e, "fleet poll: failed to open DB; fleet panel will be empty");
-            return;
-        }
-    };
-
-    let mut ticker = tokio::time::interval(Duration::from_secs(interval_secs));
-    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-
-    loop {
-        ticker.tick().await;
-
-        if tx
-            .send(lane_set(ProducerLane::Refresh, "Refreshing fleet..."))
-            .await
-            .is_err()
-        {
-            break;
-        }
-
-        let sessions = match store.list_agent_sessions(limit, None).await {
-            Ok(s) => s,
-            Err(e) => {
-                tracing::debug!(error = %e, "fleet poll: list_agent_sessions failed");
-                let _ = tx.send(lane_clear(ProducerLane::Refresh)).await;
-                continue;
-            }
-        };
-
-        let _ = tx.send(lane_clear(ProducerLane::Refresh)).await;
-
-        let snapshot = zeph_tui::widgets::fleet::FleetSnapshot { sessions };
-        if tx
-            .send(zeph_tui::AgentEvent::FleetSnapshot(snapshot))
-            .await
-            .is_err()
-        {
-            break;
-        }
-    }
-}
-
-/// Refresh interval for the TUI durable executions panel, in seconds.
-#[cfg(feature = "tui")]
-const DURABLE_REFRESH_SECS: u64 = 5;
-
-/// Periodically poll the durable journal and forward snapshots to the TUI (spec-064, #4949).
-///
-/// Read-only: it never mutates the journal. Runs until the `tx` channel closes (agent exited). Spawned
-/// only when `[durable] enabled = true`; otherwise the panel keeps its default state and renders the
-/// "non-durable mode" message.
-///
-/// First evaluates the INV-8 `encryption_gate` security policy (same as the `zeph durable` CLI's
-/// `open_backend`, `src/commands/durable.rs`): a declared/detected shared database combined with
-/// `encrypt_payload = false` must be rejected here too, or the TUI panel would happily render a
-/// journal the CLI refuses to open — a cross-mode divergence (#5996). Unlike the CLI, this is a
-/// best-effort background poller with no user waiting on an error message, so a gate rejection
-/// degrades gracefully to a `GateRejected` snapshot (distinct from a failed backend open, #6041)
-/// rather than panicking or looping forever.
-#[cfg(feature = "tui")]
-pub(crate) async fn durable_poll_task(
-    db_url: String,
-    cfg: zeph_config::DurableConfig,
-    tx: tokio::sync::mpsc::Sender<zeph_tui::AgentEvent>,
-) {
-    use zeph_tui::widgets::durable::{DurableRow, DurableSnapshot, DurableStatus};
-
-    if let Err(e) = crate::commands::durable::enforce_encryption_gate(&cfg, &db_url) {
-        tracing::warn!(
-            error = %e,
-            "durable poll: encryption policy rejected this deployment; panel shows gate-rejected status"
-        );
-        let _ = tx
-            .send(zeph_tui::AgentEvent::DurableSnapshot(DurableSnapshot {
-                status: DurableStatus::GateRejected,
-                executions: Vec::new(),
-                key_id: cfg.key_id,
-                previous_key_id: cfg.previous_key_id,
-            }))
-            .await;
-        return;
-    }
-
-    let backend = match zeph_durable::LocalBackend::open(&db_url, cfg.max_payload_bytes).await {
-        Ok(b) => b,
-        Err(e) => {
-            tracing::warn!(error = %e, "durable poll: failed to open journal; panel shows non-durable mode");
-            let _ = tx
-                .send(zeph_tui::AgentEvent::DurableSnapshot(DurableSnapshot {
-                    status: DurableStatus::Unavailable,
-                    executions: Vec::new(),
-                    key_id: cfg.key_id,
-                    previous_key_id: cfg.previous_key_id,
-                }))
-                .await;
-            return;
-        }
-    };
-    if let Err(e) = backend.init().await {
-        tracing::warn!(error = %e, "durable poll: schema init failed");
-    }
-
-    let mut ticker = tokio::time::interval(Duration::from_secs(DURABLE_REFRESH_SECS));
-    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-
-    loop {
-        ticker.tick().await;
-
-        if tx
-            .send(lane_set(
-                ProducerLane::Refresh,
-                "Refreshing durable journal...",
-            ))
-            .await
-            .is_err()
-        {
-            break;
-        }
-
-        let rows = match backend.list_executions(None, None, 200).await {
-            Ok(r) => r,
-            Err(e) => {
-                tracing::debug!(error = %e, "durable poll: list_executions failed");
-                let _ = tx.send(lane_clear(ProducerLane::Refresh)).await;
-                continue;
-            }
-        };
-
-        let _ = tx.send(lane_clear(ProducerLane::Refresh)).await;
-
-        let now_ms = chrono::Utc::now().timestamp_millis();
-        let executions: Vec<DurableRow> = rows
-            .into_iter()
-            .map(|r| DurableRow {
-                id_short: r
-                    .execution_id
-                    .as_uuid()
-                    .to_string()
-                    .chars()
-                    .take(8)
-                    .collect(),
-                kind: r.kind,
-                status: r.status.as_str().to_owned(),
-                step_count: r.step_count,
-                age_secs: ((now_ms - r.created_at_ms).max(0) / 1000).cast_unsigned(),
-            })
-            .collect();
-
-        let snapshot = DurableSnapshot {
-            status: DurableStatus::Available,
-            executions,
-            key_id: cfg.key_id,
-            previous_key_id: cfg.previous_key_id,
-        };
-        if tx
-            .send(zeph_tui::AgentEvent::DurableSnapshot(snapshot))
-            .await
-            .is_err()
-        {
-            break;
         }
     }
 }

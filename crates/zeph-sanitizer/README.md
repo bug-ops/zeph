@@ -139,7 +139,7 @@ min_secret_len = 8      # values shorter than this are not masked (too collision
 |---------|---------|-------------|
 | `sqlite` | yes | SQLite backend for `zeph-memory` |
 | `postgres` | no | PostgreSQL backend for `zeph-memory` |
-| `classifiers` | no | ML-backed injection detection (`classify_injection`) and NER-based PII detection (`detect_pii`); requires an attached classifier backend via `with_classifier` / `with_pii_detector` |
+| `classifiers` | no | ML-backed injection detection (`classify_injection`); requires an attached classifier backend via `with_classifier` |
 
 ## Security metrics
 

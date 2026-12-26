@@ -96,7 +96,7 @@ pub(crate) fn prune_tool_outputs_oldest_first(
         .unwrap_or_default()
         .as_secs()
         .cast_signed();
-    for msg in &mut summ.messages[..protection_boundary] {
+    for msg in summ.messages.iter_mut().take(protection_boundary) {
         if freed >= min_to_free {
             break;
         }
@@ -238,7 +238,7 @@ fn evict_sorted_blocks(
         .as_secs()
         .cast_signed();
 
-    let mut pruned_indices = Vec::new();
+    let mut pruned = 0usize;
     for block in sorted_scores {
         if freed >= min_to_free {
             break;
@@ -246,7 +246,9 @@ fn evict_sorted_blocks(
         if block.msg_index >= protection_boundary {
             continue;
         }
-        let msg = &mut summ.messages[block.msg_index];
+        let Some(msg) = summ.messages.get_mut(block.msg_index) else {
+            continue;
+        };
         if msg.metadata.focus_pinned {
             continue;
         }
@@ -269,24 +271,16 @@ fn evict_sorted_blocks(
             }
         }
         if modified {
-            pruned_indices.push(block.msg_index);
+            msg.rebuild_content();
+            pruned += 1;
         }
-    }
-
-    for &idx in &pruned_indices {
-        summ.messages[idx].rebuild_content();
     }
 
     if freed > 0 {
         if let Some(metrics) = summ.metrics {
-            metrics.record_tool_output_prune(pruned_indices.len());
+            metrics.record_tool_output_prune(pruned);
         }
-        tracing::info!(
-            freed,
-            pruned = pruned_indices.len(),
-            strategy,
-            "pruned tool outputs"
-        );
+        tracing::info!(freed, pruned, strategy, "pruned tool outputs");
     }
     freed
 }

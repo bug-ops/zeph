@@ -76,7 +76,11 @@ pub(crate) fn build_tool_description(
     };
     let combined = format!("{base}\n\nExpected output schema (JSON):\n{hint}");
     if max_combined_bytes < usize::MAX && combined.len() > max_combined_bytes {
-        zeph_common::text::truncate_to_bytes(&combined, max_combined_bytes).clone()
+        zeph_common::text::truncate_to_bytes(
+            &combined,
+            zeph_common::text::ByteLimit::new(max_combined_bytes),
+        )
+        .clone()
     } else {
         combined
     }

@@ -197,8 +197,11 @@ impl<C: Channel> Agent<C> {
         let cut = checkpoint_pos.max(zeph_llm::provider::context_floor(&self.msg.messages));
         // A checkpoint kept below a server compaction block would otherwise erase the turn's
         // user input along with the bracketed phase.
-        let removed_turn_input = self.msg.messages[cut..]
+        let removed_turn_input = self
+            .msg
+            .messages
             .iter()
+            .skip(cut)
             .rfind(|m| m.metadata.origin == Some(zeph_llm::provider::MessageOrigin::TurnInput))
             .cloned();
         self.msg.messages.truncate(cut);
@@ -409,16 +412,18 @@ impl<C: Channel> Agent<C> {
         }
 
         let to_remove_indices: std::collections::HashSet<usize> = compressible_indices
-            [..total.saturating_sub(preserve_tail)]
             .iter()
+            .take(total.saturating_sub(preserve_tail))
             .copied()
             .collect();
 
-        let mut sorted_indices: Vec<usize> = to_remove_indices.iter().copied().collect();
-        sorted_indices.sort_unstable();
-        let to_compress: Vec<zeph_llm::provider::Message> = sorted_indices
+        let to_compress: Vec<zeph_llm::provider::Message> = self
+            .msg
+            .messages
             .iter()
-            .map(|&i| self.msg.messages[i].clone())
+            .enumerate()
+            .filter(|(i, _)| to_remove_indices.contains(i))
+            .map(|(_, m)| m.clone())
             .collect();
 
         Ok((to_remove_indices, to_compress))
@@ -547,7 +552,10 @@ impl<C: Channel> Agent<C> {
             .unwrap_or("(no reason provided)");
 
         // Truncate reason to 256 chars at a valid UTF-8 char boundary.
-        let reason = zeph_common::text::truncate_to_bytes_ref(raw_reason, 256);
+        let reason = zeph_common::text::truncate_to_bytes_ref(
+            raw_reason,
+            zeph_common::text::ByteLimit::new(256),
+        );
 
         // CompactionState is the single authority for per-turn rate limiting.
         if self

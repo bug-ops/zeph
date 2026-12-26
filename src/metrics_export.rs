@@ -862,9 +862,14 @@ impl zeph_core::metrics::HistogramRecorder for PrometheusMetrics {
     }
 
     fn observe_bg_task(&self, class_label: &str, duration: std::time::Duration) {
-        // Index matches TaskClass::index(): 0 = enrichment, 1 = telemetry.
-        let idx = usize::from(class_label == "telemetry");
-        self.bg_task_duration_seconds[idx].observe(duration.as_secs_f64());
+        // Order matches TaskClass::index(): enrichment, telemetry.
+        let [enrichment, telemetry] = &self.bg_task_duration_seconds;
+        let histogram = if class_label == "telemetry" {
+            telemetry
+        } else {
+            enrichment
+        };
+        histogram.observe(duration.as_secs_f64());
     }
 }
 

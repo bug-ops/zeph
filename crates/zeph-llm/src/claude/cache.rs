@@ -3,29 +3,28 @@
 
 //! Prompt caching utilities for the Claude provider.
 
+use anthropic::Nullable;
+use anthropic::types::beta::messages::{
+    BetaCacheControl, BetaCacheControlEphemeral, BetaCacheControlEphemeralTtl,
+    BetaContentBlockParam, BetaMessageContentParam, BetaMessageParam, BetaTextBlockParam,
+};
 use zeph_common::text::estimate_tokens;
 
 use crate::provider::ToolDefinition;
 
+use super::request::content_mut;
 use super::types::{
-    AGENT_IDENTITY_PREAMBLE, AnthropicContentBlock, CACHE_MARKER_STABLE, CACHE_MARKER_TOOLS,
-    CACHE_MARKER_VOLATILE, CacheControl, CacheType, StructuredApiMessage, StructuredContent,
-    SystemContentBlock,
+    AGENT_IDENTITY_PREAMBLE, CACHE_MARKER_STABLE, CACHE_MARKER_TOOLS, CACHE_MARKER_VOLATILE,
 };
 use crate::CacheTtl;
 
-/// Build a `CacheControl` value for the given TTL variant.
-///
-/// For `None` or `Ephemeral`, the `ttl` field is omitted from the serialized output,
-/// preserving byte-identical wire format with pre-feature requests.
-pub(super) fn build_cache_control(ttl: Option<CacheTtl>) -> CacheControl {
-    CacheControl {
-        cache_type: CacheType::Ephemeral,
-        ttl: match ttl {
-            Some(CacheTtl::OneHour) => Some(CacheTtl::OneHour),
-            _ => None,
-        },
-    }
+/// Build an ephemeral `cache_control` marker; the TTL is named only for the one-hour variant.
+pub(super) fn build_cache_control(ttl: Option<CacheTtl>) -> BetaCacheControl {
+    let ephemeral = BetaCacheControlEphemeral::new();
+    BetaCacheControl::Ephemeral(match ttl {
+        Some(CacheTtl::OneHour) => ephemeral.ttl(BetaCacheControlEphemeralTtl::OneHour),
+        _ => ephemeral,
+    })
 }
 
 pub(super) fn log_cache_usage(usage: &super::types::ApiUsage) {
@@ -63,7 +62,7 @@ pub(super) fn split_system_into_blocks(
     system: &str,
     model: &str,
     ttl: Option<CacheTtl>,
-) -> Vec<SystemContentBlock> {
+) -> Vec<BetaTextBlockParam> {
     // Split on volatile marker first: everything before is cacheable
     let (cacheable_part, volatile_part) = match system.split_once(CACHE_MARKER_VOLATILE) {
         Some((cacheable, volatile)) => (cacheable, Some(volatile)),
@@ -111,11 +110,7 @@ pub(super) fn split_system_into_blocks(
                     );
                     None
                 };
-                blocks.push(SystemContentBlock {
-                    block_type: "text",
-                    text,
-                    cache_control: cc,
-                });
+                blocks.push(system_block(text, cc));
             }
             remaining = after_marker;
             first_block = false;
@@ -140,25 +135,29 @@ pub(super) fn split_system_into_blocks(
             );
             None
         };
-        blocks.push(SystemContentBlock {
-            block_type: "text",
-            text: remaining.to_owned(),
-            cache_control: cc,
-        });
+        blocks.push(system_block(remaining, cc));
     }
 
     if let Some(volatile) = volatile_part {
         let volatile = volatile.trim();
         if !volatile.is_empty() {
-            blocks.push(SystemContentBlock {
-                block_type: "text",
-                text: volatile.to_owned(),
-                cache_control: None,
-            });
+            blocks.push(system_block(volatile, None));
         }
     }
 
     blocks
+}
+
+/// One `system` text block, with its cache breakpoint when `cache_control` is given.
+pub(super) fn system_block(
+    text: impl Into<String>,
+    cache_control: Option<BetaCacheControl>,
+) -> BetaTextBlockParam {
+    let block = BetaTextBlockParam::new(text);
+    match cache_control {
+        Some(cache_control) => block.cache_control(cache_control),
+        None => block,
+    }
 }
 
 /// Mark the last cache-capable block of the final message that has one.
@@ -171,34 +170,32 @@ pub(super) fn split_system_into_blocks(
 /// Mid-conversation `system` messages are skipped: they are cheap directives that follow the
 /// turn input, so the breakpoint stays on the last conversational message and the next request
 /// still reads it from cache.
-pub(super) fn apply_cache_breakpoint(chat: &mut [StructuredApiMessage], ttl: Option<CacheTtl>) {
-    for msg in chat
-        .iter_mut()
-        .rev()
-        .filter(|m| m.role != super::request::WIRE_SYSTEM_ROLE)
-    {
-        match &mut msg.content {
-            StructuredContent::Blocks(blocks) => {
-                let capable = blocks.iter_mut().rev().find_map(|block| match block {
-                    AnthropicContentBlock::Text { cache_control, .. }
-                    | AnthropicContentBlock::ToolResult { cache_control, .. } => {
-                        Some(cache_control)
-                    }
-                    _ => None,
-                });
-                if let Some(cache_control) = capable {
-                    *cache_control = Some(build_cache_control(ttl));
+pub(super) fn apply_cache_breakpoint(chat: &mut [BetaMessageParam], ttl: Option<CacheTtl>) {
+    for content in chat.iter_mut().rev().filter_map(content_mut) {
+        match content {
+            BetaMessageContentParam::Blocks(blocks) => {
+                if let Some(slot) = blocks.iter_mut().rev().find_map(cache_control_mut) {
+                    *slot = Nullable::Some(build_cache_control(ttl));
                     return;
                 }
             }
-            StructuredContent::Text(text) => {
-                let owned = std::mem::take(text);
-                msg.content = StructuredContent::Blocks(vec![AnthropicContentBlock::Text {
-                    text: owned,
-                    cache_control: Some(build_cache_control(ttl)),
-                }]);
+            BetaMessageContentParam::Text(text) => {
+                let block = system_block(std::mem::take(text), Some(build_cache_control(ttl)));
+                *content = BetaMessageContentParam::Blocks(vec![block.into()]);
                 return;
             }
+            _ => {}
         }
+    }
+}
+
+/// The `cache_control` slot of a block that can carry a message-level breakpoint.
+pub(super) fn cache_control_mut(
+    block: &mut BetaContentBlockParam,
+) -> Option<&mut Nullable<BetaCacheControl>> {
+    match block {
+        BetaContentBlockParam::Text(text) => Some(&mut text.cache_control),
+        BetaContentBlockParam::ToolResult(result) => Some(&mut result.cache_control),
+        _ => None,
     }
 }

@@ -166,7 +166,10 @@ pub(crate) fn copy_dir_all(src: &Path, dst: &Path) -> Result<(), PluginError> {
         let rel = entry
             .path()
             .strip_prefix(src)
-            .expect("walkdir yields paths under src");
+            .map_err(|e| PluginError::Io {
+                path: entry.path().to_path_buf(),
+                source: std::io::Error::other(e),
+            })?;
         let target = dst.join(rel);
         if entry.file_type().is_dir() {
             std::fs::create_dir_all(&target).map_err(|e| PluginError::Io {

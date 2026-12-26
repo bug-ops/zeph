@@ -3,6 +3,74 @@
 
 //! String utility functions for Unicode-safe text manipulation.
 
+/// A truncation limit counted in UTF-8 bytes.
+///
+/// A separate type from [`CharLimit`], so that one cannot be passed where the other is meant.
+///
+/// ```compile_fail,E0308
+/// use zeph_common::text::{CharLimit, truncate_to_bytes};
+///
+/// truncate_to_bytes("hello", CharLimit::new(3));
+/// ```
+///
+/// # Examples
+///
+/// ```
+/// use zeph_common::text::{ByteLimit, truncate_to_bytes};
+///
+/// assert_eq!(truncate_to_bytes("h\u{e9}llo", ByteLimit::new(3)), "h\u{e9}");
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ByteLimit(usize);
+
+impl ByteLimit {
+    /// Creates a limit of `bytes` bytes; zero is allowed.
+    #[must_use]
+    pub const fn new(bytes: usize) -> Self {
+        Self(bytes)
+    }
+
+    /// Returns the limit in bytes, for length checks and size arithmetic.
+    #[must_use]
+    pub const fn get(self) -> usize {
+        self.0
+    }
+}
+
+/// A truncation limit counted in Unicode scalar values.
+///
+/// A separate type from [`ByteLimit`], so that one cannot be passed where the other is meant.
+///
+/// ```compile_fail,E0308
+/// use zeph_common::text::{ByteLimit, truncate_to_chars};
+///
+/// truncate_to_chars("hello", ByteLimit::new(3));
+/// ```
+///
+/// # Examples
+///
+/// ```
+/// use zeph_common::text::{CharLimit, truncate_to_chars};
+///
+/// assert_eq!(truncate_to_chars("hello", CharLimit::new(2)), "he\u{2026}");
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CharLimit(usize);
+
+impl CharLimit {
+    /// Creates a limit of `chars` characters; zero is allowed.
+    #[must_use]
+    pub const fn new(chars: usize) -> Self {
+        Self(chars)
+    }
+
+    /// Returns the limit in characters, for length checks and size arithmetic.
+    #[must_use]
+    pub const fn get(self) -> usize {
+        self.0
+    }
+}
+
 /// Format a token count as a short human-readable string.
 ///
 /// - `>= 1_000_000` → `"{:.1}M"`
@@ -34,47 +102,43 @@ pub fn format_tokens(n: u64) -> String {
     }
 }
 
-/// Truncate `s` to at most `max_bytes` bytes, preserving UTF-8 char boundaries.
+/// Truncate `s` to at most `limit` bytes, preserving UTF-8 char boundaries.
 ///
-/// Returns an owned `String`. If `s` fits within `max_bytes`, returns a copy
-/// unchanged. Otherwise, walks char boundaries and truncates at the largest
-/// boundary that fits.
+/// The owned form of [`truncate_to_bytes_ref`].
+///
+/// # Examples
+///
+/// ```
+/// use zeph_common::text::{ByteLimit, truncate_to_bytes};
+///
+/// assert_eq!(truncate_to_bytes("hello", ByteLimit::new(10)), "hello");
+/// ```
 #[must_use]
-#[expect(
-    clippy::string_slice,
-    reason = "index derived from a boundary API on the same string"
-)]
-pub fn truncate_to_bytes(s: &str, max_bytes: usize) -> String {
-    if s.len() <= max_bytes {
-        return s.to_owned();
-    }
-    let mut byte_count = 0usize;
-    let mut end = 0usize;
-    for ch in s.chars() {
-        let ch_len = ch.len_utf8();
-        if byte_count + ch_len > max_bytes {
-            break;
-        }
-        byte_count += ch_len;
-        end += ch_len;
-    }
-    s[..end].to_owned()
+pub fn truncate_to_bytes(s: &str, limit: ByteLimit) -> String {
+    truncate_to_bytes_ref(s, limit).to_owned()
 }
 
-/// Borrow a prefix of `s` that fits within `max_bytes` bytes.
+/// Borrow the longest prefix of `s` that fits within `limit` bytes.
 ///
-/// Returns a subslice of `s`. Walks backwards from `max_bytes` to find a valid
-/// UTF-8 char boundary.
+/// The prefix ends on a UTF-8 char boundary.
+///
+/// # Examples
+///
+/// ```
+/// use zeph_common::text::{ByteLimit, truncate_to_bytes_ref};
+///
+/// assert_eq!(truncate_to_bytes_ref("h\u{e9}llo", ByteLimit::new(2)), "h");
+/// ```
 #[must_use]
 #[expect(
     clippy::string_slice,
     reason = "index derived from a boundary API on the same string"
 )]
-pub fn truncate_to_bytes_ref(s: &str, max_bytes: usize) -> &str {
-    if s.len() <= max_bytes {
+pub fn truncate_to_bytes_ref(s: &str, limit: ByteLimit) -> &str {
+    if s.len() <= limit.0 {
         return s;
     }
-    &s[..s.floor_char_boundary(max_bytes)]
+    &s[..s.floor_char_boundary(limit.0)]
 }
 
 /// Rough token count estimate: 1 token ≈ 4 Unicode scalar values.
@@ -87,31 +151,40 @@ pub fn estimate_tokens(text: &str) -> usize {
     text.chars().count() / 4
 }
 
-/// Borrow a prefix of `s` that is at most `max_chars` Unicode scalar values long.
+/// Borrow a prefix of `s` that is at most `limit` Unicode scalar values long.
 ///
 /// Returns a subslice of `s`. No ellipsis is appended.
+///
+/// # Examples
+///
+/// ```
+/// use zeph_common::text::{CharLimit, truncate_chars};
+///
+/// assert_eq!(truncate_chars("h\u{e9}llo", CharLimit::new(2)), "h\u{e9}");
+/// ```
 #[must_use]
 #[expect(
     clippy::string_slice,
     reason = "index derived from a boundary API on the same string"
 )]
-pub fn truncate_chars(s: &str, max_chars: usize) -> &str {
-    if max_chars == 0 {
+pub fn truncate_chars(s: &str, limit: CharLimit) -> &str {
+    if limit.0 == 0 {
         return "";
     }
-    match s.char_indices().nth(max_chars) {
+    match s.char_indices().nth(limit.0) {
         Some((byte_idx, _)) => &s[..byte_idx],
         None => s,
     }
 }
 
-/// Truncate a string to at most `max_chars` Unicode scalar values.
+/// Truncate a string to at most `limit` Unicode scalar values.
 ///
-/// If the string is longer than `max_chars` chars, the first `max_chars` chars are
-/// kept and the Unicode ellipsis character `…` (U+2026) is appended. If `max_chars`
+/// If the string is longer than `limit` chars, the first `limit` chars are
+/// kept and the Unicode ellipsis character `…` (U+2026) is appended. If `limit`
 /// is zero, returns an empty string.
 #[must_use]
-pub fn truncate_to_chars(s: &str, max_chars: usize) -> String {
+pub fn truncate_to_chars(s: &str, limit: CharLimit) -> String {
+    let max_chars = limit.0;
     if max_chars == 0 {
         return String::new();
     }
@@ -224,101 +297,110 @@ mod tests {
     // truncate_to_bytes tests
     #[test]
     fn bytes_short_unchanged() {
-        assert_eq!(truncate_to_bytes("hello", 10), "hello");
+        assert_eq!(truncate_to_bytes("hello", ByteLimit::new(10)), "hello");
     }
 
     #[test]
     fn bytes_exact_unchanged() {
-        assert_eq!(truncate_to_bytes("hello", 5), "hello");
+        assert_eq!(truncate_to_bytes("hello", ByteLimit::new(5)), "hello");
     }
 
     #[test]
     fn bytes_truncates_at_boundary() {
         let s = "hello world";
-        assert_eq!(truncate_to_bytes(s, 5), "hello");
+        assert_eq!(truncate_to_bytes(s, ByteLimit::new(5)), "hello");
     }
 
     #[test]
     fn bytes_unicode_boundary() {
         // "é" is 2 bytes in UTF-8
         let s = "héllo";
-        assert_eq!(truncate_to_bytes(s, 3), "hé");
+        assert_eq!(truncate_to_bytes(s, ByteLimit::new(3)), "hé");
     }
 
     #[test]
     fn bytes_zero_returns_empty() {
-        assert_eq!(truncate_to_bytes("hello", 0), "");
+        assert_eq!(truncate_to_bytes("hello", ByteLimit::new(0)), "");
     }
 
     // truncate_to_bytes_ref tests
     #[test]
     fn bytes_ref_short_unchanged() {
-        assert_eq!(truncate_to_bytes_ref("hello", 10), "hello");
+        assert_eq!(truncate_to_bytes_ref("hello", ByteLimit::new(10)), "hello");
     }
 
     #[test]
     fn bytes_ref_truncates_at_boundary() {
-        assert_eq!(truncate_to_bytes_ref("hello world", 5), "hello");
+        assert_eq!(
+            truncate_to_bytes_ref("hello world", ByteLimit::new(5)),
+            "hello"
+        );
     }
 
     #[test]
     fn bytes_ref_unicode_boundary() {
         let s = "héllo";
-        assert_eq!(truncate_to_bytes_ref(s, 2), "h");
+        assert_eq!(truncate_to_bytes_ref(s, ByteLimit::new(2)), "h");
     }
 
     // truncate_chars tests
     #[test]
     fn chars_short_unchanged() {
-        assert_eq!(truncate_chars("hello", 10), "hello");
+        assert_eq!(truncate_chars("hello", CharLimit::new(10)), "hello");
     }
 
     #[test]
     fn chars_exact_unchanged() {
-        assert_eq!(truncate_chars("hello", 5), "hello");
+        assert_eq!(truncate_chars("hello", CharLimit::new(5)), "hello");
     }
 
     #[test]
     fn chars_truncates_by_char() {
-        assert_eq!(truncate_chars("hello world", 5), "hello");
+        assert_eq!(truncate_chars("hello world", CharLimit::new(5)), "hello");
     }
 
     #[test]
     fn chars_zero_returns_empty() {
-        assert_eq!(truncate_chars("hello", 0), "");
+        assert_eq!(truncate_chars("hello", CharLimit::new(0)), "");
     }
 
     #[test]
     fn chars_unicode_by_char() {
         let s = "😀😁😂😃😄extra";
-        assert_eq!(truncate_chars(s, 5), "😀😁😂😃😄");
+        assert_eq!(truncate_chars(s, CharLimit::new(5)), "😀😁😂😃😄");
     }
 
     // truncate_to_chars tests
     #[test]
     fn to_chars_short_unchanged() {
-        assert_eq!(truncate_to_chars("hello", 10), "hello");
+        assert_eq!(truncate_to_chars("hello", CharLimit::new(10)), "hello");
     }
 
     #[test]
     fn to_chars_exact_unchanged() {
-        assert_eq!(truncate_to_chars("hello", 5), "hello");
+        assert_eq!(truncate_to_chars("hello", CharLimit::new(5)), "hello");
     }
 
     #[test]
     fn to_chars_appends_ellipsis() {
-        assert_eq!(truncate_to_chars("hello world", 5), "hello\u{2026}");
+        assert_eq!(
+            truncate_to_chars("hello world", CharLimit::new(5)),
+            "hello\u{2026}"
+        );
     }
 
     #[test]
     fn to_chars_zero_returns_empty() {
-        assert_eq!(truncate_to_chars("hello", 0), "");
+        assert_eq!(truncate_to_chars("hello", CharLimit::new(0)), "");
     }
 
     #[test]
     fn to_chars_unicode() {
         let s = "😀😁😂😃😄extra";
-        assert_eq!(truncate_to_chars(s, 5), "😀😁😂😃😄\u{2026}");
+        assert_eq!(
+            truncate_to_chars(s, CharLimit::new(5)),
+            "😀😁😂😃😄\u{2026}"
+        );
     }
 
     // patch_frontmatter_fields tests

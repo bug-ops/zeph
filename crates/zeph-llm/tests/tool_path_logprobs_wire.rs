@@ -60,6 +60,10 @@ fn openai(server: &MockServer) -> OpenAiProvider {
     })
 }
 
+#[expect(
+    clippy::indexing_slicing,
+    reason = "test helper: a failure must fail the test"
+)]
 fn openai_ok(logprob: Option<f64>) -> ResponseTemplate {
     let mut choice = serde_json::json!({
         "index": 0,

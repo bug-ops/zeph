@@ -24,7 +24,7 @@ use crate::literal_regex;
 /// Maximum input length processed by the deobfuscator.
 ///
 /// Commands longer than this are silently truncated before normalization.
-const MAX_INPUT_BYTES: usize = 8192;
+const MAX_INPUT_BYTES: zeph_common::text::ByteLimit = zeph_common::text::ByteLimit::new(8192);
 
 static RE_HEX: LazyLock<Regex> = LazyLock::new(|| literal_regex(r"\\x([0-9a-fA-F]{2})"));
 static RE_OCT: LazyLock<Regex> = LazyLock::new(|| literal_regex(r"\\([0-7]{1,3})"));
@@ -64,7 +64,7 @@ static RE_SPACE: LazyLock<Regex> = LazyLock::new(|| literal_regex(r"\s+"));
 pub fn deobfuscate(command: &str) -> String {
     let _span = tracing::info_span!("tools.deobfuscate.normalize").entered();
     // Step 1: truncate at a valid UTF-8 boundary.
-    let input = if command.len() > MAX_INPUT_BYTES {
+    let input = if command.len() > MAX_INPUT_BYTES.get() {
         zeph_common::text::truncate_to_bytes_ref(command, MAX_INPUT_BYTES)
     } else {
         command
@@ -138,13 +138,15 @@ fn replace_dollar_subshells(s: &str) -> String {
     let bytes = s.as_bytes();
     let mut out = String::with_capacity(s.len());
     let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'(' {
+    while let Some(&byte) = bytes.get(i) {
+        if byte == b'$' && bytes.get(i + 1) == Some(&b'(') {
             let start = i + 2;
             let mut depth = 1usize;
             let mut j = start;
-            while j < bytes.len() && depth > 0 {
-                match bytes[j] {
+            while depth > 0
+                && let Some(&inner_byte) = bytes.get(j)
+            {
+                match inner_byte {
                     b'(' => depth += 1,
                     b')' => depth -= 1,
                     _ => {}
@@ -276,8 +278,8 @@ mod tests {
 
     #[test]
     fn long_input_truncated() {
-        let long = "a".repeat(MAX_INPUT_BYTES + 100);
+        let long = "a".repeat(MAX_INPUT_BYTES.get() + 100);
         let result = deobfuscate(&long);
-        assert!(result.len() <= MAX_INPUT_BYTES);
+        assert!(result.len() <= MAX_INPUT_BYTES.get());
     }
 }

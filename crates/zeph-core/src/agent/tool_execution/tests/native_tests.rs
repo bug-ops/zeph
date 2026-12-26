@@ -549,7 +549,7 @@ fn set_utility_config_enables_scorer_on_agent() {
         .tool_orchestrator
         .set_utility_config(zeph_tools::UtilityScoringConfig {
             enabled: true,
-            threshold: 0.5,
+            threshold: const { zeph_config::NonNegativeF32::literal(0.5) },
             ..zeph_tools::UtilityScoringConfig::default()
         });
     assert!(
@@ -573,7 +573,7 @@ fn clear_utility_state_resets_per_turn_redundancy_tracking() {
         .tool_orchestrator
         .set_utility_config(zeph_tools::UtilityScoringConfig {
             enabled: true,
-            threshold: 0.0,
+            threshold: const { zeph_config::NonNegativeF32::literal(0.0) },
             ..zeph_tools::UtilityScoringConfig::default()
         });
 

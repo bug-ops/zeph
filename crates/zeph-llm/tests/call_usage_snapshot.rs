@@ -3,7 +3,6 @@
 //! Acceptance tests for #7288/#7278: per-call usage snapshots, isolated usage slots and the
 //! known-model predicate. Requires the `testing` feature.
 #![cfg(feature = "testing")]
-#![expect(clippy::unwrap_used, reason = "fixture failures fail the test")]
 
 #[expect(dead_code, reason = "not every shared fixture is used here")]
 mod common;

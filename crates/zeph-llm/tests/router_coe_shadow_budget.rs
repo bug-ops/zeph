@@ -1,10 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Andrei G <bug-ops>
 // SPDX-License-Identifier: MIT OR Apache-2.0
 #![cfg(feature = "testing")]
-#![expect(
-    clippy::unwrap_used,
-    reason = "Fixture construction failures should fail the test immediately."
-)]
 
 //! Acceptance tests (tests-first) for #7143 (S1/N4): the `CoE` shadow stage is bounded by
 //! `CoeConfig::shadow_budget = min(30 s, llm_timeout / 4)`; a stalled or zero-budget shadow keeps

@@ -10,8 +10,8 @@ use std::assert_matches;
 fn migrations_registry_has_all_steps() {
     assert_eq!(
         MIGRATIONS.len(),
-        127,
-        "MIGRATIONS registry must contain all 127 sequential steps"
+        129,
+        "MIGRATIONS registry must contain all 129 sequential steps"
     );
     for m in MIGRATIONS.iter() {
         assert!(
@@ -2196,7 +2196,7 @@ fn migrate_focus_auto_consolidate_noop_when_only_commented_section() {
 
 #[test]
 fn registry_has_fifty_entries() {
-    assert_eq!(MIGRATIONS.len(), 127);
+    assert_eq!(MIGRATIONS.len(), 129);
 }
 
 /// Mirrors the SC-003 wire-X-into-registry check below for `MigrateTuiPanelSizing` (#6675):
@@ -2438,6 +2438,8 @@ fn registry_preserves_order_matches_dispatch() {
         "migrate_trajectory_tool_pairs",
         "migrate_unattended_confirmation",
         "migrate_trajectory_inheritance_factor",
+        "migrate_pii_wizard_opt_out",
+        "migrate_pii_ner_max_bytes",
     ];
     let actual: Vec<&str> = MIGRATIONS.iter().map(|m| m.name()).collect();
     assert_eq!(actual, expected);
@@ -6169,4 +6171,30 @@ fn migrate_trajectory_inheritance_factor_leaves_other_configs_alone() {
         assert_eq!(result.changed_count, 0, "{src}");
         assert_eq!(result.output, src);
     }
+}
+
+/// #7516: through the whole chain the wizard-written opt-out is removed once; a `false` set
+/// after that migration survives every later run.
+#[test]
+fn registry_removes_the_wizard_pii_opt_out_only_once() {
+    fn run(src: &str) -> String {
+        MIGRATIONS.iter().fold(src.to_owned(), |toml, step| {
+            step.apply(&toml).unwrap().output
+        })
+    }
+    fn pii_enabled(src: &str) -> Option<bool> {
+        let doc = src.parse::<DocumentMut>().unwrap();
+        doc.get("classifiers")?.get("pii_enabled")?.as_bool()
+    }
+
+    let wizard = "[classifiers]\nenabled = true\npii_enabled = false\npii_ner_max_chars = 8192\n";
+    let migrated = run(wizard);
+    assert_eq!(pii_enabled(&migrated), None, "{migrated}");
+
+    let opted_out = migrated.replacen(
+        "enabled = true\n",
+        "enabled = true\npii_enabled = false\n",
+        1,
+    );
+    assert_eq!(pii_enabled(&run(&opted_out)), Some(false), "{opted_out}");
 }

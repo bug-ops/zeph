@@ -22,6 +22,10 @@ struct Answer {
     ok: bool,
 }
 
+#[expect(
+    clippy::expect_used,
+    reason = "test helper: a failure must fail the test"
+)]
 async fn resend_answered_by(
     model: &str,
     speed: ServiceSpeed,

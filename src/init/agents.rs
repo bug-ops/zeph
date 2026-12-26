@@ -49,7 +49,8 @@ pub(super) fn step_orchestration(state: &mut WizardState) -> anyhow::Result<()> 
             .items(strategies)
             .default(0)
             .interact()?;
-        state.orchestration_failure_strategy = strategies[strategy_idx].into();
+        state.orchestration_failure_strategy =
+            (*super::selected(&strategies, strategy_idx)?).into();
 
         let provider: String = Input::new()
             .with_prompt("Provider name for planning LLM calls (empty = primary provider)")

@@ -3,7 +3,6 @@
 //! Acceptance tests for #7495: `SIGTERM` releases background shells and MCP servers, audits the
 //! cancelled run and ends the process by the same signal.
 #![cfg(unix)]
-#![expect(clippy::unwrap_used, reason = "fixture failures fail the test")]
 
 use std::io::Write as _;
 use std::os::unix::process::ExitStatusExt as _;

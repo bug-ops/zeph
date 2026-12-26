@@ -10749,6 +10749,7 @@ dependencies = [
 name = "zeph"
 version = "0.25.0"
 dependencies = [
+ "age",
  "agent-client-protocol",
  "anyhow",
  "async-trait",
@@ -10774,6 +10775,7 @@ dependencies = [
  "qdrant-client",
  "reqwest 0.13.5",
  "rmcp",
+ "rustix",
  "rustls",
  "schemars 1.2.3",
  "serde",

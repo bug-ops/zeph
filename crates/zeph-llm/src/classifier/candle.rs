@@ -26,9 +26,7 @@ use tokenizers::Tokenizer;
 
 use crate::error::LlmError;
 
-use super::{ClassificationResult, ClassifierBackend};
-
-use super::{CHUNK_OVERLAP_TOKENS, MAX_CHUNK_CONTENT_TOKENS};
+use super::{ClassificationResult, ClassifierBackend, overlapping_chunks};
 
 struct CandleClassifierInner {
     model: DebertaV2SeqClassificationModel,
@@ -166,22 +164,19 @@ impl CandleClassifier {
         }
 
         // Strip [CLS] and [SEP] added by encode(text, true) — every chunk gets its own framing.
-        let ids = if ids.len() >= 2
-            && ids[0] == inner.cls_token_id
-            && ids[ids.len() - 1] == inner.sep_token_id
-        {
-            &ids[1..ids.len() - 1]
-        } else {
-            ids
+        let ids = match ids {
+            [first, body @ .., last]
+                if *first == inner.cls_token_id && *last == inner.sep_token_id =>
+            {
+                body
+            }
+            _ => ids,
         };
 
         // Chunk by token count, not character count (avoids 4-8x extra inference calls).
         let mut best_positive: Option<ClassificationResult> = None;
         let mut best_overall: Option<ClassificationResult> = None;
-        let mut start = 0usize;
-        while start < ids.len() {
-            let end = (start + MAX_CHUNK_CONTENT_TOKENS).min(ids.len());
-            let content = &ids[start..end];
+        for content in overlapping_chunks(ids) {
             // Frame every chunk with [CLS] ... [SEP] as DeBERTa expects.
             let mut framed = Vec::with_capacity(content.len() + 2);
             framed.push(inner.cls_token_id);
@@ -202,10 +197,6 @@ impl CandleClassifier {
             if is_better_overall {
                 best_overall = Some(result);
             }
-            if end == ids.len() {
-                break;
-            }
-            start = end.saturating_sub(CHUNK_OVERLAP_TOKENS);
         }
 
         // Positive detection beats any SAFE result.
@@ -314,10 +305,6 @@ impl CandleClassifier {
             cls_token_id,
             sep_token_id,
         })
-    }
-
-    pub(super) fn validate_safetensors_path(path: &std::path::Path) -> Result<(), LlmError> {
-        validate_safetensors(path)
     }
 }
 

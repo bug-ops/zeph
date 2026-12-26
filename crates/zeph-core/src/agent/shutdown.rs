@@ -144,10 +144,13 @@ impl<C: Channel> Agent<C> {
         // ToolUse ids, persist tombstones.
         let msgs = &self.msg.messages;
         // Find last assistant message index.
-        let Some(asst_idx) = msgs.iter().rposition(|m| m.role == Role::Assistant) else {
+        let Some((asst_idx, asst_msg)) = msgs
+            .iter()
+            .enumerate()
+            .rfind(|(_, m)| m.role == Role::Assistant)
+        else {
             return;
         };
-        let asst_msg = &msgs[asst_idx];
         if !asst_msg
             .parts
             .iter()
@@ -265,11 +268,7 @@ impl<C: Channel> Agent<C> {
             return;
         }
         let non_system: Vec<_> = self.msg.messages.iter().skip(1).collect();
-        let slice = if non_system.len() > max {
-            &non_system[non_system.len() - max..]
-        } else {
-            &non_system[..]
-        };
+        let slice = crate::util::last_n(&non_system, max);
 
         let msgs_for_prompt: Vec<(zeph_memory::MessageId, String, String)> = slice
             .iter()

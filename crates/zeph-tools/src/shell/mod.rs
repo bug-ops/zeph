@@ -69,7 +69,12 @@ mod checkpoint;
 use checkpoint::{Checkpoint, CheckpointStack};
 
 mod transaction;
-use transaction::{TransactionSnapshot, affected_paths, build_scope_matchers, is_write_command};
+use transaction::{
+    AffectedPaths, Gap, TransactionSnapshot, affected_paths, build_scope_matchers,
+    is_write_command, resolve_parents,
+};
+
+mod walk;
 
 use crate::risk_chain::{ChainPattern, RiskChainAccumulator};
 
@@ -126,7 +131,7 @@ pub fn is_blocked_rm_worktrees(cmd: &str) -> bool {
     let tokens: Vec<&str> = lower.split_whitespace().collect();
 
     // First token must be `rm` (or path-qualified, e.g. `/usr/bin/rm`).
-    let Some(first) = tokens.first() else {
+    let Some((first, rest)) = tokens.split_first() else {
         return false;
     };
     if first.rsplit('/').next().unwrap_or(first) != "rm" {
@@ -137,7 +142,7 @@ pub fn is_blocked_rm_worktrees(cmd: &str) -> bool {
         return false;
     }
 
-    let (has_recursive, has_force) = rm_recursive_force_flags(&tokens[1..]);
+    let (has_recursive, has_force) = rm_recursive_force_flags(rest);
     has_recursive && has_force
 }
 
@@ -186,14 +191,13 @@ pub fn is_blocked_rm_root_or_home(cmd: &str) -> bool {
     let lower = cmd.to_lowercase();
     let tokens: Vec<&str> = lower.split_whitespace().collect();
 
-    let Some(first) = tokens.first() else {
+    let Some((first, rest)) = tokens.split_first() else {
         return false;
     };
     if first.rsplit('/').next().unwrap_or(first) != "rm" {
         return false;
     }
 
-    let rest = &tokens[1..];
     let (has_recursive, has_force) = rm_recursive_force_flags(rest);
     if !has_recursive && !has_force {
         return false;
@@ -647,7 +651,9 @@ impl ShellExecutor {
             allowed_paths_canonical,
             default_env: None,
             risk_chain: None,
-            risk_chain_threshold: config.risk_chain_threshold.unwrap_or(0.7),
+            risk_chain_threshold: config
+                .risk_chain_threshold
+                .map_or(0.7, zeph_config::NonNegativeF32::get),
             task_supervisor: None::<DebugIgnored<TaskSupervisor>>,
         }
     }
@@ -1028,7 +1034,7 @@ impl ShellExecutor {
     ) -> Result<CompletedRun, ToolError> {
         let admitted = self
             .check_command(command, skip_confirm, &resolved.cwd)
-            .and_then(|()| Ok(self.capture_snapshot_for(command, &resolved.cwd)?));
+            .and_then(|()| Ok(self.capture_snapshot_for(command, resolved)?));
         let (snapshot, snapshot_warning) = match admitted {
             Ok(admitted) => admitted,
             Err(refusal) => return Err(self.refuse(command, Some(resolved), refusal).await),
@@ -1150,12 +1156,30 @@ impl ShellExecutor {
     fn capture_snapshot_for(
         &self,
         block: &str,
-        cwd: &std::path::Path,
+        resolved: &ResolvedContext,
     ) -> Result<(Option<TransactionSnapshot>, Option<String>), ToolError> {
         if !(self.transactional || self.checkpoints_enabled) || !is_write_command(block) {
             return Ok((None, None));
         }
-        let affected = affected_paths(block, cwd, &self.transaction_scope_matchers);
+        let cwd = &resolved.cwd;
+        let affected = affected_paths(
+            block,
+            cwd,
+            resolved.env.get("HOME").map(std::path::Path::new),
+            &self.transaction_scope_matchers,
+        );
+        let mut uncovered = self.rollback_gaps(&affected, cwd);
+        if !uncovered.is_empty() {
+            tracing::warn!(
+                targets = ?uncovered,
+                "transaction snapshot: rollback will not cover these"
+            );
+            if self.snapshot_required {
+                return Err(ToolError::SnapshotFailed {
+                    reason: uncovered.join("; "),
+                });
+            }
+        }
         let mut named = self.confined(affected.named, cwd);
         let mut bare = self.confined(affected.bare, cwd);
         bare.retain(|path| !named.contains(path));
@@ -1163,7 +1187,7 @@ impl ShellExecutor {
             named.append(&mut bare);
         }
         if named.is_empty() && bare.is_empty() {
-            return Ok((None, None));
+            return Ok((None, not_covered_warning(&uncovered)));
         }
         match TransactionSnapshot::capture_with_optional(&named, &bare, self.max_snapshot_bytes) {
             Ok((snap, left_out)) => {
@@ -1172,8 +1196,8 @@ impl ShellExecutor {
                     bytes = snap.total_bytes(),
                     "transaction snapshot captured"
                 );
-                let warning = (!left_out.is_empty())
-                    .then(|| format!("[warn] not covered by rollback: {}", left_out.join("; ")));
+                uncovered.extend(left_out);
+                let warning = not_covered_warning(&uncovered);
                 Ok(((snap.file_count() > 0).then_some(snap), warning))
             }
             Err(e) if self.snapshot_required => Err(ToolError::SnapshotFailed {
@@ -1189,46 +1213,63 @@ impl ShellExecutor {
         }
     }
 
-    /// Resolve `written` against `cwd` and drop what lies outside the sandbox.
+    /// Why a rollback would not cover some of what the command writes.
+    fn rollback_gaps(&self, affected: &AffectedPaths, cwd: &std::path::Path) -> Vec<String> {
+        let mut gaps: Vec<String> = affected
+            .uncovered
+            .iter()
+            .map(|(name, gap)| format!("{name}: {gap}"))
+            .collect();
+        if affected.skipped_script {
+            gaps.push("a part of the command is too deeply nested or too long to read".to_owned());
+        }
+        for target in &affected.written {
+            let target = cwd.join(target);
+            if holds_nothing(&crate::file::normalize_path(&target)) {
+                continue;
+            }
+            let gap = match self.coverable(&target) {
+                Ok(path) if path.is_symlink() => Gap::SymbolicLink,
+                Ok(_) => continue,
+                Err(gap) => gap,
+            };
+            gaps.push(format!("{}: {gap}", target.display()));
+        }
+        gaps
+    }
+
+    /// The path to capture for `path`, or why a rollback cannot cover it.
+    fn coverable(&self, path: &std::path::Path) -> Result<PathBuf, Gap> {
+        let path = resolve_parents(path).ok_or(Gap::UnresolvedParent)?;
+        let allowed = &self.allowed_paths_canonical;
+        if !allowed.is_empty() && !is_path_within(&canonicalize_or_nearest_ancestor(&path), allowed)
+        {
+            return Err(Gap::OutsideAllowedPaths);
+        }
+        Ok(path)
+    }
+
+    /// Resolve `written` against `cwd` and drop what a rollback cannot cover.
     ///
     /// `affected_paths()` strips redirect operators (`>`, `>>`, `2>`) and yields bare path
     /// strings; glued redirect tokens (e.g. `>../../etc/foo`) can produce out-of-sandbox
-    /// paths that `validate_sandbox_with_cwd` never saw.  Reject any path with traversal
-    /// sequences or that falls outside `allowed_paths_canonical`.
-    fn confined(
-        &self,
-        written: Vec<std::path::PathBuf>,
-        cwd: &std::path::Path,
-    ) -> Vec<std::path::PathBuf> {
-        written
+    /// paths that `validate_sandbox_with_cwd` never saw, so none is captured.
+    fn confined(&self, written: Vec<PathBuf>, cwd: &std::path::Path) -> Vec<PathBuf> {
+        let mut confined: Vec<PathBuf> = written
             .into_iter()
-            .filter_map(|written| {
-                if has_traversal(&written.to_string_lossy()) {
-                    tracing::warn!(
-                        path = %written.display(),
-                        "checkpoint: skipping path with traversal sequence"
-                    );
-                    return None;
+            // The command resolves relative paths against its own cwd, not that of Zeph.
+            .filter_map(|written| match self.coverable(&cwd.join(written)) {
+                Ok(path) => Some(path),
+                Err(gap) => {
+                    tracing::debug!(%gap, "checkpoint: skipping a path");
+                    None
                 }
-                // The command resolves relative paths against its own cwd, not that of Zeph.
-                let path = cwd.join(written);
-                if !self.allowed_paths_canonical.is_empty() {
-                    let canonical = canonicalize_or_nearest_ancestor(&path);
-                    if !self
-                        .allowed_paths_canonical
-                        .iter()
-                        .any(|a| canonical.starts_with(a))
-                    {
-                        tracing::warn!(
-                            path = %path.display(),
-                            "checkpoint: skipping out-of-sandbox path"
-                        );
-                        return None;
-                    }
-                }
-                Some(path)
             })
-            .collect()
+            .collect();
+        // Two spellings of one file must not count twice against the snapshot size.
+        confined.sort_unstable();
+        confined.dedup();
+        confined
     }
 
     /// Perform auto-rollback if conditions are met, consuming the snapshot.
@@ -1727,9 +1768,9 @@ impl ShellExecutor {
     /// (`ls`, `pwd`, `cat foo`) cannot read/write outside the intended sandbox.
     fn clamped_process_cwd(&self) -> PathBuf {
         let process_cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-        if self.allowed_paths_canonical.is_empty() {
+        let Some(first_allowed) = self.allowed_paths_canonical.first() else {
             return process_cwd;
-        }
+        };
         let canon = canonicalize_or_nearest_ancestor(&process_cwd);
         if is_path_within(&canon, &self.allowed_paths_canonical) {
             return canon;
@@ -1737,7 +1778,7 @@ impl ShellExecutor {
         self.allowed_paths_canonical
             .iter()
             .find(|p| p.is_dir())
-            .unwrap_or(&self.allowed_paths_canonical[0])
+            .unwrap_or(first_allowed)
             .clone()
     }
 
@@ -2102,7 +2143,10 @@ impl ShellExecutor {
                 .spawn_background_with_context(command, &resolved, skip_confirm)
                 .await?;
             let run_id_text = run_id.to_string();
-            let id_short = zeph_common::text::truncate_to_bytes_ref(&run_id_text, 8);
+            let id_short = zeph_common::text::truncate_to_bytes_ref(
+                &run_id_text,
+                zeph_common::text::ByteLimit::new(8),
+            );
             return Ok(Some(ToolOutput {
                 tool_name: ToolName::new("bash"),
                 summary: format!(
@@ -2568,19 +2612,22 @@ pub(crate) fn strip_shell_escapes(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let bytes = input.as_bytes();
     let mut i = 0;
-    while i < bytes.len() {
+    while let Some(&byte) = bytes.get(i) {
         // $'...' ANSI-C quoting: decode \xNN hex and \NNN octal escapes
-        if i + 1 < bytes.len() && bytes[i] == b'$' && bytes[i + 1] == b'\'' {
+        if byte == b'$' && bytes.get(i + 1) == Some(&b'\'') {
             let mut j = i + 2; // points after $'
             let mut decoded = String::new();
             let mut valid = false;
-            while j < bytes.len() && bytes[j] != b'\'' {
-                if bytes[j] == b'\\' && j + 1 < bytes.len() {
-                    let next = bytes[j + 1];
-                    if next == b'x' && j + 3 < bytes.len() {
+            while let Some(&quoted) = bytes.get(j).filter(|&&c| c != b'\'') {
+                if quoted == b'\\'
+                    && let Some(&next) = bytes.get(j + 1)
+                {
+                    if next == b'x'
+                        && let Some(&[high, low]) = bytes.get(j + 2..j + 4)
+                    {
                         // \xNN hex escape
-                        let hi = (bytes[j + 2] as char).to_digit(16);
-                        let lo = (bytes[j + 3] as char).to_digit(16);
+                        let hi = (high as char).to_digit(16);
+                        let lo = (low as char).to_digit(16);
                         if let (Some(h), Some(l)) = (hi, lo) {
                             #[expect(
                                 clippy::cast_possible_truncation,
@@ -2596,11 +2643,11 @@ pub(crate) fn strip_shell_escapes(input: &str) -> String {
                         // \NNN octal escape (up to 3 digits)
                         let mut val = u32::from(next - b'0');
                         let mut len = 2; // consumed \N so far
-                        if j + 2 < bytes.len() && bytes[j + 2].is_ascii_digit() {
-                            val = val * 8 + u32::from(bytes[j + 2] - b'0');
+                        if let Some(&second) = bytes.get(j + 2).filter(|d| d.is_ascii_digit()) {
+                            val = val * 8 + u32::from(second - b'0');
                             len = 3;
-                            if j + 3 < bytes.len() && bytes[j + 3].is_ascii_digit() {
-                                val = val * 8 + u32::from(bytes[j + 3] - b'0');
+                            if let Some(&third) = bytes.get(j + 3).filter(|d| d.is_ascii_digit()) {
+                                val = val * 8 + u32::from(third - b'0');
                                 len = 4;
                             }
                         }
@@ -2613,11 +2660,11 @@ pub(crate) fn strip_shell_escapes(input: &str) -> String {
                     decoded.push(next as char);
                     j += 2;
                 } else {
-                    decoded.push(bytes[j] as char);
+                    decoded.push(quoted as char);
                     j += 1;
                 }
             }
-            if j < bytes.len() && bytes[j] == b'\'' && valid {
+            if bytes.get(j) == Some(&b'\'') && valid {
                 out.push_str(&decoded);
                 i = j + 1;
                 continue;
@@ -2625,23 +2672,23 @@ pub(crate) fn strip_shell_escapes(input: &str) -> String {
             // not a decodable $'...' sequence — fall through to handle as regular chars
         }
         // backslash-newline continuation: remove both
-        if bytes[i] == b'\\' && i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
+        if byte == b'\\' && bytes.get(i + 1) == Some(&b'\n') {
             i += 2;
             continue;
         }
         // intra-word backslash: skip the backslash, keep next char (e.g. su\do -> sudo)
-        if bytes[i] == b'\\' && i + 1 < bytes.len() && bytes[i + 1] != b'\n' {
-            i += 1;
-            out.push(bytes[i] as char);
-            i += 1;
+        if byte == b'\\'
+            && let Some(&escaped) = bytes.get(i + 1).filter(|&&c| c != b'\n')
+        {
+            out.push(escaped as char);
+            i += 2;
             continue;
         }
         // quoted segment stripping: collapse adjacent quoted segments
-        if bytes[i] == b'"' || bytes[i] == b'\'' {
-            let quote = bytes[i];
+        if byte == b'"' || byte == b'\'' {
             i += 1;
-            while i < bytes.len() && bytes[i] != quote {
-                out.push(bytes[i] as char);
+            while let Some(&inner) = bytes.get(i).filter(|&&c| c != byte) {
+                out.push(inner as char);
                 i += 1;
             }
             if i < bytes.len() {
@@ -2649,7 +2696,7 @@ pub(crate) fn strip_shell_escapes(input: &str) -> String {
             }
             continue;
         }
-        out.push(bytes[i] as char);
+        out.push(byte as char);
         i += 1;
     }
     out
@@ -2670,31 +2717,35 @@ pub(crate) fn extract_subshell_contents(s: &str) -> Vec<String> {
     let len = chars.len();
     let mut i = 0;
 
-    while i < len {
+    while let Some(&current) = chars.get(i) {
         // Backtick substitution: `...`
-        if chars[i] == '`' {
+        if current == '`' {
             let start = i + 1;
             let mut j = start;
-            while j < len && chars[j] != '`' {
+            while chars.get(j).is_some_and(|&c| c != '`') {
                 j += 1;
             }
-            if j < len {
-                results.push(chars[start..j].iter().collect());
+            if j < len
+                && let Some(inner) = chars.get(start..j)
+            {
+                results.push(inner.iter().collect());
             }
             i = j + 1;
             continue;
         }
 
         // $(...), <(...), >(...)
-        let next_is_open_paren = i + 1 < len && chars[i + 1] == '(';
-        let is_paren_subshell = next_is_open_paren && matches!(chars[i], '$' | '<' | '>');
+        let next_is_open_paren = chars.get(i + 1) == Some(&'(');
+        let is_paren_subshell = next_is_open_paren && matches!(current, '$' | '<' | '>');
 
         if is_paren_subshell {
             let start = i + 2;
             let mut depth: usize = 1;
             let mut j = start;
-            while j < len && depth > 0 {
-                match chars[j] {
+            while depth > 0
+                && let Some(&c) = chars.get(j)
+            {
+                match c {
                     '(' => depth += 1,
                     ')' => depth -= 1,
                     _ => {}
@@ -2705,8 +2756,10 @@ pub(crate) fn extract_subshell_contents(s: &str) -> Vec<String> {
                     break;
                 }
             }
-            if depth == 0 {
-                results.push(chars[start..j].iter().collect());
+            if depth == 0
+                && let Some(inner) = chars.get(start..j)
+            {
+                results.push(inner.iter().collect());
             }
             i = j + 1;
             continue;
@@ -2764,32 +2817,25 @@ pub(crate) fn tokens_match_pattern(tokens: &[String], pattern: &str) -> bool {
         .iter()
         .position(|t| !TRANSPARENT_PREFIXES.contains(&cmd_basename(t)))
         .unwrap_or(0);
-    let effective = &tokens[start..];
-    if effective.is_empty() {
+    let Some((command, arguments)) = tokens.get(start..).and_then(<[String]>::split_first) else {
         return false;
-    }
+    };
+    let base = cmd_basename(command);
 
-    if pattern_tokens.len() == 1 {
-        let pat = pattern_tokens[0];
-        let base = cmd_basename(&effective[0]);
+    if let [pat] = pattern_tokens.as_slice() {
         // Exact match OR dot-suffixed variant (e.g. "mkfs" matches "mkfs.ext4")
-        base == pat || base.starts_with(&format!("{pat}."))
+        base == *pat || base.starts_with(&format!("{pat}."))
     } else {
         // Multi-word: join first N tokens (using basename for first) and check prefix
-        let n = pattern_tokens.len().min(effective.len());
-        let mut parts: Vec<&str> = vec![cmd_basename(&effective[0])];
-        parts.extend(effective[1..n].iter().map(String::as_str));
-        let joined = parts.join(" ");
-        if joined.starts_with(pattern) {
-            return true;
-        }
-        if effective.len() > n {
-            let mut parts2: Vec<&str> = vec![cmd_basename(&effective[0])];
-            parts2.extend(effective[1..=n].iter().map(String::as_str));
-            parts2.join(" ").starts_with(pattern)
-        } else {
-            false
-        }
+        let joined = |argument_count: usize| {
+            std::iter::once(base)
+                .chain(arguments.iter().take(argument_count).map(String::as_str))
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        let n = pattern_tokens.len().min(arguments.len() + 1);
+        joined(n - 1).starts_with(pattern)
+            || (arguments.len() >= n && joined(n).starts_with(pattern))
     }
 }
 
@@ -2828,17 +2874,21 @@ fn extract_paths(code: &str) -> Vec<String> {
         if trimmed.is_empty() {
             continue;
         }
-        if trimmed.starts_with('/')
-            || trimmed.starts_with("./")
-            || trimmed.starts_with("../")
-            || trimmed == ".."
-            || (trimmed.starts_with('.') && trimmed.contains('/'))
-            || is_relative_path_token(&trimmed)
-        {
+        if is_path_like(&trimmed) {
             result.push(trimmed);
         }
     }
     result
+}
+
+/// Whether the text of a word marks it as a path: it is absolute, starts with `.` or has a `/`.
+fn is_path_like(token: &str) -> bool {
+    token.starts_with('/')
+        || token.starts_with("./")
+        || token.starts_with("../")
+        || token == ".."
+        || (token.starts_with('.') && token.contains('/'))
+        || is_relative_path_token(token)
 }
 
 /// Returns `true` if `token` looks like a relative path of the form `word/more`
@@ -2905,8 +2955,24 @@ fn classify_shell_exit(
     }
 }
 
+fn not_covered_warning(entries: &[String]) -> Option<String> {
+    (!entries.is_empty()).then(|| format!("[warn] not covered by rollback: {}", entries.join("; ")))
+}
+
 fn has_traversal(path: &str) -> bool {
     path.split(['/', '\\']).any(|seg| seg == "..")
+}
+
+/// Whether writing to `path` leaves nothing to restore: a device, a pipe or a socket.
+fn holds_nothing(path: &std::path::Path) -> bool {
+    // Shared memory under `/dev` holds real files.
+    if path.starts_with("/dev") && !path.starts_with("/dev/shm") {
+        return true;
+    }
+    path.symlink_metadata().is_ok_and(|meta| {
+        let kind = meta.file_type();
+        !(kind.is_file() || kind.is_dir() || kind.is_symlink())
+    })
 }
 
 /// Canonicalize `path`, resolving symlinks even when `path` itself does not exist yet.
@@ -2925,23 +2991,13 @@ fn canonicalize_or_nearest_ancestor(path: &std::path::Path) -> std::path::PathBu
         return c;
     }
     let components: Vec<_> = path.components().collect();
-    let mut base_len = components.len();
-    let canonical_base = loop {
-        if base_len == 0 {
-            break None;
-        }
-        let candidate: std::path::PathBuf = components[..base_len].iter().collect();
-        if let Ok(c) = candidate.canonicalize() {
-            break Some(c);
-        }
-        base_len -= 1;
-    };
-    match canonical_base {
-        Some(base) => components[base_len..]
-            .iter()
-            .fold(base, |acc, c| acc.join(c)),
-        None => std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf()),
-    }
+    let rejoined = (1..=components.len()).rev().find_map(|base_len| {
+        let (ancestor, suffix) = components.split_at_checked(base_len)?;
+        let candidate: std::path::PathBuf = ancestor.iter().collect();
+        let base = candidate.canonicalize().ok()?;
+        Some(suffix.iter().fold(base, |acc, c| acc.join(c)))
+    });
+    rejoined.unwrap_or_else(|| std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf()))
 }
 
 fn extract_bash_blocks(text: &str) -> Vec<&str> {

@@ -2541,7 +2541,7 @@ mod tests {
             query_sensitive_cost: false,
             five_signal: None,
             embed_timeout: std::time::Duration::from_secs(5),
-            graph_cancel: std::sync::Mutex::new(Vec::new()),
+            graph_cancel: parking_lot::Mutex::new(Vec::new()),
         }
     }
 
@@ -2655,11 +2655,11 @@ mod tests {
 
         let graph_store = Arc::new(crate::graph::GraphStore::new(pool.clone()));
         let config = FiveSignalConfig {
-            w_recency: 0.0,
-            w_relevance: 0.0,
-            w_frequency: 0.0,
-            w_causal: 0.0,
-            w_novelty: 1.0,
+            w_recency: const { zeph_config::NonNegativeF64::literal(0.0) },
+            w_relevance: const { zeph_config::NonNegativeF64::literal(0.0) },
+            w_frequency: const { zeph_config::NonNegativeF64::literal(0.0) },
+            w_causal: const { zeph_config::NonNegativeF64::literal(0.0) },
+            w_novelty: const { zeph_config::NonNegativeF64::literal(1.0) },
             ..FiveSignalConfig::default()
         };
         let fs = crate::five_signal::FiveSignalRuntime::new(
@@ -2716,11 +2716,11 @@ mod tests {
         broken.pool().close().await;
 
         let config = FiveSignalConfig {
-            w_recency: 0.0,
-            w_relevance: 0.0,
-            w_frequency: 0.0,
-            w_causal: 1.0,
-            w_novelty: 0.0,
+            w_recency: const { zeph_config::NonNegativeF64::literal(0.0) },
+            w_relevance: const { zeph_config::NonNegativeF64::literal(0.0) },
+            w_frequency: const { zeph_config::NonNegativeF64::literal(0.0) },
+            w_causal: const { zeph_config::NonNegativeF64::literal(1.0) },
+            w_novelty: const { zeph_config::NonNegativeF64::literal(0.0) },
             ..FiveSignalConfig::default()
         };
         let neutral = CausalDistanceComputer::distance_to_score(config.neutral_causal_distance);

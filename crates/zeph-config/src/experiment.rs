@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Andrei G <bug-ops>
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+use crate::NonNegativeF64;
 use std::fmt;
 use std::num::NonZeroU32;
 use std::str::FromStr;
@@ -114,8 +115,8 @@ fn default_experiment_max_wall_time_secs() -> u64 {
     3600
 }
 
-fn default_experiment_min_improvement() -> f64 {
-    0.5
+fn default_experiment_min_improvement() -> NonNegativeF64 {
+    const { NonNegativeF64::literal(0.5) }
 }
 
 fn default_experiment_eval_budget_tokens() -> u64 {
@@ -198,8 +199,8 @@ fn default_ensemble_min_observations() -> u32 {
     5
 }
 
-fn default_plan_cache_similarity_threshold() -> f32 {
-    0.90
+fn default_plan_cache_similarity_threshold() -> UnitClosed {
+    const { UnitClosed::literal(0.90) }
 }
 
 fn default_plan_cache_ttl_days() -> u32 {
@@ -218,7 +219,7 @@ pub struct PlanCacheConfig {
     pub enabled: bool,
     /// Minimum cosine similarity to consider a cached template a match. Default: 0.90.
     #[serde(default = "default_plan_cache_similarity_threshold")]
-    pub similarity_threshold: f32,
+    pub similarity_threshold: UnitClosed,
     /// Days since last access before a template is evicted. Default: 30.
     #[serde(default = "default_plan_cache_ttl_days")]
     pub ttl_days: u32,
@@ -246,7 +247,7 @@ impl PlanCacheConfig {
     /// Returns a description string if any field is outside the allowed range.
     #[must_use = "validation result must be checked"]
     pub fn validate(&self) -> Result<(), String> {
-        if !(0.5..=1.0).contains(&self.similarity_threshold) {
+        if self.similarity_threshold.get() < 0.5 {
             return Err(format!(
                 "plan_cache.similarity_threshold must be in [0.5, 1.0], got {}",
                 self.similarity_threshold
@@ -687,7 +688,7 @@ pub struct ExperimentConfig {
     #[serde(default = "default_experiment_max_wall_time_secs")]
     pub max_wall_time_secs: u64,
     #[serde(default = "default_experiment_min_improvement")]
-    pub min_improvement: f64,
+    pub min_improvement: NonNegativeF64,
     #[serde(default = "default_experiment_eval_budget_tokens")]
     pub eval_budget_tokens: u64,
     pub auto_apply: bool,
@@ -825,7 +826,7 @@ impl ExperimentConfig {
                 self.eval_budget_tokens
             ));
         }
-        if !(0.0..=100.0).contains(&self.min_improvement) {
+        if self.min_improvement.get() > 100.0 {
             return Err(format!(
                 "experiments.min_improvement must be in 0.0..=100.0, got {}",
                 self.min_improvement
@@ -853,15 +854,10 @@ mod tests {
 
     #[test]
     fn plan_cache_similarity_threshold_above_one_is_rejected() {
-        let cfg = PlanCacheConfig {
-            similarity_threshold: 1.1,
-            ..PlanCacheConfig::default()
-        };
-        let result = cfg.validate();
-        assert!(
-            result.is_err(),
-            "similarity_threshold = 1.1 must return a validation error"
-        );
+        let err = toml::from_str::<PlanCacheConfig>("similarity_threshold = 1.1")
+            .expect_err("similarity_threshold = 1.1 must be rejected")
+            .to_string();
+        assert!(err.contains("similarity_threshold"), "got: {err}");
     }
 
     #[test]

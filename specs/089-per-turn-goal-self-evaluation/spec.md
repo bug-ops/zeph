@@ -57,14 +57,27 @@ With no source the reply asks the user to state a condition and no LLM call is m
 | ID | Requirement |
 |----|-------------|
 | FR-009 | WHEN `[goals] enabled = true` AND `auto_check = true` AND a user turn finished without error or cancellation, used at least one tool, an active goal exists, no autonomous session runs and no check is in flight, THE SYSTEM SHALL run one advisory `GoalSupervisor::verify` for the active goal. `auto_check` has no effect while `enabled = false`. |
-| FR-010 | THE SYSTEM SHALL use the active goal as the only condition source in auto mode (no last-message fallback) and SHALL read it from the in-memory `GoalAccounting` snapshot, loaded once at startup. |
+| FR-010 | THE SYSTEM SHALL use the active goal as the only condition source in auto mode (no last-message fallback) and SHALL read it from the in-memory `GoalAccounting` snapshot that the turn loaded at its start (FR-017). |
 | FR-011 | THE SYSTEM SHALL skip turns injected by the scheduler or `/loop` (`TurnOrigin::Injected`). |
 | FR-012 | THE SYSTEM SHALL run the check as a supervised `TaskClass::Enrichment` task named `goal_auto_check`, never awaited on the turn path; the supervisor provider is built inside that task from an owned `GoalSupervisorSpec`. |
 | FR-013 | THE SYSTEM SHALL return the result over a oneshot channel so abort, panic and drop-on-overflow all end in a closed channel; the `Verifying goal…` status is cleared on every resolution. A finished but unconsumed check is dropped (status cleared) before the next trigger evaluation. |
 | FR-014 | THE SYSTEM SHALL deliver the report between turns (`LoopEvent::GoalAutoCheckDone`) only if no turn began since the check was spawned (a never-reset turn counter); otherwise it is dropped. The report is labelled `Goal check (auto, advisory)`, is not added to history or persistence, and span `core.goal.turn_selfcheck` carries `trigger = turn_end`. |
-| FR-015 | THE SYSTEM SHALL skip the check on channels whose `Channel::delivers_between_turns()` is `false` (a `LoopbackChannel` that did not opt in with `with_between_turn_delivery`: daemon A2A and loopback gateway; `JsonCliChannel`; `BenchmarkChannel`; a `GatewayChannel` over CLI/TUI forwards the inner answer, so it is not skipped), because there a between-turn message is discarded or taken as the next request's answer. ACP sessions opt in (#7487). Known limitation: no auto-check under ACP, where goal accounting is not wired. |
+| FR-015 | THE SYSTEM SHALL skip the check on channels whose `Channel::delivers_between_turns()` is `false` (a `LoopbackChannel` that did not opt in with `with_between_turn_delivery`: daemon A2A and loopback gateway; `JsonCliChannel`; `BenchmarkChannel`; a `GatewayChannel` over CLI/TUI forwards the inner answer, so it is not skipped), because there a between-turn message is discarded or taken as the next request's answer. ACP sessions opt in (#7487), so the check runs there; `serve-sessions` channels do not, so it is skipped. |
 
 Cost: one supervisor call (plus one parse retry) per qualifying turn. With `[agent] abort_enrichment_on_turn = true` enrichment is aborted when the next turn starts (`process_turn`), not on the idle tick, so a check survives idle time (#6922). The report is not in history, so a follow-up such as "apply those suggestions" needs the user to quote them.
+
+## 3b. Goal Accounting Entry Points (#7523)
+
+| ID | Requirement |
+|----|-------------|
+| FR-016 | WHEN `[goals] enabled = true` outside bare mode THE SYSTEM SHALL attach goal accounting to CLI and TUI agents and to every ACP session and `serve-sessions` agent that has memory, one instance per agent, through one shared helper. |
+| FR-017 | THE SYSTEM SHALL re-read the active goal at the start of every turn, before the prompt is built, with a 5 s bound. A failed or slow read logs a WARN, keeps the last known goal and runs the turn. A goal created, paused, completed or cleared by any process or session therefore applies to the next turn. |
+| FR-018 | EACH finished turn SHALL add one turn and that turn's own tokens to the active goal; ACP and `serve` agents each have their own metrics sender, so concurrent sessions never count each other's tokens. |
+| FR-019 | THE SYSTEM SHALL auto-pause a goal over budget only while its row is still `Active`, so two sessions that pass the limit together log no failed transition. An overrun takes effect at the latest one turn after it is recorded. |
+
+The daemon SHALL NOT attach goal accounting: turns of A2A peers would use up, and could pause, the operator's goal. It neither reads nor writes goals on its own.
+
+`/goal` needs a trusted channel and stays refused in ACP and `serve`; goals are managed in CLI and TUI. The active goal is global to the database, so with goals enabled its text also enters the system prompt of ACP and `serve` sessions (`inject_into_system_prompt`, on by default); `[goals] enabled = false` turns this off.
 
 ## 4. Non-Functional Requirements
 
@@ -76,6 +89,7 @@ Cost: one supervisor call (plus one parse retry) per qualifying turn. With `[age
 ## 5. Design
 
 - `crates/zeph-core/src/agent/goal_selfcheck.rs`: `GoalConditionSource`, condition resolution, a `GoalCheckJob` holding only owned, `Send` data, and `Agent::goal_check`.
+- `agent_setup::apply_goal_accounting` wires the runner, ACP and `serve`; `Agent::refresh_active_goal` is the per-turn read.
 - `handle_goal` dispatches `check` first. The `/goal` goals-accounting initialisation moved into `Agent::ensure_goal_accounting`, shared by both paths.
 - `build_supervisor` and `build_conversation_summary` in `autonomous_turn.rs` became `pub(super)`; autonomous behavior is unchanged.
 - The command is user-initiated and awaited, the same precedent as `/skill create`. No `tokio::spawn`; the only status channel used is the existing `status_tx`.

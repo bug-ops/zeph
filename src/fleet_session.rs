@@ -131,20 +131,34 @@ pub(crate) async fn start_session(
     Ok(())
 }
 
+/// How an agent session ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SessionOutcome {
+    /// The agent loop ran to its end.
+    Completed,
+    /// The agent loop returned an error.
+    Failed,
+    /// A signal stopped the process while the agent loop ran.
+    Stopped,
+}
+
+impl<T, E> From<&Result<T, E>> for SessionOutcome {
+    fn from(result: &Result<T, E>) -> Self {
+        if result.is_ok() {
+            Self::Completed
+        } else {
+            Self::Failed
+        }
+    }
+}
+
 /// Update the fleet session status on agent exit.
-///
-/// Call this after `agent.run()` returns, passing the result to derive the
-/// appropriate terminal status.
 #[tracing::instrument(name = "fleet.session.end", skip_all, fields(session_id))]
-pub(crate) async fn end_session(
-    sqlite: &SqliteStore,
-    session_id: &str,
-    run_result: &anyhow::Result<()>,
-) {
-    let status = if run_result.is_ok() {
-        SessionStatus::Completed
-    } else {
-        SessionStatus::Failed
+pub(crate) async fn end_session(sqlite: &SqliteStore, session_id: &str, outcome: SessionOutcome) {
+    let status = match outcome {
+        SessionOutcome::Completed => SessionStatus::Completed,
+        SessionOutcome::Failed => SessionStatus::Failed,
+        SessionOutcome::Stopped => SessionStatus::Cancelled,
     };
     if let Err(e) = sqlite.update_agent_session_status(session_id, status).await {
         tracing::warn!(error = %e, session_id, "fleet: update_agent_session_status failed");

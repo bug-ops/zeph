@@ -49,6 +49,7 @@ related:
 | 1.20 | 2026-12-24 | developer | Cancelled terminal commands are killed and run concurrently (#7458); the agent output is read for the whole session life (#7452); server modes drain on SIGTERM and Ctrl-C through `AcpServerConfig::shutdown` (#7453); `/model` keeps the temperature preset (#7464); finished terminals are released (#7469); a closing connection takes no new session; every `bash_stdin` grant is bound to its data. |
 | 1.21 | 2026-12-24 | developer | Over HTTP the event streams stay open until their agent has drained (#7480); an ended agent closes its WebSocket (#7479); a session whose agent runs its own turn is busy (#7488); a drained agent's output is discarded, not refused (#7485); `bash_stdin` runs with its batch, takes an optional `terminal_id` and fails when the data was not taken; quarantine denies it (#7486). |
 | 1.22 | 2026-12-25 | developer | `both` serves one set of agent dependencies, so each MCP server starts once (#7382); the HTTP transport calibrates MCP trust (#7502); the HTTP listener outlasts the connection drain (#7504); sessions have no local shell (#7501); `bash_stdin` needs a client capability (#7505); between-turn messages are delivered (#7487); the session limit default is 4 (#7481); `_agent/mcp/add` and `_agent/mcp/remove` are served on stdio only; other connections start granted IDE MCP servers only. |
+| 1.23 | 2026-12-25 | developer | ACP sessions carry goal accounting: turns count against the active goal, which is re-read every turn, and the goal auto-check runs (#7523). |
 
 > [!note] 2026-07 stale-body audit — resolved in v1.10
 > A 2026-07 audit found the top summary (line 22) and changelog table were updated for the 1.8
@@ -372,7 +373,7 @@ string for diagnostics (e.g., `"user_initiated"`, `"timeout"`, `"error"`).
 
 #### Output is read for the whole session (#7452)
 
-- ACP sessions deliver messages the agent sends between turns (update notification, experiment completion): the session channel opts in with `LoopbackChannel::with_between_turn_delivery` (#7487). No `Flush` follows such a message; the agent sends it before any later `PromptStarted`, so it is never attributed to a prompt. The goal auto-check does not run under ACP, where goal accounting is not wired ([[089-per-turn-goal-self-evaluation/spec]])
+- ACP sessions deliver messages the agent sends between turns (update notification, experiment completion): the session channel opts in with `LoopbackChannel::with_between_turn_delivery` (#7487). No `Flush` follows such a message; the agent sends it before any later `PromptStarted`, so it is never attributed to a prompt. ACP sessions carry goal accounting, so with `[goals] enabled = true` their turns count against the active goal and the goal auto-check reports between turns (#7523, [[089-per-turn-goal-self-evaluation/spec]])
 
 - One router task per session (`agent/output.rs`) owns the agent's output channel from `session/new`, `load`, `fork` or `resume` until the session is removed, so the agent never blocks on a full channel between prompts
 - The router sends every event to the client and records its usage. A prompt never holds output: it subscribes before it is queued and is told only its turn's stop reason and usage, and when the whole turn has been sent. A prompt that gives up therefore takes nothing with it

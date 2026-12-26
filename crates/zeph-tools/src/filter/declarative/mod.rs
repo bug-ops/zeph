@@ -454,11 +454,11 @@ fn apply_strip_annotated(
             let actual_head = keep_head.min(kept.len());
             let actual_tail = keep_tail.min(kept.len().saturating_sub(actual_head));
             let omitted = kept.len() - actual_head - actual_tail;
-            for line in &kept[..actual_head] {
+            for line in kept.iter().take(actual_head) {
                 let _ = writeln!(output, "{line}");
             }
             let _ = writeln!(output, "\n... ({omitted} lines omitted) ...\n");
-            for line in &kept[kept.len() - actual_tail..] {
+            for line in kept.iter().skip(kept.len() - actual_tail) {
                 let _ = writeln!(output, "{line}");
             }
         } else {
@@ -485,11 +485,11 @@ fn truncate_kept(
     let total = lines.len();
     let omitted = total - keep_head - keep_tail;
     let mut output = String::new();
-    for line in &lines[..keep_head] {
+    for line in lines.iter().take(keep_head) {
         let _ = writeln!(output, "{line}");
     }
     let _ = writeln!(output, "\n... ({omitted} lines omitted) ...\n");
-    for line in &lines[total - keep_tail..] {
+    for line in lines.iter().skip(total - keep_tail) {
         let _ = writeln!(output, "{line}");
     }
     let kept_indices: Vec<usize> = (0..keep_head).chain(total - keep_tail..total).collect();
@@ -587,7 +587,7 @@ fn apply_test_summary(
         for block in failure_blocks.iter().take(max_failures) {
             let lines: Vec<&str> = block.lines().collect();
             if lines.len() > truncate_stack_trace {
-                for line in &lines[..truncate_stack_trace] {
+                for line in lines.iter().take(truncate_stack_trace) {
                     output.push_str(line);
                     output.push('\n');
                 }
@@ -831,8 +831,7 @@ fn apply_dedup(
 
     let mut output = String::new();
     let mut kept_indices: Vec<usize> = Vec::new();
-    for key in &order {
-        let (count, example, first_idx) = &pattern_counts[key];
+    for (count, example, first_idx) in order.iter().filter_map(|key| pattern_counts.get(key)) {
         kept_indices.push(*first_idx);
         if *count > 1 {
             let _ = writeln!(output, "{example} (x{count})");
@@ -870,12 +869,12 @@ fn apply_truncate(
     let total = lines.len();
     let omitted = total - head - tail;
     let mut output = String::new();
-    for line in &lines[..head] {
+    for line in lines.iter().take(head) {
         output.push_str(line);
         output.push('\n');
     }
     let _ = write!(output, "\n... ({omitted} lines omitted) ...\n\n");
-    for line in &lines[total - tail..] {
+    for line in lines.iter().skip(total - tail) {
         output.push_str(line);
         output.push('\n');
     }
@@ -905,18 +904,12 @@ impl OutputFilter for DeclarativeFilter {
         let clean = sanitize_output(raw_output);
         match &self.strategy {
             CompiledStrategy::StripNoise { patterns } => {
-                let raw_lines: Vec<&str> = clean.lines().collect();
-                let kept_indices: Vec<usize> = raw_lines
-                    .iter()
+                let (kept_indices, kept): (Vec<usize>, Vec<&str>) = clean
+                    .lines()
                     .enumerate()
                     .filter(|(_, line)| !patterns.iter().any(|p| p.is_match(line)))
-                    .map(|(i, _)| i)
-                    .collect();
-                let filtered: String = kept_indices
-                    .iter()
-                    .map(|&i| raw_lines[i])
-                    .collect::<Vec<_>>()
-                    .join("\n");
+                    .unzip();
+                let filtered = kept.join("\n");
                 if filtered.len() < clean.len() {
                     make_result(raw_output, filtered, FilterConfidence::Full, kept_indices)
                 } else {
@@ -929,17 +922,14 @@ impl OutputFilter for DeclarativeFilter {
                 tail,
             } => apply_truncate(raw_output, clean, *max_lines, *head, *tail),
             CompiledStrategy::KeepMatching { patterns } => {
-                let raw_lines: Vec<&str> = clean.lines().collect();
-                let kept_indices: Vec<usize> = raw_lines
-                    .iter()
+                let (kept_indices, kept): (Vec<usize>, Vec<&str>) = clean
+                    .lines()
                     .enumerate()
                     .filter(|(_, line)| patterns.iter().any(|p| p.is_match(line)))
-                    .map(|(i, _)| i)
-                    .collect();
+                    .unzip();
                 if kept_indices.is_empty() {
                     return make_result(raw_output, clean, FilterConfidence::Fallback, vec![]);
                 }
-                let kept: Vec<&str> = kept_indices.iter().map(|&i| raw_lines[i]).collect();
                 make_result(
                     raw_output,
                     kept.join("\n"),

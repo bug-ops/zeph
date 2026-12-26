@@ -13,7 +13,7 @@ use tokio::sync::RwLock;
 use tokio::sync::{mpsc, watch};
 
 use zeph_common::secret_redact::{sanitize_upstream_text, scrub_secrets};
-use zeph_common::text::truncate_to_chars;
+use zeph_common::text::{CharLimit, truncate_to_chars};
 use zeph_common::types::McpServerId;
 use zeph_llm::status::StatusSender;
 /// Per-server trust config: (`trust_level`, `tool_allowlist`, `expected_tools`,
@@ -358,7 +358,7 @@ impl FailureReason {
         let clean = sanitize_upstream_text(reason, usize::MAX);
         Self(truncate_to_chars(
             &scrub_secrets(&clean),
-            MAX_FAILURE_REASON_CHARS,
+            CharLimit::new(MAX_FAILURE_REASON_CHARS),
         ))
     }
 

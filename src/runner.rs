@@ -9,6 +9,7 @@ use crate::channel::create_channel_inner;
 use crate::channel::{AppChannel, create_channel_with_tui};
 use crate::cli::Cli;
 use crate::exit::{ExitResources, RunEnd, StopPublisher, StopSignal};
+use crate::fleet_session::SessionOutcome;
 #[cfg(feature = "scheduler")]
 use crate::scheduler::bootstrap_scheduler;
 use crate::tracing_init::init_tracing;
@@ -307,8 +308,8 @@ where
     .with_hybrid_search(config.skills.hybrid_search)
     .with_rl_routing(
         config.skills.rl_routing_enabled,
-        config.skills.rl_learning_rate,
-        config.skills.rl_weight,
+        config.skills.rl_learning_rate.get(),
+        config.skills.rl_weight.get(),
         config.skills.rl_persist_interval,
         config.skills.rl_warmup_updates,
     )
@@ -320,7 +321,7 @@ where
     )
     .with_context_layout(
         config.memory.context_layout,
-        config.memory.turn_context_budget_ratio,
+        config.memory.turn_context_budget_ratio.get(),
         config.memory.history_trim_watermark.get(),
     )
     .with_retrieval_config(config.memory.retrieval.context_format)
@@ -1691,7 +1692,7 @@ async fn run_session(
         )
         .await?;
         if let Some(handle) = th.as_mut() {
-            let (early, stopper) = start_tui_early(handle, app.config());
+            let (early, stopper) = start_tui_early(handle, app.config())?;
             resources.hold_tui(stopper);
             *early_tui_slot = Some(early);
         }
@@ -1897,8 +1898,11 @@ async fn run_session(
 
     // For the non-TUI path (or when --tui was not passed), create the channel here
     // where cli_history is available. The TUI path was already created before build_memory.
+    // Empty exactly when the TUI did not create the channel above.
     #[cfg(feature = "tui")]
-    if !tui_active {
+    let channel = if let Some(channel) = channel_opt {
+        channel
+    } else {
         let (ch, th, sink) = create_channel_with_tui(
             app.config(),
             false,
@@ -1908,12 +1912,10 @@ async fn run_session(
             cli_signals.clone(),
         )
         .await?;
-        channel_opt = Some(ch);
         tui_handle = th;
         json_sink = sink;
-    }
-    #[cfg(feature = "tui")]
-    let channel = channel_opt.expect("channel always set before use");
+        ch
+    };
     #[cfg(not(feature = "tui"))]
     let (channel, json_sink) = create_channel_inner(
         app.config(),
@@ -2984,8 +2986,7 @@ async fn run_session(
             "safe mode: skipping ZEPH.md/CLAUDE.md/AGENTS.md instruction discovery and watcher"
         );
         let (tx2, _rx2) = tokio::sync::mpsc::channel(1);
-        let watcher = zeph_core::instructions::InstructionWatcher::start(&[], tx2, &supervisor)
-            .expect("empty-path watcher always succeeds");
+        let watcher = zeph_core::instructions::InstructionWatcher::start(&[], tx2, &supervisor)?;
         (Vec::new(), watcher)
     } else {
         let instruction_blocks = zeph_core::instructions::load_instructions_async(
@@ -3030,20 +3031,20 @@ async fn run_session(
         let watcher = if watch_dirs.is_empty() {
             tracing::debug!("no instruction watch dirs, hot-reload disabled");
             let (tx2, _rx2) = tokio::sync::mpsc::channel(1);
-            zeph_core::instructions::InstructionWatcher::start(&[], tx2, &supervisor)
-                .expect("empty-path watcher always succeeds")
+            zeph_core::instructions::InstructionWatcher::start(&[], tx2, &supervisor)?
         } else {
-            zeph_core::instructions::InstructionWatcher::start(
+            match zeph_core::instructions::InstructionWatcher::start(
                 &watch_dirs,
                 instruction_reload_tx,
                 &supervisor,
-            )
-            .unwrap_or_else(|e| {
-                tracing::warn!(error = %e, "instruction watcher failed, hot-reload disabled");
-                let (tx2, _rx2) = tokio::sync::mpsc::channel(1);
-                zeph_core::instructions::InstructionWatcher::start(&[], tx2, &supervisor)
-                    .expect("empty-path watcher always succeeds")
-            })
+            ) {
+                Ok(watcher) => watcher,
+                Err(e) => {
+                    tracing::warn!(error = %e, "instruction watcher failed, hot-reload disabled");
+                    let (tx2, _rx2) = tokio::sync::mpsc::channel(1);
+                    zeph_core::instructions::InstructionWatcher::start(&[], tx2, &supervisor)?
+                }
+            }
         };
         (instruction_blocks, watcher)
     };
@@ -3121,8 +3122,6 @@ async fn run_session(
     let agent = agent.with_notifications(config.notifications.clone());
     #[cfg(feature = "classifiers")]
     let agent = agent_setup::apply_three_class_classifier(agent, config);
-    #[cfg(feature = "classifiers")]
-    let agent = agent_setup::apply_pii_classifier(agent, config);
     #[cfg(feature = "classifiers")]
     let agent = agent_setup::apply_pii_ner_classifier(agent, config);
     let agent = agent_setup::apply_causal_analyzer_with_cfg(
@@ -3220,11 +3219,11 @@ async fn run_session(
         let eval_cfg = &config.skills.evaluation;
         (
             zeph_skills::evaluator::EvaluationWeights {
-                correctness: eval_cfg.weight_correctness,
-                reusability: eval_cfg.weight_reusability,
-                specificity: eval_cfg.weight_specificity,
+                correctness: eval_cfg.weight_correctness.get(),
+                reusability: eval_cfg.weight_reusability.get(),
+                specificity: eval_cfg.weight_specificity.get(),
             },
-            eval_cfg.quality_threshold,
+            eval_cfg.quality_threshold.get(),
         )
     } else {
         (
@@ -3270,21 +3269,9 @@ async fn run_session(
     };
     let agent = agent.with_taco_compressor(taco_compressor);
 
-    // Wire GoalAccounting — gated on config.goals.enabled (G4 invariant: always off in bare mode).
-    let agent = if config.goals.enabled && !exec_mode.bare {
-        let goal_pool = std::sync::Arc::new(memory.sqlite().pool().clone());
-        let goal_store = std::sync::Arc::new(zeph_core::goal::GoalStore::new(goal_pool));
-        let accounting = std::sync::Arc::new(zeph_core::goal::GoalAccounting::new(goal_store));
-        tracing::info!("goals: enabled, GoalAccounting wired");
-        match tokio::time::timeout(std::time::Duration::from_secs(5), accounting.refresh()).await {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => tracing::warn!(error = %e, "goals: initial active-goal load failed"),
-            Err(_) => tracing::warn!("goals: initial active-goal load timed out"),
-        }
-        agent.with_goal_accounting(Some(accounting))
-    } else {
-        agent
-    };
+    // Goal accounting is always off in bare mode (G4 invariant).
+    let agent =
+        agent_setup::apply_goal_accounting(agent, &memory, config.goals.enabled && !exec_mode.bare);
 
     let judge_provider = app
         .build_judge_provider()
@@ -3668,7 +3655,7 @@ async fn run_session(
             let pool = memory.sqlite().pool().clone();
             let half_life_days = config.tools.speculative.pattern.half_life_days;
             let store = std::sync::Arc::new(
-                zeph_core::agent::speculative::paste::PatternStore::new(pool, half_life_days),
+                zeph_core::agent::speculative::paste::PatternStore::new(pool, half_life_days.get()),
             );
             tracing::info!("speculation: PASTE PatternStore wired");
             agent.with_pattern_store(Some(store))
@@ -4201,6 +4188,7 @@ async fn run_session(
                 backfill_rx,
                 task_supervisor: Some((*supervisor).clone()),
                 fleet_session_id: fleet_session_id.clone(),
+                stopped: resources.enter_agent_phase(),
                 deep_link_uri: cli.deep_link_uri.take(),
                 resume_banner: session_resume_info
                     .as_ref()
@@ -4224,20 +4212,37 @@ async fn run_session(
     // into tui_status_rx_for_params above. Recover it here; it is always Some in CLI mode
     // because the early forwarder is only spawned when the early TUI is running (TUI path).
     #[cfg(feature = "tui")]
+    #[expect(
+        clippy::expect_used,
+        reason = "the early forwarder takes the receiver only on the TUI path, which returned above"
+    )]
     let status_rx = tui_status_rx_for_params
         .expect("status_rx must be Some in CLI mode: early forwarder only runs on TUI path");
     {
         let fut = forward_status_to_stderr(status_rx);
         supervisor.spawn_oneshot(std::sync::Arc::from("status_stderr_fwd"), move || fut);
     }
-    let result = Box::pin(agent.run()).await;
-    {
-        let fleet_result: anyhow::Result<()> = match &result {
-            Ok(()) => Ok(()),
-            Err(e) => Err(anyhow::anyhow!("{e}")),
-        };
-        crate::fleet_session::end_session(memory.sqlite(), &fleet_session_id, &fleet_result).await;
-    }
+    let stopped = resources.enter_agent_phase();
+    let result = tokio::select! {
+        biased;
+        () = stopped.cancelled() => None,
+        result = Box::pin(agent.run()) => Some(result),
+    };
+    let outcome = result
+        .as_ref()
+        .map_or(SessionOutcome::Stopped, SessionOutcome::from);
+    let Some(result) = result else {
+        // The interrupted turn is saved as it is; MCP servers are released by the caller.
+        agent
+            .shutdown_session(zeph_core::ShutdownLlmWork::Skip)
+            .await;
+        crate::fleet_session::end_session(memory.sqlite(), &fleet_session_id, outcome).await;
+        if let Some(h) = cache_cleanup_handle {
+            h.abort();
+        }
+        return Ok(());
+    };
+    crate::fleet_session::end_session(memory.sqlite(), &fleet_session_id, outcome).await;
     // Abort the OAuth deferred connect task before shutting down MCP connections so that the
     // task does not race with McpManager teardown (which closes the underlying transports).
     if let Some(h) = oauth_deferred_handle {
@@ -4356,7 +4361,10 @@ async fn run_experiment_report(app: &crate::bootstrap::AppBuilder) -> anyhow::Re
         println!(
             "{:<8} {:<12} {:<20} {:<8.3} {:<8.3} {:<8.3} {:<8}",
             r.id,
-            zeph_common::text::truncate_to_bytes_ref(&r.session_id, 11),
+            zeph_common::text::truncate_to_bytes_ref(
+                &r.session_id,
+                zeph_common::text::ByteLimit::new(11)
+            ),
             r.parameter,
             r.delta,
             r.baseline_score,
@@ -5141,9 +5149,9 @@ mod tests {
         let conversation_id = memory.sqlite().create_conversation().await.unwrap();
 
         let mut config = Config::default();
-        config.skills.disambiguation_threshold = 0.77;
+        config.skills.disambiguation_threshold = const { zeph_config::UnitClosed::literal(0.77) };
         config.skills.two_stage_matching = true;
-        config.skills.confusability_threshold = 0.42;
+        config.skills.confusability_threshold = const { zeph_config::UnitClosed::literal(0.42) };
 
         let skill_meta = zeph_skills::loader::SkillMeta::new(
             zeph_common::SkillName::parse("solo-skill").unwrap(),
@@ -5235,7 +5243,7 @@ mod tests {
         let mut config = Config::default();
         config.skills.group_structured = true;
         config.skills.support_similarity_threshold = zeph_config::UnitClosed::literal(0.73);
-        config.skills.min_injection_score = 0.35;
+        config.skills.min_injection_score = const { zeph_config::FiniteF32::literal(0.35) };
 
         let skill_meta = zeph_skills::loader::SkillMeta::new(
             zeph_common::SkillName::parse("solo-skill").unwrap(),

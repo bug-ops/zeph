@@ -16,6 +16,7 @@ use std::time::Duration;
 use zeph_config::WorktreeConfig;
 use zeph_worktree::{DETACHED_BRANCH_SENTINEL, DefaultGitRunner, WorktreeError, WorktreeManager};
 
+#[expect(clippy::expect_used, reason = "fixture failures fail the test")]
 fn git(args: &[&str], cwd: &Path) -> std::process::Output {
     Command::new("git")
         .args(args)
@@ -24,6 +25,7 @@ fn git(args: &[&str], cwd: &Path) -> std::process::Output {
         .expect("git must be on PATH for this integration test")
 }
 
+#[expect(clippy::unwrap_used, reason = "fixture failures fail the test")]
 fn init_repo() -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path();

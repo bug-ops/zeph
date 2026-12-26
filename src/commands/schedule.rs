@@ -194,7 +194,8 @@ pub(crate) async fn handle_schedule_command(
     Ok(())
 }
 
-#[cfg(all(test, feature = "scheduler"))]
+#[cfg(test)]
+#[cfg(feature = "scheduler")]
 mod tests {
     use super::handle_schedule_add;
 

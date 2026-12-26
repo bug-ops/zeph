@@ -120,9 +120,12 @@ impl ReverseSearchState {
 
     fn compute_matches(query: &str, history: &[String]) -> Vec<usize> {
         // Iterate newest-first (reverse index order).
-        (0..history.len())
+        history
+            .iter()
+            .enumerate()
             .rev()
-            .filter(|&i| query.is_empty() || history[i].contains(query))
+            .filter(|(_, entry)| query.is_empty() || entry.contains(query))
+            .map(|(i, _)| i)
             .collect()
     }
 }
@@ -192,9 +195,10 @@ pub fn render(
         return;
     }
 
-    let end = state.matches.len().min(MAX_VISIBLE);
-    let items: Vec<ListItem> = state.matches[..end]
+    let items: Vec<ListItem> = state
+        .matches
         .iter()
+        .take(MAX_VISIBLE)
         .enumerate()
         .map(|(i, &idx)| {
             let entry = history.get(idx).map_or("", String::as_str);

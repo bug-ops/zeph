@@ -362,7 +362,7 @@ pub(super) fn step_mcp_discovery(state: &mut WizardState) -> anyhow::Result<()> 
         .items(strategy_choices)
         .default(default_idx)
         .interact()?;
-    strategy_choices[idx].clone_into(&mut state.mcp_discovery_strategy);
+    (*super::selected(&strategy_choices, idx)?).clone_into(&mut state.mcp_discovery_strategy);
 
     if state.mcp_discovery_strategy == "embedding" {
         let top_k: usize = Input::new()

@@ -106,6 +106,10 @@ impl std::ops::Deref for LlmHttp {
 }
 
 /// The client configuration both constructors share; they differ only in the redirect policy.
+#[expect(
+    clippy::expect_used,
+    reason = "the builder takes only a timeout and a redirect policy, so it fails only when TLS cannot initialize at all"
+)]
 fn build_client(request_timeout: Duration, redirect: reqwest::redirect::Policy) -> reqwest::Client {
     reqwest::Client::builder()
         .env_proxies_only()

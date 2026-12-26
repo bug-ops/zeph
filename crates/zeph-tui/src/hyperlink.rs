@@ -12,8 +12,13 @@ use regex::Regex;
 
 use crate::widgets::chat::MdLink;
 
-static URL_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"https?://[^\s<>\[\]()\x22'`]+").unwrap());
+static URL_RE: LazyLock<Regex> = LazyLock::new(|| {
+    #[expect(
+        clippy::unwrap_used,
+        reason = "the pattern is a literal and compiles; every URL test runs it"
+    )]
+    Regex::new(r"https?://[^\s<>\[\]()\x22'`]+").unwrap()
+});
 
 /// A detected hyperlink span in the rendered terminal buffer.
 ///
@@ -180,10 +185,12 @@ pub fn collect_from_buffer_with_md_links(
                 continue;
             }
             let mut search_from = 0;
-            while search_from + link_len <= row_chars.len() {
-                if row_chars[search_from..search_from + link_len] == link_chars[..] {
-                    let start_col = col_offsets[search_from];
-                    let end_col = col_offsets[search_from + link_len - 1] + 1;
+            while let Some(window) = row_chars.get(search_from..search_from + link_len) {
+                if window == link_chars.as_slice()
+                    && let Some(&start_col) = col_offsets.get(search_from)
+                    && let Some(&last_col) = col_offsets.get(search_from + link_len - 1)
+                {
+                    let end_col = last_col + 1;
 
                     // Remove bare-URL spans that overlap this region on the same row.
                     row_spans.retain(|s| s.end_col <= start_col || s.start_col >= end_col);

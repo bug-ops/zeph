@@ -13,14 +13,14 @@
 //! epic — see the tracking issue referenced in the crate changelog.
 
 use rmcp::model::{ContentBlock, ResourceContents};
-use zeph_common::text::{truncate_to_bytes, truncate_to_bytes_ref};
+use zeph_common::text::{ByteLimit, truncate_to_bytes, truncate_to_bytes_ref};
 
 /// Per-block render cap, in bytes.
 ///
 /// Mirrors the order of magnitude of `zeph_sanitizer::ContentSanitizer`'s default
 /// `max_content_size` (65536 bytes) divided across multiple blocks, so a single
 /// oversized block cannot dominate the pre-sanitizer string.
-const MAX_BLOCK_RENDER_BYTES: usize = 8192;
+const MAX_BLOCK_RENDER_BYTES: ByteLimit = ByteLimit::new(8192);
 
 /// Maximum number of content blocks individually rendered.
 ///
@@ -121,8 +121,9 @@ pub fn render_content_blocks(content: &[ContentBlock]) -> String {
     }
     let total = content.len();
     let rendered_count = total.min(MAX_RENDERED_BLOCKS);
-    let mut parts: Vec<String> = content[..rendered_count]
+    let mut parts: Vec<String> = content
         .iter()
+        .take(rendered_count)
         .map(render_content_block)
         .collect();
     if total > MAX_RENDERED_BLOCKS {
@@ -204,27 +205,27 @@ mod tests {
 
     #[test]
     fn truncates_oversized_text_block() {
-        let huge = "a".repeat(MAX_BLOCK_RENDER_BYTES * 2);
+        let huge = "a".repeat(MAX_BLOCK_RENDER_BYTES.get() * 2);
         let block = ContentBlock::text(huge);
         let rendered = render_content_block(&block);
-        assert_eq!(rendered.len(), MAX_BLOCK_RENDER_BYTES);
+        assert_eq!(rendered.len(), MAX_BLOCK_RENDER_BYTES.get());
     }
 
     #[test]
     fn text_block_at_exactly_cap_is_not_truncated() {
-        let exact = "a".repeat(MAX_BLOCK_RENDER_BYTES);
+        let exact = "a".repeat(MAX_BLOCK_RENDER_BYTES.get());
         let block = ContentBlock::text(exact.clone());
         let rendered = render_content_block(&block);
-        assert_eq!(rendered.len(), MAX_BLOCK_RENDER_BYTES);
+        assert_eq!(rendered.len(), MAX_BLOCK_RENDER_BYTES.get());
         assert_eq!(rendered, exact);
     }
 
     #[test]
     fn text_block_one_byte_over_cap_truncates_to_exactly_cap() {
-        let over = "a".repeat(MAX_BLOCK_RENDER_BYTES + 1);
+        let over = "a".repeat(MAX_BLOCK_RENDER_BYTES.get() + 1);
         let block = ContentBlock::text(over);
         let rendered = render_content_block(&block);
-        assert_eq!(rendered.len(), MAX_BLOCK_RENDER_BYTES);
+        assert_eq!(rendered.len(), MAX_BLOCK_RENDER_BYTES.get());
     }
 
     #[test]

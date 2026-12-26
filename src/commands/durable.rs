@@ -767,6 +767,13 @@ async fn handle_seal_integrity(
     key_path: &Path,
     vault_path: &Path,
 ) -> anyhow::Result<()> {
+    if !dry_run && key_path.exists() && vault_path.exists() {
+        // A read-only vault cannot record the seal, so fail before the journal is opened.
+        AgeVaultProvider::load(key_path, vault_path)
+            .map_err(|e| anyhow::anyhow!("failed to load vault: {e}"))?
+            .ensure_writable()?;
+    }
+
     let Some(backend) = open_backend(config, false, key_path, vault_path).await? else {
         anyhow::bail!("no durable journal found; nothing to seal");
     };
@@ -913,6 +920,10 @@ async fn handle_rotate_key(
     }
     let mut provider = AgeVaultProvider::load(key_path, vault_path)
         .map_err(|e| anyhow::anyhow!("failed to load vault: {e}"))?;
+    if !opts.dry_run {
+        // Both paths write the config before the vault, so a read-only vault must fail here.
+        provider.ensure_writable()?;
+    }
 
     // Partial-state (XOR) detector — MANDATORY, before any write. See the doc comment above.
     let window_declared = config.durable.previous_key_id.is_some();
@@ -1210,7 +1221,9 @@ async fn handle_drop_previous(
 
     write_durable_config_fields(config_file, config.durable.key_id, None)?;
 
-    provider.remove_secret_mut(PREVIOUS_KEY_VAULT_NAME);
+    provider
+        .remove_secret_mut(PREVIOUS_KEY_VAULT_NAME)
+        .map_err(|e| anyhow::anyhow!("failed to remove previous key from vault: {e}"))?;
     provider
         .save()
         .map_err(|e| anyhow::anyhow!("failed to save vault: {e}"))?;
@@ -1941,6 +1954,51 @@ mod tests {
         std::fs::write(&path, toml).unwrap();
         std::fs::write(resolve_durable_db_url(&config), []).unwrap();
         path
+    }
+
+    /// #7290: a read-only vault is refused before the config or the journal is touched.
+    #[tokio::test]
+    async fn key_commands_on_a_read_only_vault_change_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let secrets = format!(
+            r#"{{"{CURRENT_KEY_VAULT_NAME}":"{}"}}"#,
+            zeph_core::durable::generate_durable_key_b64()
+        );
+        let (key_path, vault_path) = crate::tests::classical_vault(dir.path(), &secrets);
+        let config_path = write_config_toml(dir.path());
+        let read =
+            || [&config_path, &key_path, &vault_path].map(|path| std::fs::read(path).unwrap());
+        let before = read();
+
+        for cmd in [
+            DurableCommand::RotateKey {
+                dry_run: false,
+                drop_previous: false,
+                force: false,
+            },
+            DurableCommand::RotateKey {
+                dry_run: false,
+                drop_previous: true,
+                force: false,
+            },
+            DurableCommand::SealIntegrity {
+                grandfather: Vec::new(),
+                dry_run: false,
+            },
+        ] {
+            let error = handle_durable_command(
+                cmd,
+                Some(&config_path),
+                None,
+                Some(&key_path),
+                Some(&vault_path),
+            )
+            .await
+            .unwrap_err();
+            assert!(error.to_string().contains("migrate-pq"), "{error}");
+        }
+
+        assert_eq!(read(), before);
     }
 
     /// Regression for #6362: `zeph durable cancel <id>` dispatches to `LocalBackend::cancel_execution`

@@ -32,6 +32,8 @@ use zeph_config::ConfigError;
 use zeph_config::VigilConfig;
 use zeph_tools::audit::VigilRiskLevel;
 
+use crate::util::literal_regex;
+
 /// Compiled injection pattern with its canonical name.
 struct CompiledPattern {
     name: String,
@@ -51,7 +53,7 @@ static BUNDLED_PATTERNS: LazyLock<Vec<BundledPattern>> = LazyLock::new(|| {
         .iter()
         .map(|(name, pat)| BundledPattern {
             name,
-            regex: Regex::new(pat).expect("bundled patterns are valid"),
+            regex: literal_regex(pat),
         })
         .collect()
 });
@@ -208,9 +210,9 @@ impl VigilGate {
             }
         }
 
-        if matched.is_empty() {
+        let Some(reason) = matched.first().cloned() else {
             return VigilVerdict::Clean;
-        }
+        };
 
         let risk = if self.config.strict_mode || matched.len() >= 2 {
             VigilRiskLevel::High
@@ -224,7 +226,6 @@ impl VigilGate {
             VigilAction::Sanitize
         };
 
-        let reason = matched[0].clone();
         VigilVerdict::Flagged {
             reason,
             patterns: matched,
@@ -250,7 +251,10 @@ impl VigilGate {
                 VigilAction::Sanitize => {
                     let cap = self.config.sanitize_max_chars;
                     let truncated = if body.len() > cap {
-                        zeph_common::text::truncate_to_bytes_ref(&body, cap)
+                        zeph_common::text::truncate_to_bytes_ref(
+                            &body,
+                            zeph_common::text::ByteLimit::new(cap),
+                        )
                     } else {
                         &body
                     };

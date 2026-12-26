@@ -70,9 +70,7 @@ impl LinUcbArm {
     #[must_use]
     pub fn new(dim: usize) -> Self {
         let mut a = vec![0.0f32; dim * dim];
-        for i in 0..dim {
-            a[i * dim + i] = 1.0;
-        }
+        a.iter_mut().step_by(dim + 1).for_each(|v| *v = 1.0);
         Self {
             a_matrix: a,
             b_vector: vec![0.0f32; dim],
@@ -117,14 +115,20 @@ impl LinUcbArm {
     }
 
     /// Update arm: `A += features * features^T`, `b += reward * features`, `n += 1`.
+    ///
+    /// # Panics
+    ///
+    /// When `features` is shorter than `b_vector` or `a_matrix` is smaller than d × d: a partial
+    /// update would corrupt the arm.
     pub fn update(&mut self, features: &[f32], reward: f32) {
         let dim = self.b_vector.len();
         debug_assert_eq!(features.len(), dim);
-        for row in 0..dim {
-            for col in 0..dim {
-                self.a_matrix[row * dim + col] += features[row] * features[col];
+        assert!(features.len() >= dim, "feature vector dim mismatch");
+        for ((row, b), &row_feature) in self.rows_mut().zip(features) {
+            for (cell, &col_feature) in row.iter_mut().zip(features) {
+                *cell += row_feature * col_feature;
             }
-            self.b_vector[row] += reward * features[row];
+            *b += reward * row_feature;
         }
         self.n += 1;
         self.total_reward += reward;
@@ -134,16 +138,31 @@ impl LinUcbArm {
     ///
     /// Converges A toward I and b toward 0 as decay → 0. This causes re-exploration
     /// but prevents stale observations from locking in a suboptimal choice permanently.
+    ///
+    /// # Panics
+    ///
+    /// When `a_matrix` is smaller than d × d.
     pub fn apply_decay(&mut self, decay: f32) {
-        let dim = self.b_vector.len();
-        for row in 0..dim {
-            for col in 0..dim {
-                let identity_val = if row == col { 1.0f32 } else { 0.0f32 };
-                self.a_matrix[row * dim + col] =
-                    identity_val + decay * (self.a_matrix[row * dim + col] - identity_val);
+        for (row_index, (row, b)) in self.rows_mut().enumerate() {
+            for (col_index, cell) in row.iter_mut().enumerate() {
+                let identity_val = if row_index == col_index {
+                    1.0f32
+                } else {
+                    0.0f32
+                };
+                *cell = identity_val + decay * (*cell - identity_val);
             }
-            self.b_vector[row] *= decay;
+            *b *= decay;
         }
+    }
+
+    /// The rows of `A`, each with its entry of `b`.
+    fn rows_mut(&mut self) -> impl Iterator<Item = (&mut [f32], &mut f32)> {
+        let dim = self.b_vector.len();
+        assert!(self.a_matrix.len() >= dim * dim, "A matrix dim mismatch");
+        self.a_matrix
+            .chunks_exact_mut(dim.max(1))
+            .zip(&mut self.b_vector)
     }
 }
 
@@ -443,10 +462,7 @@ impl BanditState {
 /// embeddings, consider using the `dimensions` API parameter (Matryoshka).
 #[must_use]
 pub fn embedding_to_features(embedding: &[f32], dim: usize) -> Option<Vec<f32>> {
-    if embedding.len() < dim {
-        return None;
-    }
-    let truncated = &embedding[..dim];
+    let truncated = embedding.get(..dim)?;
     let norm: f32 = truncated.iter().map(|v| v * v).sum::<f32>().sqrt();
     if !norm.is_finite() || norm < 1e-9 {
         return None;
@@ -459,6 +475,10 @@ pub fn embedding_to_features(embedding: &[f32], dim: usize) -> Option<Vec<f32>> 
 /// Returns `None` if the matrix is (near-)singular (pivot < 1e-9).
 /// Operates on f32 copies; does not mutate the originals.
 /// Used only at d=32; no external linear algebra dependency needed.
+#[expect(
+    clippy::indexing_slicing,
+    reason = "every index is row * cols + col with row < dim and col < cols inside the dim * cols matrix built here; wrong-sized inputs are a broken arm and must panic"
+)]
 fn solve_linear(dim: usize, mat_a: &[f32], vec_b: &[f32]) -> Option<Vec<f32>> {
     debug_assert_eq!(mat_a.len(), dim * dim);
     debug_assert_eq!(vec_b.len(), dim);

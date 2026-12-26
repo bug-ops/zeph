@@ -129,9 +129,9 @@ pub async fn read_prefix(mut resp: reqwest::Response, limit: BodyLimit) -> Vec<u
     let mut body = Vec::new();
     while body.len() < max {
         match resp.chunk().await {
-            Ok(Some(chunk)) => {
-                let take = chunk.len().min(max - body.len());
-                body.extend_from_slice(&chunk[..take]);
+            Ok(Some(mut chunk)) => {
+                chunk.truncate(max - body.len());
+                body.extend_from_slice(&chunk);
             }
             Ok(None) | Err(_) => break,
         }

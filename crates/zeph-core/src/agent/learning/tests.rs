@@ -49,8 +49,8 @@ fn learning_config_enabled() -> LearningConfig {
         enabled: true,
         auto_activate: false,
         min_failures: 2,
-        improve_threshold: 0.7,
-        rollback_threshold: 0.3,
+        improve_threshold: const { zeph_config::UnitClosed64::literal(0.7) },
+        rollback_threshold: const { zeph_config::UnitClosed64::literal(0.3) },
         min_evaluations: 3,
         max_versions: 5,
         cooldown_minutes: 0,
@@ -63,9 +63,9 @@ fn learning_config_enabled() -> LearningConfig {
         correction_recall_limit: 3,
         correction_min_similarity: zeph_config::ConfidenceThreshold::new(0.75).unwrap(),
         auto_promote_min_uses: 50,
-        auto_promote_threshold: 0.95,
+        auto_promote_threshold: const { zeph_config::UnitClosed64::literal(0.95) },
         auto_demote_min_uses: 30,
-        auto_demote_threshold: 0.40,
+        auto_demote_threshold: const { zeph_config::UnitClosed64::literal(0.40) },
         feedback_provider: zeph_config::ProviderName::default(),
         cross_session_rollout: false,
         min_sessions_before_promote: 2,
@@ -327,7 +327,7 @@ async fn check_improvement_allowed_all_conditions_met_returns_true() {
     let config = LearningConfig {
         cooldown_minutes: 0,
         min_failures: 2,
-        improve_threshold: 0.7,
+        improve_threshold: const { zeph_config::UnitClosed64::literal(0.7) },
         ..learning_config_enabled()
     };
     let agent = Agent::new(provider, channel, registry, None, 5, executor)
@@ -435,7 +435,7 @@ async fn generate_improved_skill_should_improve_false_skips_improvement() {
         .with_learning(LearningConfig {
             cooldown_minutes: 0,
             min_failures: 2,
-            improve_threshold: 0.7,
+            improve_threshold: const { zeph_config::UnitClosed64::literal(0.7) },
             ..learning_config_enabled()
         })
         .with_memory(std::sync::Arc::new(memory), cid, 50, 5, 50);
@@ -479,7 +479,7 @@ async fn generate_improved_skill_eval_error_proceeds_with_improvement() {
         .with_learning(LearningConfig {
             cooldown_minutes: 0,
             min_failures: 2,
-            improve_threshold: 0.7,
+            improve_threshold: const { zeph_config::UnitClosed64::literal(0.7) },
             ..learning_config_enabled()
         })
         .with_memory(std::sync::Arc::new(memory), cid, 50, 5, 50);
@@ -932,7 +932,7 @@ async fn check_trust_transition_auto_promotes_to_trusted() {
 
     let mut config = learning_config_enabled();
     config.auto_promote_min_uses = 50;
-    config.auto_promote_threshold = 0.95;
+    config.auto_promote_threshold = const { zeph_config::UnitClosed64::literal(0.95) };
 
     let agent = Agent::new(provider, channel, registry, None, 5, executor)
         .with_learning(config)
@@ -977,7 +977,7 @@ async fn check_trust_transition_auto_demotes_to_quarantined() {
 
     let mut config = learning_config_enabled();
     config.auto_demote_min_uses = 30;
-    config.auto_demote_threshold = 0.40;
+    config.auto_demote_threshold = const { zeph_config::UnitClosed64::literal(0.40) };
 
     let agent = Agent::new(provider, channel, registry, None, 5, executor)
         .with_learning(config)
@@ -1022,7 +1022,7 @@ async fn check_trust_transition_does_not_promote_blocked() {
 
     let mut config = learning_config_enabled();
     config.auto_promote_min_uses = 50;
-    config.auto_promote_threshold = 0.95;
+    config.auto_promote_threshold = const { zeph_config::UnitClosed64::literal(0.95) };
 
     let agent = Agent::new(provider, channel, registry, None, 5, executor)
         .with_learning(config)

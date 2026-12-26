@@ -593,20 +593,15 @@ fn load_transcript_file(
     }
 
     // C2: when agent is active, check if last line looks like partial write.
-    let parse_end = if is_active && total > 0 {
-        let last = lines[total - 1].trim();
-        // A complete JSON object ends with '}'. Discard last line if partial write.
-        if last.ends_with('}') {
-            total
-        } else {
-            total - 1
-        }
-    } else {
-        total
+    // A complete JSON object ends with '}'. Discard last line if partial write.
+    let parse_end = match lines.last() {
+        Some(last) if is_active && !last.trim().ends_with('}') => total - 1,
+        _ => total,
     };
 
-    let entries: Vec<TuiTranscriptEntry> = lines[..parse_end]
+    let entries: Vec<TuiTranscriptEntry> = lines
         .iter()
+        .take(parse_end)
         .filter_map(|line| {
             let line = line.trim();
             if line.is_empty() {

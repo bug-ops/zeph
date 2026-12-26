@@ -238,8 +238,8 @@ impl RouterProvider {
                             && (budget_exhausted || escalations_remaining == 0)
                         {
                             let best_response = best.take().map_or(response, |(r, _)| r);
-                            if let Some(i) = best_idx {
-                                self.state.promote_served(&providers[i]);
+                            if let Some(p) = best_idx.and_then(|i| providers.get(i)) {
+                                self.state.promote_served(p);
                             }
                             tracing::info!(
                                 tokens_used,
@@ -276,8 +276,8 @@ impl RouterProvider {
 
         // All providers tried — return best-seen response, or NoProviders if none worked.
         if let Some((_, score)) = &best {
-            if let Some(i) = best_idx {
-                self.state.promote_served(&providers[i]);
+            if let Some(p) = best_idx.and_then(|i| providers.get(i)) {
+                self.state.promote_served(p);
             }
             tracing::info!(
                 score,
@@ -431,8 +431,8 @@ impl RouterProvider {
                                 escalations_remaining,
                                 "cascade stream: escalation blocked, returning best response"
                             );
-                            if let Some(i) = best_idx {
-                                self.state.promote_served(&early[i]);
+                            if let Some(p) = best_idx.and_then(|i| early.get(i)) {
+                                self.state.promote_served(p);
                             }
                             best_seen.take().map_or(collected, |(r, _)| r)
                         } else {
@@ -501,8 +501,8 @@ impl RouterProvider {
                 // If we have a best-seen response from an early provider, return it
                 // instead of propagating the last provider's error.
                 if let Some((best_collected, _)) = best_seen {
-                    if let Some(i) = best_idx {
-                        self.state.promote_served(&early[i]);
+                    if let Some(p) = best_idx.and_then(|i| early.get(i)) {
+                        self.state.promote_served(p);
                     }
                     tracing::info!(
                         "cascade stream: last provider failed, returning best-seen response"

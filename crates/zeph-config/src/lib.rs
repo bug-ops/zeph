@@ -187,7 +187,10 @@ pub use memory::{
     TreeConfig, TypedPagesConfig, TypedPagesEnforcement, VectorBackend,
 };
 pub use metrics::MetricsConfig;
-pub use non_negative::{NonNegativeF64, NonNegativeF64Error};
+pub use non_negative::{
+    FiniteError, FiniteF32, NonNegative, NonNegativeError, NonNegativeF32, NonNegativeF64,
+    ParseNonNegativeError,
+};
 pub use notifications::NotificationsConfig;
 pub use plugins::{PluginsConfig, ReputationConfig, ReputationEnforcement};
 pub use providers::DEFAULT_SEMANTIC_CACHE_THRESHOLD;

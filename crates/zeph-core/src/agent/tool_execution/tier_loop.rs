@@ -169,12 +169,12 @@ impl<C: Channel> Agent<C> {
         let mut actions = Vec::with_capacity(calls.len());
         // Once window exhaustion fires, all remaining calls in the batch are downgraded to Stop.
         let mut window_exhausted = false;
-        for (idx, call) in calls.iter().enumerate() {
+        for (idx, (call, &blocked)) in calls.iter().zip(pre_exec_blocked).enumerate() {
             if window_exhausted {
                 actions.push(zeph_tools::UtilityAction::Stop);
                 continue;
             }
-            if pre_exec_blocked[idx] || self.is_gate_exempt(call.tool_id.as_str()) {
+            if blocked || self.is_gate_exempt(call.tool_id.as_str()) {
                 actions.push(zeph_tools::UtilityAction::ToolCall);
                 continue;
             }
@@ -484,11 +484,10 @@ impl<C: Channel> Agent<C> {
         // position downstream — dropping an entry here would desynchronize every one of them
         // against `tool_calls`, silently misattributing timing/state or executing the wrong
         // tool call under another call's identity (#5731).
-        let mut tafc_stripped = vec![false; tool_calls.len()];
-        let calls: Vec<ToolCall> = tool_calls
+        let (calls, tafc_stripped): (Vec<ToolCall>, Vec<bool>) = tool_calls
             .iter()
-            .enumerate()
-            .map(|(idx, tc)| {
+            .zip(&tool_call_ids)
+            .map(|(tc, tool_call_id)| {
                 let mut params: serde_json::Map<String, serde_json::Value> =
                     if let serde_json::Value::Object(map) = &tc.input {
                         map.clone()
@@ -508,20 +507,20 @@ impl<C: Channel> Agent<C> {
                         unmask_miss_tools.push(tc.name.to_string());
                     }
                 }
-                if tafc_enabled && strip_tafc_fields(&mut params, tc.name.as_str()).is_err() {
-                    // Model produced only think fields — keep the slot (see invariant above)
-                    // but mark it so the existing pre-exec gate skips it without dispatch.
-                    tafc_stripped[idx] = true;
-                }
-                ToolCall {
+                // Model produced only think fields — keep the slot (see invariant above)
+                // but mark it so the existing pre-exec gate skips it without dispatch.
+                let stripped =
+                    tafc_enabled && strip_tafc_fields(&mut params, tc.name.as_str()).is_err();
+                let call = ToolCall {
                     tool_id: tc.name.clone(),
                     params,
                     attribution: batch_attribution.clone(),
                     context: task_ctx.clone(),
-                    tool_call_id: Some(tool_call_ids[idx].clone()),
-                }
+                    tool_call_id: Some(tool_call_id.clone()),
+                };
+                (call, stripped)
             })
-            .collect();
+            .unzip();
 
         if unmask_misses > 0 {
             tracing::warn!(
@@ -543,10 +542,8 @@ impl<C: Channel> Agent<C> {
         // TAFC-stripped calls (kept as placeholders above to preserve index alignment)
         // are routed through the existing pre-exec gate so they skip dispatch with a
         // synthetic result instead of being silently dropped from `calls`.
-        for (idx, stripped) in tafc_stripped.into_iter().enumerate() {
-            if stripped {
-                pre_exec_blocked[idx] = true;
-            }
+        for (blocked, stripped) in pre_exec_blocked.iter_mut().zip(tafc_stripped) {
+            *blocked |= stripped;
         }
 
         // Utility gate: score each call and recommend an action (#2477).
@@ -689,8 +686,10 @@ impl<C: Channel> Agent<C> {
         let pending_focus_checkpoint = self
             .preprocess_focus_compress_calls(tool_calls, &mut tool_results)
             .await;
-        let ask_user_blocked: Vec<bool> = (0..tool_calls.len())
-            .map(|idx| pre_exec_blocked[idx] || quota_blocked || repeat_blocked[idx])
+        let ask_user_blocked: Vec<bool> = pre_exec_blocked
+            .iter()
+            .zip(repeat_blocked)
+            .map(|(&blocked, &repeated)| blocked || quota_blocked || repeated)
             .collect();
         self.preprocess_ask_user_calls(tool_calls, &ask_user_blocked, cancel, &mut tool_results)
             .await;
@@ -724,6 +723,10 @@ impl<C: Channel> Agent<C> {
 
             // Stamp execution start time and send ToolStartEvent for every call in the tier
             // (§3.7). A speculative handle is only committed later, after every gate passed.
+            #[expect(
+                clippy::indexing_slicing,
+                reason = "DAG tier indices are positions in `tool_calls`, and every per-call slice has that length"
+            )]
             let speculative_idx: std::collections::HashSet<usize> = self
                 .services
                 .speculation_engine
@@ -831,15 +834,23 @@ impl<C: Channel> Agent<C> {
         speculative: &std::collections::HashSet<usize>,
     ) -> Result<(), crate::agent::error::AgentError> {
         let tier_start = std::time::Instant::now();
+        #[expect(
+            clippy::indexing_slicing,
+            reason = "DAG tier indices are positions in `tool_calls`, and every per-call slice has that length"
+        )]
         for &idx in tier_indices {
             tool_started_ats[idx] = tier_start;
         }
         for &idx in tier_indices {
-            let tc = &tool_calls[idx];
+            #[expect(
+                clippy::indexing_slicing,
+                reason = "DAG tier indices are positions in `tool_calls`, and every per-call slice has that length"
+            )]
+            let (tc, tool_call_id) = (&tool_calls[idx], tool_call_ids[idx].clone());
             self.channel
                 .send_tool_start(ToolStartEvent {
                     tool_name: tc.name.clone(),
-                    tool_call_id: tool_call_ids[idx].clone(),
+                    tool_call_id,
                     params: Some(tc.input.clone()),
                     parent_tool_use_id: self.services.session.parent_tool_use_id.clone(),
                     started_at: std::time::Instant::now(),
@@ -939,10 +950,10 @@ impl<C: Channel> Agent<C> {
         idx: usize,
         tc: &zeph_llm::provider::ToolUseRequest,
         call: &ToolCall,
-        utility_actions: &[zeph_tools::UtilityAction],
+        utility_action: &zeph_tools::UtilityAction,
         pending_system_hints: &mut Vec<String>,
     ) -> Result<Option<(usize, ToolExecFut)>, crate::agent::error::AgentError> {
-        match utility_actions[idx] {
+        match utility_action {
             zeph_tools::UtilityAction::Respond => {
                 self.channel
                     .send_status_best_effort(&format!("Utility action: Respond ({})", tc.name))
@@ -1072,10 +1083,15 @@ impl<C: Channel> Agent<C> {
         quota_blocked: bool,
         pre_exec_blocked: &[bool],
         gate: &DispatchGate,
-        utility_actions: &[zeph_tools::UtilityAction],
+        utility_action: &zeph_tools::UtilityAction,
         repeat_blocked: &[bool],
         pending_system_hints: &mut Vec<String>,
     ) -> Result<Option<((usize, ToolExecFut), String)>, crate::agent::error::AgentError> {
+        #[expect(
+            clippy::indexing_slicing,
+            reason = "DAG tier indices are positions in `tool_calls`, and every per-call slice has that length"
+        )]
+        let (blocked, repeated) = (pre_exec_blocked[idx], repeat_blocked[idx]);
         let refusal = if has_failed_dep {
             Some(GateRefusal::FailedDependency)
         } else if quota_blocked {
@@ -1085,7 +1101,7 @@ impl<C: Channel> Agent<C> {
                     .max_tool_calls_per_session
                     .unwrap_or(0),
             })
-        } else if pre_exec_blocked[idx] {
+        } else if blocked {
             Some(GateRefusal::PreExecutionBlocked)
         } else if let Err(rejection) = gate.check(tc.name.as_str()) {
             tracing::warn!(tool = %tc.name, %rejection, "dispatch gate rejected tool call");
@@ -1103,16 +1119,16 @@ impl<C: Channel> Agent<C> {
             )));
         }
         if let Some(fut) = self
-            .handle_utility_gate(idx, tc, call, utility_actions, pending_system_hints)
+            .handle_utility_gate(idx, tc, call, utility_action, pending_system_hints)
             .await?
         {
             let reason = format!(
                 "utility gate ({:?}) intercepted {}",
-                utility_actions[idx], tc.name
+                utility_action, tc.name
             );
             return Ok(Some((fut, reason)));
         }
-        if repeat_blocked[idx] {
+        if repeated {
             let refusal = GateRefusal::Repeated;
             let reason = refusal.reason(tc.name.as_str());
             return Ok(Some((
@@ -1151,6 +1167,10 @@ impl<C: Channel> Agent<C> {
         semaphore: &std::sync::Arc<tokio::sync::Semaphore>,
         pending_system_hints: &mut Vec<String>,
     ) -> Result<Vec<(usize, ToolExecFut)>, crate::agent::error::AgentError> {
+        #[expect(
+            clippy::indexing_slicing,
+            reason = "DAG tier indices are positions in `tool_calls`, and every per-call slice has that length"
+        )]
         let tier_tool_names: Vec<&str> = tier_indices
             .iter()
             .map(|&i| tool_calls[i].name.as_str())
@@ -1182,6 +1202,7 @@ impl<C: Channel> Agent<C> {
                 .map(|d| d as &dyn zeph_subagent::McpDispatch);
 
             let futs = tier_indices.iter().filter_map(|&idx| {
+                #[expect(clippy::indexing_slicing, reason = "DAG tier indices are positions in `tool_calls`, and every per-call slice has that length")]
                 let tc = &tool_calls[idx];
                 if self.builtin_tool(tc.name.as_str()).is_some() {
                     return None;
@@ -1212,6 +1233,10 @@ impl<C: Channel> Agent<C> {
                 let Some(Err(e)) = outcome else {
                     continue;
                 };
+                #[expect(
+                    clippy::indexing_slicing,
+                    reason = "DAG tier indices are positions in `tool_calls`, and every per-call slice has that length"
+                )]
                 let tool_name = tool_calls[idx].name.as_str();
                 self.tool_orchestrator.hook_block_count += 1;
                 tracing::warn!(
@@ -1230,9 +1255,18 @@ impl<C: Channel> Agent<C> {
         // depends on that same idx's own PreToolUse hook outcome computed in Phase 1 above.
         let gate = self.dispatch_gate();
         let mut tier_futs: Vec<(usize, ToolExecFut)> = Vec::with_capacity(tier_indices.len());
-        for (tier_local_idx, &idx) in tier_indices.iter().enumerate() {
-            let tc = &tool_calls[idx];
-            let call = &calls[idx];
+        // `check_batch` returns one entry per name, so the zip covers the whole tier.
+        for (&idx, rate_exceeded) in tier_indices.iter().zip(rate_results) {
+            #[expect(
+                clippy::indexing_slicing,
+                reason = "DAG tier indices are positions in `tool_calls`, and every per-call slice has that length"
+            )]
+            let (tc, call, utility_action, cache_hit) = (
+                &tool_calls[idx],
+                &calls[idx],
+                &utility_actions[idx],
+                &cache_hits[idx],
+            );
 
             // Built-ins (focus, compress_context, request_compaction, skill_state_patch) were
             // answered before the tier loop.
@@ -1271,7 +1305,7 @@ impl<C: Channel> Agent<C> {
                     quota_blocked,
                     pre_exec_blocked,
                     &gate,
-                    utility_actions,
+                    utility_action,
                     repeat_blocked,
                     pending_system_hints,
                 )
@@ -1284,7 +1318,7 @@ impl<C: Channel> Agent<C> {
             }
 
             // Cache hit: return pre-computed result without executing the tool.
-            if let Some(cached_output) = cache_hits[idx].clone() {
+            if let Some(cached_output) = cache_hit.clone() {
                 self.discard_speculative(call);
                 tracing::debug!(
                     tool = %tc.name,
@@ -1295,7 +1329,7 @@ impl<C: Channel> Agent<C> {
             }
 
             // Rate limiter: check the pre-computed batch result for this call.
-            if let Some(ref exceeded) = rate_results[tier_local_idx] {
+            if let Some(ref exceeded) = rate_exceeded {
                 self.discard_speculative(call);
                 tracing::warn!(
                     tool = %tc.name,
@@ -1494,8 +1528,13 @@ impl<C: Channel> Agent<C> {
                 &result,
                 Ok(Some(out)) if out.status.is_synthetic()
             );
+            #[expect(
+                clippy::indexing_slicing,
+                reason = "DAG tier indices are positions in `tool_calls`, and every per-call slice has that length"
+            )]
+            let (tc, cache_hit, args_hash) = (&tool_calls[idx], &cache_hits[idx], args_hashes[idx]);
             if is_failed {
-                failed_ids.insert(tool_calls[idx].id.clone());
+                failed_ids.insert(tc.id.clone());
             }
 
             // Store successful, non-cached results in the tool result cache. Utility-gate
@@ -1504,16 +1543,15 @@ impl<C: Channel> Agent<C> {
             // the stale skip text under the same args hash instead of actually executing the
             // tool, silently reintroducing the exact stall the mandated-retry bypass fixes.
             if !is_failed
-                && cache_hits[idx].is_none()
+                && cache_hit.is_none()
                 && zeph_tools::is_cacheable(
-                    tool_calls[idx].name.as_str(),
-                    mcp_tool_ids.contains(tool_calls[idx].name.as_str()),
+                    tc.name.as_str(),
+                    mcp_tool_ids.contains(tc.name.as_str()),
                 )
                 && !is_synthetic_skip
                 && let Ok(Some(ref out)) = result
             {
-                let key =
-                    zeph_tools::CacheKey::new(tool_calls[idx].name.to_string(), args_hashes[idx]);
+                let key = zeph_tools::CacheKey::new(tc.name.to_string(), args_hash);
                 self.tool_orchestrator.result_cache.put(key, out.clone());
             }
 
@@ -1526,7 +1564,7 @@ impl<C: Channel> Agent<C> {
                 self.services
                     .tool_state
                     .completed_tool_ids
-                    .insert(tool_calls[idx].name.to_string());
+                    .insert(tc.name.to_string());
             }
 
             pending.push((idx, result));
@@ -1535,6 +1573,10 @@ impl<C: Channel> Agent<C> {
         let layers_empty = self.runtime.config.layers.is_empty();
         let post_hooks = self.services.session.hooks_config.post_tool_use.clone();
         if layers_empty && post_hooks.is_empty() {
+            #[expect(
+                clippy::indexing_slicing,
+                reason = "DAG tier indices are positions in `tool_calls`, and every per-call slice has that length"
+            )]
             for (idx, result) in pending {
                 tool_results[idx] = result;
             }
@@ -1567,8 +1609,8 @@ impl<C: Channel> Agent<C> {
 
         let futs = pending.into_iter().map(|(idx, result)| {
             let sem = std::sync::Arc::clone(&semaphore);
-            let tc = &tool_calls[idx];
-            let call = &calls[idx];
+            #[expect(clippy::indexing_slicing, reason = "DAG tier indices are positions in `tool_calls`, and every per-call slice has that length")]
+            let (tc, call, started_at) = (&tool_calls[idx], &calls[idx], tool_started_ats[idx]);
             let hook_call = PostToolHookCall::prepare(
                 &post_hooks,
                 tc.name.as_str(),
@@ -1602,7 +1644,7 @@ impl<C: Channel> Agent<C> {
                     hook_call
                         .fire(
                             tc.name.as_str(),
-                            tool_started_ats[idx].elapsed(),
+                            started_at.elapsed(),
                             &mut result,
                             mcp,
                         )
@@ -1613,6 +1655,10 @@ impl<C: Channel> Agent<C> {
             }
         });
 
+        #[expect(
+            clippy::indexing_slicing,
+            reason = "DAG tier indices are positions in `tool_calls`, and every per-call slice has that length"
+        )]
         for (idx, result) in futures::future::join_all(futs).await {
             tool_results[idx] = result;
         }
@@ -1635,7 +1681,7 @@ impl<C: Channel> Agent<C> {
         tool_calls: &[zeph_llm::provider::ToolUseRequest],
         tool_call_ids: &[zeph_common::ToolExecutionId],
         tool_started_ats: &[std::time::Instant],
-        mut tool_results: Vec<Result<Option<zeph_tools::ToolOutput>, zeph_tools::ToolError>>,
+        tool_results: Vec<Result<Option<zeph_tools::ToolOutput>, zeph_tools::ToolError>>,
         causal_pre_response: Option<(String, String)>,
         pending_focus_checkpoint: Option<zeph_llm::provider::Message>,
         pending_system_hints: Vec<String>,
@@ -1684,11 +1730,13 @@ impl<C: Channel> Agent<C> {
         // instead of being re-derived from the trust tier alone.
         let mut batch_trust_level = zeph_sanitizer::ContentTrustLevel::Trusted;
         let mut batch_source_kind = zeph_sanitizer::ContentSourceKind::ToolResult;
-        for idx in 0..tool_calls.len() {
-            let tc = &tool_calls[idx];
-            let tool_call_id = &tool_call_ids[idx];
-            let started_at = &tool_started_ats[idx];
-            let tool_result = std::mem::replace(&mut tool_results[idx], Ok(None));
+        // All four sequences hold one entry per tool call.
+        for (((tc, tool_call_id), started_at), tool_result) in tool_calls
+            .iter()
+            .zip(tool_call_ids)
+            .zip(tool_started_ats)
+            .zip(tool_results)
+        {
             self.process_one_tool_result(
                 tc,
                 tool_call_id,
@@ -1716,7 +1764,11 @@ impl<C: Channel> Agent<C> {
         // Used by shadow memory below; empty when causal IPI is disabled (deviation_score = 0.0).
         let goal_summary_for_shadow: String =
             causal_pre_response.as_ref().map_or_default(|(pre, _)| {
-                zeph_common::text::truncate_to_bytes_ref(pre, 100).to_owned()
+                zeph_common::text::truncate_to_bytes_ref(
+                    pre,
+                    zeph_common::text::ByteLimit::new(100),
+                )
+                .to_owned()
             });
 
         self.run_causal_ipi_post_probe(causal_pre_response, &result_parts)
@@ -2153,6 +2205,10 @@ impl<C: Channel> Agent<C> {
         );
         let cached_tokens = self.durable_fingerprint_tokens();
         let fp_input = format!("llm_call:iter={iteration}:tokens={cached_tokens}").into_bytes();
+        #[expect(
+            clippy::expect_used,
+            reason = "`CostBearingOrBoundaryIdempotent` never requires an explicit policy"
+        )]
         let desc = StepDescriptor::exactly_once_guarded(
             "llm_call",
             EffectIntentSubClass::CostBearingOrBoundaryIdempotent,

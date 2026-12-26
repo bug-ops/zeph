@@ -411,7 +411,7 @@ fn has_camel_case(text: &str) -> bool {
     text.split_whitespace().any(|word| {
         let chars: Vec<char> = word.chars().collect();
         chars.len() >= 3
-            && chars[0].is_uppercase()
+            && chars.first().is_some_and(|c| c.is_uppercase())
             && chars.iter().any(|c| c.is_lowercase())
             && chars.iter().skip(1).any(|c| c.is_uppercase())
     })

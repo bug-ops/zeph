@@ -2,11 +2,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Acceptance tests for #7332 (cocoon/gonka refusal) and #7334 (router fallback).
 #![cfg(feature = "testing")]
-#![expect(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    reason = "fixture failures fail the test"
-)]
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;

@@ -721,7 +721,7 @@ async fn handle_no_tool_response(
     any_tool_called: bool,
     nudge_messages: &mut Vec<Message>,
 ) -> NoToolAction {
-    for msg in &messages[prev_len..] {
+    for msg in messages.iter().skip(prev_len) {
         append_transcript(transcript_writer, seq, msg).await;
     }
     if turns == 1 && !any_tool_called {
@@ -783,7 +783,7 @@ async fn init_loop_state(
     if let Some(writer) = transcript_writer
         && task_layout == TaskLayout::Resumed
     {
-        for (i, msg) in messages[1..=history_len].iter().enumerate() {
+        for (i, msg) in messages.iter().skip(1).take(history_len).enumerate() {
             #[expect(
                 clippy::cast_possible_truncation,
                 reason = "index is bounded by the transcript length, far below u32::MAX"
@@ -992,7 +992,7 @@ async fn run_turn(
         }
     }
 
-    for msg in &messages[prev_len..] {
+    for msg in messages.iter().skip(prev_len) {
         append_transcript(transcript_writer, seq, msg).await;
     }
     Ok(TurnOutcome::ToolCalled)
@@ -1372,14 +1372,15 @@ fn retained_range(
         Some(Role::System) | None => role == Role::User,
         Some(_) => true,
     };
+    let role_at = |i: usize| messages.get(i).map(|m| m.role);
     let mut start = (region.start + want).min(region.end);
-    while start < region.end && !starts_ok(messages[start].role) {
+    while start < region.end && role_at(start).is_some_and(|role| !starts_ok(role)) {
         start += 1;
     }
     let mut end = region.end;
     let between_users = before == Some(Role::User) && after == Some(Role::User);
     if between_users {
-        while end > start && messages[end - 1].role == Role::User {
+        while end > start && role_at(end - 1) == Some(Role::User) {
             end -= 1;
         }
     }
@@ -1388,7 +1389,7 @@ fn retained_range(
         && let Some(i) = region
             .clone()
             .rev()
-            .find(|&i| messages[i].role == Role::Assistant)
+            .find(|&i| role_at(i) == Some(Role::Assistant))
     {
         return i..i + 1;
     }
@@ -1422,14 +1423,18 @@ fn plan_cuts(messages: &[Message], limit: usize, pins: &HistoryPins) -> Option<(
     {
         let region = region_start..bound;
         if remaining > 0 && !region.is_empty() {
-            let before = region.start.checked_sub(1).map(|i| messages[i].role);
-            let after = pinned.get(n).map(|&i| messages[i].role);
+            let role_at = |i: usize| messages.get(i).map(|m| m.role);
+            let before = region.start.checked_sub(1).and_then(role_at);
+            let after = pinned.get(n).copied().and_then(role_at);
             let kept = retained_range(messages, region.clone(), remaining, before, after);
             let removed = (kept.start - region.start) + (region.end - kept.end);
             if removed > 0 {
                 first_cut.get_or_insert(region.start);
-                keep[region.start..kept.start].fill(false);
-                keep[kept.end..region.end].fill(false);
+                for cut in [region.start..kept.start, kept.end..region.end] {
+                    if let Some(flags) = keep.get_mut(cut) {
+                        flags.fill(false);
+                    }
+                }
                 remaining = remaining.saturating_sub(removed);
             }
         }
@@ -1464,7 +1469,7 @@ pub fn trim_message_history_pinned(
         return;
     };
 
-    let reindex = |i: usize| keep[..i].iter().filter(|k| **k).count();
+    let reindex = |i: usize| keep.iter().take(i).filter(|k| **k).count();
     let mut candidate: Vec<Message> = messages
         .iter()
         .zip(&keep)
@@ -1473,10 +1478,11 @@ pub fn trim_message_history_pinned(
         .collect();
     let before_repair = candidate.len();
     let snapshot_pin = |i: usize| {
-        (i < len).then(|| {
-            let at = reindex(i);
-            (at, candidate[at].clone())
-        })
+        let at = reindex(i);
+        candidate
+            .get(at)
+            .filter(|_| i < len)
+            .map(|msg| (at, msg.clone()))
     };
     let original_pin = pins.original_task.and_then(snapshot_pin);
     let current_pin = snapshot_pin(pins.current_task);
@@ -2496,11 +2502,11 @@ mod hook_env_tests {
     #[test]
     fn truncation_lands_on_char_boundary() {
         let mut big = String::from(r#"{"d":""#);
-        while big.len() < TOOL_ARGS_JSON_LIMIT - 3 {
+        while big.len() < TOOL_ARGS_JSON_LIMIT.get() - 3 {
             big.push('a');
         }
         big.push('€'); // 3-byte UTF-8 char that may straddle the boundary
-        while big.len() < TOOL_ARGS_JSON_LIMIT + 50 {
+        while big.len() < TOOL_ARGS_JSON_LIMIT.get() + 50 {
             big.push('b');
         }
         big.push_str(r#""}"#);

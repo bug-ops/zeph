@@ -375,7 +375,10 @@ fn format_conversation_excerpt(recent: &[(Role, String)]) -> String {
             Role::System => "system",
             Role::User | _ => "user",
         };
-        let preview = zeph_common::text::truncate_to_bytes_ref(content, 300);
+        let preview = zeph_common::text::truncate_to_bytes_ref(
+            content,
+            zeph_common::text::ByteLimit::new(300),
+        );
         let _ = std::fmt::write(&mut context_text, format_args!("[{role_str}]: {preview}\n"));
     }
     context_text
@@ -429,7 +432,7 @@ fn spawn_task_goal_extraction(
                         );
                         Some(zeph_common::text::truncate_to_bytes(
                             trimmed,
-                            MAX_GOAL_CHARS,
+                            zeph_common::text::ByteLimit::new(MAX_GOAL_CHARS),
                         ))
                     } else {
                         Some(trimmed.to_string())

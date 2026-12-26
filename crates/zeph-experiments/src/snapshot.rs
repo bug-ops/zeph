@@ -101,7 +101,7 @@ impl ConfigSnapshot {
             },
             |c| {
                 (
-                    c.generation.temperature,
+                    c.generation.temperature.get(),
                     c.generation.top_p.map_or(0.9, zeph_config::UnitUpperClosed64::get),
                     #[expect(clippy::cast_precision_loss, reason = "apply uses approximate floating-point values for ranking, display, or telemetry, where integer precision is not part of the contract")]
                     c.generation.top_k.map_or(40.0, |k| k as f64),
@@ -120,7 +120,7 @@ impl ConfigSnapshot {
                 reason = "apply uses approximate floating-point values for ranking, display, or telemetry, where integer precision is not part of the contract"
             )]
             retrieval_top_k: config.memory.semantic.recall_limit as f64,
-            similarity_threshold: f64::from(config.memory.cross_session_score_threshold),
+            similarity_threshold: f64::from(config.memory.cross_session_score_threshold.get()),
             temporal_decay: f64::from(config.memory.semantic.temporal_decay_half_life_days),
             group_structured: if config.skills.group_structured {
                 1.0

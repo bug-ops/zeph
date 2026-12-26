@@ -40,6 +40,8 @@
 
 mod beta;
 mod cache;
+#[cfg(test)]
+mod golden_tests;
 mod guard;
 #[cfg(test)]
 mod keepalive_tests;
@@ -68,7 +70,7 @@ use crate::provider::{CacheUsage, ResponseUsage};
 use crate::tool_desc::build_tool_description;
 use crate::usage::UsageTracker;
 
-use self::reply::ClaudeReply;
+use self::reply::{ClaudeReply, ReplyBlock};
 use self::transport::{Attempt, ClaudeTransport, Posted};
 use crate::provider::{
     ChatResponse, ChatStream, GenerationOverrides, LlmProvider, Message, MessagePart, Role,
@@ -76,26 +78,33 @@ use crate::provider::{
 };
 use crate::sse::claude_events_to_stream;
 use crate::status::StatusSender;
+use anthropic::Nullable;
 use anthropic::streaming::EventStream;
-use anthropic::types::beta::messages::BetaMessageStreamEvent;
+use anthropic::types::beta::AnthropicBeta;
+use anthropic::types::beta::messages::{
+    BetaCompact20260112Edit, BetaContextManagementConfig, BetaContextManagementConfigEdit,
+    BetaEffortLevel, BetaInputTokensTrigger, BetaJsonOutputFormat, BetaMessageContentParam,
+    BetaMessageParam, BetaMessageStreamEvent, BetaOutputConfig, BetaSpeed, BetaTextBlockParam,
+    BetaThinkingBlockBinding, BetaThinkingConfigAdaptive, BetaThinkingConfigEnabled,
+    BetaThinkingConfigParam, BetaThinkingDisplayMode, BetaThinkingPrefixMismatchBehavior, BetaTool,
+    BetaToolChoice, BetaToolChoiceAuto, BetaToolChoiceTool, BetaToolInputSchema, BetaToolUnion,
+    MessageCreateParams, MessageCreateSystem,
+};
 
 use self::beta::{
     BetaFeature, BetaLatches, claude_error, is_mid_conversation_system_rejection,
     names_rejected_header, names_rejected_speed,
 };
-use self::cache::{build_cache_control, log_cache_usage, split_system_into_blocks, tool_cache_key};
+use self::cache::{
+    build_cache_control, cache_control_mut, log_cache_usage, split_system_into_blocks,
+    system_block, tool_cache_key,
+};
 use self::guard::{PrefixGuard, WireFingerprint};
 use self::model::{
     CLAUDE_DEFAULT_WINDOW_CEILING, ClaudeModel, ModelCapabilities, retired_model_replacement,
 };
 use self::request::{
-    DirectiveRendering, SplitHistory, SplitOptions, WireHistory, parse_tool_response,
-};
-use self::types::{
-    AnthropicContentBlock, AnthropicTool, ApiMessage, BlockBinding, CompactTrigger, ContextEdit,
-    ContextManagement, OutputConfig, OutputFormat, RequestBody, SpeedWire, StructuredApiMessage,
-    StructuredTextRequestBody, SystemContentBlock, ThinkingDisplay, ThinkingParam, ThinkingType,
-    ToolChoice, ToolRequestBody, TypedToolRequestBody, VisionRequestBody,
+    DirectiveRendering, SplitHistory, SplitOptions, WireHistory, content_mut, parse_tool_response,
 };
 use crate::error::check_refusal;
 
@@ -112,6 +121,26 @@ const MAX_RETRIES: u32 = 3;
 
 use self::types::MIN_MAX_TOKENS_WITH_THINKING;
 use crate::sse::claude_events_to_tool_stream;
+
+/// The wire effort level of a configured thinking effort.
+fn effort_level(effort: ThinkingEffort) -> BetaEffortLevel {
+    match effort {
+        ThinkingEffort::Low => BetaEffortLevel::Low,
+        ThinkingEffort::High => BetaEffortLevel::High,
+        // `Medium`, and the fallback `current_reasoning_effort` reports for later variants.
+        _ => BetaEffortLevel::Medium,
+    }
+}
+
+/// A custom tool definition as sent in `tools[]`.
+fn api_tool(
+    name: &str,
+    description: String,
+    parameters: &serde_json::Value,
+) -> Result<BetaTool, LlmError> {
+    let input_schema: BetaToolInputSchema = serde_json::from_value(parameters.clone())?;
+    Ok(BetaTool::new(name, input_schema).description(description))
+}
 
 /// Whether `model` is a Claude id this crate classifies, legacy generations included.
 ///
@@ -149,7 +178,7 @@ impl From<ResponseUsage> for ResentAttempts {
 }
 
 /// Serialized tool definitions of the last request, with the hash of the tool set.
-type ToolCache = Mutex<Option<(u64, Vec<serde_json::Value>)>>;
+type ToolCache = Mutex<Option<(u64, Vec<BetaToolUnion>)>>;
 
 /// [`LlmProvider`] backend for the Anthropic Claude API.
 ///
@@ -305,8 +334,20 @@ enum TypedToolMode {
 
 /// Thinking, sampling and effort parameters resolved for one request.
 struct ThinkingRequest {
-    thinking: Option<ThinkingParam>,
-    output_config: Option<OutputConfig>,
+    thinking: Option<BetaThinkingConfigParam>,
+    output_config: Option<BetaOutputConfig>,
+}
+
+impl ThinkingRequest {
+    /// The explicit `budget_tokens` of legacy extended thinking, if requested.
+    fn budget_tokens(&self) -> Option<u32> {
+        match &self.thinking {
+            Some(BetaThinkingConfigParam::Enabled(enabled)) => {
+                u32::try_from(enabled.budget_tokens).ok()
+            }
+            _ => None,
+        }
+    }
 }
 
 /// Per-family minimum non-stale `(major, minor)` for the modern
@@ -345,16 +386,21 @@ fn stale_model_suggestion(model: &str) -> Option<&'static str> {
     ((major, minor) < (floor_major, floor_minor)).then_some(suggestion)
 }
 
+/// A chat history with the no-prefill gate already applied: the only input
+/// [`ClaudeProvider::message_params`] accepts, so no request path can send an ungated history.
+trait GatedHistory {
+    /// The wire `messages[]` of this history.
+    fn to_messages(&self) -> Vec<BetaMessageParam>;
+}
+
 /// A structured chat history with the no-prefill gate already applied.
 ///
 /// The tuple field is private to this module, so this type is constructible only via the
 /// module-private [`Self::new`], called by [`ClaudeProvider::structured_history`] on the
-/// production path, after it has stripped trailing assistant turns. `ToolRequestBody`,
-/// `VisionRequestBody`, and `TypedToolRequestBody` require `&GatedStructuredHistory` for their
-/// `messages` field instead of `&[StructuredApiMessage]` — a request-construction path that
-/// calls `request::split_messages_structured` directly and tries to hand its raw `Vec` to a
-/// request body now fails to compile with a type mismatch, closing the loophole left open by
-/// #6155/#6156 (#6158).
+/// production path, after it has stripped trailing assistant turns.
+/// [`ClaudeProvider::message_params`] takes a [`GatedHistory`], not a `Vec`, so a request path
+/// that calls `request::split_messages_structured` directly and tries to send its raw `Vec`
+/// fails to compile with a type mismatch (#6155, #6156, #6158).
 #[derive(serde::Serialize)]
 #[serde(transparent)]
 pub(in crate::claude) struct GatedStructuredHistory(WireHistory);
@@ -367,7 +413,11 @@ impl GatedStructuredHistory {
     /// Guarantees the history is empty or leads with a `user` message. An anchor is
     /// inserted instead of dropping messages, so no tool pair or compaction block is severed.
     fn new(mut wire: WireHistory) -> Self {
-        if wire.messages().first().is_some_and(|m| m.role != "user") {
+        if wire
+            .messages()
+            .first()
+            .is_some_and(|m| !matches!(m, BetaMessageParam::User(_)))
+        {
             tracing::debug!("claude history led with a non-user turn; inserting user anchor");
             wire.insert_front_user(LEADING_USER_ANCHOR);
         }
@@ -390,7 +440,13 @@ impl GatedStructuredHistory {
         self.0
             .messages()
             .iter()
-            .any(|m| m.role == request::WIRE_SYSTEM_ROLE)
+            .any(|m| matches!(m, BetaMessageParam::System(_)))
+    }
+}
+
+impl GatedHistory for GatedStructuredHistory {
+    fn to_messages(&self) -> Vec<BetaMessageParam> {
+        self.0.messages().to_vec()
     }
 }
 
@@ -398,26 +454,31 @@ impl GatedStructuredHistory {
 ///
 /// Same construction guarantee as [`GatedStructuredHistory`]: constructible only via the
 /// module-private [`Self::new`], called by [`ClaudeProvider::plain_history`] on the production
-/// path. `RequestBody`'s `messages` field requires `&GatedPlainHistory` instead of
-/// `&[ApiMessage]`.
+/// path.
 #[derive(serde::Serialize)]
 #[serde(transparent)]
-pub(in crate::claude) struct GatedPlainHistory<'m>(Vec<ApiMessage<'m>>);
+pub(in crate::claude) struct GatedPlainHistory(Vec<BetaMessageParam>);
 
-impl<'m> GatedPlainHistory<'m> {
+impl GatedPlainHistory {
     /// Same leading-`user` guarantee as [`GatedStructuredHistory::new`].
-    fn new(mut chat: Vec<ApiMessage<'m>>) -> Self {
-        if chat.first().is_some_and(|m| m.role != "user") {
+    fn new(mut chat: Vec<BetaMessageParam>) -> Self {
+        if chat
+            .first()
+            .is_some_and(|m| !matches!(m, BetaMessageParam::User(_)))
+        {
             tracing::debug!("claude history led with a non-user turn; inserting user anchor");
             chat.insert(
                 0,
-                ApiMessage {
-                    role: "user",
-                    content: LEADING_USER_ANCHOR.into(),
-                },
+                BetaMessageParam::user(vec![BetaTextBlockParam::new(LEADING_USER_ANCHOR)]),
             );
         }
         Self(chat)
+    }
+}
+
+impl GatedHistory for GatedPlainHistory {
+    fn to_messages(&self) -> Vec<BetaMessageParam> {
+        self.0.clone()
     }
 }
 
@@ -464,7 +525,7 @@ pub(crate) fn record_stream_usage(
 
 /// A tool-path wire history together with what the prefix guard decided about it.
 struct GuardedHistory {
-    system: Option<Vec<SystemContentBlock>>,
+    system: Option<Vec<BetaTextBlockParam>>,
     history: GatedStructuredHistory,
     guard: GuardOutcome,
 }
@@ -933,9 +994,9 @@ impl ClaudeProvider {
     }
 
     /// Wire `speed` member for request bodies; `None` unless fast mode is active.
-    fn speed_wire(&self) -> Option<SpeedWire> {
+    fn speed_wire(&self) -> Option<BetaSpeed> {
         match self.effective_speed() {
-            ServiceSpeed::Fast => Some(SpeedWire::Fast),
+            ServiceSpeed::Fast => Some(BetaSpeed::Fast),
             ServiceSpeed::Standard => None,
         }
     }
@@ -1081,18 +1142,21 @@ impl ClaudeProvider {
     /// Models with preserved thinking get `block_binding: drop_block` (and an explicit
     /// `adaptive` type when thinking is not configured) so a prefix change degrades to dropped
     /// reasoning instead of a 400. Unrecognised models never get an implicit thinking parameter.
-    fn build_thinking_param(&self) -> (Option<ThinkingParam>, Option<ThinkingEffort>) {
+    fn build_thinking_param(&self) -> (Option<BetaThinkingConfigParam>, Option<ThinkingEffort>) {
         let cap = self.capabilities();
-        let block_binding = self
-            .thinking_binding_active()
-            .then_some(BlockBinding::DROP_BLOCK);
-        let adaptive = || ThinkingParam {
-            thinking_type: ThinkingType::Adaptive,
-            budget_tokens: None,
-            block_binding,
-            display: cap
-                .summarized_thinking_display
-                .then_some(ThinkingDisplay::Summarized),
+        let drop_block = self.thinking_binding_active();
+        let adaptive = || {
+            let mut param = BetaThinkingConfigAdaptive::new();
+            if drop_block {
+                param = param.block_binding(
+                    BetaThinkingBlockBinding::new()
+                        .prefix_mismatch_behavior(BetaThinkingPrefixMismatchBehavior::DropBlock),
+                );
+            }
+            if cap.summarized_thinking_display {
+                param = param.display(BetaThinkingDisplayMode::Summarized);
+            }
+            BetaThinkingConfigParam::Adaptive(param)
         };
         match &self.thinking {
             Some(ThinkingConfig::Extended { budget_tokens }) if cap.prefers_effort => {
@@ -1106,17 +1170,14 @@ impl ClaudeProvider {
                 (Some(adaptive()), Some(effort))
             }
             Some(ThinkingConfig::Extended { budget_tokens }) => (
-                Some(ThinkingParam {
-                    thinking_type: ThinkingType::Enabled,
-                    budget_tokens: Some(*budget_tokens),
-                    block_binding: None,
-                    display: None,
-                }),
+                Some(BetaThinkingConfigParam::Enabled(
+                    BetaThinkingConfigEnabled::new(i64::from(*budget_tokens)),
+                )),
                 None,
             ),
             Some(ThinkingConfig::Adaptive { effort }) => (Some(adaptive()), *effort),
             // Unknown future variants: treat as no thinking.
-            _ if block_binding.is_some() => (Some(adaptive()), None),
+            _ if drop_block => (Some(adaptive()), None),
             _ => (None, None),
         }
     }
@@ -1130,7 +1191,8 @@ impl ClaudeProvider {
         let (thinking, effort) = self.build_thinking_param();
         ThinkingRequest {
             thinking,
-            output_config: effort.map(OutputConfig::effort), // lgtm[rust/cleartext-logging]
+            output_config: effort
+                .map(|effort| BetaOutputConfig::new().effort(effort_level(effort))), // lgtm[rust/cleartext-logging]
         }
     }
 
@@ -1150,8 +1212,8 @@ impl ClaudeProvider {
         }
     }
 
-    fn beta_header(&self, has_tools: bool) -> Option<String> {
-        let mut headers: Vec<&str> = Vec::new();
+    fn beta_list(&self, has_tools: bool) -> Vec<&'static str> {
+        let mut headers = Vec::new();
         let cap = self.capabilities();
 
         if self.enable_extended_context && cap.needs_1m_beta {
@@ -1172,41 +1234,83 @@ impl ClaudeProvider {
             headers.push(ANTHROPIC_BETA_EXTENDED_CACHE_TTL);
         }
 
-        if headers.is_empty() {
-            None
-        } else {
-            Some(headers.join(","))
+        headers
+    }
+
+    /// The `anthropic-beta` header value of a request.
+    #[cfg(test)]
+    fn beta_header(&self, has_tools: bool) -> Option<String> {
+        let headers = self.beta_list(has_tools);
+        (!headers.is_empty()).then(|| headers.join(","))
+    }
+
+    /// Set `betas` of `params` to the features this provider currently sends.
+    fn apply_betas(&self, params: &mut MessageCreateParams, has_tools: bool) {
+        let betas: Vec<AnthropicBeta> = self
+            .beta_list(has_tools)
+            .into_iter()
+            .map(AnthropicBeta::from)
+            .collect();
+        params.betas = (!betas.is_empty()).then_some(betas);
+    }
+
+    /// The SDK params every request path starts from: model, `max_tokens`, system, gated history,
+    /// thinking, effort, speed and betas.
+    fn message_params(
+        &self,
+        history: &impl GatedHistory,
+        system: Option<Vec<BetaTextBlockParam>>,
+        thinking: ThinkingRequest,
+        has_tools: bool,
+    ) -> MessageCreateParams {
+        let mut params = MessageCreateParams::new(
+            self.model.as_str(),
+            history.to_messages(),
+            i64::from(self.max_tokens),
+        );
+        params.system = system.map(MessageCreateSystem::Blocks);
+        params.thinking = thinking.thinking;
+        params.output_config = thinking.output_config;
+        if let Some(speed) = self.speed_wire() {
+            params.speed = Nullable::Some(speed);
         }
+        self.apply_betas(&mut params, has_tools);
+        params
     }
 
     /// Build the `context_management` field for server-side compaction.
     /// Returns `None` when `server_compaction` is disabled or the beta header was rejected.
-    fn context_management(&self) -> Option<ContextManagement> {
+    fn context_management(&self) -> Option<BetaContextManagementConfig> {
         if !self.compaction_active() {
             return None;
         }
-        Some(ContextManagement {
-            edits: vec![ContextEdit::Compact {
-                trigger: CompactTrigger::InputTokens {
-                    value: self.effective_compaction_trigger(),
-                },
-                pause_after_compaction: false,
-            }],
-        })
+        let trigger = i64::from(self.effective_compaction_trigger().get());
+        let edit = BetaCompact20260112Edit::new()
+            .pause_after_compaction(false)
+            .trigger(BetaInputTokensTrigger::new(trigger));
+        Some(
+            BetaContextManagementConfig::new()
+                .add_edit(BetaContextManagementConfigEdit::Compact20260112(edit)),
+        )
     }
 
+    /// The wire `tools[]` of `tools`, cached per tool set, with the cache breakpoint on the last.
+    ///
+    /// # Errors
+    ///
+    /// [`LlmError::Json`] when a tool's parameters are not a schema the API accepts.
     pub(crate) fn get_or_build_api_tools(
         &self,
         tools: &[ToolDefinition],
-    ) -> Vec<serde_json::Value> {
+    ) -> Result<Vec<BetaToolUnion>, LlmError> {
         let key = tool_cache_key(tools);
         let mut guard = self.tool_cache.lock();
-        if let Some((cached_key, ref cached_values)) = *guard
+        if let Some((cached_key, ref cached_tools)) = *guard
             && cached_key == key
         {
-            return cached_values.clone();
+            return Ok(cached_tools.clone());
         }
-        let mut serialized: Vec<serde_json::Value> = tools
+        let mut built = tools
             .iter()
             .map(|t| {
                 let description = build_tool_description(
@@ -1217,22 +1321,15 @@ impl ClaudeProvider {
                     self.max_tool_description_bytes,
                     t.name.as_str(),
                 );
-                serde_json::json!({
-                    "name": t.name,
-                    "description": description,
-                    "input_schema": t.parameters,
-                })
+                api_tool(t.name.as_str(), description, &t.parameters)
             })
-            .collect();
-        if let Some(Some(obj)) = serialized.last_mut().map(serde_json::Value::as_object_mut) {
-            let cc = build_cache_control(self.prompt_cache_ttl);
-            obj.insert(
-                "cache_control".into(),
-                serde_json::to_value(&cc).expect("CacheControl serializes"),
-            );
+            .collect::<Result<Vec<_>, _>>()?;
+        if let Some(last) = built.last_mut() {
+            last.cache_control = Nullable::Some(build_cache_control(self.prompt_cache_ttl));
         }
-        *guard = Some((key, serialized.clone()));
-        serialized
+        let built: Vec<BetaToolUnion> = built.into_iter().map(BetaToolUnion::from).collect();
+        *guard = Some((key, built.clone()));
+        Ok(built)
     }
 
     fn store_cache_usage(&self, usage: &types::ApiUsage) {
@@ -1259,8 +1356,8 @@ impl ClaudeProvider {
 
     fn cap_block_cache_controls(
         tool_blocks: usize,
-        system_blocks: Option<&[SystemContentBlock]>,
-        chat_messages: Option<&mut [StructuredApiMessage]>,
+        system_blocks: Option<&[BetaTextBlockParam]>,
+        chat_messages: Option<&mut [BetaMessageParam]>,
     ) {
         let tagged_blocks = tool_blocks
             + system_blocks.map_or(0, |system| {
@@ -1279,39 +1376,26 @@ impl ClaudeProvider {
         Self::retain_last_message_cache_controls(chat_messages, remaining);
     }
 
-    fn clear_message_cache_controls(chat_messages: Option<&mut [StructuredApiMessage]>) {
+    fn clear_message_cache_controls(chat_messages: Option<&mut [BetaMessageParam]>) {
         Self::retain_last_message_cache_controls(chat_messages, 0);
     }
 
     fn retain_last_message_cache_controls(
-        chat_messages: Option<&mut [StructuredApiMessage]>,
+        chat_messages: Option<&mut [BetaMessageParam]>,
         keep: usize,
     ) {
         let mut seen = 0usize;
         if let Some(chat) = chat_messages {
-            for message in chat.iter_mut().rev() {
-                let types::StructuredContent::Blocks(blocks) = &mut message.content else {
+            for content in chat.iter_mut().rev().filter_map(content_mut) {
+                let BetaMessageContentParam::Blocks(blocks) = content else {
                     continue;
                 };
-                for block in blocks.iter_mut().rev() {
-                    let maybe_cache = match block {
-                        AnthropicContentBlock::Text { cache_control, .. }
-                        | AnthropicContentBlock::ToolResult { cache_control, .. } => {
-                            Some(cache_control)
-                        }
-                        AnthropicContentBlock::ToolUse { .. }
-                        | AnthropicContentBlock::Image { .. }
-                        | AnthropicContentBlock::Thinking { .. }
-                        | AnthropicContentBlock::RedactedThinking { .. }
-                        | AnthropicContentBlock::Compaction { .. } => None,
-                    };
-                    if let Some(cache_control) = maybe_cache
-                        && cache_control.is_some()
-                    {
+                for slot in blocks.iter_mut().rev().filter_map(cache_control_mut) {
+                    if slot.is_some() {
                         if seen < keep {
                             seen += 1;
                         } else {
-                            *cache_control = None;
+                            *slot = Nullable::Unset;
                         }
                     }
                 }
@@ -1328,7 +1412,7 @@ impl ClaudeProvider {
     /// an assistant turn. Shared by every request-construction path (`build_request`,
     /// `chat_with_tools`, `chat_with_tools_stream`, `chat_typed`, `debug_request_json`) so the
     /// gate cannot drift out of sync between call sites again (#5903, #6145, #6146).
-    fn no_prefill(&self, thinking_param: Option<&types::ThinkingParam>) -> bool {
+    fn no_prefill(&self, thinking_param: Option<&BetaThinkingConfigParam>) -> bool {
         let cap = self.capabilities();
         cap.rejects_prefill || (cap.prefers_effort && thinking_param.is_some())
     }
@@ -1343,11 +1427,11 @@ impl ClaudeProvider {
 
     /// Strip trailing assistant messages from a plain (non-structured) chat history when
     /// [`Self::no_prefill`] requires the request to end on a non-assistant turn.
-    fn strip_trailing_assistant_plain(no_prefill: bool, chat_messages: &mut Vec<ApiMessage<'_>>) {
+    fn strip_trailing_assistant_plain(no_prefill: bool, chat_messages: &mut Vec<BetaMessageParam>) {
         if !no_prefill {
             return;
         }
-        while chat_messages.last().is_some_and(|m| m.role == "assistant") {
+        while matches!(chat_messages.last(), Some(BetaMessageParam::Assistant(_))) {
             chat_messages.pop();
         }
     }
@@ -1356,21 +1440,20 @@ impl ClaudeProvider {
     /// cache-control blocks are capped at Anthropic's budget and the no-prefill gate has
     /// already been applied.
     ///
-    /// This is the production path that builds a [`GatedStructuredHistory`] for a request body
-    /// — the wrapper's tuple field is private to this module, so `ToolRequestBody`,
-    /// `VisionRequestBody`, and `TypedToolRequestBody` (which all take `&GatedStructuredHistory`
-    /// for their `messages` field) cannot be built from a raw `Vec<StructuredApiMessage>`
-    /// returned by calling `split_messages_structured` directly. `split_messages_structured`
+    /// This is the production path that builds a [`GatedStructuredHistory`] for a request —
+    /// the wrapper's tuple field is private to this module, so a raw `Vec<BetaMessageParam>`
+    /// returned by calling `split_messages_structured` directly cannot reach
+    /// [`Self::message_params`]. `split_messages_structured`
     /// itself is intentionally NOT imported at this module's top level (see the local `use`
     /// inside this function) to additionally keep it off autocomplete at call sites — belt and
     /// braces on top of the type-level guarantee (#5903, #6146, #6155/#6156, #6158).
     fn structured_history(
         &self,
         messages: &[Message],
-        thinking_param: Option<&types::ThinkingParam>,
+        thinking_param: Option<&BetaThinkingConfigParam>,
         cache_tool_blocks: usize,
         directives: DirectiveRendering,
-    ) -> (Option<Vec<SystemContentBlock>>, GatedStructuredHistory) {
+    ) -> (Option<Vec<BetaTextBlockParam>>, GatedStructuredHistory) {
         use self::request::split_messages_structured_scoped;
         use crate::provider::ThinkingScope;
 
@@ -1426,7 +1509,7 @@ impl ClaudeProvider {
     fn guarded_history(
         &self,
         messages: &[Message],
-        thinking_param: Option<&types::ThinkingParam>,
+        thinking_param: Option<&BetaThinkingConfigParam>,
         tools: &[ToolDefinition],
     ) -> GuardedHistory {
         let (system, mut history) =
@@ -1499,11 +1582,11 @@ impl ClaudeProvider {
 
     /// Split `messages` into a system prompt and a plain chat history, with the no-prefill gate
     /// already applied. Same construction guarantee as [`Self::structured_history`].
-    fn plain_history<'m>(
+    fn plain_history(
         &self,
-        messages: &'m [Message],
-        thinking_param: Option<&types::ThinkingParam>,
-    ) -> (Option<Vec<SystemContentBlock>>, GatedPlainHistory<'m>) {
+        messages: &[Message],
+        thinking_param: Option<&BetaThinkingConfigParam>,
+    ) -> (Option<Vec<BetaTextBlockParam>>, GatedPlainHistory) {
         use self::request::split_messages;
 
         let (system, mut chat_messages) = split_messages(messages);
@@ -1513,101 +1596,73 @@ impl ClaudeProvider {
         (system_blocks, GatedPlainHistory::new(chat_messages))
     }
 
-    /// Body and `anthropic-beta` value of a tool request, as `chat_with_tools[_stream]` sends it.
-    fn tool_request_parts(
+    /// Params of a tool request, as `chat_with_tools[_stream]` and the keepalive ping send it.
+    fn tool_params(
+        &self,
+        history: &GatedStructuredHistory,
+        system: Option<Vec<BetaTextBlockParam>>,
+        thinking: ThinkingRequest,
+        api_tools: Vec<BetaToolUnion>,
+    ) -> MessageCreateParams {
+        let has_tools = !api_tools.is_empty();
+        let mut params = self.message_params(history, system, thinking, has_tools);
+        params.tools = Some(api_tools);
+        if let Some(context_management) = self.context_management() {
+            params.context_management = Nullable::Some(context_management);
+        }
+        params
+    }
+
+    /// The params a request with `messages` and `tools` would send, for the debug dump.
+    fn debug_params(
         &self,
         messages: &[Message],
         tools: &[ToolDefinition],
-        stream: bool,
-    ) -> Result<(serde_json::Value, Option<String>), serde_json::Error> {
-        let ThinkingRequest {
-            thinking: thinking_param,
-            output_config,
-        } = self.thinking_request();
+    ) -> Result<MessageCreateParams, LlmError> {
+        if tools.is_empty() {
+            return Ok(self.request_params(messages));
+        }
+        let thinking = self.thinking_request();
         // The real request logs a prefix divergence; the dump must not log it a second time.
         let GuardedHistory {
             system, history, ..
         } = tracing::subscriber::with_default(tracing::subscriber::NoSubscriber::default(), || {
-            self.guarded_history(messages, thinking_param.as_ref(), tools)
+            self.guarded_history(messages, thinking.thinking.as_ref(), tools)
         });
-        let api_tools = self.get_or_build_api_tools(tools);
-        let body = ToolRequestBody {
-            model: &self.model,
-            max_tokens: self.max_tokens,
-            system,
-            messages: &history,
-            tools: &api_tools,
-            stream,
-            thinking: thinking_param,
-            output_config,
-            context_management: self.context_management(),
-            speed: self.speed_wire(),
-        };
-        Ok((serde_json::to_value(&body)?, self.beta_header(true)))
+        let api_tools = self.get_or_build_api_tools(tools)?;
+        Ok(self.tool_params(&history, system, thinking, api_tools))
     }
 
-    fn request_parts(
-        &self,
-        messages: &[Message],
-        stream: bool,
-    ) -> Result<(serde_json::Value, Option<String>), serde_json::Error> {
-        let ThinkingRequest {
-            thinking: thinking_param,
-            output_config,
-        } = self.thinking_request();
+    /// Params of a `chat`/`chat_stream` request.
+    fn request_params(&self, messages: &[Message]) -> MessageCreateParams {
+        let thinking = self.thinking_request();
 
         if Self::has_image_parts(messages) {
-            let (system_blocks, chat_messages) = self.structured_history(
+            let (system, history) = self.structured_history(
                 messages,
-                thinking_param.as_ref(),
+                thinking.thinking.as_ref(),
                 0,
                 DirectiveRendering::UserText,
             );
-            let beta = self.beta_header(false);
-            let body = VisionRequestBody {
-                model: &self.model,
-                max_tokens: self.max_tokens,
-                system: system_blocks,
-                messages: &chat_messages,
-                stream,
-                thinking: thinking_param,
-                output_config,
-                context_management: None,
-                speed: self.speed_wire(),
-            };
-            return Ok((serde_json::to_value(&body)?, beta));
+            return self.message_params(&history, system, thinking, false);
         }
 
-        let (system_blocks, chat_messages) = self.plain_history(messages, thinking_param.as_ref());
-        let beta = self.beta_header(false);
-        let body = RequestBody {
-            model: &self.model,
-            max_tokens: self.max_tokens,
-            system: system_blocks,
-            messages: &chat_messages,
-            stream,
-            thinking: thinking_param,
-            output_config,
-            context_management: None,
-            speed: self.speed_wire(),
-        };
-
-        Ok((serde_json::to_value(&body)?, beta))
+        let (system, history) = self.plain_history(messages, thinking.thinking.as_ref());
+        self.message_params(&history, system, thinking, false)
     }
 
     /// Reqwest request used by the request-shape tests.
     #[cfg(test)]
-    #[expect(
-        clippy::expect_used,
-        reason = "the request DTOs hold only string-keyed maps and always serialize"
-    )]
     fn build_request(&self, messages: &[Message], stream: bool) -> reqwest::RequestBuilder {
-        let (body, beta) = self
-            .request_parts(messages, stream)
-            .expect("claude request serializes");
+        let params = self.request_params(messages);
         let mut req = reqwest::Client::new().post("http://claude.invalid/v1/messages");
-        if let Some(b) = beta {
-            req = req.header("anthropic-beta", b);
+        if let Some(betas) = &params.betas {
+            let list: Vec<&str> = betas.iter().map(AnthropicBeta::as_str).collect();
+            req = req.header("anthropic-beta", list.join(","));
+        }
+        let mut body = serde_json::to_value(&params).expect("claude request serializes");
+        if stream {
+            body["stream"] = true.into();
         }
         req.header("content-type", "application/json").json(&body)
     }
@@ -1615,13 +1670,12 @@ impl ClaudeProvider {
     /// POST a non-streaming body through the SDK transport.
     async fn post_sdk(
         &self,
-        body: &serde_json::Value,
-        beta: Option<&str>,
+        params: Box<MessageCreateParams>,
     ) -> Result<Result<ClaudeReply, (reqwest::StatusCode, String)>, LlmError> {
         let posted = self
             .transport
             .post(
-                transport::params(body, beta)?,
+                params,
                 &Attempt {
                     usage: Some(&self.usage),
                     status: self.status_tx.as_ref(),
@@ -1652,8 +1706,10 @@ impl ClaudeProvider {
     #[tracing::instrument(name = "llm.claude.send_request", skip_all)]
     async fn send_request(&self, messages: &[Message]) -> Result<String, LlmError> {
         loop {
-            let (body, beta) = self.request_parts(messages, false)?;
-            let resp = match self.post_sdk(&body, beta.as_deref()).await? {
+            let resp = match self
+                .post_sdk(Box::new(self.request_params(messages)))
+                .await?
+            {
                 Ok(resp) => resp,
                 Err((status, text)) => {
                     if self.handle_beta_rejection(status, &text, "") {
@@ -1696,35 +1752,18 @@ impl ClaudeProvider {
         messages: &[Message],
         tools: &[ToolDefinition],
     ) -> Result<crate::sse::ToolSseStream, LlmError> {
-        let api_tools = self.get_or_build_api_tools(tools);
-        let has_tools = !tools.is_empty();
+        let api_tools = self.get_or_build_api_tools(tools)?;
         self.usage.clear_response();
 
         loop {
-            let ThinkingRequest {
-                thinking: thinking_param,
-                output_config,
-            } = self.thinking_request();
+            let thinking = self.thinking_request();
             let GuardedHistory {
                 system,
                 history,
                 guard,
-            } = self.guarded_history(messages, thinking_param.as_ref(), tools);
-            let body = ToolRequestBody {
-                model: &self.model,
-                max_tokens: self.max_tokens,
-                system,
-                messages: &history,
-                tools: &api_tools,
-                stream: true,
-                thinking: thinking_param,
-                output_config,
-                context_management: self.context_management(),
-                speed: self.speed_wire(),
-            };
-            let beta = self.beta_header(has_tools);
-            let body_json = serde_json::to_value(&body)?;
-            let events = match self.open_stream(&body_json, beta.as_deref()).await? {
+            } = self.guarded_history(messages, thinking.thinking.as_ref(), tools);
+            let params = Box::new(self.tool_params(&history, system, thinking, api_tools.clone()));
+            let events = match self.open_stream(params).await? {
                 Ok(events) => events,
                 Err((status, text)) => {
                     if self.handle_beta_rejection(status, &text, "tool stream")
@@ -1766,61 +1805,47 @@ impl ClaudeProvider {
         tool: &ToolDefinition,
         mode: TypedToolMode,
     ) -> Result<Option<serde_json::Value>, LlmError> {
-        let api_tool = AnthropicTool {
-            name: tool.name.as_str(),
-            description: &tool.description,
-            input_schema: &tool.parameters,
-        };
-        let ThinkingRequest {
-            thinking: thinking_param,
-            output_config,
-        } = self.thinking_request();
+        let api_tool = api_tool(
+            tool.name.as_str(),
+            tool.description.clone(),
+            &tool.parameters,
+        )?;
+        let thinking = self.thinking_request();
         let (mut system_blocks, chat_messages) = self.structured_history(
             messages,
-            thinking_param.as_ref(),
+            thinking.thinking.as_ref(),
             0,
             DirectiveRendering::UserText,
         );
-        let tool_choice =
-            match mode {
-                TypedToolMode::Forced => ToolChoice::Tool {
-                    name: tool.name.as_str(),
-                },
-                TypedToolMode::Auto => {
-                    system_blocks.get_or_insert_with(Vec::new).push(SystemContentBlock {
-                    block_type: "text",
-                    text: format!(
-                        "You must answer by calling the `{}` tool exactly once; do not reply \
-                         with plain text.",
-                        tool.name.as_str()
-                    ),
-                    cache_control: None,
-                });
-                    ToolChoice::Auto
-                }
-            };
-        let mut body = TypedToolRequestBody {
-            model: &self.model,
-            max_tokens: self.max_tokens,
-            system: system_blocks,
-            messages: &chat_messages,
-            tools: &[api_tool],
-            tool_choice,
-            thinking: thinking_param,
-            output_config,
-            context_management: None,
-            speed: self.speed_wire(),
+        let tool_choice = match mode {
+            TypedToolMode::Forced => {
+                BetaToolChoice::Tool(BetaToolChoiceTool::new(tool.name.as_str()))
+            }
+            TypedToolMode::Auto => {
+                system_blocks
+                    .get_or_insert_with(Vec::new)
+                    .push(system_block(
+                        format!(
+                            "You must answer by calling the `{}` tool exactly once; do not \
+                             reply with plain text.",
+                            tool.name.as_str()
+                        ),
+                        None,
+                    ));
+                BetaToolChoice::Auto(BetaToolChoiceAuto::new())
+            }
         };
+        let mut params =
+            Box::new(self.message_params(&chat_messages, system_blocks, thinking, true));
+        params.tools = Some(vec![BetaToolUnion::from(api_tool)]);
+        params.tool_choice = Some(tool_choice);
         loop {
-            let beta = self.beta_header(true);
-            let resp = match self
-                .post_sdk(&serde_json::to_value(&body)?, beta.as_deref())
-                .await?
-            {
+            self.apply_betas(&mut params, true);
+            let resp = match self.post_sdk(params.clone()).await? {
                 Ok(resp) => resp,
                 Err((status, text)) => {
                     if self.handle_beta_rejection(status, &text, "typed") {
-                        body.thinking = self.build_thinking_param().0;
+                        params.thinking = self.build_thinking_param().0;
                         continue;
                     }
                     crate::http::log_api_error_body("claude", status, &text);
@@ -1837,7 +1862,7 @@ impl ClaudeProvider {
                 resp.stop_details.as_ref(),
             )?;
             return Ok(resp.content.into_iter().find_map(|block| match block {
-                AnthropicContentBlock::ToolUse { input, .. } => Some(input),
+                ReplyBlock::ToolUse { input, .. } => Some(input),
                 _ => None,
             }));
         }
@@ -1868,55 +1893,42 @@ impl ClaudeProvider {
         messages: &[Message],
         schema: serde_json::Value,
     ) -> Result<String, LlmError> {
-        let ThinkingRequest {
-            thinking: thinking_param,
-            output_config,
-        } = self.thinking_request();
+        let mut thinking = self.thinking_request();
         let (system_blocks, chat_messages) = self.structured_history(
             messages,
-            thinking_param.as_ref(),
+            thinking.thinking.as_ref(),
             0,
             DirectiveRendering::UserText,
         );
-        let mut output_config = output_config.unwrap_or(OutputConfig {
-            effort: None,
-            format: None,
-        });
-        output_config.format = Some(OutputFormat::JsonSchema { schema });
-        let body = StructuredTextRequestBody {
-            model: &self.model,
-            max_tokens: self.max_tokens,
-            system: system_blocks,
-            messages: &chat_messages,
-            thinking: thinking_param,
-            output_config,
-            speed: self.speed_wire(),
-        };
+        let output_config = thinking
+            .output_config
+            .take()
+            .unwrap_or_default()
+            .format(BetaJsonOutputFormat::new(schema));
+        thinking.output_config = Some(output_config);
+        let params = Box::new(self.message_params(&chat_messages, system_blocks, thinking, false));
         let mut resent = None;
-        let result = self.send_structured_text(body, &mut resent).await;
+        let result = self.send_structured_text(params, &mut resent).await;
         self.restore_resent_usage(resent);
         result
     }
 
-    /// Send `body` until a response passes schema enforcement or the call fails.
+    /// Send `params` until a response passes schema enforcement or the call fails.
     ///
     /// `resent` collects what the attempts that were resent have been billed.
     async fn send_structured_text(
         &self,
-        mut body: StructuredTextRequestBody<'_>,
+        mut params: Box<MessageCreateParams>,
         resent: &mut Option<ResentAttempts>,
     ) -> Result<String, LlmError> {
         let mut schema_retries_left = STRUCTURED_SCHEMA_RETRIES;
         loop {
-            let beta = self.beta_header(false);
-            let resp = match self
-                .post_sdk(&serde_json::to_value(&body)?, beta.as_deref())
-                .await?
-            {
+            self.apply_betas(&mut params, false);
+            let resp = match self.post_sdk(params.clone()).await? {
                 Ok(resp) => resp,
                 Err((status, text)) => {
                     if self.handle_beta_rejection(status, &text, "structured") {
-                        body.thinking = self.build_thinking_param().0;
+                        params.thinking = self.build_thinking_param().0;
                         continue;
                     }
                     crate::http::log_api_error_body("claude", status, &text);
@@ -1951,7 +1963,7 @@ impl ClaudeProvider {
                 .into_iter()
                 .rev()
                 .find_map(|block| match block {
-                    AnthropicContentBlock::Text { text, .. } => Some(text),
+                    ReplyBlock::Text(text) => Some(text),
                     _ => None,
                 })
                 .unwrap_or_default());
@@ -1964,8 +1976,10 @@ impl ClaudeProvider {
         messages: &[Message],
     ) -> Result<EventStream<BetaMessageStreamEvent>, LlmError> {
         loop {
-            let (body, beta) = self.request_parts(messages, true)?;
-            match self.open_stream(&body, beta.as_deref()).await? {
+            match self
+                .open_stream(Box::new(self.request_params(messages)))
+                .await?
+            {
                 Ok(events) => return Ok(events),
                 Err((status, text)) => {
                     if self.handle_beta_rejection(status, &text, "streaming") {
@@ -1981,14 +1995,13 @@ impl ClaudeProvider {
     /// Open a streaming request through the SDK transport.
     async fn open_stream(
         &self,
-        body: &serde_json::Value,
-        beta: Option<&str>,
+        params: Box<MessageCreateParams>,
     ) -> Result<Result<EventStream<BetaMessageStreamEvent>, (reqwest::StatusCode, String)>, LlmError>
     {
         let streamed = self
             .transport
             .post_stream(
-                transport::params(body, beta)?,
+                params,
                 &Attempt {
                     usage: Some(&self.usage),
                     status: self.status_tx.as_ref(),
@@ -2181,20 +2194,21 @@ impl LlmProvider for ClaudeProvider {
         tools: &[ToolDefinition],
         stream: bool,
     ) -> serde_json::Value {
-        let parts = if tools.is_empty() {
-            self.request_parts(messages, stream)
-        } else {
-            self.tool_request_parts(messages, tools, stream)
-        };
-        match parts {
-            Ok((mut body, beta)) => {
-                if let (Some(beta), Some(object)) = (beta, body.as_object_mut()) {
-                    object.insert("anthropic-beta".to_owned(), beta.into());
+        let params = self.debug_params(messages, tools);
+        let dump = params.and_then(|params| {
+            let mut body = serde_json::to_value(&params)?;
+            if let Some(object) = body.as_object_mut() {
+                if stream {
+                    object.insert("stream".to_owned(), true.into());
                 }
-                body
+                if let Some(betas) = &params.betas {
+                    let list: Vec<&str> = betas.iter().map(AnthropicBeta::as_str).collect();
+                    object.insert("anthropic-beta".to_owned(), list.join(",").into());
+                }
             }
-            Err(e) => serde_json::json!({ "serialization_error": e.to_string() }),
-        }
+            Ok(body)
+        });
+        dump.unwrap_or_else(|e| serde_json::json!({ "serialization_error": e.to_string() }))
     }
 
     #[tracing::instrument(
@@ -2207,36 +2221,17 @@ impl LlmProvider for ClaudeProvider {
         messages: &[Message],
         tools: &[ToolDefinition],
     ) -> Result<ChatResponse, LlmError> {
-        let api_tools = self.get_or_build_api_tools(tools);
-        let has_tools = !tools.is_empty();
+        let api_tools = self.get_or_build_api_tools(tools)?;
 
         loop {
-            let ThinkingRequest {
-                thinking: thinking_param,
-                output_config,
-            } = self.thinking_request();
+            let thinking = self.thinking_request();
             let GuardedHistory {
                 system,
                 history,
                 guard,
-            } = self.guarded_history(messages, thinking_param.as_ref(), tools);
-            let body = ToolRequestBody {
-                model: &self.model,
-                max_tokens: self.max_tokens,
-                system,
-                messages: &history,
-                tools: &api_tools,
-                stream: false,
-                thinking: thinking_param,
-                output_config,
-                context_management: self.context_management(),
-                speed: self.speed_wire(),
-            };
-            let beta = self.beta_header(has_tools);
-            let resp = match self
-                .post_sdk(&serde_json::to_value(&body)?, beta.as_deref())
-                .await?
-            {
+            } = self.guarded_history(messages, thinking.thinking.as_ref(), tools);
+            let params = Box::new(self.tool_params(&history, system, thinking, api_tools.clone()));
+            let resp = match self.post_sdk(params).await? {
                 Ok(resp) => resp,
                 Err((status, text)) => {
                     if self.handle_beta_rejection(status, &text, "tool use")
@@ -2290,44 +2285,22 @@ impl LlmProvider for ClaudeProvider {
     ) -> Result<crate::provider::KeepaliveOutcome, LlmError> {
         use crate::provider::{KeepaliveOutcome, KeepaliveSkip};
 
-        let api_tools = self.get_or_build_api_tools(&req.tools);
-        let ThinkingRequest {
-            thinking: thinking_param,
-            output_config,
-        } = self.thinking_request();
-        let max_tokens = crate::provider::keepalive_output_cap(
-            thinking_param.as_ref().and_then(|t| t.budget_tokens),
-        );
+        let api_tools = self.get_or_build_api_tools(&req.tools)?;
+        let thinking = self.thinking_request();
+        let max_tokens = crate::provider::keepalive_output_cap(thinking.budget_tokens());
         let GuardedHistory {
             system, history, ..
-        } = self.guarded_history(&req.messages, thinking_param.as_ref(), &req.tools);
-        let body = ToolRequestBody {
-            model: &self.model,
-            max_tokens,
-            system,
-            messages: &history,
-            tools: &api_tools,
-            stream: false,
-            thinking: thinking_param,
-            output_config,
-            context_management: self.context_management(),
-            speed: self.speed_wire(),
-        };
+        } = self.guarded_history(&req.messages, thinking.thinking.as_ref(), &req.tools);
+        let mut params = Box::new(self.tool_params(&history, system, thinking, api_tools));
+        params.max_tokens = i64::from(max_tokens);
         // Same conservative estimate as `cache_min_tokens` (1 token ~ 4 bytes).
-        let estimated_tokens = serde_json::to_vec(&body).map_or(0, |b| b.len() / 4);
+        let estimated_tokens = serde_json::to_vec(&params).map_or(0, |b| b.len() / 4);
         if estimated_tokens < cache::cache_min_tokens(&self.model) {
             return Ok(KeepaliveOutcome::Skipped(KeepaliveSkip::BelowMinCacheable));
         }
-        let beta = self.beta_header(!req.tools.is_empty());
         // No usage tracker, status channel or retries: a ping must leave no trace on the
         // provider and the service owns back-off.
-        let posted = self
-            .transport
-            .post_once(transport::params(
-                &serde_json::to_value(&body)?,
-                beta.as_deref(),
-            )?)
-            .await?;
+        let posted = self.transport.post_once(params).await?;
         let resp = match self.decode_posted(posted)? {
             Ok(resp) => resp,
             Err((status, text)) => {

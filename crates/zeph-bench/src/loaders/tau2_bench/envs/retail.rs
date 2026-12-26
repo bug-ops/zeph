@@ -21,7 +21,7 @@ use zeph_tools::registry::ToolDef;
 use crate::error::BenchError;
 use crate::loaders::tau2_bench::data::Action;
 
-use super::{ActionTrace, RecordedToolCall, SnapshotableEnv};
+use super::{ActionTrace, RecordedToolCall, SnapshotableEnv, eval_expr, lock};
 
 // ─── State types ────────────────────────────────────────────────────────────
 
@@ -173,7 +173,7 @@ impl RetailEnv {
 
 impl SnapshotableEnv for RetailEnv {
     fn state_snapshot(&self) -> serde_json::Value {
-        let state = self.state.lock().expect("state mutex poisoned").clone();
+        let state = lock(&self.state).clone();
         serde_json::to_value(&state).unwrap_or(serde_json::Value::Null)
     }
 }
@@ -227,7 +227,7 @@ impl ToolExecutor for RetailEnv {
     async fn execute_tool_call(&self, call: &ToolCall) -> Result<Option<ToolOutput>, ToolError> {
         // Record before dispatching (lock held only for push, never across .await).
         {
-            let mut t = self.trace.lock().expect("trace mutex poisoned");
+            let mut t = lock(&self.trace);
             t.push(RecordedToolCall::from_tool_call(call));
         }
 
@@ -330,7 +330,7 @@ impl RetailEnv {
     ) -> Result<String, ToolError> {
         let order_id = params_str(params, "order_id")?;
         let reason = params_str(params, "reason")?;
-        let mut state = self.state.lock().expect("state mutex poisoned");
+        let mut state = lock(&self.state);
         let order = state
             .orders
             .get_mut(order_id)
@@ -356,7 +356,7 @@ impl RetailEnv {
         let item_ids = params_str_list(params, "item_ids")?;
         let new_item_ids = params_str_list(params, "new_item_ids")?;
         let payment_method_id = params_str(params, "payment_method_id")?;
-        let mut state = self.state.lock().expect("state mutex poisoned");
+        let mut state = lock(&self.state);
         let order = state
             .orders
             .get_mut(order_id)
@@ -391,7 +391,7 @@ impl RetailEnv {
         params: &serde_json::Map<String, serde_json::Value>,
     ) -> Result<String, ToolError> {
         let email = params_str(params, "email")?;
-        let state = self.state.lock().expect("state mutex poisoned");
+        let state = lock(&self.state);
         let user = state
             .users
             .values()
@@ -409,7 +409,7 @@ impl RetailEnv {
         let first = params_str(params, "first_name")?;
         let last = params_str(params, "last_name")?;
         let zip = params_str(params, "zip")?;
-        let state = self.state.lock().expect("state mutex poisoned");
+        let state = lock(&self.state);
         let user = state
             .users
             .values()
@@ -429,7 +429,7 @@ impl RetailEnv {
         params: &serde_json::Map<String, serde_json::Value>,
     ) -> Result<String, ToolError> {
         let order_id = params_str(params, "order_id")?;
-        let state = self.state.lock().expect("state mutex poisoned");
+        let state = lock(&self.state);
         let order = state
             .orders
             .get(order_id)
@@ -444,7 +444,7 @@ impl RetailEnv {
         params: &serde_json::Map<String, serde_json::Value>,
     ) -> Result<String, ToolError> {
         let product_id = params_str(params, "product_id")?;
-        let state = self.state.lock().expect("state mutex poisoned");
+        let state = lock(&self.state);
         let product = state
             .products
             .get(product_id)
@@ -459,7 +459,7 @@ impl RetailEnv {
         params: &serde_json::Map<String, serde_json::Value>,
     ) -> Result<String, ToolError> {
         let item_id = params_str(params, "item_id")?;
-        let state = self.state.lock().expect("state mutex poisoned");
+        let state = lock(&self.state);
         // Items (variants) are nested inside each product's `variants` map.
         for product in state.products.values() {
             if let Some(variants) = product.get("variants").and_then(|v| v.as_object())
@@ -478,7 +478,7 @@ impl RetailEnv {
         params: &serde_json::Map<String, serde_json::Value>,
     ) -> Result<String, ToolError> {
         let user_id = params_str(params, "user_id")?;
-        let state = self.state.lock().expect("state mutex poisoned");
+        let state = lock(&self.state);
         let user = state
             .users
             .get(user_id)
@@ -489,7 +489,7 @@ impl RetailEnv {
     }
 
     fn handle_list_all_product_types(&self) -> String {
-        let state = self.state.lock().expect("state mutex poisoned");
+        let state = lock(&self.state);
         let names: Vec<&str> = state
             .products
             .values()
@@ -509,7 +509,7 @@ impl RetailEnv {
         let state_str = params_str(params, "state")?.to_owned();
         let zip = params_str(params, "zip")?.to_owned();
         let country = params_str(params, "country")?.to_owned();
-        let mut state = self.state.lock().expect("state mutex poisoned");
+        let mut state = lock(&self.state);
         let order = state
             .orders
             .get_mut(order_id)
@@ -540,7 +540,7 @@ impl RetailEnv {
         let item_ids = params_str_list(params, "item_ids")?;
         let new_item_ids = params_str_list(params, "new_item_ids")?;
         let payment_method_id = params_str(params, "payment_method_id")?;
-        let mut state = self.state.lock().expect("state mutex poisoned");
+        let mut state = lock(&self.state);
         let order = state
             .orders
             .get_mut(order_id)
@@ -573,7 +573,7 @@ impl RetailEnv {
     ) -> Result<String, ToolError> {
         let order_id = params_str(params, "order_id")?;
         let payment_method_id = params_str(params, "payment_method_id")?;
-        let state = self.state.lock().expect("state mutex poisoned");
+        let state = lock(&self.state);
         let order = state
             .orders
             .get(order_id)
@@ -601,7 +601,7 @@ impl RetailEnv {
         let state_str = params_str(params, "state")?.to_owned();
         let zip = params_str(params, "zip")?.to_owned();
         let country = params_str(params, "country")?.to_owned();
-        let mut state = self.state.lock().expect("state mutex poisoned");
+        let mut state = lock(&self.state);
         let user = state
             .users
             .get_mut(user_id)
@@ -626,7 +626,7 @@ impl RetailEnv {
         let order_id = params_str(params, "order_id")?;
         let item_ids = params_str_list(params, "item_ids")?;
         let payment_method_id = params_str(params, "payment_method_id")?;
-        let mut state = self.state.lock().expect("state mutex poisoned");
+        let mut state = lock(&self.state);
         let order = state
             .orders
             .get_mut(order_id)
@@ -652,42 +652,6 @@ impl RetailEnv {
             "order_id={order_id} returned={item_ids:?} refund={refund:.2} payment_method_id={payment_method_id}"
         ))
     }
-}
-
-/// Minimal expression evaluator for `calculate` (handles +, -, *, / on f64).
-fn eval_expr(expr: &str) -> String {
-    // Simple left-to-right evaluation without precedence for MVP.
-    // Handles: "1 + 2", "10 * 3.5", "100 / 4 - 5".
-    let tokens: Vec<&str> = expr.split_whitespace().collect();
-    if tokens.is_empty() {
-        return "NaN".into();
-    }
-    let mut result: f64 = match tokens[0].parse() {
-        Ok(v) => v,
-        Err(_) => return "NaN".into(),
-    };
-    let mut i = 1;
-    while i + 1 < tokens.len() {
-        let op = tokens[i];
-        let right: f64 = match tokens[i + 1].parse() {
-            Ok(v) => v,
-            Err(_) => return "NaN".into(),
-        };
-        match op {
-            "+" => result += right,
-            "-" => result -= right,
-            "*" => result *= right,
-            "/" => {
-                if right == 0.0 {
-                    return "division by zero".into();
-                }
-                result /= right;
-            }
-            _ => return format!("unknown op: {op}"),
-        }
-        i += 2;
-    }
-    format!("{result}")
 }
 
 #[cfg(test)]

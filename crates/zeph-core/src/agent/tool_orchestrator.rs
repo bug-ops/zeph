@@ -4,7 +4,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::time::Duration;
 
-use zeph_common::text::truncate_to_bytes_ref;
+use zeph_common::text::{ByteLimit, truncate_to_bytes_ref};
 use zeph_tools::{
     OverflowConfig, ResultCacheConfig, TafcConfig, ToolResultCache, UtilityScorer,
     UtilityScoringConfig,
@@ -82,7 +82,7 @@ pub(crate) struct ToolOrchestrator {
 /// Used by both `RepeatWindow::push` and `RepeatWindow::is_repeat` to ensure stored and
 /// queried names always match when the original name exceeds the limit.
 fn truncate_tool_name(name: &str) -> &str {
-    const MAX_TOOL_NAME_BYTES: usize = 256;
+    const MAX_TOOL_NAME_BYTES: ByteLimit = ByteLimit::new(256);
     truncate_to_bytes_ref(name, MAX_TOOL_NAME_BYTES)
 }
 
@@ -412,11 +412,9 @@ impl ToolOrchestrator {
 
     /// Returns `true` if the last `DOOM_LOOP_WINDOW` hashes are identical.
     pub(super) fn is_doom_loop(&self) -> bool {
-        if self.doom_loop_history.len() < DOOM_LOOP_WINDOW {
-            return false;
-        }
-        let recent = &self.doom_loop_history[self.doom_loop_history.len() - DOOM_LOOP_WINDOW..];
-        recent.array_windows::<2>().all(|[a, b]| a == b)
+        self.doom_loop_history
+            .last_chunk::<DOOM_LOOP_WINDOW>()
+            .is_some_and(|recent| recent.array_windows::<2>().all(|[a, b]| a == b))
     }
 }
 

@@ -1332,12 +1332,14 @@ fn print_graph_ingest_report(report: &zeph_memory::graph::ingest::IngestReport) 
                 flag
             );
         }
-        if total_edges > 0 {
+        if total_edges > 0
+            && let Some(hub) = report.hub_degree.first()
+        {
             #[expect(
                 clippy::cast_precision_loss,
                 reason = "top_pct uses approximate floating-point values for ranking, display, or telemetry, where integer precision is not part of the contract"
             )]
-            let top_pct = (report.hub_degree[0].degree as f64 / total_edges as f64) * 100.0;
+            let top_pct = (hub.degree as f64 / total_edges as f64) * 100.0;
             let health = if top_pct <= HUB_DEGREE_THRESHOLD_PCT {
                 "PASS"
             } else {
@@ -1931,7 +1933,10 @@ async fn handle_status(config_path: Option<&Path>) -> anyhow::Result<()> {
 
     let mut current_batch = String::new();
     for row in &rows {
-        let batch_short = zeph_common::text::truncate_to_bytes_ref(&row.import_batch_id, 8);
+        let batch_short = zeph_common::text::truncate_to_bytes_ref(
+            &row.import_batch_id,
+            zeph_common::text::ByteLimit::new(8),
+        );
         let uri_display = truncate_uri(&row.source_uri, 55);
 
         if current_batch != row.import_batch_id {

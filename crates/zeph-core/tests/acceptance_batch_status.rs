@@ -2,7 +2,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Acceptance test for #7366: `/status` includes the calls still waiting in the usage queue.
 #![recursion_limit = "256"]
-#![expect(clippy::unwrap_used, reason = "fixture failures fail the test")]
 
 #[expect(dead_code, reason = "shared fixtures, only some are used here")]
 mod billing_common;

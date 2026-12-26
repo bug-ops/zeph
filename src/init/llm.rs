@@ -283,7 +283,7 @@ pub(super) fn step_llm_provider(state: &mut WizardState, use_age: bool) -> anyho
             state.model = Some(
                 Input::new()
                     .with_prompt("Model name")
-                    .default("gemini-2.0-flash".into())
+                    .default(zeph_config::providers::DEFAULT_GEMINI_MODEL.into())
                     .interact_text()?,
             );
             let thinking_opts = [
@@ -534,7 +534,7 @@ fn pick_hex_key() -> anyhow::Result<Zeroizing<String>> {
                     .items(&items)
                     .default(0)
                     .interact()?;
-                key_names[idx].clone()
+                super::selected(&key_names, idx)?.clone()
             }
         };
         export_inferenced_key_hex(&key_name).map(Zeroizing::new)

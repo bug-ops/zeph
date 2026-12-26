@@ -88,7 +88,7 @@ async fn test_semantic_memory_sqlite_remember_recall_roundtrip() {
         query_sensitive_cost: false,
         five_signal: None,
         embed_timeout: std::time::Duration::from_secs(5),
-        graph_cancel: std::sync::Mutex::new(Vec::new()),
+        graph_cancel: parking_lot::Mutex::new(Vec::new()),
     };
 
     let cid = memory.sqlite().create_conversation().await.unwrap();
@@ -1005,7 +1005,7 @@ async fn remember_quality_gate_rejects_redundant_using_real_recent_embeddings() 
         query_sensitive_cost: false,
         five_signal: None,
         embed_timeout: std::time::Duration::from_secs(5),
-        graph_cancel: std::sync::Mutex::new(Vec::new()),
+        graph_cancel: parking_lot::Mutex::new(Vec::new()),
     };
 
     let cid = memory.sqlite.create_conversation().await.unwrap();
@@ -1141,11 +1141,11 @@ async fn goal_anchor_makes_causal_signal_non_neutral_in_recall() {
     let pool = memory.sqlite.pool().clone();
     let graph = Arc::new(GraphStore::new(pool.clone()));
     let config = FiveSignalConfig {
-        w_recency: 0.0,
-        w_relevance: 0.0,
-        w_frequency: 0.0,
-        w_causal: 1.0,
-        w_novelty: 0.0,
+        w_recency: const { zeph_config::NonNegativeF64::literal(0.0) },
+        w_relevance: const { zeph_config::NonNegativeF64::literal(0.0) },
+        w_frequency: const { zeph_config::NonNegativeF64::literal(0.0) },
+        w_causal: const { zeph_config::NonNegativeF64::literal(1.0) },
+        w_novelty: const { zeph_config::NonNegativeF64::literal(0.0) },
         ..FiveSignalConfig::default()
     };
     let runtime = crate::five_signal::FiveSignalRuntime::new(

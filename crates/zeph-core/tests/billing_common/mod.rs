@@ -90,6 +90,10 @@ impl FakeClaude {
     }
 }
 
+#[expect(
+    clippy::indexing_slicing,
+    reason = "test helper: a failure fails the test"
+)]
 fn serve(stream: &TcpStream, replies: &[Value], log: &Mutex<Vec<Value>>) {
     let mut reader = BufReader::new(stream);
     let mut length = 0;

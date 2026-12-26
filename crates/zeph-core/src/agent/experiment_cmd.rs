@@ -113,7 +113,10 @@ impl<C: Channel> Agent<C> {
                 let _ = write!(
                     msg,
                     "\nLast session: `{}` | {} experiments | {} accepted | best delta: {:.3}",
-                    zeph_common::text::truncate_to_bytes_ref(&summary.session_id, 11),
+                    zeph_common::text::truncate_to_bytes_ref(
+                        &summary.session_id,
+                        zeph_common::text::ByteLimit::new(11)
+                    ),
                     summary.total,
                     summary.accepted_count,
                     summary.best_delta,
@@ -157,7 +160,10 @@ impl<C: Channel> Agent<C> {
                 out,
                 "{:<8} {:<12} {:<20} {:<8.3} {:<8.3} {:<8.3} {:<8}",
                 r.id,
-                zeph_common::text::truncate_to_bytes_ref(&r.session_id, 11),
+                zeph_common::text::truncate_to_bytes_ref(
+                    &r.session_id,
+                    zeph_common::text::ByteLimit::new(11)
+                ),
                 r.parameter,
                 r.delta,
                 r.baseline_score,
@@ -185,7 +191,10 @@ impl<C: Channel> Agent<C> {
                      - Delta: `{:.3}` ({:.3} → {:.3})\n\
                      - Source: `{}`\n\
                      - At: {}",
-                    zeph_common::text::truncate_to_bytes_ref(&r.session_id, 11),
+                    zeph_common::text::truncate_to_bytes_ref(
+                        &r.session_id,
+                        zeph_common::text::ByteLimit::new(11)
+                    ),
                     r.parameter,
                     r.delta,
                     r.baseline_score,
@@ -243,7 +252,10 @@ impl<C: Channel> Agent<C> {
                         format!(
                             "Experiment session `{}` complete: {}/{} accepted, \
                                  baseline {:.3} → {:.3} (improvement {:.3}), {wall_secs:.1}s{}",
-                            zeph_common::text::truncate_to_bytes_ref(&report.session_id, 8),
+                            zeph_common::text::truncate_to_bytes_ref(
+                                &report.session_id,
+                                zeph_common::text::ByteLimit::new(8)
+                            ),
                             accepted,
                             report.results.len(),
                             report.baseline_score,

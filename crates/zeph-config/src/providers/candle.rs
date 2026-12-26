@@ -8,14 +8,15 @@
 //! sampling parameters ([`GenerationParams`]) and device/source selectors.
 
 use crate::fraction::UnitUpperClosed64;
+use crate::{NonNegativeF32, NonNegativeF64};
 use serde::{Deserialize, Serialize};
 
 fn default_chat_template() -> String {
     "chatml".into()
 }
 
-fn default_temperature() -> f64 {
-    0.7
+fn default_temperature() -> NonNegativeF64 {
+    const { NonNegativeF64::literal(0.7) }
 }
 
 fn default_max_tokens() -> usize {
@@ -26,8 +27,8 @@ fn default_seed() -> u64 {
     42
 }
 
-fn default_repeat_penalty() -> f32 {
-    1.1
+fn default_repeat_penalty() -> NonNegativeF32 {
+    const { NonNegativeF32::literal(1.1) }
 }
 
 fn default_repeat_last_n() -> usize {
@@ -136,7 +137,7 @@ impl std::fmt::Debug for CandleConfig {
 pub struct GenerationParams {
     /// Sampling temperature. Higher values produce more creative outputs. Default: `0.7`.
     #[serde(default = "default_temperature")]
-    pub temperature: f64,
+    pub temperature: NonNegativeF64,
     /// Nucleus sampling threshold. When set, tokens with cumulative probability above
     /// this value are excluded. Default: `None` (disabled).
     #[serde(default)]
@@ -154,7 +155,7 @@ pub struct GenerationParams {
     pub seed: u64,
     /// Repetition penalty applied during sampling. Default: `1.1`.
     #[serde(default = "default_repeat_penalty")]
-    pub repeat_penalty: f32,
+    pub repeat_penalty: NonNegativeF32,
     /// Number of last tokens to consider for the repetition penalty window. Default: `64`.
     #[serde(default = "default_repeat_last_n")]
     pub repeat_last_n: usize,

@@ -27,11 +27,12 @@ fn render_placeholder(frame: &mut Frame, area: Rect, theme: &crate::theme::Theme
         "plan · idle",
         theme.system_message.add_modifier(Modifier::BOLD),
     ));
-    let splits = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).split(area);
-    frame.render_widget(Paragraph::new(header), splits[0]);
+    let [header_area, body_area] =
+        Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(area);
+    frame.render_widget(Paragraph::new(header), header_area);
     let para = Paragraph::new("No active plan. Use /plan <goal> to create one.")
         .style(Style::default().fg(Color::DarkGray));
-    frame.render_widget(para, splits[1]);
+    frame.render_widget(para, body_area);
 }
 
 fn build_task_row(task: &crate::metrics::TaskSnapshotRow, tick: u8, ascii: bool) -> Row<'static> {
@@ -49,7 +50,10 @@ fn build_task_row(task: &crate::metrics::TaskSnapshotRow, tick: u8, ascii: bool)
     let title_display = if task.title.len() > 28 {
         format!(
             "{}…",
-            zeph_common::text::truncate_to_bytes_ref(&task.title, 27)
+            zeph_common::text::truncate_to_bytes_ref(
+                &task.title,
+                zeph_common::text::ByteLimit::new(27)
+            )
         )
     } else {
         task.title.clone()
@@ -76,7 +80,10 @@ fn build_task_row(task: &crate::metrics::TaskSnapshotRow, tick: u8, ascii: bool)
 
     let agent_display = task.agent.as_deref().map_or_default(|a| {
         if a.len() > 10 {
-            format!("{}…", zeph_common::text::truncate_to_bytes_ref(a, 9))
+            format!(
+                "{}…",
+                zeph_common::text::truncate_to_bytes_ref(a, zeph_common::text::ByteLimit::new(9))
+            )
         } else {
             a.to_owned()
         }
@@ -200,8 +207,9 @@ pub fn render(
         theme.system_message.add_modifier(Modifier::BOLD)
     };
     let header = Line::from(Span::styled(header_text, header_style));
-    let splits = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).split(area);
-    frame.render_widget(Paragraph::new(header), splits[0]);
+    let [header_area, table_area] =
+        Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(area);
+    frame.render_widget(Paragraph::new(header), header_area);
 
     let widths = [
         Constraint::Length(4),  // spinner or status icon (3 cells + 1 padding)
@@ -223,11 +231,11 @@ pub fn render(
 
     let mut rows = build_rows(snapshot, tick, ascii);
 
-    // The `Table` widget's own column header consumes 1 row of `splits[1]`; the rest is
+    // The `Table` widget's own column header consumes 1 row of `table_area`; the rest is
     // where `rows` render. `Table` silently drops rows beyond that budget with no visual
     // cue, so — matching `widgets::panel::render_lines`'s overflow convention (#6675 M2) —
     // truncate ourselves and replace the last visible row with a `+N more` indicator.
-    let capacity = usize::from(splits[1].height.saturating_sub(1));
+    let capacity = usize::from(table_area.height.saturating_sub(1));
     if rows.len() > capacity {
         let hidden = rows.len() - capacity + 1;
         rows.truncate(capacity);
@@ -251,7 +259,7 @@ pub fn render(
         .header(col_header)
         .column_spacing(1);
 
-    frame.render_widget(table, splits[1]);
+    frame.render_widget(table, table_area);
 }
 
 fn truncate_goal(goal: &str, max: usize) -> String {
@@ -260,7 +268,10 @@ fn truncate_goal(goal: &str, max: usize) -> String {
     } else {
         format!(
             "{}…",
-            zeph_common::text::truncate_to_bytes_ref(goal, max.saturating_sub(1))
+            zeph_common::text::truncate_to_bytes_ref(
+                goal,
+                zeph_common::text::ByteLimit::new(max.saturating_sub(1))
+            )
         )
     }
 }

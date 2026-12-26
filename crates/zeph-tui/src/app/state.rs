@@ -366,7 +366,9 @@ impl App {
             .iter()
             .position(|&n| n == self.theme_name.as_str())
             .unwrap_or(0);
-        let next = CYCLE[(pos + 1) % CYCLE.len()];
+        let Some(&next) = CYCLE.iter().cycle().nth(pos + 1) else {
+            return;
+        };
         if let Err(e) = self.apply_theme(next) {
             tracing::warn!("cycle_theme: failed to apply '{}': {e}", next);
         }

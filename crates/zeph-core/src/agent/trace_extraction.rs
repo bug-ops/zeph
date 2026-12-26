@@ -76,9 +76,9 @@ impl<C: Channel> super::Agent<C> {
 
         let max_turns = learning_cfg.trace_extraction_max_turns;
         let max_input_bytes = learning_cfg.trace_extraction_max_input_bytes;
-        let merge_threshold = learning_cfg.merge_threshold;
+        let merge_threshold = learning_cfg.merge_threshold.get();
         let merge_enabled = learning_cfg.skill_merge_enabled;
-        let dedup_threshold = learning_cfg.dedup_threshold;
+        let dedup_threshold = learning_cfg.dedup_threshold.get();
 
         let existing_meta: Vec<SkillMeta> = self
             .services

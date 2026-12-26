@@ -421,6 +421,10 @@ pub fn migrate_llm_to_providers(toml_src: &str) -> Result<MigrationResult, Migra
 
     if has_providers {
         // Mixed format — refuse to migrate, let the caller handle the error.
+        #[expect(
+            clippy::unwrap_used,
+            reason = "the constant message is not valid TOML, so `parse` always fails"
+        )]
         return Err(MigrateError::Parse(
             "cannot migrate: [[llm.providers]] already exists alongside legacy keys"
                 .parse::<toml_edit::DocumentMut>()
@@ -1087,13 +1091,17 @@ pub(crate) fn migrate_gonkagate_to_gonka(toml_src: &str) -> MigrationResult {
 
     for gonka_idx in indices {
         // Find the most recent [[...]] header at or before gonka_idx.
-        let header_idx = (0..=gonka_idx)
-            .rev()
-            .find(|&i| lines[i].starts_with("[["))
+        let header_idx = lines
+            .iter()
+            .take(gonka_idx + 1)
+            .rposition(|line| line.starts_with("[["))
             .unwrap_or(gonka_idx);
 
         // Skip if the comment is already present just before the header.
-        let already_marked = header_idx > 0 && lines[header_idx - 1].contains(MARKER);
+        let already_marked = header_idx
+            .checked_sub(1)
+            .and_then(|i| lines.get(i))
+            .is_some_and(|line| line.contains(MARKER));
         if already_marked {
             continue;
         }

@@ -219,12 +219,12 @@ impl<C: Channel> Agent<C> {
     /// Index of the unsent tail message that may carry a runtime note: the last non-`System`
     /// message, if it is an agent-visible `User` message with `ToolResult` parts and no note yet.
     fn runtime_note_target(&self) -> Option<usize> {
-        let idx = self
+        let (idx, msg) = self
             .msg
             .messages
             .iter()
-            .rposition(|m| m.role != Role::System)?;
-        let msg = &self.msg.messages[idx];
+            .enumerate()
+            .rfind(|(_, m)| m.role != Role::System)?;
         let eligible = msg.role == Role::User
             && msg.metadata.visibility.is_agent_visible()
             && msg
@@ -301,7 +301,12 @@ impl<C: Channel> Agent<C> {
 
         let part = MessagePart::RuntimeNote { text: text.clone() };
         let delta = self.runtime.metrics.token_counter.count_part_tokens(&part) as u64;
-        if self.msg.messages[idx].append_runtime_note(text) == NoteAppend::Appended {
+        #[expect(
+            clippy::indexing_slicing,
+            reason = "`idx` comes from `runtime_note_target` above and no message is removed since"
+        )]
+        let appended = self.msg.messages[idx].append_runtime_note(text);
+        if appended == NoteAppend::Appended {
             self.runtime.providers.cached_prompt_tokens = self
                 .runtime
                 .providers

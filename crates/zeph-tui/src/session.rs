@@ -286,6 +286,10 @@ impl SessionRegistry {
     ///
     /// Panics if the active slot is missing (invariant violation; cannot happen
     /// through the public API).
+    #[expect(
+        clippy::expect_used,
+        reason = "`active` is always a key of `slots`: `close` moves it away before removing a slot"
+    )]
     pub fn current(&self) -> &SessionSlot {
         self.slots
             .get(&self.active)
@@ -297,6 +301,10 @@ impl SessionRegistry {
     /// # Panics
     ///
     /// Panics if the active slot is missing (invariant violation).
+    #[expect(
+        clippy::expect_used,
+        reason = "`active` is always a key of `slots`: `close` moves it away before removing a slot"
+    )]
     pub fn current_mut(&mut self) -> &mut SessionSlot {
         self.slots
             .get_mut(&self.active)
@@ -322,12 +330,15 @@ impl SessionRegistry {
         if self.slots.len() <= 1 {
             return;
         }
-        let idx = self
+        let next = self
             .slots
-            .get_index_of(&self.active)
-            .expect("invariant: active slot exists");
-        let next_idx = (idx + 1) % self.slots.len();
-        self.active = *self.slots.get_index(next_idx).expect("valid index").0;
+            .keys()
+            .skip_while(|id| **id != self.active)
+            .nth(1)
+            .or_else(|| self.slots.keys().next());
+        if let Some(&next) = next {
+            self.active = next;
+        }
     }
 
     /// Focus the previous slot cyclically. Single-slot case: no-op (silent).
@@ -335,16 +346,15 @@ impl SessionRegistry {
         if self.slots.len() <= 1 {
             return;
         }
-        let idx = self
+        let previous = self
             .slots
-            .get_index_of(&self.active)
-            .expect("invariant: active slot exists");
-        let prev_idx = if idx == 0 {
-            self.slots.len() - 1
-        } else {
-            idx - 1
-        };
-        self.active = *self.slots.get_index(prev_idx).expect("valid index").0;
+            .keys()
+            .take_while(|id| **id != self.active)
+            .last()
+            .or_else(|| self.slots.keys().last());
+        if let Some(&previous) = previous {
+            self.active = previous;
+        }
     }
 
     /// Close the given slot. Returns `false` and does nothing if this is the last slot.

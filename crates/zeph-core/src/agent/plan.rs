@@ -1601,18 +1601,23 @@ impl<C: crate::channel::Channel> Agent<C> {
             .pending_graph
             .as_ref()
             .map(|g| g.id.to_string());
-        let mut taken = [0, 0];
+        let (mut taken_resumable, mut taken_other) = (0, 0);
         Ok(stored
             .iter()
             .filter(|g| Some(&g.id) != active.as_ref() && wanted(&g.status))
             .filter(|g| {
-                let shown = &mut taken[usize::from(is_resumable(&g.status))];
+                let shown = if is_resumable(&g.status) {
+                    &mut taken_resumable
+                } else {
+                    &mut taken_other
+                };
                 *shown += 1;
                 *shown <= STORED_PLANS_SHOWN
             })
             .map(|g| {
                 let goal = g.goal.lines().next().unwrap_or_default();
-                let goal = zeph_common::text::truncate_chars(goal, 80);
+                let goal =
+                    zeph_common::text::truncate_chars(goal, zeph_common::text::CharLimit::new(80));
                 format!("  - {} [{}] {goal}", g.id, g.status)
             })
             .collect())
@@ -1761,19 +1766,11 @@ impl<C: crate::channel::Channel> Agent<C> {
                     graph.status
                 );
             }
-            let graph = self
-                .services
-                .orchestration
-                .pending_graph
-                .take()
-                .expect("just checked Some");
             tracing::info!(graph_id = %graph.id, "resuming paused graph");
-            let msg = format!(
+            return format!(
                 "Resuming plan: {}\nUse `/plan confirm` to continue execution.",
                 graph.goal
             );
-            self.services.orchestration.pending_graph = Some(graph);
-            return msg;
         }
 
         // Path B: no active pending_graph — try disk rehydration.
@@ -1805,11 +1802,10 @@ impl<C: crate::channel::Channel> Agent<C> {
     ) -> Result<String, error::AgentError> {
         use zeph_orchestration::{GraphStatus, dag, topology::build_rev_adj};
 
+        let no_plan =
+            || "No active plan to retry. Use `/plan status` to check the current state.".to_owned();
         let Some(ref graph) = self.services.orchestration.pending_graph else {
-            return Ok(
-                "No active plan to retry. Use `/plan status` to check the current state."
-                    .to_owned(),
-            );
+            return Ok(no_plan());
         };
 
         if let Some(id) = graph_id
@@ -1829,14 +1825,9 @@ impl<C: crate::channel::Channel> Agent<C> {
             ));
         }
 
-        // SAFETY: `pending_graph` was verified to be `Some` at line 943 above; no other
-        // code path between that check and here can set it to `None`.
-        let mut graph = self
-            .services
-            .orchestration
-            .pending_graph
-            .take()
-            .expect("BUG: pending_graph was Some at entry but became None before take()");
+        let Some(mut graph) = self.services.orchestration.pending_graph.take() else {
+            return Ok(no_plan());
+        };
 
         let failed_count = graph
             .tasks
@@ -2652,7 +2643,7 @@ mod tests {
             memory.sqlite().pool().clone(),
             zeph_config::PlanCacheConfig {
                 enabled: true,
-                similarity_threshold: 0.5,
+                similarity_threshold: const { zeph_config::UnitClosed::literal(0.5) },
                 ..zeph_config::PlanCacheConfig::default()
             },
             &embedding_model,

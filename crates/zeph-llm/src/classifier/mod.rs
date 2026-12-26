@@ -8,12 +8,10 @@
 //! runtime directly.
 //!
 //! Phase 1: `CandleClassifier` for injection detection.
-//! Phase 2: `CandlePiiClassifier` for NER-based PII detection, `LlmClassifier` for feedback.
+//! Phase 2: `CandleNerClassifier` for NER-based PII detection, `LlmClassifier` for feedback.
 
 #[cfg(feature = "classifiers")]
 pub mod candle;
-#[cfg(feature = "classifiers")]
-pub mod candle_pii;
 #[cfg(feature = "classifiers")]
 pub(crate) mod deberta_token_model;
 pub mod llm;
@@ -33,6 +31,23 @@ pub(crate) const MAX_CHUNK_CONTENT_TOKENS: usize = MAX_CHUNK_TOKENS - 2;
 #[cfg(feature = "classifiers")]
 pub(crate) const CHUNK_OVERLAP_TOKENS: usize = 64;
 
+/// Chunks of [`MAX_CHUNK_CONTENT_TOKENS`] items that overlap by [`CHUNK_OVERLAP_TOKENS`].
+///
+/// Two slices of equal length are cut at the same positions.
+#[cfg(feature = "classifiers")]
+pub(crate) fn overlapping_chunks<T>(items: &[T]) -> impl Iterator<Item = &[T]> {
+    let step = MAX_CHUNK_CONTENT_TOKENS - CHUNK_OVERLAP_TOKENS;
+    let mut rest = (!items.is_empty()).then_some(items);
+    std::iter::from_fn(move || {
+        let current = rest?;
+        let chunk = current.get(..MAX_CHUNK_CONTENT_TOKENS).unwrap_or(current);
+        rest = (chunk.len() < current.len())
+            .then(|| current.get(step..))
+            .flatten();
+        Some(chunk)
+    })
+}
+
 use std::future::Future;
 use std::pin::Pin;
 
@@ -48,47 +63,6 @@ pub enum ClassifierTask {
     Pii,
     /// LLM-backed zero-shot classification: feedback/correction detection.
     Feedback,
-}
-
-/// A detected PII span in the input text.
-#[derive(Debug, Clone)]
-pub struct PiiSpan {
-    /// Entity type (e.g. "GIVENNAME", "EMAIL", "PHONE").
-    pub entity_type: String,
-    /// Start byte offset in original text.
-    pub start: usize,
-    /// End byte offset in original text (exclusive).
-    pub end: usize,
-    /// Confidence score (softmax probability of the predicted label).
-    pub score: f32,
-}
-
-/// Result of a PII detection call.
-#[derive(Debug, Clone)]
-pub struct PiiResult {
-    /// All detected PII spans (merged from regex and NER when both run).
-    pub spans: Vec<PiiSpan>,
-    /// `true` if any span was detected.
-    pub has_pii: bool,
-}
-
-/// Object-safe async trait for NER-based PII detection.
-///
-/// Returns a span list (not a single label) — fundamentally different return type
-/// from `ClassifierBackend`, which is why this is a separate trait.
-pub trait PiiDetector: Send + Sync {
-    /// Detect PII spans in `text`.
-    ///
-    /// # Errors
-    ///
-    /// Returns `LlmError::Inference` on tokenization or model forward-pass failure.
-    fn detect_pii<'a>(
-        &'a self,
-        text: &'a str,
-    ) -> Pin<Box<dyn Future<Output = Result<PiiResult, LlmError>> + Send + 'a>>;
-
-    /// Human-readable backend name used for logging and metrics.
-    fn backend_name(&self) -> &'static str;
 }
 
 /// Verify the SHA-256 digest of a file against an expected hex string.
@@ -117,7 +91,8 @@ pub(crate) fn verify_sha256(path: &std::path::Path, expected: &str) -> Result<()
         if n == 0 {
             break;
         }
-        hasher.update(&buf[..n]);
+        let (read, _) = buf.split_at(n);
+        hasher.update(read);
     }
     let computed = hex::encode(hasher.finalize());
     if computed != expected.trim().to_lowercase() {
@@ -199,6 +174,10 @@ mod sha256_tests {
 
     use super::verify_sha256;
 
+    #[expect(
+        clippy::unwrap_used,
+        reason = "test helper: a failure must fail the test"
+    )]
     fn write_tmp(data: &[u8]) -> tempfile::NamedTempFile {
         let mut f = tempfile::NamedTempFile::new().unwrap();
         f.write_all(data).unwrap();
@@ -304,6 +283,34 @@ pub mod mock {
 
         fn backend_name(&self) -> &'static str {
             "mock"
+        }
+    }
+}
+
+#[cfg(all(test, feature = "classifiers"))]
+mod chunk_tests {
+    use super::{CHUNK_OVERLAP_TOKENS, MAX_CHUNK_CONTENT_TOKENS, overlapping_chunks};
+
+    #[test]
+    fn chunks_cover_every_item_and_overlap() {
+        let max = MAX_CHUNK_CONTENT_TOKENS;
+        let step = max - CHUNK_OVERLAP_TOKENS;
+        for len in [0, 1, max - 1, max, max + 1, max + step, max + step + 1] {
+            let items: Vec<usize> = (0..len).collect();
+            let chunks: Vec<&[usize]> = overlapping_chunks(&items).collect();
+            let expected = if len == 0 {
+                0
+            } else {
+                1 + len.saturating_sub(max).div_ceil(step)
+            };
+            assert_eq!(chunks.len(), expected, "len {len}");
+            for (i, chunk) in chunks.iter().enumerate() {
+                let start = i * step;
+                assert!(
+                    chunk.iter().copied().eq(start..(start + max).min(len)),
+                    "len {len}, chunk {i}"
+                );
+            }
         }
     }
 }

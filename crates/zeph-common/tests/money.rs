@@ -1,9 +1,5 @@
 // SPDX-FileCopyrightText: 2026 Andrei G <bug-ops>
 // SPDX-License-Identifier: MIT OR Apache-2.0
-#![expect(
-    clippy::expect_used,
-    reason = "A failed fixture or an impossible serde error should fail the test immediately."
-)]
 
 //! Acceptance tests (tests-first) for #7176: `zeph_common::money::{Cents, CentsPer1k}`.
 

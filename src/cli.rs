@@ -1366,13 +1366,18 @@ pub(crate) enum VaultCommand {
     },
 
     /// Encrypt and store a secret.
-    /// Note: VALUE is visible in process listing (ps/history). For sensitive values
-    /// prefer setting the variable in the shell and passing via env instead.
+    /// Note: VALUE is visible in the process listing and the shell history. For sensitive
+    /// values use --stdin instead.
     Set {
         #[arg()]
         key: String,
-        #[arg()]
-        value: String,
+        /// The secret value. Give either VALUE or --stdin.
+        #[arg(required_unless_present = "stdin", conflicts_with = "stdin")]
+        value: Option<String>,
+        /// Read the value from a pipe or a file on standard input. One trailing newline is
+        /// removed.
+        #[arg(long)]
+        stdin: bool,
         /// Overwrite an existing key. Without this flag, `vault set` refuses to replace
         /// a key that is already present in the vault.
         #[arg(long)]

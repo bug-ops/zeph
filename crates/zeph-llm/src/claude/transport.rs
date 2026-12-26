@@ -19,7 +19,6 @@ use anthropic::Unvalidated;
 use anthropic::error::CallError;
 use anthropic::middleware::{Middleware, Next, Request, Response};
 use anthropic::streaming::EventStream;
-use anthropic::types::beta::AnthropicBeta;
 use anthropic::types::beta::messages::{BetaMessage, BetaMessageStreamEvent, MessageCreateParams};
 use anthropic::types::models::ModelListParams;
 use reqwest::StatusCode;
@@ -129,12 +128,14 @@ impl ClaudeTransport {
 
     /// POST `body` to the Messages endpoint with retries and per-attempt reporting.
     ///
+    /// The params are boxed: by value they would be stored again in every calling future.
+    ///
     /// `429` and `503` that outlast the retries become [`LlmError::RateLimited`] and
     /// [`LlmError::Unavailable`]; any other API error status is returned with its raw body so the
     /// caller can classify it (beta rejection, context length, ...).
     pub(super) async fn post(
         &self,
-        params: MessageCreateParams,
+        params: Box<MessageCreateParams>,
         attempt: &Attempt<'_>,
     ) -> Result<Posted, LlmError> {
         if let Some(usage) = attempt.usage {
@@ -146,7 +147,7 @@ impl ClaudeTransport {
             .main
             .beta()
             .messages()
-            .create(params)
+            .create(*params)
             .unvalidated()
             .middleware(self.middleware(attempt, &slot));
         let result = call.await;
@@ -190,13 +191,16 @@ impl ClaudeTransport {
     }
 
     /// One non-retried request without usage or status reporting (cache keep-alive).
-    pub(super) async fn post_once(&self, params: MessageCreateParams) -> Result<Posted, LlmError> {
+    pub(super) async fn post_once(
+        &self,
+        params: Box<MessageCreateParams>,
+    ) -> Result<Posted, LlmError> {
         let call = self
             .clients()?
             .keepalive
             .beta()
             .messages()
-            .create(params)
+            .create(*params)
             .unvalidated();
         into_reply(call.await)
     }
@@ -208,7 +212,7 @@ impl ClaudeTransport {
     /// Errors map as in [`post`](Self::post); the stream itself is not retried once it is open.
     pub(super) async fn post_stream(
         &self,
-        params: MessageCreateParams,
+        params: Box<MessageCreateParams>,
         attempt: &Attempt<'_>,
     ) -> Result<Streamed, LlmError> {
         if let Some(usage) = attempt.usage {
@@ -220,7 +224,7 @@ impl ClaudeTransport {
             .main
             .beta()
             .messages()
-            .create_stream(params)
+            .create_stream(*params)
             .middleware(self.middleware(attempt, &slot));
         let result = call.await;
         slot.clear();
@@ -235,22 +239,6 @@ impl ClaudeTransport {
 pub(super) enum Streamed {
     Events(Box<EventStream<BetaMessageStreamEvent>>),
     Rejected(StatusCode, String),
-}
-
-/// Convert a serialized request body to the SDK's typed params, with `beta` as its `betas`.
-///
-/// # Errors
-///
-/// [`LlmError::Json`] when the body does not fit the SDK's request types.
-pub(super) fn params(
-    body: &serde_json::Value,
-    beta: Option<&str>,
-) -> Result<MessageCreateParams, LlmError> {
-    let params: MessageCreateParams = serde_json::from_value(body.clone())?;
-    Ok(match beta {
-        Some(list) => params.betas(list.split(',').map(AnthropicBeta::from).collect::<Vec<_>>()),
-        None => params,
-    })
 }
 
 /// Map a failed call to the typed error, or to the status and body of an error response the

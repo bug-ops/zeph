@@ -23,6 +23,11 @@ use zeph_llm::classifier::candle::CandleClassifier;
 
 const REPO_ID: &str = "protectai/deberta-v3-small-prompt-injection-v2";
 
+#[expect(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "benchmark setup: a failure must abort the run"
+)]
 fn classifier_inference(c: &mut Criterion) {
     let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
     let classifier = CandleClassifier::new(REPO_ID);
@@ -59,6 +64,11 @@ fn classifier_inference(c: &mut Criterion) {
     group.finish();
 }
 
+#[expect(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "benchmark setup: a failure must abort the run"
+)]
 fn classifier_chunking(c: &mut Criterion) {
     let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
     let classifier = CandleClassifier::new(REPO_ID);

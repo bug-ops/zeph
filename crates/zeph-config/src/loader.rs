@@ -6,6 +6,22 @@ use std::path::Path;
 use crate::error::ConfigError;
 use crate::root::Config;
 
+/// Serde drops unknown keys, so an unmigrated renamed key would lose its value without a trace.
+fn warn_renamed_keys(content: &str) {
+    let unmigrated = toml::from_str::<toml::Table>(content).is_ok_and(|table| {
+        table
+            .get("classifiers")
+            .and_then(|classifiers| classifiers.get("pii_ner_max_chars"))
+            .is_some()
+    });
+    if unmigrated {
+        tracing::warn!(
+            "classifiers.pii_ner_max_chars is ignored: it was renamed to \
+             classifiers.pii_ner_max_bytes; run `zeph migrate-config --in-place`"
+        );
+    }
+}
+
 impl Config {
     /// Load configuration from a TOML file with env var overrides.
     ///
@@ -17,7 +33,9 @@ impl Config {
     pub fn load(path: &Path) -> Result<Self, ConfigError> {
         let mut config = if path.exists() {
             let content = std::fs::read_to_string(path)?;
-            toml::from_str::<Self>(&content)?
+            let config = toml::from_str::<Self>(&content)?;
+            warn_renamed_keys(&content);
+            config
         } else {
             Self::default()
         };
@@ -96,10 +114,6 @@ impl Config {
             .validate()
             .map_err(ConfigError::Validation)?;
         self.gateway.validate().map_err(ConfigError::Validation)?;
-        self.tools
-            .utility
-            .validate()
-            .map_err(ConfigError::Validation)?;
         if let Some(fidelity) = &self.memory.fidelity {
             fidelity.validate().map_err(ConfigError::Validation)?;
         }
@@ -193,7 +207,7 @@ impl Config {
                 self.gateway.max_body_size
             )));
         }
-        if self.memory.token_safety_margin <= 0.0 {
+        if self.memory.token_safety_margin.get() <= 0.0 {
             return Err(ConfigError::Validation(format!(
                 "token_safety_margin must be > 0.0, got {}",
                 self.memory.token_safety_margin
@@ -286,8 +300,8 @@ impl Config {
                 )));
             }
         }
-        let turn_ratio = self.memory.turn_context_budget_ratio;
-        if !turn_ratio.is_finite() || turn_ratio <= 0.0 || turn_ratio > 0.25 {
+        let turn_ratio = self.memory.turn_context_budget_ratio.get();
+        if turn_ratio > 0.25 {
             return Err(ConfigError::Validation(format!(
                 "turn_context_budget_ratio must be in (0.0, 0.25], got {turn_ratio}"
             )));
@@ -303,9 +317,7 @@ impl Config {
 
     /// Validate memory probe thresholds and graph temporal decay rate.
     fn validate_memory_probe_and_graph(&self) -> Result<(), ConfigError> {
-        if self.memory.graph.temporal_decay_rate < 0.0
-            || self.memory.graph.temporal_decay_rate > 10.0
-        {
+        if self.memory.graph.temporal_decay_rate.get() > 10.0 {
             return Err(ConfigError::Validation(format!(
                 "memory.graph.temporal_decay_rate must be in [0.0, 10.0], got {}",
                 self.memory.graph.temporal_decay_rate
@@ -540,9 +552,9 @@ impl Config {
             .map_err(ConfigError::Validation)?;
         // Skill evaluation weight-sum validation (#3319).
         if self.skills.evaluation.enabled {
-            let weight_sum = self.skills.evaluation.weight_correctness
-                + self.skills.evaluation.weight_reusability
-                + self.skills.evaluation.weight_specificity;
+            let weight_sum = self.skills.evaluation.weight_correctness.get()
+                + self.skills.evaluation.weight_reusability.get()
+                + self.skills.evaluation.weight_specificity.get();
             if (weight_sum - 1.0_f32).abs() > 1e-3 {
                 return Err(ConfigError::Validation(format!(
                     "skills.evaluation weights must sum to 1.0 (got {weight_sum:.4})"
@@ -1412,16 +1424,16 @@ weight = 0.3
         let bandit: crate::providers::BanditConfig =
             toml::from_str("cost_weight = 0.3\nalpha = 1.0\n")
                 .expect("BanditConfig with float fields must deserialise");
-        assert!((bandit.cost_weight - 0.3_f32).abs() < f32::EPSILON);
+        assert!((bandit.cost_weight.get() - 0.3_f32).abs() < f32::EPSILON);
 
         let semantic: crate::memory::SemanticConfig = toml::from_str("mmr_lambda = 0.7\n")
             .expect("SemanticConfig with float fields must deserialise");
-        assert!((semantic.mmr_lambda - 0.7_f32).abs() < f32::EPSILON);
+        assert!((semantic.mmr_lambda.get() - 0.7_f32).abs() < f32::EPSILON);
 
         let skills: crate::features::SkillsConfig =
             toml::from_str("disambiguation_threshold = 0.25\n")
                 .expect("SkillsConfig with float fields must deserialise");
-        assert!((skills.disambiguation_threshold - 0.25_f32).abs() < f32::EPSILON);
+        assert!((skills.disambiguation_threshold.get() - 0.25_f32).abs() < f32::EPSILON);
 
         let _ = wrapped; // silence unused-variable lint
     }
@@ -1763,8 +1775,8 @@ weight = 0.3
     #[test]
     fn validate_rejects_trajectory_sentinel_inverted_thresholds() {
         let mut cfg = Config::default();
-        cfg.security.trajectory.elevated_at = 0.9;
-        cfg.security.trajectory.high_at = 0.5;
+        cfg.security.trajectory.elevated_at = const { crate::NonNegativeF32::literal(0.9) };
+        cfg.security.trajectory.high_at = const { crate::NonNegativeF32::literal(0.5) };
         let err = cfg.validate().unwrap_err().to_string();
         assert!(
             err.contains("elevated_at") && err.contains("high_at"),
@@ -1774,14 +1786,14 @@ weight = 0.3
 
     #[test]
     fn validate_rejects_out_of_range_turn_context_budget_ratio() {
-        for bad in [0.0, -0.1, 0.26, f32::NAN] {
-            let mut cfg = Config::default();
-            cfg.memory.turn_context_budget_ratio = bad;
-            let err = cfg.validate().unwrap_err().to_string();
-            assert!(err.contains("turn_context_budget_ratio"), "got: {err}");
+        for bad in [0.0, -0.1, f32::NAN] {
+            assert!(crate::UnitUpperClosed::new(bad).is_err(), "{bad}");
         }
         let mut cfg = Config::default();
-        cfg.memory.turn_context_budget_ratio = 0.25;
+        cfg.memory.turn_context_budget_ratio = const { crate::UnitUpperClosed::literal(0.26) };
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("turn_context_budget_ratio"), "got: {err}");
+        cfg.memory.turn_context_budget_ratio = const { crate::UnitUpperClosed::literal(0.25) };
         assert!(cfg.validate().is_ok());
     }
 
@@ -1815,13 +1827,10 @@ weight = 0.3
 
     #[test]
     fn validate_rejects_negative_utility_scoring_weight() {
-        let mut cfg = Config::default();
-        cfg.tools.utility.gain_weight = -1.0;
-        let err = cfg.validate().unwrap_err().to_string();
-        assert!(
-            err.contains("gain_weight"),
-            "expected utility-scoring weight error, got: {err}"
-        );
+        let err = toml::from_str::<crate::tools::UtilityScoringConfig>("gain_weight = -1.0")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("gain_weight"), "{err}");
     }
 
     #[test]
@@ -1862,8 +1871,9 @@ weight = 0.3
     fn validate_rejects_shadow_memory_inverted_thresholds() {
         let mut cfg = Config::default();
         cfg.memory.shadow_memory.enabled = true;
-        cfg.memory.shadow_memory.escalation_threshold = 0.75;
-        cfg.memory.shadow_memory.risk_threshold = 0.50;
+        cfg.memory.shadow_memory.escalation_threshold =
+            const { crate::UnitClosed64::literal(0.75) };
+        cfg.memory.shadow_memory.risk_threshold = const { crate::UnitClosed64::literal(0.50) };
         let err = cfg.validate().unwrap_err().to_string();
         assert!(
             err.contains("escalation_threshold") && err.contains("risk_threshold"),
@@ -1875,8 +1885,8 @@ weight = 0.3
     fn validate_rejects_shadow_memory_equal_thresholds() {
         let mut cfg = Config::default();
         cfg.memory.shadow_memory.enabled = true;
-        cfg.memory.shadow_memory.escalation_threshold = 0.6;
-        cfg.memory.shadow_memory.risk_threshold = 0.6;
+        cfg.memory.shadow_memory.escalation_threshold = const { crate::UnitClosed64::literal(0.6) };
+        cfg.memory.shadow_memory.risk_threshold = const { crate::UnitClosed64::literal(0.6) };
         assert!(
             cfg.validate().is_err(),
             "equal thresholds must be rejected — the escalation band would be empty"
@@ -1887,8 +1897,8 @@ weight = 0.3
     fn validate_ignores_shadow_memory_thresholds_when_disabled() {
         let mut cfg = Config::default();
         cfg.memory.shadow_memory.enabled = false;
-        cfg.memory.shadow_memory.escalation_threshold = 0.9;
-        cfg.memory.shadow_memory.risk_threshold = 0.1;
+        cfg.memory.shadow_memory.escalation_threshold = const { crate::UnitClosed64::literal(0.9) };
+        cfg.memory.shadow_memory.risk_threshold = const { crate::UnitClosed64::literal(0.1) };
         assert!(
             cfg.validate().is_ok(),
             "inverted thresholds on a disabled shadow_memory config must not fail validation"
@@ -2108,6 +2118,39 @@ weight = 0.3
     }
 
     // ── warn_insecure_qdrant_endpoint (issue #6553) ───────────────────────────
+
+    fn load_with_old_ner_limit(migrate: bool) -> Config {
+        let mut table: toml::Table = toml::from_str(&Config::dump_defaults().unwrap()).unwrap();
+        let classifiers = table["classifiers"].as_table_mut().unwrap();
+        classifiers.remove("pii_ner_max_bytes");
+        classifiers.insert("pii_ner_max_chars".into(), 100.into());
+        let mut content = toml::to_string(&table).unwrap();
+        if migrate {
+            content = crate::migrate::migrate_pii_ner_max_bytes(&content)
+                .unwrap()
+                .output;
+        }
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), content).unwrap();
+        Config::load(file.path()).unwrap()
+    }
+
+    #[test]
+    #[tracing_test::traced_test]
+    fn unmigrated_ner_limit_key_warns() {
+        let config = load_with_old_ner_limit(false);
+        assert_eq!(config.classifiers.pii_ner_max_bytes, 8192);
+        assert!(logs_contain("classifiers.pii_ner_max_bytes"));
+        assert!(logs_contain("migrate-config"));
+    }
+
+    #[test]
+    #[tracing_test::traced_test]
+    fn migrated_ner_limit_key_applies_without_warning() {
+        let config = load_with_old_ner_limit(true);
+        assert_eq!(config.classifiers.pii_ner_max_bytes, 100);
+        assert!(!logs_contain("pii_ner_max_chars"));
+    }
 
     #[test]
     #[tracing_test::traced_test]

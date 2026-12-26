@@ -303,7 +303,7 @@ impl ExperimentEngine {
             consecutive_nan = 0;
             let candidate_score = candidate_report.mean_score;
             let delta = candidate_score - best_score;
-            let accepted = delta >= self.config.min_improvement;
+            let accepted = delta >= self.config.min_improvement.get();
             let result_id = self
                 .persist_result(
                     &variation,
@@ -462,7 +462,7 @@ mod tests {
         ExperimentConfig {
             max_experiments: 10,
             max_wall_time_secs: 3600,
-            min_improvement: 0.0,
+            min_improvement: const { zeph_config::NonNegativeF64::literal(0.0) },
             ..Default::default()
         }
     }
@@ -537,7 +537,7 @@ mod tests {
         let config = ExperimentConfig {
             max_experiments: 10,
             max_wall_time_secs: 3600,
-            min_improvement: 100.0,
+            min_improvement: const { zeph_config::NonNegativeF64::literal(100.0) },
             ..Default::default()
         };
         // 1 variation + 1 baseline = 2 evaluate() calls (2 subject + 2 judge responses).
@@ -567,7 +567,7 @@ mod tests {
         let config = ExperimentConfig {
             max_experiments: 3,
             max_wall_time_secs: 3600,
-            min_improvement: 0.0,
+            min_improvement: const { zeph_config::NonNegativeF64::literal(0.0) },
             ..Default::default()
         };
         // 5 variations available but max_experiments=3.
@@ -597,7 +597,7 @@ mod tests {
         let config = ExperimentConfig {
             max_experiments: 100,
             max_wall_time_secs: 3600,
-            min_improvement: 0.0,
+            min_improvement: const { zeph_config::NonNegativeF64::literal(0.0) },
             ..Default::default()
         };
         let subject = make_subject_mock(2);
@@ -632,7 +632,7 @@ mod tests {
         let config = ExperimentConfig {
             max_experiments: 10,
             max_wall_time_secs: 3600,
-            min_improvement: 0.0,
+            min_improvement: const { zeph_config::NonNegativeF64::literal(0.0) },
             ..Default::default()
         };
         let subject = make_subject_mock(2);
@@ -669,7 +669,7 @@ mod tests {
         let config = ExperimentConfig {
             max_experiments: 1,
             max_wall_time_secs: 3600,
-            min_improvement: 0.0,
+            min_improvement: const { zeph_config::NonNegativeF64::literal(0.0) },
             ..Default::default()
         };
         // 1 baseline + 1 candidate = 2 evaluate() calls.
@@ -742,7 +742,7 @@ mod tests {
         let config = ExperimentConfig {
             max_experiments: 5,
             max_wall_time_secs: 3600,
-            min_improvement: 0.0,
+            min_improvement: const { zeph_config::NonNegativeF64::literal(0.0) },
             ..Default::default()
         };
         // Subject: baseline + 3 candidate subject calls (3 NaN iterations before cap).
@@ -788,7 +788,7 @@ mod tests {
         let config = ExperimentConfig {
             max_experiments: 5,
             max_wall_time_secs: 3600,
-            min_improvement: 0.0,
+            min_improvement: const { zeph_config::NonNegativeF64::literal(0.0) },
             ..Default::default()
         };
         // Subject responds for baseline subject call.
@@ -835,7 +835,7 @@ mod tests {
         let config = ExperimentConfig {
             max_experiments: 1,
             max_wall_time_secs: 3600,
-            min_improvement: 0.0,
+            min_improvement: const { zeph_config::NonNegativeF64::literal(0.0) },
             ..Default::default()
         };
         // 1 baseline + 1 candidate = 2 evaluate() calls.
@@ -911,7 +911,7 @@ mod tests {
         let config = ExperimentConfig {
             max_experiments: 1,
             max_wall_time_secs: 3600,
-            min_improvement: 0.0,
+            min_improvement: const { zeph_config::NonNegativeF64::literal(0.0) },
             ..Default::default()
         };
         let subject = make_subject_mock(2);
@@ -960,7 +960,7 @@ mod tests {
         let config = ExperimentConfig {
             max_experiments: 1,
             max_wall_time_secs: 3600,
-            min_improvement: 0.0,
+            min_improvement: const { zeph_config::NonNegativeF64::literal(0.0) },
             ..Default::default()
         };
         let subject = make_subject_mock(2);

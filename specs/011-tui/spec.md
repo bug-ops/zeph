@@ -440,6 +440,20 @@ multibyte UTF-8 input (Cyrillic, CJK characters). NEVER truncate at a byte bound
 - When the agent branch ends first: `agent.shutdown()` with the forwarders still running, send `AgentEvent::Shutdown` (sets `should_quit`), await the TUI task with a 2 s timeout covering the send (WARN on elapse), then abort the forwarders
 - NEVER let the process exit before the terminal is restored, short of that timeout
 
+## Stop Signals in CLI and TUI (#7513, #7522)
+
+On `SIGTERM`, or `SIGHUP` while stdout is a terminal (`src/exit.rs`):
+
+- Once the agent loop runs, it is dropped mid-turn and `Agent::shutdown_session(ShutdownLlmWork::Skip)` saves router state, the session anchor, tool results for unfinished calls and the durable writer; the fleet session ends as `cancelled`. The save has 5 s, part of the release deadline; then MCP servers, tasks and audit entries are released as on any exit. A stop before the agent loop drops the session at once
+- A repeated `SIGTERM` ends the process at once, without waiting for the save
+- Server modes (ACP, `serve-sessions`, daemon) are not covered here; they drain their own sessions
+- `zeph init` records the terminal mode before its first prompt; a signal at a prompt restores it and shows the cursor before the process dies by the signal (Unix)
+
+### Key Invariants (Stop Signals)
+
+- The save MUST NOT make an LLM call
+- NEVER let a save outlast its budget: the process must end within the release deadline
+
 ## Ctrl+C Interrupt & Double-Press Quit Semantics (#6646)
 
 Unifies `Ctrl+C` in the TUI around the REPL pattern (Python/IPython): `Ctrl+C`

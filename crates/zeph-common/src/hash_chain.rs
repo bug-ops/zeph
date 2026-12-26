@@ -132,10 +132,10 @@ fn hex_decode(s: &str) -> Option<[u8; 32]> {
         return None;
     }
     let mut out = [0u8; 32];
-    for (i, chunk) in s.as_bytes().chunks(2).enumerate() {
-        let hi = (chunk[0] as char).to_digit(16)?;
-        let lo = (chunk[1] as char).to_digit(16)?;
-        out[i] = u8::try_from(hi * 16 + lo).ok()?;
+    for (slot, &[hi, lo]) in out.iter_mut().zip(s.as_bytes().as_chunks::<2>().0) {
+        let hi = (hi as char).to_digit(16)?;
+        let lo = (lo as char).to_digit(16)?;
+        *slot = u8::try_from(hi * 16 + lo).ok()?;
     }
     Some(out)
 }

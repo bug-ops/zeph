@@ -807,13 +807,25 @@ impl McpClient {
             trusted,
             &mut manager,
             identity,
-            credential_store,
+            Arc::clone(&credential_store),
         )
         .await?;
 
         // Step 3: if cached tokens available, connect immediately without user interaction.
         let metadata = match cached {
-            CachedSession::AuthorizationRequired(metadata) => metadata,
+            CachedSession::AuthorizationRequired(metadata) => {
+                // A login whose tokens cannot be stored must not open a browser. Restoring the
+                // session swallows store errors, so the store is asked again.
+                drop(
+                    credential_store
+                        .acquire_refresh_guard()
+                        .await
+                        .map_err(|e| {
+                            McpError::oauth(server_id, OAuthStep::StartAuthorization, e)
+                        })?,
+                );
+                metadata
+            }
             CachedSession::Restored => {
                 let auth_client: AuthClient<reqwest::Client> =
                     AuthClient::new(hardened_client, manager);
@@ -1580,6 +1592,99 @@ mod tests {
         .unwrap();
 
         assert!(matches!(restored, CachedSession::AuthorizationRequired(_)));
+    }
+
+    /// A store that holds tokens but refuses to coordinate a write, like a read-only vault.
+    struct ReadOnlyStore(Arc<rmcp::transport::auth::InMemoryCredentialStore>);
+
+    #[async_trait]
+    impl CredentialStore for ReadOnlyStore {
+        async fn load(&self) -> Result<Option<StoredCredentials>, AuthError> {
+            self.0.load().await
+        }
+
+        async fn save(&self, _: StoredCredentials) -> Result<(), AuthError> {
+            Err(AuthError::CredentialStoreError("read-only".into()))
+        }
+
+        async fn clear(&self) -> Result<(), AuthError> {
+            Err(AuthError::CredentialStoreError("read-only".into()))
+        }
+
+        async fn acquire_refresh_guard(&self) -> Result<Option<CredentialRefreshGuard>, AuthError> {
+            Err(AuthError::CredentialStoreError(
+                "run `zeph vault migrate-pq`".into(),
+            ))
+        }
+    }
+
+    /// Connect to `server` with a read-only store, returning the failure.
+    async fn connect_read_only(
+        server: &wiremock::MockServer,
+        tokens: Arc<rmcp::transport::auth::InMemoryCredentialStore>,
+    ) -> McpError {
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let result = Box::pin(McpClient::connect_url_oauth(
+            "srv",
+            &server.uri(),
+            &[],
+            0,
+            "Zeph",
+            &confidential_identity(&server.uri()),
+            Arc::new(ReadOnlyStore(tokens)),
+            McpTrustLevel::Trusted,
+            tx,
+            Arc::new(DashMap::new()),
+            Duration::from_secs(5),
+            HandlerConfig {
+                roots: Arc::new(Vec::new()),
+                max_description_bytes: 0,
+                elicitation_tx: None,
+                elicitation_timeout: Duration::from_secs(1),
+            },
+        ))
+        .await;
+        result.err().expect("a read-only store must not connect")
+    }
+
+    #[tokio::test]
+    async fn read_only_store_refuses_a_login_before_authorization_starts() {
+        let server = rotating_authorization_server().await;
+
+        let error = connect_read_only(&server, Arc::default()).await;
+
+        assert!(error.chain_message().contains("migrate-pq"), "{error:?}");
+        assert_eq!(token_requests(&server).await, 0);
+    }
+
+    #[tokio::test]
+    async fn read_only_store_keeps_an_expired_refresh_token_unspent() {
+        let server = rotating_authorization_server().await;
+        let tokens = Arc::new(rmcp::transport::auth::InMemoryCredentialStore::new());
+        let expired = StoredCredentials::new(
+            "zeph".into(),
+            Some(serde_json::from_value(token_response("r0", 3600)).unwrap()),
+            Vec::new(),
+            Some(0),
+        )
+        .with_issuer(Some(server.uri()));
+        tokens.save(expired).await.unwrap();
+
+        let error = connect_read_only(&server, tokens).await;
+
+        // The session is restored, so the refusal comes from the refresh and not from a new login.
+        assert!(
+            !matches!(
+                error,
+                McpError::OAuth {
+                    step: OAuthStep::StartAuthorization,
+                    ..
+                }
+            ),
+            "{error:?}"
+        );
+        assert!(error.chain_message().contains("migrate-pq"), "{error:?}");
+        assert_eq!(token_requests(&server).await, 0);
     }
 
     async fn token_requests(server: &wiremock::MockServer) -> usize {

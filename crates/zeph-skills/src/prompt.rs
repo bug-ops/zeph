@@ -63,13 +63,11 @@ fn replace_case_insensitive(src: &str, pattern: &str, replacement: &str) -> Stri
     let lower = src.to_ascii_lowercase();
     let mut out = String::with_capacity(src.len());
     let mut pos = 0;
-    while pos < src.len() {
+    while let Some(ch) = src[pos..].chars().next() {
         if lower[pos..].starts_with(pattern) {
             out.push_str(replacement);
             pos += pattern.len();
         } else {
-            // Safety: pos is always at a char boundary because ascii_lowercase preserves boundaries
-            let ch = src[pos..].chars().next().unwrap();
             out.push(ch);
             pos += ch.len_utf8();
         }
@@ -233,7 +231,10 @@ pub fn sanitize_skill_metadata(text: &str, max_len: usize) -> String {
     }
     format!(
         "{}[...]",
-        zeph_common::text::truncate_to_bytes_ref(&joined, max_len)
+        zeph_common::text::truncate_to_bytes_ref(
+            &joined,
+            zeph_common::text::ByteLimit::new(max_len)
+        )
     )
 }
 

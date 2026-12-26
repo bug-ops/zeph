@@ -109,23 +109,23 @@ impl SemanticToolIndex {
         //
         // Pre-build owned embed texts to avoid holding &McpTool references across .await,
         // which would fail the `for<'a>` Send bound required for Box<dyn Future + Send>.
-        let embed_texts: Vec<(usize, String)> = tools
+        let embed_texts: Vec<(McpTool, String)> = tools
             .iter()
-            .enumerate()
-            .map(|(idx, tool)| {
+            .map(|tool| {
                 let sanitized_desc: String = tool
                     .description
                     .chars()
                     .filter(|c| !c.is_control())
                     .take(200)
                     .collect();
-                (idx, format!("{}: {}", tool.name, sanitized_desc))
+                let text = format!("{}: {}", tool.name, sanitized_desc);
+                (tool.clone(), text)
             })
             .collect();
-        let results: Vec<(usize, Result<Vec<f32>, _>)> = stream::iter(embed_texts)
-            .map(|(idx, text)| {
+        let results: Vec<(McpTool, Result<Vec<f32>, _>)> = stream::iter(embed_texts)
+            .map(|(tool, text)| {
                 let fut = embed_fn(&text);
-                async move { (idx, fut.await) }
+                async move { (tool, fut.await) }
             })
             .buffer_unordered(8)
             .collect()
@@ -134,17 +134,14 @@ impl SemanticToolIndex {
         let mut entries = Vec::with_capacity(tools.len());
         let mut failed = 0usize;
 
-        for (idx, result) in results {
+        for (tool, result) in results {
             match result {
-                Ok(embedding) => entries.push(ToolEntry {
-                    tool: tools[idx].clone(),
-                    embedding,
-                }),
+                Ok(embedding) => entries.push(ToolEntry { tool, embedding }),
                 Err(e) => {
                     failed += 1;
                     tracing::warn!(
-                        tool_name = %tools[idx].name,
-                        server_id = %tools[idx].server_id,
+                        tool_name = %tool.name,
+                        server_id = %tool.server_id,
                         "semantic index: embedding failed for tool, excluded from similarity ranking: {e:#}"
                     );
                 }

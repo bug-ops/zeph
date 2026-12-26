@@ -114,10 +114,12 @@ impl BetaDist {
     fn sample<R: rand::Rng>(&self, rng: &mut R) -> f64 {
         let a = self.alpha.max(1e-6);
         let b = self.beta.max(1e-6);
-        // Safety: a and b are clamped to ≥1e-6, so Beta::new never fails.
-        Beta::new(a, b)
-            .expect("clamped values ≥1e-6 are always valid Beta params")
-            .sample(rng)
+        #[expect(
+            clippy::expect_used,
+            reason = "Beta::new rejects only non-positive or NaN shapes, and max(1e-6) excludes both"
+        )]
+        let beta = Beta::new(a, b).expect("clamped values ≥1e-6 are always valid Beta params");
+        beta.sample(rng)
     }
 }
 

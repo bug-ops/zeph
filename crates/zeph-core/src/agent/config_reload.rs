@@ -40,14 +40,13 @@ impl<C: Channel> Agent<C> {
         self.services.skill.max_active_skills = config.skills.max_active_skills.get();
         self.services.skill.subagent_skill_token_budget =
             config.skills.subagent_skill_token_budget.get();
-        self.services.skill.disambiguation_threshold = config.skills.disambiguation_threshold;
-        self.services.skill.min_injection_score = config.skills.min_injection_score;
-        self.services.skill.cosine_weight = config.skills.cosine_weight.clamp(0.0, 1.0);
+        self.services.skill.disambiguation_threshold = config.skills.disambiguation_threshold.get();
+        self.services.skill.min_injection_score = config.skills.min_injection_score.get();
+        self.services.skill.cosine_weight = config.skills.cosine_weight.get();
         self.services.skill.hybrid_search = config.skills.hybrid_search;
         self.services.skill.bm25_alpha = config.skills.bm25_alpha.get();
         self.services.skill.two_stage_matching = config.skills.two_stage_matching;
-        self.services.skill.confusability_threshold =
-            config.skills.confusability_threshold.clamp(0.0, 1.0);
+        self.services.skill.confusability_threshold = config.skills.confusability_threshold.get();
         self.services.skill.group_structured = config.skills.group_structured;
         self.services.skill.support_similarity_threshold =
             config.skills.support_similarity_threshold.get();
@@ -109,7 +108,7 @@ impl<C: Channel> Agent<C> {
             // conversation keeps its layout until `/clear` (reported as `layout_pending`).
             let compaction = &mut self.services.memory.compaction;
             compaction.context_layout = config.memory.context_layout;
-            compaction.turn_context_budget_ratio = config.memory.turn_context_budget_ratio;
+            compaction.turn_context_budget_ratio = config.memory.turn_context_budget_ratio.get();
             compaction.history_trim_watermark = config.memory.history_trim_watermark.get();
         }
         self.context_manager.soft_compaction_threshold =
@@ -126,7 +125,7 @@ impl<C: Channel> Agent<C> {
         self.services
             .memory
             .persistence
-            .cross_session_score_threshold = config.memory.cross_session_score_threshold;
+            .cross_session_score_threshold = config.memory.cross_session_score_threshold.get();
 
         self.services.index.repo_map_tokens = config.index.repo_map_tokens;
         self.services.index.repo_map_ttl =

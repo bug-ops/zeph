@@ -248,18 +248,17 @@ fn rgb_to_ansi256(r: u8, g: u8, b: u8) -> u8 {
 fn quantize_cube_level(v: u8) -> (u8, u8) {
     // Cube levels and their 8-bit values.
     const LEVELS: [(u8, u8); 6] = [(0, 0), (1, 95), (2, 135), (3, 175), (4, 215), (5, 255)];
-    const LEVEL_VALS: [u8; 6] = [0, 95, 135, 175, 215, 255];
     let vi = i16::from(v);
-    let mut best_idx = 0u8;
+    let mut best = (0u8, 0u8);
     let mut best_dist = i32::MAX;
     for (idx, level) in LEVELS {
         let d = i32::from((vi - i16::from(level)).abs());
         if d < best_dist {
             best_dist = d;
-            best_idx = idx;
+            best = (idx, level);
         }
     }
-    (best_idx, LEVEL_VALS[best_idx as usize])
+    best
 }
 
 fn nearest_cube(r: u8, g: u8, b: u8) -> (u8, u32) {

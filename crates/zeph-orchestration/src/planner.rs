@@ -319,10 +319,8 @@ fn is_valid_task_id(id: &str) -> bool {
     }
     let bytes = id.as_bytes();
     // Must start and end with [a-z0-9]
-    let first_ok = bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit();
-    let last_ok =
-        bytes[bytes.len() - 1].is_ascii_lowercase() || bytes[bytes.len() - 1].is_ascii_digit();
-    if !first_ok || !last_ok {
+    let is_edge = |b: &u8| b.is_ascii_lowercase() || b.is_ascii_digit();
+    if !bytes.first().is_some_and(is_edge) || !bytes.last().is_some_and(is_edge) {
         return false;
     }
     // All chars must be [a-z0-9-]

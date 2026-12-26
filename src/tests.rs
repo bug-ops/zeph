@@ -19,6 +19,30 @@ fn install_crypto_provider() {
     });
 }
 
+/// Writes a pre-migration x25519 vault holding `secrets` (a JSON object) into `dir`, under the
+/// default vault file names, and returns the key and vault paths.
+#[expect(deprecated, reason = "the fixture builds a pre-migration x25519 vault")]
+pub(crate) fn classical_vault(dir: &Path, secrets: &str) -> (PathBuf, PathBuf) {
+    use age::secrecy::ExposeSecret as _;
+    use std::io::Write as _;
+
+    let identity = age::x25519::Identity::generate();
+    let recipient = identity.to_public();
+    let encryptor =
+        age::Encryptor::with_recipients(std::iter::once(&recipient as &dyn age::Recipient))
+            .unwrap();
+    let mut ciphertext = Vec::new();
+    let mut writer = encryptor.wrap_output(&mut ciphertext).unwrap();
+    writer.write_all(secrets.as_bytes()).unwrap();
+    writer.finish().unwrap();
+
+    let (key_path, vault_path) = (dir.join("vault-key.txt"), dir.join("secrets.age"));
+    let key = identity.to_string();
+    std::fs::write(&key_path, format!("{}\n", key.expose_secret())).unwrap();
+    std::fs::write(&vault_path, ciphertext).unwrap();
+    (key_path, vault_path)
+}
+
 #[tokio::test]
 async fn create_channel_returns_cli_when_no_telegram() {
     let config = Config::load(Path::new("/nonexistent/config.toml")).unwrap();
@@ -825,10 +849,17 @@ fn cli_parse_vault_set() {
     let cli = Cli::try_parse_from(["zeph", "vault", "set", "MY_KEY", "MY_VAL"]).unwrap();
     match cli.command {
         Some(Command::Vault {
-            command: VaultCommand::Set { key, value, force },
+            command:
+                VaultCommand::Set {
+                    key,
+                    value,
+                    stdin,
+                    force,
+                },
         }) => {
             assert_eq!(key, "MY_KEY");
-            assert_eq!(value, "MY_VAL");
+            assert_eq!(value.as_deref(), Some("MY_VAL"));
+            assert!(!stdin, "stdin must default to false");
             assert!(!force, "force must default to false");
         }
         _ => panic!("expected VaultCommand::Set"),
@@ -845,6 +876,27 @@ fn cli_parse_vault_set_force() {
         }) => assert!(force, "--force must set force = true"),
         _ => panic!("expected VaultCommand::Set"),
     }
+}
+
+#[test]
+fn cli_parse_vault_set_stdin() {
+    let cli = Cli::try_parse_from(["zeph", "vault", "set", "MY_KEY", "--stdin"]).unwrap();
+    assert!(matches!(
+        cli.command,
+        Some(Command::Vault {
+            command: VaultCommand::Set {
+                value: None,
+                stdin: true,
+                ..
+            }
+        })
+    ));
+}
+
+#[test]
+fn cli_parse_vault_set_requires_exactly_one_value_source() {
+    assert!(Cli::try_parse_from(["zeph", "vault", "set", "MY_KEY"]).is_err());
+    assert!(Cli::try_parse_from(["zeph", "vault", "set", "MY_KEY", "MY_VAL", "--stdin"]).is_err());
 }
 
 #[test]

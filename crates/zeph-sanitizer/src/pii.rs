@@ -51,6 +51,10 @@ pub use zeph_config::{CustomPiiPattern, PiiFilterConfig};
 /// Known limitation: purely-alphabetic code-style patterns such as
 /// `decorator@factory.method` are not rejected because they are
 /// indistinguishable from a real hostname without a TLD allowlist.
+#[expect(
+    clippy::expect_used,
+    reason = "constant pattern, compiled by the tests"
+)]
 pub(crate) static EMAIL_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"[a-zA-Z0-9._%+\-]{2,}@(?:[a-zA-Z]+\.)+[a-zA-Z]{2,6}").expect("valid EMAIL_RE")
 });
@@ -71,6 +75,10 @@ pub(crate) static EMAIL_RE: LazyLock<Regex> = LazyLock::new(|| {
 /// parenthesis is therefore left unredacted and the match starts at the digits, using the
 /// closing `)` as the delimiter signal instead — consistent with the already-documented
 /// behavior that a leading `+` is left in the clear (see `scrubs_us_phone_with_country_code`).
+#[expect(
+    clippy::expect_used,
+    reason = "constant pattern, compiled by the tests"
+)]
 static PHONE_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r"\b(\+?1[-.\s]?)?(?:\d{3}\)[-.\s]?\d{3}[-.\s]?\d{4}|\d{3}[-.\s]\d{3}[-.\s]?\d{4}|\d{3}[-.\s]?\d{3}[-.\s]\d{4})\b",
@@ -79,10 +87,18 @@ static PHONE_RE: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 /// US Social Security Number (NNN-NN-NNNN).
+#[expect(
+    clippy::expect_used,
+    reason = "constant pattern, compiled by the tests"
+)]
 pub(crate) static SSN_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\b\d{3}-\d{2}-\d{4}\b").expect("valid SSN_RE"));
 
 /// Credit card number: 16 digits in groups of 4 (space or dash separated, or bare).
+#[expect(
+    clippy::expect_used,
+    reason = "constant pattern, compiled by the tests"
+)]
 static CREDIT_CARD_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\b(?:\d{4}[-\s]?){3}\d{4}\b").expect("valid CREDIT_CARD_RE"));
 
@@ -94,6 +110,10 @@ static CREDIT_CARD_RE: LazyLock<Regex> =
 ///
 /// Deliberately narrower than any 8-4-4-4-12 hex run, so that the exemption from the numeric
 /// detectors stays as small as possible.
+#[expect(
+    clippy::expect_used,
+    reason = "constant pattern, compiled by the tests"
+)]
 static UUID_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}",
@@ -149,6 +169,10 @@ fn mask_uuids(text: &str) -> Cow<'_, str> {
 /// Anchored on word boundaries so it never matches inside a larger mixed-case token (e.g.
 /// `iPhone`, `McDonald`) and never matches ALL-CAPS acronyms (e.g. `API`, `URL`) or bare single
 /// letters, since both branches require at least one lowercase letter in the token.
+#[expect(
+    clippy::expect_used,
+    reason = "constant pattern, compiled by the tests"
+)]
 static CAPITALIZED_WORD_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"\b[A-Z](?:[a-z]+(?:['-][A-Z][a-z]*)*|'[A-Z][a-z]+(?:['-][A-Z][a-z]*)*)\b")
         .expect("valid CAPITALIZED_WORD_RE")
@@ -245,26 +269,17 @@ fn detect_name_spans(text: &str) -> Vec<PiiSpan> {
         .filter(|m| !NAME_STOPLIST.contains(m.as_str()))
         .collect();
 
-    let mut spans = Vec::new();
-    let mut i = 0usize;
-    while i < matches.len() {
-        let mut j = i;
-        while j + 1 < matches.len()
-            && text.get(matches[j].end()..matches[j + 1].start()) == Some(" ")
-        {
-            j += 1;
-        }
-        // Run is matches[i..=j].
-        if j > i {
-            spans.push(PiiSpan {
+    matches
+        .chunk_by(|left, right| text.get(left.end()..right.start()) == Some(" "))
+        .filter_map(|run| match run {
+            [first, .., last] => Some(PiiSpan {
                 label: "name".to_owned(),
-                start: matches[i].start(),
-                end: matches[j].end(),
-            });
-        }
-        i = j + 1;
-    }
-    spans
+                start: first.start(),
+                end: last.end(),
+            }),
+            _ => None,
+        })
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -1343,7 +1358,7 @@ mod tests {
     #[test]
     fn scrubs_name_not_at_sentence_start() {
         // Regression test for #5530: the NER model alone yields no confident span for
-        // "John Smith" here (see `free_text_names_yield_no_confident_span` in candle_pii.rs).
+        // "John Smith" here (see `real_model_free_text_names_yield_no_confident_span` in ner.rs).
         // This heuristic is a separate, additive layer that does not depend on any NER backend.
         let f = filter_all();
         let text = "Contact John Smith at john@example.com for details.";

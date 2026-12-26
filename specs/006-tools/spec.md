@@ -717,17 +717,50 @@ With `auto_rollback = true` a snapshot is restored when:
 
 ### Snapshot Paths
 
-Relative paths are resolved against the working directory of the run's execution context, not that of the Zeph process (#7461). `transaction_scope` globs and the `..` check apply to the path as written; the `allowed_paths` filter applies to the resolved path. A `cd` inside the command is not followed.
+Relative paths are resolved against the working directory of the run's execution context, not that of the Zeph process (#7461), and follow a `cd` inside the command (#7521). The `allowed_paths` filter applies to the resolved path. A `transaction_scope` glob matches a name as written while it runs in the run's working directory; after a `cd` it matches the resolved path relative to that directory, or the absolute path when the file is outside it. With `["sub/**"]`, `cd sub && rm f` matches as `sub/f`. An absolute name always matches as written.
+
+#### Following `cd`
+
+The command is read in order, one simple command at a time, and each has a set of directories it may run in, or an unknown one (#7521):
+
+- `cd DIR` with a literal operand moves it; a bare `cd` and `~` lead to `HOME` of the run's environment
+- after `cd DIR &&` only the new directory counts; after `;`, a newline or `||` the old one counts too, because the `cd` may fail
+- a `cd` in `( )`, a pipe segment, a background list, a command substitution, a here-document or a `sh -c` script stays inside it; a script given to `eval` runs in the current shell
+- the directory is unknown after an operand the shell expands (`cd "$X"`, `cd $(pwd)`, a glob), `cd -`, `~name`, `pushd`, `popd`, or more than 8 candidates; a later absolute `cd` makes it known again
+- the operand of `cd` is never a snapshot target: nothing writes it
+- a directory path over 4096 bytes is unknown, and so is every `cd` once the directories of one command exceed 1 MiB
+
+NEVER resolve a target against a directory the command has left without saying so.
+
+#### Targets without coverage
+
+A path is **written** when a writing redirection targets it or a command writes it (the argument list below), and only **mentioned** otherwise: a path-like word, a `>` inside quoted text, or anything the body of a here-document names when no shell reads that body. A mentioned path is captured when it can be and is never reported. A written path that a rollback cannot put back is listed in the `not covered by rollback` warning, and with `snapshot_required = true` the command is refused with `SnapshotFailed`; one refusal names everything. The reasons:
+
+- its directory is unknown; the scope cannot exclude such a name, since a glob like `sub/**` depends on the directory
+- it lies outside `allowed_paths` once links are resolved
+- it is a symbolic link
+- a `..` in it does not follow a plain directory. `..` is resolved, and the file covered, only when what stands before it, on the path resolved so far from the root, is an existing directory and no link; otherwise the kernel may resolve it elsewhere than the text reads
+- the written names stand for more than 4 MiB of resolved paths (written names are resolved before mentioned ones)
+
+A here-document body is a script when the line that declares it names `sh`, `bash`, `zsh`, `dash` or `/dev/stdin`, when that line ends with a pipe, or when it stands in a substitution given to one of these shells, `eval` or `source`. A shell that is not seen this way leaves the body taken for data: one named on a later line (`{ cat <<EOF`, then `} | sh`), another name (`ksh`, `$BASH`), or a body kept in a variable or file that runs afterwards. The substitutions of a body with an unquoted delimiter run in any case.
+
+After `cd DIR;` or a newline both directories are checked, so `cd sub; echo x >../f` is also resolved from the run directory. When that path lies outside `allowed_paths` it is reported, or refused, although the `cd` would succeed; `cd sub &&` avoids it.
+
+Exception: a directory given by a bare name to a command that writes it (`rm -rf sub`, `mv sub other`) is neither captured nor reported. `rm -rf ./sub` names it by a path, so the snapshot fails on it.
+
+A `<<` with no closing line, such as the shift in `((n=1<<4))`, opens no here-document. A script or substitution nested more than 32 levels deep is not read, and after 4 MiB have been searched in vain for closing lines no further here-document is recognized; either is reported once. A target that `transaction_scope` excludes is silent. Never reported: paths under `/dev` other than `/dev/shm`, and existing targets that are neither file, directory nor link (pipes, sockets), so `cmd > f 2>/dev/null` is covered by `f` alone.
+
+This is a text heuristic. Not followed: a `cd` inside `source`d files, `CDPATH`, `-C`-style options (`git -C`, `make -C`, `env -C`), and scripts run by other commands (`find -exec sh -c`, `su -c`, `ssh`), whose redirections resolve against the directory of that command. Loops and functions are read once, in text order: in `for i in 1 2; do rm f; cd sub; done` only `f` of the start directory is covered, not `sub/f`, and the same holds for a function defined before a `cd` and called after it (`function g { rm f; }; cd sub; g`). A `>` inside quoted text, such as `awk '{print > "f"}'`, is captured when possible and never reported. A `~` is expanded only for `cd`, so `rm ~/f` names no file. These gaps are silent.
 
 A redirection target ends at whitespace or a shell operator and loses its quotes; quoted text is scanned for redirections too (#7468).
 
-In a write command, a bare name of an existing regular file under the working directory is snapshotted as well when a part of the command writes it, so that `rm f.txt` and `tee f.txt` are covered (#7491). The command is split at `;`, `|`, `&`, newlines, parentheses and backticks, and in each part only the arguments of a command that writes them count: `rm`, `mv`, `tee`, `touch`, `chmod`, `chown`, `patch`, `truncate`, `shred`, `unlink`; the last argument of `cp`, `ln` and `install`; `sed`/`perl` editing in place; `git checkout|restore|rm|mv`; the value of each `of=` operand of `dd`, never `if=` (#7497). A script given to `sh -c` or `eval` is read the same way. Such a file that cannot be copied or does not fit into `max_snapshot_bytes` is left out with a warning in the log and in the output; with `snapshot_required = true` it fails the snapshot and the command is refused, as a path-like word does. NEVER take a bare name from a part that only reads it: the rollback would undo what someone else wrote to the file while the command ran, and its size or mode would decide whether the written files are protected.
+In a write command, a bare name of an existing regular file under the working directory is snapshotted as well when a part of the command writes it, so that `rm f.txt` and `tee f.txt` are covered (#7491). The command is split at `;`, `|`, `&`, newlines, parentheses and command substitutions, and in each part only the arguments of a command that writes them count: `rm`, `mv`, `tee`, `touch`, `chmod`, `chown`, `patch`, `truncate`, `shred`, `unlink`; the last argument of `cp`, `ln` and `install`; `sed`/`perl` editing in place; `git checkout|restore|rm|mv`; the value of each `of=` operand of `dd`, never `if=` (#7497). A script given to `sh -c` or `eval`, and the body of a here-document, is read the same way. Such a file that cannot be copied or does not fit into `max_snapshot_bytes` is left out with a warning in the log and in the output; with `snapshot_required = true` it fails the snapshot and the command is refused, as a path-like word does. NEVER take a bare name from a part that only reads it: the rollback would undo what someone else wrote to the file while the command ran, and its size or mode would decide whether the written files are protected.
 
-A rollback leaves a file alone when its content, permission bits, owner and extended attributes are as captured, and does not count it as restored. For the same reason a checkpoint (`checkpoints_enabled`) keeps only the files the command changed, and a command that changed none records no checkpoint: undo must not revert a later edit of a file the command did not change. Not covered: a file that a bare name only creates (`touch new.txt`, the destination of `mv a.txt new.txt`) is not removed by a rollback, glob patterns and variables are not expanded, the names a command reads from its input (`xargs rm`) are not known, an option with a separate value before the command name (`sudo -u bob rm a`) hides the command, and the files that `cp`, `ln` or `install` writes into a `-t` directory are not known.
+A rollback leaves a file alone when its content, permission bits, owner and extended attributes are as captured, and does not count it as restored. For the same reason a checkpoint (`checkpoints_enabled`) keeps only the files the command changed, and a command that changed none records no checkpoint: undo must not revert a later edit of a file the command did not change. Not covered: a file that a bare name only creates (`touch new.txt`, the destination of `mv a.txt new.txt`) is not removed by a rollback, glob patterns, variables and a `~` outside `cd` are not expanded, the names a command reads from its input (`xargs rm`) are not known, an option with a separate value before the command name (`sudo -u bob rm a`) hides the command, and the files that `cp`, `ln` or `install` writes into a `-t` directory are not known.
 
 ### Write Detection
 
-A command is a write command when it contains a `WRITE_INDICATORS` keyword (`rm`, `mv`, `cp`, `tee`, `touch`, `sed -i`, a redirection and the like) or when the parser described under Snapshot Paths finds an argument that a command writes. NEVER let the keyword list alone decide: it is narrower than the parser. False negatives are accepted as the limit of a text heuristic. False positives are not free: a rollback writes a captured file back, so it also undoes what someone else wrote to it while the command ran. Path-like words (`./a`, `dir/a`) and redirection targets are still taken from the whole command.
+A command is a write command when it contains a `WRITE_INDICATORS` keyword (`rm`, `mv`, `cp`, `tee`, `touch`, `sed -i`, a redirection and the like) or when the parser described under Snapshot Paths finds an argument that a command writes. NEVER let the keyword list alone decide: it is narrower than the parser. False negatives are accepted as the limit of a text heuristic. False positives are not free: a rollback writes a captured file back, so it also undoes what someone else wrote to it while the command ran. Path-like words (`./a`, `dir/a`) and redirection targets are taken from every part of the command, whatever it runs; comments are skipped.
 
 ### New Variants
 

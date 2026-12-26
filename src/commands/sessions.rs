@@ -79,7 +79,7 @@ async fn list_sessions(
     println!("{}", "-".repeat(160));
     for s in &sessions {
         let title = s.title.as_deref().unwrap_or("(untitled)");
-        let title_display = truncate_to_chars(title, 38);
+        let title_display = truncate_to_chars(title, zeph_common::text::CharLimit::new(38));
         let forked_from = s.forked_from.as_deref().unwrap_or("-");
         println!(
             "{:<38} {:<40} {:<9} {:>6} {:<38} {:<24}",

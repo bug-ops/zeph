@@ -77,9 +77,9 @@ impl<C: Channel> super::Agent<C> {
 
         let interval_hours = learning_cfg.heuristic_promotion_interval_hours;
         let threshold = learning_cfg.heuristic_promotion_threshold;
-        let min_confidence = learning_cfg.erl_min_confidence;
-        let merge_threshold = learning_cfg.merge_threshold;
-        let dedup_threshold = learning_cfg.dedup_threshold;
+        let min_confidence = learning_cfg.erl_min_confidence.get();
+        let merge_threshold = learning_cfg.merge_threshold.get();
+        let dedup_threshold = learning_cfg.dedup_threshold.get();
         let merge_enabled = learning_cfg.skill_merge_enabled;
 
         let status_tx = self.services.session.status_tx.clone();

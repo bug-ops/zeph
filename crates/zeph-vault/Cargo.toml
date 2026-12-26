@@ -16,7 +16,7 @@ readme = "README.md"
 mock = []
 
 [dependencies]
-age = { workspace = true, features = ["legacy"] }
+age = { workspace = true, features = ["legacy-decrypt"] }
 serde_json.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["sync", "rt", "rt-multi-thread"] }
@@ -25,6 +25,7 @@ zeph-common.workspace = true
 zeroize = { workspace = true, features = ["derive", "serde"] }
 
 [dev-dependencies]
+age = { workspace = true, features = ["legacy"] }
 proptest.workspace = true
 serial_test.workspace = true
 tempfile.workspace = true

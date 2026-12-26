@@ -2,11 +2,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Acceptance tests for #7363 (adaptive thinking capability), #7352 (connect failures fail
 //! fast) and #7343 (cascade usage isolation).
-#![expect(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    reason = "fixture failures fail the test"
-)]
 
 #[expect(dead_code, reason = "shared fixtures, only some are used here")]
 mod common;

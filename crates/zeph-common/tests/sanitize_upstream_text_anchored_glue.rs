@@ -4,6 +4,8 @@
 //! every redaction shape, regardless of how many unanchored token-like lines precede it, and
 //! context-anchored shapes (Bearer header, marker-anchored AWS secret) are glued.
 
+#![expect(clippy::expect_used, reason = "fixture failures fail the test")]
+
 use zeph_common::secret_redact::sanitize_upstream_text;
 
 /// One realistic secret shape: text before the secret, the two halves around the line break,

@@ -20,6 +20,11 @@
 
 use criterion::{Criterion, criterion_group, criterion_main};
 
+#[expect(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "benchmark setup: a failure must abort the run"
+)]
 fn bench_candle_worker_channel(c: &mut Criterion) {
     use tokio::runtime::Runtime;
     use zeph_llm::candle_provider::worker::InferenceRequest;

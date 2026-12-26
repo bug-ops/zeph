@@ -67,9 +67,9 @@ pub fn render(prompt: &str, frame: &mut Frame, area: Rect, theme: &Theme) {
     } else if rows.len() < inner {
         lines.extend(rows.iter().map(|row| text_line(row)));
     } else if inner > 1 {
-        let visible = &rows[..inner - 2];
-        lines.extend(visible.iter().map(|row| text_line(row)));
-        let shown: usize = visible.iter().map(|row| row.chars().count()).sum();
+        let visible = rows.iter().take(inner - 2);
+        lines.extend(visible.clone().map(|row| text_line(row)));
+        let shown: usize = visible.map(|row| row.chars().count()).sum();
         lines.push(text_line(&format!(
             "… [{shown} of {} chars]",
             prompt.chars().count()

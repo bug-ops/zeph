@@ -382,10 +382,7 @@ fn build_gemini_provider(
         .ok_or_else(|| BootstrapError::Provider("ZEPH_GEMINI_API_KEY not found in vault".into()))?
         .expose()
         .to_owned();
-    let model = entry
-        .model
-        .clone()
-        .unwrap_or_else(|| "gemini-2.0-flash".to_owned());
+    let model = entry.effective_model();
     let max_tokens = entry.max_tokens.unwrap_or(8192);
     let base_url = entry
         .base_url
@@ -757,7 +754,7 @@ fn resolve_candle_load_params(
     let template =
         zeph_llm::candle_provider::template::ChatTemplate::parse_str(&candle.chat_template);
     let gen_config = zeph_llm::candle_provider::generate::GenerationConfig {
-        temperature: candle.generation.temperature,
+        temperature: candle.generation.temperature.get(),
         top_p: candle
             .generation
             .top_p
@@ -765,7 +762,7 @@ fn resolve_candle_load_params(
         top_k: candle.generation.top_k,
         max_tokens: candle.generation.capped_max_tokens(),
         seed: candle.generation.seed,
-        repeat_penalty: candle.generation.repeat_penalty,
+        repeat_penalty: candle.generation.repeat_penalty.get(),
         repeat_last_n: candle.generation.repeat_last_n,
     };
     // Floor at 1s so that inference_timeout_secs = 0 does not cause every request to

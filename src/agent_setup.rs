@@ -1049,6 +1049,28 @@ pub(crate) fn apply_summary_provider<C: Channel>(
     }
 }
 
+/// Attaches goal accounting to an agent whose memory holds the goal store (#7523).
+///
+/// A no-op unless `enabled`, which callers derive from `[goals] enabled` outside bare mode. Each
+/// agent gets its own instance and re-reads the active goal every turn. Turn tokens are taken
+/// from the agent's metrics sender, so the caller also has to attach one. The daemon does not
+/// call this: turns of A2A peers would use up, and could pause, the operator's goal.
+pub(crate) fn apply_goal_accounting<C: Channel>(
+    agent: Agent<C>,
+    memory: &zeph_memory::semantic::SemanticMemory,
+    enabled: bool,
+) -> Agent<C> {
+    if !enabled {
+        return agent;
+    }
+    let pool = std::sync::Arc::new(memory.sqlite().pool().clone());
+    let store = std::sync::Arc::new(zeph_core::goal::GoalStore::new(pool));
+    tracing::info!("goals: enabled, GoalAccounting wired");
+    agent.with_goal_accounting(Some(std::sync::Arc::new(
+        zeph_core::goal::GoalAccounting::new(store),
+    )))
+}
+
 /// Wires `[orchestration.adaptorch]` into an agent; every entry point builds its agent through
 /// this so the setting behaves the same in all of them.
 pub(crate) fn apply_topology_advisor<C: Channel>(
@@ -1316,56 +1338,36 @@ pub(crate) fn apply_injection_classifier_with_cfg<C: Channel>(
         .with_scan_user_input(classifiers.scan_user_input)
 }
 
-/// Wire the `CandlePiiClassifier` NER backend into the agent's sanitizer.
-///
-/// Only active when `classifiers.enabled = true` and `classifiers.pii_enabled = true`.
+/// Whether the NER PII classifier is attached to an agent.
 #[cfg(feature = "classifiers")]
-pub(crate) fn apply_pii_classifier<C: Channel>(
-    agent: zeph_core::agent::Agent<C>,
-    config: &Config,
-) -> zeph_core::agent::Agent<C> {
-    apply_pii_classifier_with_cfg(agent, &config.classifiers)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NerGate {
+    Attach,
+    Off,
+    /// Only `classifiers.pii_enabled` keeps NER off, which is worth a warning.
+    PiiDisabled,
 }
 
-/// Wire the `CandlePiiClassifier` NER backend into the agent's sanitizer (takes `ClassifiersConfig` directly).
 #[cfg(feature = "classifiers")]
-pub(crate) fn apply_pii_classifier_with_cfg<C: Channel>(
-    agent: zeph_core::agent::Agent<C>,
+fn ner_gate(
     classifiers: &zeph_core::config::ClassifiersConfig,
-) -> zeph_core::agent::Agent<C> {
-    if !classifiers.enabled || !classifiers.pii_enabled {
-        return agent;
-    }
-    let mut pii_backend = zeph_llm::classifier::candle_pii::CandlePiiClassifier::new(
-        classifiers.pii_model.as_str(),
-        classifiers.pii_threshold,
-    );
-    if let Some(hash) = &classifiers.pii_model_sha256 {
-        pii_backend = pii_backend.with_sha256(hash.as_str());
-    }
-    if let Some(token) = &classifiers.hf_token {
-        pii_backend = pii_backend.with_hf_token(token.as_str());
-    }
-    let backend_arc: std::sync::Arc<dyn zeph_llm::classifier::PiiDetector> =
-        std::sync::Arc::new(pii_backend);
-    tracing::info!(
-        repo_id = %classifiers.pii_model,
-        threshold = classifiers.pii_threshold,
-        allowlist_len = classifiers.pii_ner_allowlist.len(),
-        "PII classifier attached (model loads lazily on first use)"
-    );
-    let agent = agent.with_pii_detector(backend_arc, classifiers.pii_threshold);
-    if classifiers.pii_ner_allowlist.is_empty() {
-        agent
-    } else {
-        agent.with_pii_ner_allowlist(classifiers.pii_ner_allowlist.clone())
+    pii_filter_enabled: bool,
+) -> NerGate {
+    match (
+        classifiers.enabled && pii_filter_enabled,
+        classifiers.pii_enabled,
+    ) {
+        (false, _) => NerGate::Off,
+        (true, false) => NerGate::PiiDisabled,
+        (true, true) => NerGate::Attach,
     }
 }
 
 /// Wire the `CandleNerClassifier` into the PII union merge pipeline.
 ///
-/// Only active when `classifiers.enabled = true` AND `security.pii_filter.enabled = true`.
-/// Uses `classifiers.ner_model` as the NER model repo ID.
+/// Only active when `classifiers.enabled`, `classifiers.pii_enabled` and
+/// `security.pii_filter.enabled` are all `true`. Uses `classifiers.pii_model` as the NER model
+/// repo ID.
 #[cfg(feature = "classifiers")]
 pub(crate) fn apply_pii_ner_classifier<C: Channel>(
     agent: zeph_core::agent::Agent<C>,
@@ -1381,35 +1383,51 @@ pub(crate) fn apply_pii_ner_classifier<C: Channel>(
 /// Wire the `CandleNerClassifier` into the PII union merge pipeline (takes `ClassifiersConfig`
 /// and the `security.pii_filter.enabled` flag directly).
 ///
-/// Only active when `classifiers.enabled = true` AND `pii_filter_enabled = true`.
-/// Uses `classifiers.ner_model` as the NER model repo ID.
+/// Same activation rule as [`apply_pii_ner_classifier`].
 #[cfg(feature = "classifiers")]
 pub(crate) fn apply_pii_ner_classifier_with_cfg<C: Channel>(
     agent: zeph_core::agent::Agent<C>,
     classifiers: &zeph_core::config::ClassifiersConfig,
     pii_filter_enabled: bool,
 ) -> zeph_core::agent::Agent<C> {
-    if !classifiers.enabled || !pii_filter_enabled {
-        return agent;
+    match ner_gate(classifiers, pii_filter_enabled) {
+        NerGate::Off => return agent,
+        NerGate::PiiDisabled => {
+            tracing::warn!(
+                "classifiers.pii_enabled = false: NER PII detection is off, the regex filter \
+                 stays active; set `pii_enabled = true` under [classifiers] to re-enable it"
+            );
+            return agent;
+        }
+        NerGate::Attach => {}
     }
     let mut ner_classifier = zeph_llm::classifier::ner::CandleNerClassifier::new(
         classifiers.pii_model.as_str(),
-        classifiers.pii_threshold,
+        classifiers.pii_threshold.get(),
     );
+    if let Some(hash) = classifiers
+        .pii_model_sha256
+        .as_deref()
+        .filter(|hash| !hash.trim().is_empty())
+    {
+        ner_classifier = ner_classifier.with_sha256(hash);
+    }
     if let Some(token) = &classifiers.hf_token {
         ner_classifier = ner_classifier.with_hf_token(token.as_str());
     }
     let backend = std::sync::Arc::new(ner_classifier);
     tracing::info!(
         repo_id = %classifiers.pii_model,
-        threshold = classifiers.pii_threshold,
+        threshold = %classifiers.pii_threshold,
+        allowlist_len = classifiers.pii_ner_allowlist.len(),
         "NER PII classifier attached for union merge pipeline (model loads lazily on first use)"
     );
     agent.with_pii_ner_classifier(
         backend,
         classifiers.timeout_ms,
-        classifiers.pii_ner_max_chars,
+        classifiers.pii_ner_max_bytes,
         classifiers.pii_ner_circuit_breaker,
+        classifiers.pii_ner_allowlist.clone(),
     )
 }
 
@@ -1563,7 +1581,7 @@ pub(crate) fn apply_nli_sanitizer_with_cfg<C: Channel>(
     let dyn_provider: Arc<dyn zeph_llm::LlmProviderDyn> = Arc::new(nli_provider);
     let sanitizer = zeph_sanitizer::nli::NliSanitizer::new(nli_config.clone(), Some(dyn_provider));
     tracing::info!(
-        threshold = nli_config.threshold,
+        threshold = %nli_config.threshold,
         timeout_ms = nli_config.timeout_ms,
         "NLI sanitizer attached"
     );
@@ -1956,7 +1974,7 @@ pub(crate) fn apply_code_rag_retriever<C: Channel>(
     provider: zeph_llm::any::AnyProvider,
     pool: zeph_db::DbPool,
 ) -> zeph_core::agent::Agent<C> {
-    if !config.enabled || config.budget_ratio <= 0.0 {
+    if !config.enabled || config.budget_ratio.get() <= 0.0 {
         return agent;
     }
     if config.mcp_enabled {
@@ -1976,8 +1994,8 @@ pub(crate) fn apply_code_rag_retriever<C: Channel>(
         .map_or_default(str::to_owned);
     let retrieval_config = zeph_index::retriever::RetrievalConfig {
         max_chunks: config.max_chunks,
-        score_threshold: config.score_threshold,
-        budget_ratio: config.budget_ratio,
+        score_threshold: config.score_threshold.get(),
+        budget_ratio: config.budget_ratio.get(),
         embedding_provider: embedding_provider_name,
         ..zeph_index::retriever::RetrievalConfig::default()
     };
@@ -1988,8 +2006,8 @@ pub(crate) fn apply_code_rag_retriever<C: Channel>(
     ));
     tracing::info!(
         max_chunks = config.max_chunks,
-        score_threshold = config.score_threshold,
-        budget_ratio = config.budget_ratio,
+        score_threshold = %config.score_threshold,
+        budget_ratio = %config.budget_ratio,
         "code RAG retriever wired"
     );
     agent.with_code_retriever(retriever)
@@ -2019,7 +2037,7 @@ pub(crate) fn build_search_code_executor(
         let backend = SemanticCodeSearch {
             store: CodeStore::with_ops(ops, pool),
             provider: Arc::new(provider),
-            score_threshold: config.index.score_threshold,
+            score_threshold: config.index.score_threshold.get(),
         };
         executor = executor.with_semantic_backend(Arc::new(backend));
     }
@@ -2744,7 +2762,7 @@ pub(crate) fn apply_mcp_discovery<C: Channel>(
 
     let params = zeph_mcp::DiscoveryParams {
         top_k: discovery.top_k,
-        min_similarity: discovery.min_similarity,
+        min_similarity: discovery.min_similarity.get(),
         min_tools_to_filter: discovery.min_tools_to_filter,
         always_include: discovery.always_include.clone(),
         strict: discovery.strict,
@@ -2873,7 +2891,7 @@ pub(crate) fn apply_promotion_engine<C: zeph_core::channel::Channel>(
     let promotion_config = zeph_memory::compression::promotion::PromotionConfig {
         min_occurrences: spectrum_cfg.min_occurrences,
         min_sessions: spectrum_cfg.min_sessions,
-        cluster_threshold: spectrum_cfg.cluster_threshold,
+        cluster_threshold: spectrum_cfg.cluster_threshold.get(),
     };
     let engine = zeph_memory::compression::promotion::PromotionEngine::new(
         writer,
@@ -2958,7 +2976,7 @@ pub(crate) fn spawn_memory_maintenance_loops(
         let tier_cfg = zeph_memory::TierPromotionConfig {
             enabled: config.memory.tiers.enabled,
             promotion_min_sessions: config.memory.tiers.promotion_min_sessions,
-            similarity_threshold: config.memory.tiers.similarity_threshold,
+            similarity_threshold: config.memory.tiers.similarity_threshold.get(),
             sweep_interval_secs: config.memory.tiers.sweep_interval_secs,
             sweep_batch_size: config.memory.tiers.sweep_batch_size,
             embed_timeout_secs: config.memory.semantic.embed_timeout_secs,
@@ -2985,7 +3003,7 @@ pub(crate) fn spawn_memory_maintenance_loops(
             .unwrap_or_else(|| provider.clone());
         let scene_cfg = zeph_memory::SceneConfig {
             enabled: config.memory.tiers.scene_enabled,
-            similarity_threshold: config.memory.tiers.scene_similarity_threshold,
+            similarity_threshold: config.memory.tiers.scene_similarity_threshold.get(),
             batch_size: config.memory.tiers.scene_batch_size,
             sweep_interval_secs: config.memory.tiers.scene_sweep_interval_secs,
         };
@@ -3007,10 +3025,10 @@ pub(crate) fn spawn_memory_maintenance_loops(
         let store = std::sync::Arc::new(memory.sqlite().clone());
         let consolidation_cfg = zeph_memory::ConsolidationConfig {
             enabled: config.memory.consolidation.enabled,
-            confidence_threshold: config.memory.consolidation.confidence_threshold,
+            confidence_threshold: config.memory.consolidation.confidence_threshold.get(),
             sweep_interval_secs: config.memory.consolidation.sweep_interval_secs,
             sweep_batch_size: config.memory.consolidation.sweep_batch_size,
-            similarity_threshold: config.memory.consolidation.similarity_threshold,
+            similarity_threshold: config.memory.consolidation.similarity_threshold.get(),
             llm_timeout_secs: config.memory.consolidation.llm_timeout_secs,
             embed_timeout_secs: config.memory.semantic.embed_timeout_secs,
         };
@@ -3088,7 +3106,7 @@ pub(crate) fn spawn_memory_maintenance_loops(
             enabled: config.memory.tree.enabled,
             sweep_interval_secs: config.memory.tree.sweep_interval_secs,
             batch_size: config.memory.tree.batch_size,
-            similarity_threshold: config.memory.tree.similarity_threshold,
+            similarity_threshold: config.memory.tree.similarity_threshold.get(),
             max_level: config.memory.tree.max_level,
             min_cluster_size: config.memory.tree.min_cluster_size,
             embed_timeout_secs: config.memory.semantic.embed_timeout_secs,
@@ -3111,7 +3129,7 @@ pub(crate) fn spawn_memory_maintenance_loops(
         let store = std::sync::Arc::new(memory.sqlite().clone());
         let hebbian_consolidation_cfg = zeph_memory::HebbianConsolidationConfig {
             consolidation_interval_secs: config.memory.hebbian.consolidation_interval_secs,
-            consolidation_threshold: config.memory.hebbian.consolidation_threshold,
+            consolidation_threshold: config.memory.hebbian.consolidation_threshold.get(),
             max_candidates_per_sweep: config.memory.hebbian.max_candidates_per_sweep,
             consolidation_cooldown_secs: config.memory.hebbian.consolidation_cooldown_secs,
             consolidation_prompt_timeout_secs: config
@@ -3152,7 +3170,11 @@ pub(crate) fn spawn_memory_maintenance_loops(
             interval_secs: config.memory.episodic_consolidation.interval_secs,
             batch_size: config.memory.episodic_consolidation.batch_size,
             min_age_secs: config.memory.episodic_consolidation.min_age_secs,
-            dedup_jaccard_threshold: config.memory.episodic_consolidation.dedup_jaccard_threshold,
+            dedup_jaccard_threshold: config
+                .memory
+                .episodic_consolidation
+                .dedup_jaccard_threshold
+                .get(),
         };
         let ep_provider = app
             .build_episodic_consolidation_provider()
@@ -3402,7 +3424,8 @@ pub(crate) fn mock_tool_turn(calls: &[(&str, serde_json::Value)]) -> zeph_llm::a
 
 /// Test support: drive `agent` through one turn and return the status of every tool result it
 /// showed.
-#[cfg(all(test, any(feature = "a2a", feature = "session")))]
+#[cfg(test)]
+#[cfg(any(feature = "a2a", feature = "session"))]
 pub(crate) async fn tool_statuses_after_turn(
     mut agent: zeph_core::agent::Agent<zeph_core::LoopbackChannel>,
     mut handle: zeph_core::LoopbackHandle,
@@ -3450,7 +3473,8 @@ pub(crate) async fn tool_statuses_after_turn(
 /// The loop refreshes the tool list from the agent's MCP watch before it handles the message, so
 /// the count shows whether the entry point wired `with_mcp_tool_rx` (and with which scope). The
 /// turn itself also spawns the agent's cancel-bridge task on the agent's task supervisor.
-#[cfg(all(test, any(feature = "a2a", feature = "acp")))]
+#[cfg(test)]
+#[cfg(any(feature = "a2a", feature = "acp"))]
 pub(crate) async fn mcp_tool_count_after_turn(
     agent: zeph_core::agent::Agent<zeph_core::LoopbackChannel>,
     mut handle: zeph_core::LoopbackHandle,
@@ -4041,13 +4065,27 @@ mod tests {
         let mut config = Config::load(Path::new("/nonexistent")).unwrap();
         config.classifiers.enabled = true;
         config.security.pii_filter.enabled = true;
-        config.classifiers.pii_threshold = 0.42;
+        config.classifiers.pii_threshold = const { zeph_config::UnitClosed::literal(0.42) };
         let result = apply_pii_ner_classifier_with_cfg(
             agent,
             &config.classifiers,
             config.security.pii_filter.enabled,
         );
         drop(result);
+    }
+
+    #[test]
+    #[cfg(feature = "classifiers")]
+    fn ner_gate_needs_all_three_switches() {
+        let mut config = Config::load(Path::new("/nonexistent")).unwrap();
+        config.classifiers.enabled = true;
+        assert_eq!(ner_gate(&config.classifiers, true), NerGate::Attach);
+        assert_eq!(ner_gate(&config.classifiers, false), NerGate::Off);
+        config.classifiers.pii_enabled = false;
+        assert_eq!(ner_gate(&config.classifiers, true), NerGate::PiiDisabled);
+        assert_eq!(ner_gate(&config.classifiers, false), NerGate::Off);
+        config.classifiers.enabled = false;
+        assert_eq!(ner_gate(&config.classifiers, true), NerGate::Off);
     }
 
     #[test]
@@ -4725,7 +4763,7 @@ mod tests {
         let agent = make_agent();
         let config = IndexConfig {
             enabled: true,
-            budget_ratio: 0.4,
+            budget_ratio: const { zeph_config::UnitClosed::literal(0.4) },
             ..IndexConfig::default()
         };
         let result = apply_code_rag_retriever(agent, &config, None, offline_provider(), pool);
@@ -4742,7 +4780,7 @@ mod tests {
         let config = IndexConfig {
             enabled: true,
             mcp_enabled: true,
-            budget_ratio: 0.4,
+            budget_ratio: const { zeph_config::UnitClosed::literal(0.4) },
             ..IndexConfig::default()
         };
         let qdrant = QdrantOps::new("http://127.0.0.1:1", None).unwrap();
@@ -5376,6 +5414,26 @@ mod tests {
             "security setters must only be called through apply_security_pipeline, found \
              inline calls bypassing it:\n{violations:#?}"
         );
+    }
+
+    /// #7523: goal accounting is wired through one helper, and never in the daemon, where turns of
+    /// A2A peers would use up the operator's goal.
+    #[test]
+    fn goal_accounting_is_wired_everywhere_but_the_daemon() {
+        // Comment lines are dropped: prose naming the function is not a call.
+        let source = |file: &str| {
+            std::fs::read_to_string(format!("{}/src/{file}", env!("CARGO_MANIFEST_DIR")))
+                .unwrap()
+                .lines()
+                .filter(|line| !line.trim_start().starts_with("//"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        for file in ["runner.rs", "acp.rs", "serve/agent_factory.rs"] {
+            assert!(source(file).contains("apply_goal_accounting("), "{file}");
+        }
+        assert!(!source("daemon.rs").contains("goal_accounting("));
     }
 
     /// #6581: `apply_security_pipeline` — the single call site all 4 entry points now share —

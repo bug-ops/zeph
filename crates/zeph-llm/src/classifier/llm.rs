@@ -14,7 +14,7 @@ use std::sync::Arc;
 
 use schemars::JsonSchema;
 use serde::Deserialize;
-use zeph_common::text::truncate_chars;
+use zeph_common::text::{CharLimit, truncate_chars};
 use zeph_config::{ConfidenceCalibration, ConfidenceThreshold};
 
 use crate::any::AnyProvider;
@@ -335,9 +335,9 @@ impl LlmClassifier {
 }
 
 /// Maximum user message length included in the judge prompt.
-const JUDGE_USER_MSG_MAX_CHARS: usize = 1000;
+const JUDGE_USER_MSG_MAX_CHARS: CharLimit = CharLimit::new(1000);
 /// Maximum assistant response length included in the judge prompt.
-const JUDGE_ASSISTANT_MAX_CHARS: usize = 500;
+const JUDGE_ASSISTANT_MAX_CHARS: CharLimit = CharLimit::new(500);
 
 const JUDGE_SYSTEM_PROMPT: &str = "\
 You are a user satisfaction classifier for an AI assistant.

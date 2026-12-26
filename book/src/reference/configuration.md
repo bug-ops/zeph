@@ -224,7 +224,7 @@ embedding_model = "qwen3-embedding"    # model for text embeddings
 
 # [[llm.providers]]
 # type = "gemini"
-# model = "gemini-2.0-flash"
+# model = "gemini-3.6-flash"
 # max_tokens = 8192
 # embedding_model = "text-embedding-004"  # enable Gemini embeddings (optional)
 # thinking_level = "medium"             # minimal, low, medium, high (Gemini 2.5+ only)
@@ -884,10 +884,11 @@ include_raw_images = false  # Include full raw base64 image bytes instead of a r
 # injection_model = "protectai/deberta-v3-small-prompt-injection-v2"  # HuggingFace repo ID
 # injection_threshold = 0.8                                    # Minimum score to treat result as injection (default: 0.8)
 # injection_model_sha256 = ""                                  # Optional SHA-256 hex for tamper detection
-# pii_enabled = false                                          # Enable NER-based PII detection (default: false)
+# pii_enabled = true                                           # NER PII detection on tool output (default: true)
 # pii_model = "iiiorg/piiranha-v1-detect-personal-information" # HuggingFace repo ID
 # pii_threshold = 0.75                                         # Minimum per-token confidence for a PII label (default: 0.75)
 # pii_model_sha256 = ""                                        # Optional SHA-256 hex for tamper detection
+# pii_ner_allowlist = ["Zeph", "Rust", "OpenAI", "Ollama", "Claude"]  # NER matches never redacted
 
 # Requires `experiments` feature.
 # [experiments]

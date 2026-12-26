@@ -1,10 +1,5 @@
 // SPDX-FileCopyrightText: 2026 Andrei G <bug-ops>
 // SPDX-License-Identifier: MIT OR Apache-2.0
-#![expect(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    reason = "The test exercises the concrete async path without boxing its future.; Fixture construction failures should fail the test immediately."
-)]
 #![recursion_limit = "256"]
 
 //! #6911: the prompt cache must be kept warm while one turn waits longer than the TTL after a

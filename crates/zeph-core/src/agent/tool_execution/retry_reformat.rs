@@ -39,27 +39,25 @@ impl<C: Channel> Agent<C> {
         let max_retry_duration_secs = self.tool_orchestrator.max_retry_duration_secs;
         let retry_base_ms = self.tool_orchestrator.retry_base_ms;
         let retry_max_ms = self.tool_orchestrator.retry_max_ms;
-        for idx in 0..tool_results.len() {
+        for ((slot, tc), call) in tool_results.iter_mut().zip(tool_calls).zip(calls) {
             if cancel.is_cancelled() {
                 self.cancel_tool_batch(tool_calls, "tool execution cancelled by user")
                     .await?;
                 return Ok(true);
             }
             let is_transient = matches!(
-                tool_results[idx],
-                Err(ref e) if e.kind() == zeph_tools::ErrorKind::Transient
+                slot,
+                Err(e) if e.kind() == zeph_tools::ErrorKind::Transient
             );
             if !is_transient {
                 continue;
             }
-            let tc = &tool_calls[idx];
             if !self
                 .tool_executor
                 .is_tool_retryable_erased(tc.name.as_str())
             {
                 continue;
             }
-            let call = &calls[idx];
             let mut attempt = 0_usize;
             let retry_start = std::time::Instant::now();
             let result = loop {
@@ -113,7 +111,7 @@ impl<C: Channel> Agent<C> {
                     result => break result,
                 }
             };
-            tool_results[idx] = result;
+            *slot = result;
         }
         Ok(false)
     }
@@ -143,25 +141,24 @@ impl<C: Channel> Agent<C> {
         // matching the retry phase's `retry_start`/`max_retry_duration_secs` accounting.
         let budget_secs = self.tool_orchestrator.max_retry_duration_secs;
         let reformat_start = std::time::Instant::now();
-        for idx in 0..tool_results.len() {
+        for ((slot, tc), call) in tool_results.iter_mut().zip(tool_calls).zip(calls) {
             if cancel.is_cancelled() {
                 self.cancel_tool_batch(tool_calls, "parameter reformat phase cancelled by user")
                     .await?;
                 return Ok(true);
             }
             let needs_reformat = matches!(
-                tool_results[idx],
-                Err(ref e) if e.category().needs_parameter_reformat()
+                slot,
+                Err(e) if e.category().needs_parameter_reformat()
             );
             if !needs_reformat {
                 continue;
             }
-            let tc = &tool_calls[idx];
             if budget_secs > 0 && reformat_start.elapsed().as_secs() >= budget_secs {
                 tracing::warn!(tool = %tc.name, "parameter reformat budget exhausted, skipping");
                 continue;
             }
-            let error_message = tool_results[idx]
+            let error_message = slot
                 .as_ref()
                 .err()
                 .map_or_default(std::string::ToString::to_string);
@@ -170,7 +167,7 @@ impl<C: Channel> Agent<C> {
                 .send_status_best_effort(&format!("Reformatting parameters for {}...", tc.name))
                 .await;
             let new_result = self
-                .reformat_tool_call(&calls[idx], tc, &error_message, cancel)
+                .reformat_tool_call(call, tc, &error_message, cancel)
                 .await;
             self.channel.clear_status_best_effort().await;
 
@@ -186,7 +183,7 @@ impl<C: Channel> Agent<C> {
                 {
                     d.dump_tool_error(tc.name.as_str(), e);
                 }
-                tool_results[idx] = result;
+                *slot = result;
             }
         }
         Ok(false)

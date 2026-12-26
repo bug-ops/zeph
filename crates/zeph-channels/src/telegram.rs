@@ -1048,6 +1048,28 @@ fn end_to_end_headers(headers: &HeaderMap) -> impl Iterator<Item = (&HeaderName,
     })
 }
 
+/// Add `guest_message` to the `allowed_updates` of a `getUpdates` request body.
+fn allow_guest_messages(body: &mut serde_json::Value) {
+    match body
+        .get_mut("allowed_updates")
+        .and_then(|v| v.as_array_mut())
+    {
+        Some(updates) => {
+            if !updates.iter().any(|v| v.as_str() == Some("guest_message")) {
+                updates.push(serde_json::json!("guest_message"));
+            }
+        }
+        None => {
+            if let Some(object) = body.as_object_mut() {
+                object.insert(
+                    "allowed_updates".to_owned(),
+                    serde_json::json!(["message", "guest_message"]),
+                );
+            }
+        }
+    }
+}
+
 /// Axum handler: proxies one request upstream and, on `getUpdates`, extracts
 /// `guest_message` entries from the Telegram API response.
 ///
@@ -1102,20 +1124,7 @@ async fn proxy_handler(State(state): State<GuestProxyState>, req: Request<Body>)
     if is_get_updates
         && let Ok(mut body_json) = serde_json::from_slice::<serde_json::Value>(&body_bytes)
     {
-        let injected = serde_json::json!("guest_message");
-        match body_json
-            .get_mut("allowed_updates")
-            .and_then(|v| v.as_array_mut())
-        {
-            Some(arr) => {
-                if !arr.iter().any(|v| v.as_str() == Some("guest_message")) {
-                    arr.push(injected);
-                }
-            }
-            None => {
-                body_json["allowed_updates"] = serde_json::json!(["message", "guest_message"]);
-            }
-        }
+        allow_guest_messages(&mut body_json);
         if let Ok(b) = serde_json::to_vec(&body_json) {
             body_bytes = b.into();
         }
@@ -1995,10 +2004,9 @@ fn coerce_telegram_field(text: &str, kind: &ElicitationFieldType) -> Option<serd
         ElicitationFieldType::Enum(opts) => {
             // Accept numeric index (1-based) or exact match
             if let Ok(idx) = text.parse::<usize>()
-                && idx >= 1
-                && idx <= opts.len()
+                && let Some(option) = idx.checked_sub(1).and_then(|i| opts.get(i))
             {
-                return Some(serde_json::Value::String(opts[idx - 1].clone()));
+                return Some(serde_json::Value::String(option.clone()));
             }
             // Exact match (case-insensitive)
             opts.iter()

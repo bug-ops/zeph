@@ -75,10 +75,9 @@ impl AsiState {
 /// Cosine similarity of the latest embedding in `window` vs. the element-wise mean of all
 /// embeddings in the window. Returns `1.0` when fewer than 2 embeddings are present.
 fn compute_coherence(window: &VecDeque<Vec<f32>>) -> f32 {
-    if window.len() < 2 {
+    let Some(latest) = window.back().filter(|_| window.len() >= 2) else {
         return 1.0;
-    }
-    let latest = window.back().expect("len >= 2 guarantees back exists");
+    };
     let mean = mean_embedding(window);
     if mean.is_empty() {
         return 1.0;

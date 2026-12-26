@@ -738,6 +738,28 @@ impl TaskGraph {
             handoff_count: 0,
         }
     }
+
+    /// Task `id`, or `None` when the graph has no such task.
+    pub(crate) fn task(&self, id: TaskId) -> Option<&TaskNode> {
+        self.tasks.get(id.index())
+    }
+
+    /// Mutable counterpart of [`Self::task`].
+    pub(crate) fn task_mut(&mut self, id: TaskId) -> Option<&mut TaskNode> {
+        self.tasks.get_mut(id.index())
+    }
+
+    /// Status of task `id`, or `None` when the graph has no such task.
+    pub(crate) fn status_of(&self, id: TaskId) -> Option<TaskStatus> {
+        self.task(id).map(|task| task.status)
+    }
+
+    /// Overwrite the status of task `id`; an id outside the graph changes nothing.
+    pub(crate) fn set_status(&mut self, id: TaskId, status: TaskStatus) {
+        if let Some(task) = self.task_mut(id) {
+            task.status = status;
+        }
+    }
 }
 
 /// Current UTC time as an ISO-8601 timestamp (e.g. `"2026-03-05T22:04:41Z"`).

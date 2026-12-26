@@ -136,7 +136,7 @@ impl<C: Channel> Agent<C> {
     /// Delegates to [`zeph_context::summarization::build_metadata_summary`].
     pub(in crate::agent::context) fn build_metadata_summary(messages: &[Message]) -> String {
         zeph_context::summarization::build_metadata_summary(messages, |s, n| {
-            super::truncate_chars(s, n)
+            super::truncate_chars(s, zeph_common::text::CharLimit::new(n))
         })
     }
 

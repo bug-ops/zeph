@@ -106,6 +106,10 @@ fn entries(path: &std::path::Path) -> Vec<serde_json::Value> {
         .collect()
 }
 
+#[expect(
+    clippy::indexing_slicing,
+    reason = "test helper: a missing entry or key must fail the test"
+)]
 fn assert_one_blocked_entry(path: &std::path::Path) {
     let entries = entries(path);
     assert_eq!(entries.len(), 1, "exactly one entry: {entries:?}");

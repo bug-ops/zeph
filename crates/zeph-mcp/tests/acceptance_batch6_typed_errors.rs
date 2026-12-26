@@ -4,7 +4,6 @@
 //!
 //! Assumed API: `zeph_mcp::{ConnectStatus, FailureReason}` next to `ServerConnectOutcome`, with
 //! `FailureReason::new(&str)` and `FailureReason::as_str()`.
-#![expect(clippy::unwrap_used, reason = "fixture failures fail the test")]
 
 use std::collections::HashMap;
 use std::error::Error as _;

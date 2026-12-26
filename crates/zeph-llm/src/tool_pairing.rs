@@ -250,12 +250,13 @@ pub fn pair_safe_cut(messages: &[Message], cut: usize, floor: usize) -> usize {
     if cut < floor {
         return cut;
     }
-    while let Some(idx) = messages[floor..cut]
-        .iter()
-        .rposition(|m| m.role != Role::System)
-        .map(|i| i + floor)
-    {
-        let m = &messages[idx];
+    while let Some((idx, m)) = messages.get(floor..cut).and_then(|window| {
+        let (offset, m) = window
+            .iter()
+            .enumerate()
+            .rfind(|(_, m)| m.role != Role::System)?;
+        Some((floor + offset, m))
+    }) {
         let has_tool_use = m.role == Role::Assistant
             && m.parts
                 .iter()
@@ -511,12 +512,15 @@ pub fn repair_tool_pairs(messages: &mut Vec<Message>, action: OrphanAction) -> R
 
     // Pass 1: repair orphaned ToolResult parts in User messages.
     for i in 0..messages.len() {
-        if messages[i].role != Role::User || messages[i].parts.is_empty() {
+        let Some(message) = messages
+            .get(i)
+            .filter(|m| m.role == Role::User && !m.parts.is_empty())
+        else {
             continue;
-        }
+        };
         let orphaned: HashSet<String> = {
             let prev = prev_non_system(messages, i);
-            unmatched_tool_result_ids(&messages[i], prev)
+            unmatched_tool_result_ids(message, prev)
                 .into_iter()
                 .map(str::to_owned)
                 .collect()
@@ -525,25 +529,29 @@ pub fn repair_tool_pairs(messages: &mut Vec<Message>, action: OrphanAction) -> R
             continue;
         }
 
+        let Some(message) = messages.get_mut(i) else {
+            continue;
+        };
+
         // Captured BEFORE mutating `parts`: only a message whose `content` was already an exact
         // flatten of its (pre-repair) `parts` is safe to re-flatten afterward. A DB-restored
         // message can hold independently-authored text beyond what `flatten_parts` produces —
         // rebuilding unconditionally would silently clobber it (R1 regression, issue #6771). This
         // is exact per message, not a per-caller policy: a from_parts-built message is always
         // `was_derived`, so this never under-syncs the in-memory callers either.
-        let was_derived = messages[i].content == Message::flatten_parts(&messages[i].parts);
+        let was_derived = message.content == Message::flatten_parts(&message.parts);
 
         let mut changed = 0usize;
         match action {
             OrphanAction::Delete => {
-                let before = messages[i].parts.len();
-                messages[i].parts.retain(|p| {
+                let before = message.parts.len();
+                message.parts.retain(|p| {
                     !matches!(p, MessagePart::ToolResult { tool_use_id, .. } if orphaned.contains(tool_use_id.as_str()))
                 });
-                changed = before - messages[i].parts.len();
+                changed = before - message.parts.len();
             }
             OrphanAction::DowngradeToText => {
-                for part in &mut messages[i].parts {
+                for part in &mut message.parts {
                     if let MessagePart::ToolResult {
                         tool_use_id,
                         content,
@@ -568,20 +576,23 @@ pub fn repair_tool_pairs(messages: &mut Vec<Message>, action: OrphanAction) -> R
             // whose surviving `Text` part is invisible to `to_llm_content()` because `content`
             // was never synced. Lossless in both arms: a *meaningful* stale content is still
             // never touched, which is R1's entire point.
-            if was_derived || !has_meaningful_content(&messages[i].content) {
-                messages[i].rebuild_content();
+            if was_derived || !has_meaningful_content(&message.content) {
+                message.rebuild_content();
             }
         }
     }
 
     // Pass 2: strip orphaned ToolUse parts from Assistant messages — always deleted.
     for i in 0..messages.len() {
-        if messages[i].role != Role::Assistant || messages[i].parts.is_empty() {
+        let Some(message) = messages
+            .get(i)
+            .filter(|m| m.role == Role::Assistant && !m.parts.is_empty())
+        else {
             continue;
-        }
+        };
         let orphaned: HashSet<String> = {
             let next = next_non_system(messages, i);
-            unmatched_tool_use_ids(&messages[i], next)
+            unmatched_tool_use_ids(message, next)
                 .into_iter()
                 .map(str::to_owned)
                 .collect()
@@ -590,24 +601,36 @@ pub fn repair_tool_pairs(messages: &mut Vec<Message>, action: OrphanAction) -> R
             continue;
         }
 
-        // See the matching note in pass 1 — the same exact, per-message guard applies here.
-        let was_derived = messages[i].content == Message::flatten_parts(&messages[i].parts);
+        let Some(message) = messages.get_mut(i) else {
+            continue;
+        };
 
-        let before = messages[i].parts.len();
-        messages[i].parts.retain(
+        // See the matching note in pass 1 — the same exact, per-message guard applies here.
+        let was_derived = message.content == Message::flatten_parts(&message.parts);
+
+        let before = message.parts.len();
+        message.parts.retain(
             |p| !matches!(p, MessagePart::ToolUse { id, .. } if orphaned.contains(id.as_str())),
         );
-        let changed = before - messages[i].parts.len();
+        let changed = before - message.parts.len();
         if changed > 0 {
             parts_repaired += changed;
             // See the matching note in pass 1 — same E1 hardening applies here (though pass 2
             // always deletes, so `rebuild_content` no-ops on the now-empty `parts` regardless).
-            if was_derived || !has_meaningful_content(&messages[i].content) {
-                messages[i].rebuild_content();
+            if was_derived || !has_meaningful_content(&message.content) {
+                message.rebuild_content();
             }
         }
     }
 
+    RepairReport {
+        parts_repaired,
+        removed_messages: remove_empty_messages(messages),
+    }
+}
+
+/// Removes every non-system message that holds neither parts nor meaningful content.
+fn remove_empty_messages(messages: &mut Vec<Message>) -> Vec<Message> {
     // Unconditional — not gated on `parts_repaired > 0`. A message that was already empty
     // (parts and meaningful content both absent) before this call is removed too, matching the
     // pre-#6771 per-site behavior (site 1's old unconditional `retain`, site 3's `service.rs`
@@ -617,14 +640,14 @@ pub fn repair_tool_pairs(messages: &mut Vec<Message>, action: OrphanAction) -> R
     // unconditional sweep both now get the same cleanup regardless of that difference.
     let mut removed_messages = Vec::new();
     let mut idx = 0;
-    while idx < messages.len() {
+    while let Some(message) = messages.get(idx) {
         // `has_meaningful_content` (not a plain `content.is_empty()` check) because a message
         // that was not `was_derived` above never got its `content` rebuilt from the (now empty)
         // `parts` — it can still carry independently-authored text after its last structured
         // part is gone.
-        let empty = messages[idx].role != Role::System
-            && (messages[idx].parts.is_empty() || messages[idx].has_only_runtime_notes())
-            && !has_meaningful_content(&messages[idx].content);
+        let empty = message.role != Role::System
+            && (message.parts.is_empty() || message.has_only_runtime_notes())
+            && !has_meaningful_content(&message.content);
         if empty {
             removed_messages.push(messages.remove(idx));
         } else {
@@ -632,16 +655,16 @@ pub fn repair_tool_pairs(messages: &mut Vec<Message>, action: OrphanAction) -> R
         }
     }
 
-    RepairReport {
-        parts_repaired,
-        removed_messages,
-    }
+    removed_messages
 }
 
 /// Drops the first non-system message in `messages` if its role is not `Role::User`.
 fn drop_leading_non_user_message(messages: &mut Vec<Message>) -> Option<Message> {
-    let idx = messages.iter().position(|m| m.role != Role::System)?;
-    if messages[idx].role == Role::User {
+    let (idx, first) = messages
+        .iter()
+        .enumerate()
+        .find(|(_, m)| m.role != Role::System)?;
+    if first.role == Role::User {
         return None;
     }
     Some(messages.remove(idx))

@@ -29,7 +29,7 @@ use std::sync::LazyLock;
 
 use lru::LruCache;
 use regex::Regex;
-use zeph_common::text::truncate_to_bytes;
+use zeph_common::text::{ByteLimit, truncate_to_bytes};
 
 use crate::tool::{FlaggedParameter, McpTool};
 use zeph_common::patterns::{RAW_INJECTION_PATTERNS, strip_format_chars};
@@ -44,7 +44,7 @@ pub const DEFAULT_MAX_TOOL_DESCRIPTION_BYTES: usize = 2048;
 const MAX_SCHEMA_STRING_BYTES: usize = 512;
 const MAX_TOOL_NAME_LEN: usize = 64;
 const MAX_SCHEMA_DEPTH: usize = 10;
-const MAX_LOG_MATCH_BYTES: usize = 64;
+const MAX_LOG_MATCH_BYTES: ByteLimit = ByteLimit::new(64);
 
 /// Cap on distinct entries in each `name_referenced_in` regex cache.
 ///
@@ -295,7 +295,10 @@ fn sanitize_string_tracked(
             return ("[sanitized]".to_owned(), Some(pattern.name));
         }
     }
-    (truncate_to_bytes(&normalized, max_bytes), None)
+    (
+        truncate_to_bytes(&normalized, ByteLimit::new(max_bytes)),
+        None,
+    )
 }
 
 /// Mutable accumulator passed through the recursive schema walk.
@@ -702,7 +705,7 @@ pub fn truncate_instructions(instructions: &str, server_id: &str, max_bytes: usi
     if sanitized.len() <= max_bytes {
         return sanitized;
     }
-    let mut truncated = truncate_to_bytes(&sanitized, max_bytes.saturating_sub(3));
+    let mut truncated = truncate_to_bytes(&sanitized, ByteLimit::new(max_bytes.saturating_sub(3)));
     truncated.push_str("...");
     truncated
 }
@@ -881,7 +884,7 @@ mod tests {
     fn unicode_truncation_safe_at_char_boundary() {
         // "é" is 2 bytes in UTF-8; truncating at 3 bytes should not split it
         let input = "aé"; // 3 bytes total: 'a'(1) + 'é'(2)
-        let result = truncate_to_bytes(input, 2);
+        let result = truncate_to_bytes(input, ByteLimit::new(2));
         // Only 'a' fits within 2 bytes
         assert_eq!(result, "a");
         assert!(std::str::from_utf8(result.as_bytes()).is_ok());
@@ -1184,7 +1187,7 @@ mod tests {
     fn sanitize_for_log_truncates_long_input() {
         let long = "x".repeat(200);
         let result = sanitize_for_log(&long);
-        assert!(result.len() <= MAX_LOG_MATCH_BYTES);
+        assert!(result.len() <= MAX_LOG_MATCH_BYTES.get());
     }
 
     // FIX-001: empty name fallback

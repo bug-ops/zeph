@@ -116,13 +116,14 @@ pub fn render(
         header_text,
         theme.system_message.add_modifier(Modifier::BOLD),
     ));
-    let splits = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).split(area);
-    frame.render_widget(Paragraph::new(header), splits[0]);
+    let [header_area, body_area] =
+        Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(area);
+    frame.render_widget(Paragraph::new(header), header_area);
 
     if snapshots.is_empty() {
         let paragraph =
             Paragraph::new("No supervised tasks registered yet.").style(theme.system_message);
-        frame.render_widget(paragraph, splits[1]);
+        frame.render_widget(paragraph, body_area);
         return;
     }
 
@@ -131,7 +132,7 @@ pub fn render(
         .map(|s| build_list_item(s, tick, ascii))
         .collect();
     let list = List::new(items);
-    frame.render_widget(list, splits[1]);
+    frame.render_widget(list, body_area);
 }
 
 #[cfg(test)]

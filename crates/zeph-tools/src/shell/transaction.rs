@@ -1,12 +1,19 @@
 // SPDX-FileCopyrightText: 2026 Andrei G <bug-ops>
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader, Read, Seek};
 use std::iter::Peekable;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::str::Chars;
 
 use globset::GlobMatcher;
+
+use super::walk::{
+    Directory, Origin, SimpleCommand, Word, is_command_prefix, is_redirection_file, is_word_break,
+    read_quoted, simple_commands,
+};
+use crate::file::{join_normalized, normalize_path};
 
 /// Summary of a completed rollback operation.
 #[derive(Debug)]
@@ -205,7 +212,7 @@ fn same_content(left: impl Read, right: impl Read) -> std::io::Result<bool> {
         if len == 0 {
             return Ok(a.is_empty() && b.is_empty());
         }
-        if a[..len] != b[..len] {
+        if a.get(..len) != b.get(..len) {
             return Ok(false);
         }
         left.consume(len);
@@ -609,39 +616,13 @@ fn scan_redirections(command: &str, targets: &mut Vec<String>) {
                 let after_ampersand = chars.next_if_eq(&'&').is_some();
                 while chars.next_if(|&n| n == ' ' || n == '\t').is_some() {}
                 let target = read_word(&mut chars);
-                // `>&2` and `>&-` duplicate or close a descriptor and name no file.
-                let is_descriptor =
-                    after_ampersand && target.bytes().all(|b| b.is_ascii_digit() || b == b'-');
-                if !(target.is_empty() || target.starts_with('-') || is_descriptor) {
+                if is_redirection_file(&target, after_ampersand) {
                     targets.push(target);
                 }
             }
             _ => {}
         }
     }
-}
-
-/// Read up to the closing `quote`, or to the end when there is none.
-fn read_quoted(chars: &mut Peekable<Chars<'_>>, quote: char) -> String {
-    let mut text = String::new();
-    while let Some(c) = chars.next() {
-        if c == quote {
-            break;
-        }
-        if c == '\\'
-            && quote == '"'
-            && let Some(escaped) = chars.next_if(|&n| matches!(n, '"' | '\\' | '$' | '`'))
-        {
-            text.push(escaped);
-        } else {
-            text.push(c);
-        }
-    }
-    text
-}
-
-fn is_word_break(c: char) -> bool {
-    c.is_whitespace() || ";|&<>()".contains(c)
 }
 
 fn read_word(chars: &mut Peekable<Chars<'_>>) -> String {
@@ -664,67 +645,13 @@ const WRITES_OPERANDS: &[&str] = &[
 /// Commands that write only their last operand, the destination.
 const WRITES_DESTINATION: &[&str] = &["cp", "install", "ln"];
 
-/// Shell keywords and wrappers that may stand before a command name, besides
-/// [`super::TRANSPARENT_PREFIXES`].
-const SHELL_PREFIXES: &[&str] = &[
-    "!", "{", "do", "elif", "else", "eval", "if", "sudo", "then", "timeout", "until", "while",
-];
-
-/// Words of each simple command in `command`, unquoted; redirections are left out.
-fn simple_commands(command: &str) -> Vec<Vec<String>> {
-    let command = command.replace("\\\n", "").replace('`', ";");
-    let mut commands = Vec::new();
-    let mut words = Vec::new();
-    let mut chars = command.chars().peekable();
-    while let Some(&c) = chars.peek() {
-        match c {
-            ';' | '|' | '&' | '(' | ')' | '\n' => {
-                chars.next();
-                commands.push(std::mem::take(&mut words));
-            }
-            '<' | '>' => {
-                while chars
-                    .next_if(|&n| matches!(n, '<' | '>' | '&' | '|' | '-'))
-                    .is_some()
-                {}
-                while chars.next_if(|&n| n == ' ' || n == '\t').is_some() {}
-                read_word(&mut chars);
-            }
-            c if c.is_whitespace() => {
-                chars.next();
-            }
-            _ => {
-                let word = read_word(&mut chars);
-                // `2>file`: the number belongs to the redirection.
-                let is_descriptor = word.bytes().all(|b| b.is_ascii_digit())
-                    && matches!(chars.peek(), Some('<' | '>'));
-                if !is_descriptor {
-                    words.push(word);
-                }
-            }
-        }
-    }
-    commands.push(words);
-    commands
-}
-
-fn is_command_prefix(word: &str) -> bool {
-    super::TRANSPARENT_PREFIXES.contains(&super::cmd_basename(word))
-        || SHELL_PREFIXES.contains(&word)
-        || word.starts_with(|c: char| c == '-' || c.is_ascii_digit())
-        || word.contains('=')
-}
-
 /// The files that the command `name` writes, as its arguments name them; none when it only
 /// reads them.
-fn written_operands<'a>(name: &str, args: &'a [String]) -> Vec<&'a str> {
-    let mut operands = args
-        .iter()
-        .map(String::as_str)
-        .filter(|arg| !arg.starts_with('-'));
+fn written_operands<'a>(name: &str, args: &[&'a str]) -> Vec<&'a str> {
+    let mut operands = args.iter().copied().filter(|arg| !arg.starts_with('-'));
     // The rest of a cluster after one of these flags is its value, as in `-Mstrict`.
     let takes_value = if name == "perl" { "eEFImM" } else { "efl" };
-    let edits_in_place = |arg: &String| {
+    let edits_in_place = |arg: &&str| {
         arg.starts_with("--in-place")
             || arg.strip_prefix('-').is_some_and(|flags| {
                 !flags.starts_with('-')
@@ -734,7 +661,7 @@ fn written_operands<'a>(name: &str, args: &'a [String]) -> Vec<&'a str> {
                         .any(|flag| flag == 'i')
             })
     };
-    let has_target_directory = |arg: &String| arg == "-t" || arg.starts_with("--target-directory");
+    let has_target_directory = |arg: &&str| *arg == "-t" || arg.starts_with("--target-directory");
     match name {
         name if WRITES_OPERANDS.contains(&name) => operands.collect(),
         name if WRITES_DESTINATION.contains(&name) && !args.iter().any(has_target_directory) => {
@@ -750,78 +677,268 @@ fn written_operands<'a>(name: &str, args: &'a [String]) -> Vec<&'a str> {
     }
 }
 
+/// The operands that one simple command writes.
+fn written_words(words: &[Word]) -> Vec<&str> {
+    let words: Vec<&str> = words.iter().map(|word| word.text.as_str()).collect();
+    let Some((command, operands)) = words
+        .iter()
+        .position(|word| !is_command_prefix(word))
+        .and_then(|at| words.get(at..)?.split_first())
+    else {
+        return Vec::new();
+    };
+    written_operands(super::cmd_basename(command), operands)
+}
+
 /// Collect the words that `command` gives to a command which writes them.
 fn collect_written_words(command: &str, found: &mut Vec<String>) {
-    for words in simple_commands(command) {
-        let Some(at) = words.iter().position(|word| !is_command_prefix(word)) else {
-            continue;
-        };
-        let (name, args) = (&words[at], &words[at + 1..]);
-        // Only quotes and escapes put a break into a word, so the recursion input shrinks.
-        if name.contains(is_word_break) {
-            collect_written_words(name, found);
-        } else if matches!(super::cmd_basename(name), "sh" | "bash" | "zsh" | "dash") {
-            for script in args.iter().filter(|arg| arg.contains(is_word_break)) {
-                collect_written_words(script, found);
-            }
-        } else {
-            found.extend(
-                written_operands(super::cmd_basename(name), args)
-                    .into_iter()
-                    .map(str::to_owned),
-            );
-        }
+    for command in simple_commands(command, Path::new(""), None).commands {
+        found.extend(written_words(&command.words).into_iter().map(str::to_owned));
     }
 }
 
-/// Words that name a regular file under `cwd` which `command` writes.
-///
-/// Commands name files bare (`rm f.txt`, `tee f.txt`), which `extract_paths()` does not take
-/// for a path. A file that a command only reads is not taken: a rollback would undo what
-/// someone else wrote to it in the meantime.
-fn written_file_words(command: &str, cwd: &Path) -> Vec<String> {
-    let mut words = Vec::new();
-    collect_written_words(command, &mut words);
-    words.retain(|word| {
-        cwd.join(word)
-            .symlink_metadata()
-            .is_ok_and(|meta| meta.is_file())
-    });
-    words
+/// Why a rollback cannot cover a path that the command writes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Gap {
+    UnknownDirectory,
+    /// Resolving the names of the command would exceed [`MAX_RESOLVED_BYTES`].
+    TooManyNames,
+    OutsideAllowedPaths,
+    /// A `..` that may lead elsewhere than the text reads; see [`resolve_parents`].
+    UnresolvedParent,
+    /// A link is captured neither as itself nor as the file it leads to.
+    SymbolicLink,
+}
+
+impl std::fmt::Display for Gap {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::UnknownDirectory => "its directory cannot be determined",
+            Self::TooManyNames => "the command names too many files",
+            Self::OutsideAllowedPaths => "it is outside the allowed paths",
+            Self::UnresolvedParent => "`..` does not follow a plain directory",
+            Self::SymbolicLink => "it is a symbolic link",
+        })
+    }
 }
 
 /// Files a command may write, as far as its text tells.
+///
+/// A path is written when a redirection or a command writes it, and only mentioned otherwise.
 pub(crate) struct AffectedPaths {
     /// Path-like words and redirection targets; a snapshot without one of them has failed.
     pub named: Vec<PathBuf>,
     /// Bare file names that the command writes; each is captured if it can be.
     pub bare: Vec<PathBuf>,
+    /// Every written path, as resolved and not normalized.
+    pub written: Vec<PathBuf>,
+    /// Written names, as they stand in the command, that stand for no known path.
+    pub uncovered: Vec<(String, Gap)>,
+    /// A part of the command was not read.
+    pub skipped_script: bool,
 }
 
-/// Collect the paths that `command` may write, filtered through `scope` glob matchers.
-///
-/// If `scope` is empty, all extracted paths are eligible. A redirection cannot write to a
-/// directory, so such a target under `cwd` is a false match and is left out: capturing it would
-/// fail the whole snapshot.
-pub(crate) fn affected_paths(command: &str, cwd: &Path, scope: &[GlobMatcher]) -> AffectedPaths {
-    let in_scope = |mut raw: Vec<String>| {
-        raw.sort_unstable();
-        raw.dedup();
-        raw.into_iter()
-            .map(PathBuf::from)
-            .filter(|p| scope.is_empty() || scope.iter().any(|m| m.is_match(p)))
-            .collect()
-    };
-    let mut named = super::extract_paths(command);
-    named.extend(
-        extract_redirection_targets(command)
-            .into_iter()
-            .filter(|target| !cwd.join(target).is_dir()),
-    );
-    AffectedPaths {
-        named: in_scope(named),
-        bare: in_scope(written_file_words(command, cwd)),
+/// Bytes of resolved paths that the relative names of one command may stand for, in all.
+const MAX_RESOLVED_BYTES: usize = 4 << 20;
+
+/// Resolves the names of a command against the directories it may run in.
+struct Targets<'a> {
+    cwd: &'a Path,
+    scope: &'a [GlobMatcher],
+    bytes_left: usize,
+}
+
+impl Targets<'_> {
+    /// Every in-scope path that `name` may stand for.
+    ///
+    /// The scope matches a path below `cwd` by its path from there, and any other by its
+    /// absolute path. A `..` is kept, as only the file system tells where it leads.
+    fn resolve(&mut self, name: &str, directory: &Directory) -> Result<Vec<PathBuf>, Gap> {
+        if name.is_empty() {
+            return Ok(Vec::new());
+        }
+        let scope = self.scope;
+        let in_scope = |path: &Path| scope.is_empty() || scope.iter().any(|m| m.is_match(path));
+        let written = Path::new(name);
+        let climbs = written.components().any(|c| c == Component::ParentDir);
+        // Nor can it exclude a `..` that may lead elsewhere than the text reads.
+        let unresolved = |path: &Path| climbs && resolve_parents(path).is_none();
+        if written.is_absolute() {
+            let matched = scope.is_empty()
+                || unresolved(written)
+                || (!climbs && in_scope(written))
+                || in_scope(&normalize_path(written));
+            return Ok(matched.then(|| written.to_path_buf()).into_iter().collect());
+        }
+        // The scope cannot exclude this name: a pattern such as `sub/**` depends on the directory.
+        let Directory::Known(directories) = directory else {
+            return Err(Gap::UnknownDirectory);
+        };
+        let mut found = Vec::new();
+        for directory in directories.iter() {
+            let path = directory.join(written);
+            let matched = scope.is_empty()
+                || unresolved(&path)
+                || (!climbs && &**directory == self.cwd && in_scope(written))
+                || in_scope(join_normalized(directory, written).trim_prefix(self.cwd));
+            if !matched {
+                continue;
+            }
+            self.bytes_left = self
+                .bytes_left
+                .checked_sub(path.as_os_str().len())
+                .ok_or(Gap::TooManyNames)?;
+            found.push(path);
+        }
+        Ok(found)
     }
+
+    /// Paths of a name that is only mentioned: none when they cannot be had.
+    fn mentioned(&mut self, name: &str, directory: &Directory) -> Vec<PathBuf> {
+        self.resolve(name, directory).unwrap_or_else(|gap| {
+            tracing::debug!(name, %gap, "transaction snapshot: not captured");
+            Vec::new()
+        })
+    }
+}
+
+/// The paths of an [`AffectedPaths`] while they are collected.
+#[derive(Default)]
+struct Found {
+    named: BTreeSet<PathBuf>,
+    bare: BTreeSet<PathBuf>,
+    written: BTreeSet<PathBuf>,
+    uncovered: BTreeSet<(String, Gap)>,
+}
+
+impl Found {
+    /// A redirection cannot write to a directory, so such a target is a false match.
+    fn add_redirected(&mut self, paths: &[PathBuf]) {
+        let files = paths.iter().filter(|path| !path.is_dir());
+        self.named.extend(files.cloned());
+    }
+
+    fn add_bare(&mut self, paths: &[PathBuf]) {
+        let is_file = |path: &&PathBuf| path.symlink_metadata().is_ok_and(|meta| meta.is_file());
+        self.bare.extend(paths.iter().filter(is_file).cloned());
+    }
+
+    fn add_written(&mut self, command: &SimpleCommand, targets: &mut Targets<'_>) {
+        if command.origin == Origin::Data {
+            return;
+        }
+        for redirection in command.redirections.iter().filter(|r| r.writes) {
+            let name = &redirection.target.text;
+            match targets.resolve(name, &command.directory) {
+                Ok(paths) => {
+                    self.add_redirected(&paths);
+                    self.written.extend(paths);
+                }
+                Err(gap) => {
+                    self.uncovered.insert((name.clone(), gap));
+                }
+            }
+        }
+        for word in written_words(&command.words) {
+            match targets.resolve(word, &command.directory) {
+                Ok(paths) => {
+                    self.add_bare(&paths);
+                    self.written.extend(paths);
+                }
+                Err(gap) => {
+                    self.uncovered.insert((word.to_owned(), gap));
+                }
+            }
+        }
+    }
+
+    /// Path-like words, the redirections inside quoted text, and what a here-document that is
+    /// only data seems to write: guesses, captured when they can be.
+    fn add_mentioned(&mut self, command: &SimpleCommand, targets: &mut Targets<'_>) {
+        if command.origin == Origin::Data {
+            for redirection in command.redirections.iter().filter(|r| r.writes) {
+                let paths = targets.mentioned(&redirection.target.text, &command.directory);
+                self.add_redirected(&paths);
+            }
+            for word in written_words(&command.words) {
+                let paths = targets.mentioned(word, &command.directory);
+                self.add_bare(&paths);
+            }
+        }
+        let redirected = command.redirections.iter().map(|r| &r.target);
+        for word in command.words.iter().chain(redirected.clone()) {
+            let token = word.text.trim_end_matches([';', '&', '|']);
+            if super::is_path_like(token) {
+                self.named
+                    .extend(targets.mentioned(token, &command.directory));
+            }
+        }
+        let quoted = command
+            .words
+            .iter()
+            .chain(redirected)
+            .flat_map(|word| &word.quoted)
+            .flat_map(|text| extract_redirection_targets(text));
+        for target in quoted {
+            let paths = targets.mentioned(&target, &command.directory);
+            self.add_redirected(&paths);
+        }
+    }
+}
+
+/// Collect the paths that `command` may write when run in `cwd`, filtered through `scope`.
+///
+/// A `cd` in the command is followed; `home` is where a bare `cd` leads. If `scope` is empty,
+/// all extracted paths are eligible. Commands name files bare (`rm f.txt`, `tee f.txt`), which
+/// does not make them path-like; such a name is taken only when the command writes it and it is
+/// a regular file, because a rollback would undo what someone else wrote to a file that is only
+/// read. A redirection cannot write to a directory, so such a target is a false match and is
+/// left out: capturing it would fail the whole snapshot.
+pub(crate) fn affected_paths(
+    command: &str,
+    cwd: &Path,
+    home: Option<&Path>,
+    scope: &[GlobMatcher],
+) -> AffectedPaths {
+    let mut targets = Targets {
+        cwd,
+        scope,
+        bytes_left: MAX_RESOLVED_BYTES,
+    };
+    let walked = simple_commands(command, cwd, home);
+    let mut found = Found::default();
+    // Written names first, so that mentioned ones cannot use up what they need.
+    for command in &walked.commands {
+        found.add_written(command, &mut targets);
+    }
+    for command in &walked.commands {
+        found.add_mentioned(command, &mut targets);
+    }
+    AffectedPaths {
+        named: found.named.into_iter().collect(),
+        bare: found.bare.into_iter().collect(),
+        written: found.written.into_iter().collect(),
+        uncovered: found.uncovered.into_iter().collect(),
+        skipped_script: walked.skipped_script,
+    }
+}
+
+/// `path` without its `..`, if the kernel is bound to resolve it to the same file.
+///
+/// That holds when a directory, not a link to one, stands before each `..`.
+pub(crate) fn resolve_parents(path: &Path) -> Option<PathBuf> {
+    let mut resolved = PathBuf::new();
+    for component in path.components() {
+        if component == Component::ParentDir {
+            if !resolved.symlink_metadata().is_ok_and(|meta| meta.is_dir()) {
+                return None;
+            }
+            resolved.pop();
+        } else {
+            resolved.push(component);
+        }
+    }
+    Some(resolved)
 }
 
 /// Build `GlobMatcher` list from pattern strings.
@@ -846,10 +963,157 @@ mod tests {
     use super::*;
 
     fn backup_path(snapshot: &TransactionSnapshot) -> &Path {
-        match &snapshot.entries[0].kind {
-            EntryKind::Existing { backup_path, .. } => backup_path,
-            EntryKind::New => unreachable!("the captured file exists"),
+        match snapshot.entries.first().map(|entry| &entry.kind) {
+            Some(EntryKind::Existing { backup_path, .. }) => backup_path,
+            _ => unreachable!("the captured file exists"),
         }
+    }
+
+    /// Command, scope, expected `named` and expected `bare`.
+    type Case<'a> = (&'a str, &'a [GlobMatcher], &'a [PathBuf], &'a [PathBuf]);
+
+    #[test]
+    fn names_are_resolved_against_the_directory_after_cd() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let sub = root.join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        std::fs::write(sub.join("f"), b"").unwrap();
+        let scope = |pattern: &str| build_scope_matchers(&[pattern.to_owned()]);
+        let cases: &[Case<'_>] = &[
+            ("cd ./sub && rm f", &[], &[], &[sub.join("f")]),
+            ("cd sub && echo > g", &[], &[sub.join("g")], &[]),
+            ("cd sub && rm f", &scope("sub/**"), &[], &[sub.join("f")]),
+            ("cd sub && rm f", &scope("f"), &[], &[]),
+            (
+                "cd /other && echo > g",
+                &scope("/other/*"),
+                &["/other/g".into()],
+                &[],
+            ),
+        ];
+        for (command, scope, named, bare) in cases {
+            let affected = affected_paths(command, &root, None, scope);
+            assert_eq!(affected.named, *named, "{command}");
+            assert_eq!(affected.bare, *bare, "{command}");
+            assert_eq!(affected.uncovered, [], "{command}");
+        }
+    }
+
+    #[test]
+    fn relative_names_in_an_unknown_directory_are_uncovered() {
+        let scope = build_scope_matchers(&["sub/**".to_owned()]);
+        let affected = affected_paths(
+            "cd \"$X\" && rm f && echo > ./g 2>/dev/null",
+            Path::new("/w"),
+            None,
+            &scope,
+        );
+        assert_eq!(
+            affected.uncovered,
+            [
+                ("./g".to_owned(), Gap::UnknownDirectory),
+                ("f".to_owned(), Gap::UnknownDirectory)
+            ]
+        );
+        assert!(affected.named.is_empty() && affected.bare.is_empty());
+    }
+
+    #[test]
+    fn only_what_is_written_counts_as_written() {
+        let command = "cat /etc/hosts ./a >f 2>/dev/null && rm ../g";
+
+        let affected = affected_paths(command, Path::new("/w"), None, &[]);
+
+        assert_eq!(
+            affected.written,
+            [
+                PathBuf::from("/dev/null"),
+                PathBuf::from("/w/../g"),
+                PathBuf::from("/w/f")
+            ]
+        );
+    }
+
+    #[test]
+    fn a_parent_component_is_resolved_only_after_a_plain_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir(root.join("sub")).unwrap();
+        std::os::unix::fs::symlink(root.join("sub"), root.join("link")).unwrap();
+
+        assert_eq!(
+            resolve_parents(&root.join("sub/../f")),
+            Some(root.join("f"))
+        );
+        assert_eq!(resolve_parents(&root.join("link/../f")), None);
+        assert_eq!(resolve_parents(&root.join("missing/../f")), None);
+    }
+
+    #[test]
+    fn a_parent_component_above_a_linked_run_directory_is_not_resolved() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join("sub/x")).unwrap();
+        std::os::unix::fs::symlink(root.join("sub"), root.join("run")).unwrap();
+
+        assert_eq!(resolve_parents(&root.join("run/x/../../f")), None);
+    }
+
+    /// A 4 KB directory name followed by many commands.
+    fn long_directory_commands(commands: &str) -> String {
+        format!("cd /{}; {commands}", "a".repeat(4000))
+    }
+
+    #[test]
+    fn written_names_past_the_resolved_limit_are_uncovered() {
+        let commands: String = (0..2000).map(|i| i.to_string() + "; rm ./f").collect();
+        let command = long_directory_commands(&commands);
+
+        let affected = affected_paths(&command, Path::new("/w"), None, &[]);
+
+        let bytes: usize = affected.written.iter().map(|p| p.as_os_str().len()).sum();
+        assert!(bytes <= MAX_RESOLVED_BYTES, "{bytes}");
+        assert!(
+            affected
+                .uncovered
+                .iter()
+                .any(|(_, gap)| *gap == Gap::TooManyNames),
+            "{:?}",
+            affected.uncovered
+        );
+    }
+
+    #[test]
+    fn mentioned_names_do_not_use_up_what_written_ones_need() {
+        let mentioned = "cat ./a; ".repeat(2000);
+        let command = long_directory_commands(&format!("{mentioned}rm ./f"));
+
+        let affected = affected_paths(&command, Path::new("/w"), None, &[]);
+
+        assert!(affected.written.iter().any(|path| path.ends_with("f")));
+        assert_eq!(affected.uncovered, []);
+    }
+
+    #[test]
+    fn here_document_data_is_captured_but_not_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::write(root.join("f"), b"x").unwrap();
+        let command = "cat >n <<'EOF'\nrm f\necho > /elsewhere\nEOF";
+
+        let affected = affected_paths(command, &root, None, &[]);
+
+        assert_eq!(affected.written, [root.join("n")]);
+        assert_eq!(affected.bare, [root.join("f")]);
+        assert!(affected.named.contains(&PathBuf::from("/elsewhere")));
+    }
+
+    #[test]
+    fn a_script_nested_too_deeply_is_reported_as_skipped() {
+        let command = format!("{}rm f{}", "$(".repeat(40), ")".repeat(40));
+        assert!(affected_paths(&command, Path::new("/w"), None, &[]).skipped_script);
+        assert!(!affected_paths("$(rm f)", Path::new("/w"), None, &[]).skipped_script);
     }
 
     #[test]

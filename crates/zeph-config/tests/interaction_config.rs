@@ -21,6 +21,7 @@ fn merge(base: &mut toml::Table, overlay: toml::Table) {
 }
 
 /// Overlays `overlay` on the serialized default config, since `Config` has required sections.
+#[expect(clippy::expect_used, reason = "fixture failures fail the test")]
 fn parse(overlay: &str) -> Result<Config, toml::de::Error> {
     let mut base: toml::Table =
         toml::Table::try_from(Config::default()).expect("serialize default");

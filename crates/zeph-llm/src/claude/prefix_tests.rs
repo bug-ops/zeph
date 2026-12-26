@@ -9,6 +9,7 @@ use crate::provider::{
     ConversationKey, MessageMetadata, MessageOrigin, MessagePart, RequestPolicy, Role,
     ThinkingScope, ToolDefinition, TurnContextBlock, TurnContextKind, TurnContextTrust,
 };
+use anthropic::types::beta::messages::BetaMessageParam;
 
 pub(super) fn turn_input(text: &str) -> Message {
     let mut msg = Message::from_legacy(Role::User, text);
@@ -354,14 +355,14 @@ fn dropping_a_thinking_only_assistant_demotes_the_directive_it_followed() {
             directives: DirectiveRendering::SystemMessage,
         },
     );
-    let entry_roles: Vec<_> = wire.messages().iter().map(|m| m.role.as_str()).collect();
+    let entry_roles: Vec<_> = wire.messages().iter().map(BetaMessageParam::kind).collect();
     assert_eq!(
         entry_roles,
         ["user", "system", "assistant", "user", "system"]
     );
 
     assert!(wire.drop_thinking_from(0));
-    let entry_roles: Vec<_> = wire.messages().iter().map(|m| m.role.as_str()).collect();
+    let entry_roles: Vec<_> = wire.messages().iter().map(BetaMessageParam::kind).collect();
     assert_eq!(entry_roles, ["user", "system"], "demoted and coalesced");
 }
 

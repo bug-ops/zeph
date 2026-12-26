@@ -9,6 +9,7 @@
 use crate::defaults::default_true;
 use crate::fraction::UnitClosed64;
 use crate::providers::ProviderName;
+use crate::{NonNegativeF64, UnitClosed};
 use serde::{Deserialize, Serialize};
 
 use super::default_embed_timeout_secs;
@@ -41,8 +42,8 @@ fn default_temporal_decay_half_life_days() -> u32 {
     30
 }
 
-fn default_mmr_lambda() -> f32 {
-    0.7
+fn default_mmr_lambda() -> UnitClosed {
+    const { UnitClosed::literal(0.7) }
 }
 
 fn default_semantic_enabled() -> bool {
@@ -53,12 +54,12 @@ fn default_recall_limit() -> usize {
     5
 }
 
-fn default_vector_weight() -> f64 {
-    0.7
+fn default_vector_weight() -> NonNegativeF64 {
+    const { NonNegativeF64::literal(0.7) }
 }
 
-fn default_keyword_weight() -> f64 {
-    0.3
+fn default_keyword_weight() -> NonNegativeF64 {
+    const { NonNegativeF64::literal(0.3) }
 }
 
 fn default_importance_weight() -> UnitClosed64 {
@@ -184,9 +185,9 @@ pub struct SemanticConfig {
     #[serde(default = "default_recall_limit")]
     pub recall_limit: usize,
     #[serde(default = "default_vector_weight")]
-    pub vector_weight: f64,
+    pub vector_weight: NonNegativeF64,
     #[serde(default = "default_keyword_weight")]
-    pub keyword_weight: f64,
+    pub keyword_weight: NonNegativeF64,
     #[serde(default = "default_true")]
     pub temporal_decay_enabled: bool,
     #[serde(default = "default_temporal_decay_half_life_days")]
@@ -194,7 +195,7 @@ pub struct SemanticConfig {
     #[serde(default = "default_true")]
     pub mmr_enabled: bool,
     #[serde(default = "default_mmr_lambda")]
-    pub mmr_lambda: f32,
+    pub mmr_lambda: UnitClosed,
     #[serde(default = "default_true")]
     pub importance_enabled: bool,
     #[serde(default = "default_importance_weight")]

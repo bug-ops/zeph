@@ -8,6 +8,7 @@
 
 use crate::fraction::{UnitClosed, UnitUpperClosed, UnitUpperClosed64};
 use crate::providers::ProviderName;
+use crate::{NonNegativeF32, NonNegativeF64, UnitClosed64};
 use serde::{Deserialize, Serialize};
 
 use super::{BeliefRevisionConfig, ConflictRecencyConfig, RpeConfig, WriteGateConfig};
@@ -36,12 +37,12 @@ fn default_lpa_edge_chunk_size() -> usize {
     10_000
 }
 
-fn default_graph_entity_similarity_threshold() -> f32 {
-    0.85
+fn default_graph_entity_similarity_threshold() -> UnitClosed {
+    const { UnitClosed::literal(0.85) }
 }
 
-fn default_graph_entity_ambiguous_threshold() -> f32 {
-    0.70
+fn default_graph_entity_ambiguous_threshold() -> UnitClosed {
+    const { UnitClosed::literal(0.70) }
 }
 
 fn default_graph_extraction_timeout_secs() -> u64 {
@@ -60,8 +61,8 @@ fn default_graph_expired_edge_retention_days() -> u32 {
     90
 }
 
-fn default_graph_temporal_decay_rate() -> f64 {
-    0.0
+fn default_graph_temporal_decay_rate() -> NonNegativeF64 {
+    const { NonNegativeF64::literal(0.0) }
 }
 
 fn default_graph_edge_history_limit() -> usize {
@@ -76,12 +77,12 @@ fn default_spreading_activation_max_hops() -> u32 {
     3
 }
 
-fn default_spreading_activation_activation_threshold() -> f32 {
-    0.1
+fn default_spreading_activation_activation_threshold() -> UnitClosed {
+    const { UnitClosed::literal(0.1) }
 }
 
-fn default_spreading_activation_inhibition_threshold() -> f32 {
-    0.8
+fn default_spreading_activation_inhibition_threshold() -> UnitClosed {
+    const { UnitClosed::literal(0.8) }
 }
 
 fn default_spreading_activation_max_activated_nodes() -> usize {
@@ -116,17 +117,12 @@ fn default_note_linking_timeout_secs() -> u64 {
     5
 }
 
-fn validate_temporal_decay_rate<'de, D>(deserializer: D) -> Result<f64, D::Error>
+fn validate_temporal_decay_rate<'de, D>(deserializer: D) -> Result<NonNegativeF64, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
-    let value = <f64 as serde::Deserialize>::deserialize(deserializer)?;
-    if value.is_nan() || value.is_infinite() {
-        return Err(serde::de::Error::custom(
-            "temporal_decay_rate must be a finite number",
-        ));
-    }
-    if !(0.0..=10.0).contains(&value) {
+    let value = <NonNegativeF64 as serde::Deserialize>::deserialize(deserializer)?;
+    if value.get() > 10.0 {
         return Err(serde::de::Error::custom(
             "temporal_decay_rate must be in [0.0, 10.0]",
         ));
@@ -158,9 +154,9 @@ pub struct SpreadingActivationConfig {
     #[serde(deserialize_with = "validate_max_hops")]
     pub max_hops: u32,
     /// Minimum activation score to include a node in results. Default: `0.1`.
-    pub activation_threshold: f32,
+    pub activation_threshold: UnitClosed,
     /// Activation level at which a node stops receiving more activation. Default: `0.8`.
-    pub inhibition_threshold: f32,
+    pub inhibition_threshold: UnitClosed,
     /// Cap on total activated nodes per spread pass. Default: `50`.
     pub max_activated_nodes: usize,
     /// Weight of structural score in hybrid seed ranking. Range: `[0.0, 1.0]`. Default: `0.4`.
@@ -375,8 +371,8 @@ fn default_evolution_sweep_interval() -> usize {
     50
 }
 
-fn default_confidence_prune_threshold() -> f32 {
-    0.1
+fn default_confidence_prune_threshold() -> UnitClosed {
+    const { UnitClosed::literal(0.1) }
 }
 
 /// Experience memory configuration for `[memory.graph.experience]`.
@@ -392,7 +388,7 @@ pub struct ExperienceConfig {
     pub evolution_sweep_enabled: bool,
     /// Confidence threshold below which zero-retrieval edges are pruned. Default: `0.1`.
     #[serde(default = "default_confidence_prune_threshold")]
-    pub confidence_prune_threshold: f32,
+    pub confidence_prune_threshold: UnitClosed,
     /// Number of turns between evolution sweeps. Default: `50`.
     #[serde(default = "default_evolution_sweep_interval")]
     pub evolution_sweep_interval: usize,
@@ -433,13 +429,13 @@ pub struct GraphConfig {
     #[serde(default = "default_graph_community_refresh_interval")]
     pub community_refresh_interval: usize,
     #[serde(default = "default_graph_entity_similarity_threshold")]
-    pub entity_similarity_threshold: f32,
+    pub entity_similarity_threshold: UnitClosed,
     #[serde(default = "default_graph_extraction_timeout_secs")]
     pub extraction_timeout_secs: u64,
     #[serde(default)]
     pub use_embedding_resolution: bool,
     #[serde(default = "default_graph_entity_ambiguous_threshold")]
-    pub entity_ambiguous_threshold: f32,
+    pub entity_ambiguous_threshold: UnitClosed,
     #[serde(default = "default_graph_max_hops")]
     pub max_hops: u32,
     #[serde(default = "default_graph_recall_limit")]
@@ -469,7 +465,7 @@ pub struct GraphConfig {
         default = "default_graph_temporal_decay_rate",
         deserialize_with = "validate_temporal_decay_rate"
     )]
-    pub temporal_decay_rate: f64,
+    pub temporal_decay_rate: NonNegativeF64,
     /// Maximum number of historical edge versions returned by `edge_history()`. Default: 100.
     ///
     /// Caps the result set returned for a given source entity + predicate pair. Prevents
@@ -713,7 +709,7 @@ pub struct ImplicitConflictConfig {
     pub similarity_method: SimilarityMethod,
     /// Minimum similarity score to flag a pair as a conflict candidate. Default: 0.80.
     #[serde(default = "default_ic_similarity_threshold")]
-    pub conflict_similarity_threshold: f64,
+    pub conflict_similarity_threshold: UnitClosed64,
     /// How to resolve detected conflicts. Default: `flag_only`.
     #[serde(default)]
     pub resolution_strategy: ConflictResolutionStrategy,
@@ -750,8 +746,8 @@ impl Default for ImplicitConflictConfig {
     }
 }
 
-fn default_ic_similarity_threshold() -> f64 {
-    0.80
+fn default_ic_similarity_threshold() -> UnitClosed64 {
+    const { UnitClosed64::literal(0.80) }
 }
 
 fn default_ic_llm_timeout_ms() -> u64 {
@@ -788,8 +784,8 @@ pub struct ApexMemConfig {
     pub enabled: bool,
 }
 
-fn default_quality_gate_threshold() -> f32 {
-    0.55
+fn default_quality_gate_threshold() -> UnitClosed {
+    const { UnitClosed::literal(0.55) }
 }
 
 fn default_quality_gate_recent_window() -> usize {
@@ -800,28 +796,28 @@ fn default_quality_gate_contradiction_grace_seconds() -> u64 {
     300
 }
 
-fn default_quality_gate_information_value_weight() -> f32 {
-    0.4
+fn default_quality_gate_information_value_weight() -> NonNegativeF32 {
+    const { NonNegativeF32::literal(0.4) }
 }
 
-fn default_quality_gate_reference_completeness_weight() -> f32 {
-    0.3
+fn default_quality_gate_reference_completeness_weight() -> NonNegativeF32 {
+    const { NonNegativeF32::literal(0.3) }
 }
 
-fn default_quality_gate_contradiction_weight() -> f32 {
-    0.3
+fn default_quality_gate_contradiction_weight() -> NonNegativeF32 {
+    const { NonNegativeF32::literal(0.3) }
 }
 
-fn default_quality_gate_rejection_rate_alarm_ratio() -> f32 {
-    0.35
+fn default_quality_gate_rejection_rate_alarm_ratio() -> UnitClosed {
+    const { UnitClosed::literal(0.35) }
 }
 
 fn default_quality_gate_llm_timeout_ms() -> u64 {
     500
 }
 
-fn default_quality_gate_llm_weight() -> f32 {
-    0.5
+fn default_quality_gate_llm_weight() -> UnitClosed {
+    const { UnitClosed::literal(0.5) }
 }
 
 fn default_quality_gate_reference_check_lang_en() -> bool {
@@ -842,7 +838,7 @@ pub struct WriteQualityGateConfig {
     pub enabled: bool,
     /// Combined score threshold below which writes are rejected. Default: `0.55`.
     #[serde(default = "default_quality_gate_threshold")]
-    pub threshold: f32,
+    pub threshold: UnitClosed,
     /// Number of recent writes compared for information-value scoring. Default: `32`.
     #[serde(default = "default_quality_gate_recent_window")]
     pub recent_window: usize,
@@ -851,16 +847,16 @@ pub struct WriteQualityGateConfig {
     pub contradiction_grace_seconds: u64,
     /// Weight of `information_value` sub-score. Default: `0.4`.
     #[serde(default = "default_quality_gate_information_value_weight")]
-    pub information_value_weight: f32,
+    pub information_value_weight: NonNegativeF32,
     /// Weight of `reference_completeness` sub-score. Default: `0.3`.
     #[serde(default = "default_quality_gate_reference_completeness_weight")]
-    pub reference_completeness_weight: f32,
+    pub reference_completeness_weight: NonNegativeF32,
     /// Weight of `contradiction` sub-score. Default: `0.3`.
     #[serde(default = "default_quality_gate_contradiction_weight")]
-    pub contradiction_weight: f32,
+    pub contradiction_weight: NonNegativeF32,
     /// Rolling rejection-rate alarm ratio. Default: `0.35`.
     #[serde(default = "default_quality_gate_rejection_rate_alarm_ratio")]
-    pub rejection_rate_alarm_ratio: f32,
+    pub rejection_rate_alarm_ratio: UnitClosed,
     /// Named LLM provider for optional scoring path. Default: `""` (rule-based only).
     #[serde(default)]
     pub quality_gate_provider: ProviderName,
@@ -869,7 +865,7 @@ pub struct WriteQualityGateConfig {
     pub llm_timeout_ms: u64,
     /// LLM blend weight into final score. Default: `0.5`.
     #[serde(default = "default_quality_gate_llm_weight")]
-    pub llm_weight: f32,
+    pub llm_weight: UnitClosed,
     /// Enable pronoun/deictic reference checks (English only). Default: `true`.
     #[serde(default = "default_quality_gate_reference_check_lang_en")]
     pub reference_check_lang_en: bool,

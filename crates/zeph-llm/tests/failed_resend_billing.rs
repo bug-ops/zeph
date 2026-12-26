@@ -46,6 +46,10 @@ async fn resend_answered_by(second: ResponseTemplate) -> ClaudeProvider {
     p
 }
 
+#[expect(
+    clippy::expect_used,
+    reason = "test helper: a failure must fail the test"
+)]
 fn billed(p: &ClaudeProvider) -> (u64, u64) {
     let usage = p.last_response_usage().expect("billed usage is on record");
     let aux = usage.auxiliary.unwrap_or_default();

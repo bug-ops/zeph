@@ -264,7 +264,11 @@ async fn embed_candidates(
 
     while let Some((idx, id, content, embed_result)) = stream.next().await {
         match embed_result {
-            Ok(vec) => results[idx] = Some((id, content, vec)),
+            Ok(vec) => {
+                if let Some(slot) = results.get_mut(idx) {
+                    *slot = Some((id, content, vec));
+                }
+            }
             Err(e) => {
                 tracing::warn!(
                     message_id = id,

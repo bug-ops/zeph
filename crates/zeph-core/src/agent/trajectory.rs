@@ -380,11 +380,11 @@ impl TrajectorySentinel {
     #[must_use]
     pub fn current_risk(&self) -> RiskLevel {
         let score = self.score_now();
-        if score >= self.cfg.critical_at {
+        if score >= self.cfg.critical_at.get() {
             RiskLevel::Critical
-        } else if score >= self.cfg.high_at {
+        } else if score >= self.cfg.high_at.get() {
             RiskLevel::High
-        } else if score >= self.cfg.elevated_at {
+        } else if score >= self.cfg.elevated_at.get() {
             RiskLevel::Elevated
         } else {
             RiskLevel::Calm
@@ -397,7 +397,7 @@ impl TrajectorySentinel {
     #[must_use]
     pub fn poll_alert(&self) -> Option<RiskAlert> {
         let score = self.score_now();
-        if score >= self.cfg.alert_threshold {
+        if score >= self.cfg.alert_threshold.get() {
             Some(RiskAlert {
                 level: self.current_risk(),
                 score,
@@ -668,8 +668,8 @@ mod tests {
     #[test]
     fn trajectory_config_validation_threshold_ordering() {
         let cfg = TrajectorySentinelConfig {
-            elevated_at: 5.0,
-            high_at: 3.0, // violates elevated_at < high_at
+            elevated_at: const { zeph_config::NonNegativeF32::literal(5.0) },
+            high_at: const { zeph_config::NonNegativeF32::literal(3.0) }, // violates elevated_at < high_at
             ..Default::default()
         };
         assert!(cfg.validate().is_err());

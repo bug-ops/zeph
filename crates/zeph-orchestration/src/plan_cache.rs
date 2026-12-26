@@ -19,7 +19,7 @@ use zeph_llm::provider::{LlmProvider, Message, Role};
 
 use super::dag;
 use super::error::OrchestrationError;
-use super::graph::{FailureStrategy, PlanSlug, TaskGraph};
+use super::graph::{FailureStrategy, PlanSlug, TaskGraph, TaskId};
 use super::planner::{PlannerResponse, convert_response_pub};
 use zeph_subagent::SubAgentDef;
 
@@ -90,23 +90,30 @@ impl PlanTemplate {
             .map(|n| PlanSlug::from(slugify_title(&n.title, n.id.as_u32())))
             .collect();
 
+        let slug_of = |dep: &TaskId| {
+            id_to_slug.get(dep.index()).cloned().ok_or_else(|| {
+                OrchestrationError::InvalidGraph(format!("dependency {dep} is out of range"))
+            })
+        };
         let tasks = graph
             .tasks
             .iter()
-            .enumerate()
-            .map(|(i, node)| TemplateTask {
-                title: node.title.clone(),
-                description: node.description.clone(),
-                agent_hint: node.agent_hint.clone(),
-                depends_on: node
-                    .depends_on
-                    .iter()
-                    .map(|dep| id_to_slug[dep.index()].clone())
-                    .collect(),
-                failure_strategy: node.failure_strategy,
-                task_id: id_to_slug[i].clone(),
+            .zip(&id_to_slug)
+            .map(|(node, slug)| {
+                Ok(TemplateTask {
+                    title: node.title.clone(),
+                    description: node.description.clone(),
+                    agent_hint: node.agent_hint.clone(),
+                    depends_on: node
+                        .depends_on
+                        .iter()
+                        .map(slug_of)
+                        .collect::<Result<_, _>>()?,
+                    failure_strategy: node.failure_strategy,
+                    task_id: slug.clone(),
+                })
             })
-            .collect();
+            .collect::<Result<_, OrchestrationError>>()?;
 
         Ok(Self {
             goal: normalize_goal(&graph.goal),
@@ -165,7 +172,8 @@ fn slugify_title(title: &str, idx: u32) -> String {
         .join("-");
 
     // Cap at 32 chars, then append index to ensure uniqueness.
-    let capped = zeph_common::text::truncate_to_bytes_ref(&slug, 32);
+    let capped =
+        zeph_common::text::truncate_to_bytes_ref(&slug, zeph_common::text::ByteLimit::new(32));
     // Trim trailing dashes after cap.
     let capped = capped.trim_end_matches('-');
     if capped.is_empty() {
@@ -332,7 +340,7 @@ impl PlanCache {
             }
         }
 
-        if best_score >= self.config.similarity_threshold
+        if best_score >= self.config.similarity_threshold.get()
             && let (Some(id), Some(json)) = (best_id, best_template_json)
         {
             // Update last_accessed_at on hit.
@@ -772,7 +780,7 @@ mod tests {
     async fn cache_store_and_hit() {
         let pool = test_pool().await;
         let config = PlanCacheConfig {
-            similarity_threshold: 0.9,
+            similarity_threshold: const { zeph_config::UnitClosed::literal(0.9) },
             ..PlanCacheConfig::default()
         };
         let cache = PlanCache::new(pool, config, "test-model").await.unwrap();
@@ -799,7 +807,7 @@ mod tests {
     async fn cache_miss_on_dissimilar_goal() {
         let pool = test_pool().await;
         let config = PlanCacheConfig {
-            similarity_threshold: 0.9,
+            similarity_threshold: const { zeph_config::UnitClosed::literal(0.9) },
             ..PlanCacheConfig::default()
         };
         let cache = PlanCache::new(pool, config, "test-model").await.unwrap();
@@ -1021,7 +1029,7 @@ mod tests {
         let pool = test_pool().await;
         let config = PlanCacheConfig {
             enabled: true,
-            similarity_threshold: 0.5,
+            similarity_threshold: const { zeph_config::UnitClosed::literal(0.5) },
             ..PlanCacheConfig::default()
         };
         let cache = PlanCache::new(pool, config, "test-model").await.unwrap();
@@ -1072,7 +1080,7 @@ mod tests {
         let pool = test_pool().await;
         let config = PlanCacheConfig {
             enabled: true,
-            similarity_threshold: 0.5,
+            similarity_threshold: const { zeph_config::UnitClosed::literal(0.5) },
             ..PlanCacheConfig::default()
         };
         let cache = PlanCache::new(pool, config, "test-model").await.unwrap();

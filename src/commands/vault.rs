@@ -1,15 +1,37 @@
 // SPDX-FileCopyrightText: 2026 Andrei G <bug-ops>
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+use std::io::{IsTerminal as _, Read};
 use std::path::PathBuf;
 
+use anyhow::Context as _;
 use zeph_core::config::Config;
 use zeph_core::vault::{AgeVaultError, AgeVaultProvider, PqMigration};
+use zeroize::Zeroizing;
 
 use crate::cli::VaultCommand;
 
 pub(crate) fn default_vault_dir() -> PathBuf {
     zeph_core::vault::default_vault_dir()
+}
+
+/// Reads a secret from `input`, without its one trailing newline.
+///
+/// # Errors
+///
+/// Returns an error when `input` is not UTF-8 or holds no value. The value is never part of it.
+fn read_secret(mut input: impl Read) -> anyhow::Result<Zeroizing<String>> {
+    // Preallocated so that growth does not leave partial copies of the secret behind.
+    let mut value = Zeroizing::new(String::with_capacity(4096));
+    input
+        .read_to_string(&mut value)
+        .context("failed to read the value from stdin")?;
+    if value.ends_with('\n') {
+        let kept = value.trim_suffix('\n').trim_suffix('\r').len();
+        value.truncate(kept);
+    }
+    anyhow::ensure!(!value.is_empty(), "no value on stdin");
+    Ok(value)
 }
 
 /// Dispatch a `zeph vault` subcommand against the age vault.
@@ -50,11 +72,29 @@ pub(crate) fn handle_vault_command(
                 },
             )?;
         }
-        VaultCommand::Set { key, value, force } => {
+        VaultCommand::Set {
+            key,
+            value,
+            stdin,
+            force,
+        } => {
+            let mut value = match (value, stdin) {
+                (Some(value), false) => Zeroizing::new(value),
+                (None, true) => {
+                    let input = std::io::stdin();
+                    anyhow::ensure!(
+                        !input.is_terminal(),
+                        "stdin is a terminal and would show the value: pipe the value or \
+                         redirect a file into --stdin"
+                    );
+                    read_secret(input.lock())?
+                }
+                _ => anyhow::bail!("give exactly one of VALUE or --stdin"),
+            };
             let mut provider = AgeVaultProvider::load(&key_path_owned, &vault_path_owned)
                 .map_err(|e| anyhow::anyhow!("failed to load vault: {e}"))?;
             provider
-                .set_secret_mut(key.clone(), value, force)
+                .set_secret_mut(key.clone(), std::mem::take(&mut *value), force)
                 .map_err(|e| match e {
                     AgeVaultError::AlreadyExists(_) => anyhow::anyhow!(
                         "key '{key}' already exists in the vault. Re-run with --force to \
@@ -85,7 +125,10 @@ pub(crate) fn handle_vault_command(
         VaultCommand::Rm { key } => {
             let mut provider = AgeVaultProvider::load(&key_path_owned, &vault_path_owned)
                 .map_err(|e| anyhow::anyhow!("failed to load vault: {e}"))?;
-            if !provider.remove_secret_mut(&key) {
+            let removed = provider
+                .remove_secret_mut(&key)
+                .map_err(|e| anyhow::anyhow!("failed to remove secret: {e}"))?;
+            if !removed {
                 anyhow::bail!("key not found: {key}");
             }
             provider
@@ -168,6 +211,26 @@ mod tests {
         assert_eq!(dir, PathBuf::from("/tmp/home-test/.config/zeph"));
     }
 
+    #[test]
+    fn read_secret_removes_one_trailing_newline_only() {
+        for (input, want) in [
+            ("v", "v"),
+            ("v\n", "v"),
+            ("v\r\n", "v"),
+            ("v\r", "v\r"),
+            (" a\nb \n\n", " a\nb \n"),
+        ] {
+            assert_eq!(*read_secret(input.as_bytes()).unwrap(), want, "{input:?}");
+        }
+    }
+
+    #[test]
+    fn read_secret_rejects_empty_and_non_utf8_input() {
+        for input in [b"".as_slice(), b"\n", b"\r\n", b"\xff\xfe"] {
+            assert!(read_secret(input).is_err(), "{input:?}");
+        }
+    }
+
     // R-01: handle_vault_command() dispatch branches
     #[test]
     fn handle_vault_command_set_get_list_rm() {
@@ -180,7 +243,8 @@ mod tests {
         handle_vault_command(
             VaultCommand::Set {
                 key: "FOO".into(),
-                value: "bar".into(),
+                value: Some("bar".into()),
+                stdin: false,
                 force: false,
             },
             &Config::default(),
@@ -349,7 +413,8 @@ mod tests {
         handle_vault_command(
             VaultCommand::Set {
                 key: "FOO".into(),
-                value: "original".into(),
+                value: Some("original".into()),
+                stdin: false,
                 force: false,
             },
             &Config::default(),
@@ -361,7 +426,8 @@ mod tests {
         let err = handle_vault_command(
             VaultCommand::Set {
                 key: "FOO".into(),
-                value: "clobbered".into(),
+                value: Some("clobbered".into()),
+                stdin: false,
                 force: false,
             },
             &Config::default(),
@@ -386,7 +452,8 @@ mod tests {
         handle_vault_command(
             VaultCommand::Set {
                 key: "FOO".into(),
-                value: "original".into(),
+                value: Some("original".into()),
+                stdin: false,
                 force: false,
             },
             &Config::default(),
@@ -398,7 +465,8 @@ mod tests {
         handle_vault_command(
             VaultCommand::Set {
                 key: "FOO".into(),
-                value: "updated".into(),
+                value: Some("updated".into()),
+                stdin: false,
                 force: true,
             },
             &Config::default(),
@@ -455,7 +523,8 @@ mod tests {
         let result = handle_vault_command(
             VaultCommand::Set {
                 key: "FOO".into(),
-                value: "bar".into(),
+                value: Some("bar".into()),
+                stdin: false,
                 force: false,
             },
             &Config::default(),

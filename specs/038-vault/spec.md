@@ -170,7 +170,7 @@ impl AgeVaultProvider {
 
 ### 3.4 Security Guarantees
 
-- **Encryption**: new vaults use age `pq` (hybrid ML-KEM-768 + X25519); un-migrated x25519 vaults remain supported with a warning (§3.5)
+- **Encryption**: new vaults use age `pq` (hybrid ML-KEM-768 + X25519); un-migrated x25519 vaults are read-only (§3.5)
 - **At rest**: Secrets are encrypted; only the private key can decrypt them
 - **In memory**: All secret values are wrapped in `zeroize::Zeroizing<String>`, which overwrites memory on drop
 - **Key file permissions**: Created with `0600` (Unix) to prevent other users from reading the private key
@@ -183,8 +183,10 @@ impl AgeVaultProvider {
 - `PostQuantum` only when the header has at least one recipient stanza (grease ignored) and every one is the `pq` hybrid tag; anything else reports `ClassicalX25519`, which therefore means "has a classical or unrecognized recipient"
 - Every non-comment line of the key file must be an age identity
 - Every vault write, `migrate_to_pq` included, writes through a symlinked key or vault file: the link target is replaced and the link stays; a dangling link is an error (`AgeVaultError::VaultWrite`), and `init_vault_at` checks the target before writing the key (#7303)
-- An un-migrated x25519 vault stays readable and writable, with a WARN at load and in `zeph doctor`
-- The key file may hold several identities: decryption tries all, encryption uses the `pq` one when present
+- An un-migrated x25519 vault is read-only (#7290): it loads and reads, with a WARN at load and in `zeph doctor` that names what is not saved. `save`, `save_async`, `set_secret_mut` and `remove_secret_mut` (`-> Result<bool, AgeVaultError>`) return `AgeVaultError::ReadOnly`, which names `migrate-pq`, before memory or files change; `ensure_writable` lets a caller ask first. This reverses the earlier "stays writable" rule: no new classical ciphertext is produced
+- A caller whose write has a side effect checks writability before that effect: OAuth takes the refusal in `CredentialStore::acquire_refresh_guard` (no refresh request is sent, so the refresh token is not spent, and no login is started), `zeph durable rotate-key` and `seal-integrity` check before the config and the journal are touched, and the anchor sweep logs one WARN and does not run
+- Anchors on a read-only vault are not updated. No code path removes complete events from an anchored log, and an older anchor on a longer log stays valid
+- The key file may hold several identities: decryption tries all, encryption uses only the `pq` one
 - `zeph vault migrate-pq` (`migrate_to_pq -> Result<PqMigration, AgeVaultError>`, `PqMigration { Migrated, AlreadyPostQuantum }`): load with the old key; atomically write the key file with the `pq` identity first and the x25519 line kept; re-encrypt; verify by decrypting in memory; atomically write the vault. A crash at any point leaves a readable vault, a re-run reuses the `pq` identity, and a concurrent writer can lose its update, so agents are stopped first
 - Secrets are rotated after migration, because previously written ciphertext stays exposed
 - NEVER migrate implicitly on save: older binaries cannot read a `pq` key file
@@ -381,7 +383,8 @@ The binary exposes CLI commands for vault management:
 # Retrieve a secret (prints to stdout)
 cargo run --features full -- vault get ZEPH_OPENAI_API_KEY
 
-# Set a secret (encrypts and writes)
+# Set a secret (encrypts and writes); the value comes from stdin or from one argument
+cargo run --features full -- vault set ZEPH_OPENAI_API_KEY --stdin < key-file
 cargo run --features full -- vault set ZEPH_OPENAI_API_KEY sk-proj-...
 
 # List all keys (without values)
@@ -391,6 +394,10 @@ cargo run --features full -- vault list
 cargo run --features full -- vault init
 # cargo run --features full -- vault init --force   # overwrite an existing vault
 ```
+
+`vault set KEY (VALUE | --stdin)` takes exactly one source. `--stdin` refuses a terminal (it would echo the value), requires UTF-8, removes exactly
+one trailing `\n` or `\r\n` and stores the rest unchanged; empty input leaves the vault unchanged.
+The value never appears in output, logs or errors.
 
 ### 9.1 Vault Location Overrides (`--vault`, `--vault-key`, `--vault-path`)
 

@@ -51,6 +51,10 @@ fn router(primary_delay_ms: u64, secondary_delay_ms: u64) -> RouterProvider {
     )
 }
 
+#[expect(
+    clippy::expect_used,
+    reason = "test helper: a failure must fail the test"
+)]
 async fn run(r: &RouterProvider) -> ChatResponse {
     let msgs = vec![Message::from_legacy(Role::User, "q")];
     let tools: Vec<ToolDefinition> = Vec::new();

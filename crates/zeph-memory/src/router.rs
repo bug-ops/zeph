@@ -120,18 +120,22 @@ fn contains_word(text: &str, word: &str) -> bool {
     if wlen > bytes.len() {
         return false;
     }
-    for start in 0..=(bytes.len() - wlen) {
-        if bytes[start..start + wlen].eq_ignore_ascii_case(wbytes) {
-            let before_ok =
-                start == 0 || !bytes[start - 1].is_ascii_alphanumeric() && bytes[start - 1] != b'_';
-            let after_ok = start + wlen == bytes.len()
-                || !bytes[start + wlen].is_ascii_alphanumeric() && bytes[start + wlen] != b'_';
-            if before_ok && after_ok {
-                return true;
-            }
-        }
-    }
-    false
+    (0..=(bytes.len() - wlen)).any(|start| {
+        bytes
+            .get(start..start + wlen)
+            .is_some_and(|found| found.eq_ignore_ascii_case(wbytes))
+            && is_word_bounded(bytes, start, start + wlen)
+    })
+}
+
+/// Returns true if neither neighbour of `bytes[start..end]` is a word byte.
+fn is_word_bounded(bytes: &[u8], start: usize, end: usize) -> bool {
+    let is_word = |byte: &u8| byte.is_ascii_alphanumeric() || *byte == b'_';
+    !start
+        .checked_sub(1)
+        .and_then(|before| bytes.get(before))
+        .is_some_and(is_word)
+        && !bytes.get(end).is_some_and(is_word)
 }
 
 /// Returns true if the lowercased query contains any temporal cue that indicates
@@ -196,16 +200,14 @@ pub fn strip_temporal_keywords(query: &str) -> String {
         let lbytes = lower.as_bytes();
         let mut i = 0;
         while i + wlen <= lower.len() {
-            if lbytes[i..].starts_with(word.as_bytes()) {
-                let before_ok =
-                    i == 0 || !lbytes[i - 1].is_ascii_alphanumeric() && lbytes[i - 1] != b'_';
-                let after_ok = i + wlen == lower.len()
-                    || !lbytes[i + wlen].is_ascii_alphanumeric() && lbytes[i + wlen] != b'_';
-                if before_ok && after_ok {
-                    remove.push((i, i + wlen));
-                    i += wlen;
-                    continue;
-                }
+            if lbytes
+                .get(i..)
+                .is_some_and(|rest| rest.starts_with(word.as_bytes()))
+                && is_word_bounded(lbytes, i, i + wlen)
+            {
+                remove.push((i, i + wlen));
+                i += wlen;
+                continue;
             }
             i += 1;
         }
@@ -222,13 +224,13 @@ pub fn strip_temporal_keywords(query: &str) -> String {
     let mut result = Vec::with_capacity(query.len());
     let mut cursor = 0;
     for (start, end) in remove {
-        if start > cursor {
-            result.extend_from_slice(&bytes[cursor..start]);
+        if let Some(kept) = bytes.get(cursor..start) {
+            result.extend_from_slice(kept);
         }
         cursor = cursor.max(end);
     }
-    if cursor < bytes.len() {
-        result.extend_from_slice(&bytes[cursor..]);
+    if let Some(tail) = bytes.get(cursor..) {
+        result.extend_from_slice(tail);
     }
 
     // Collapse multiple spaces and trim.
@@ -588,7 +590,10 @@ impl LlmRouter {
             let route = parse_route_str(route_str, self.fallback_route);
 
             tracing::debug!(
-                query = zeph_common::text::truncate_to_bytes_ref(query, 60),
+                query = zeph_common::text::truncate_to_bytes_ref(
+                    query,
+                    zeph_common::text::ByteLimit::new(60)
+                ),
                 ?route,
                 confidence,
                 "LlmRouter: classified"
@@ -664,7 +669,7 @@ impl HybridRouter {
         let heuristic = HeuristicRouter.route_with_confidence(query);
         if heuristic.confidence >= self.confidence_threshold {
             tracing::debug!(
-                query = zeph_common::text::truncate_to_bytes_ref(query, 60),
+                query = zeph_common::text::truncate_to_bytes_ref(query, zeph_common::text::ByteLimit::new(60)),
                 confidence = heuristic.confidence,
                 route = ?heuristic.route,
                 "HybridRouter: heuristic sufficient, skipping LLM"
@@ -673,7 +678,10 @@ impl HybridRouter {
         }
 
         tracing::debug!(
-            query = zeph_common::text::truncate_to_bytes_ref(query, 60),
+            query = zeph_common::text::truncate_to_bytes_ref(
+                query,
+                zeph_common::text::ByteLimit::new(60)
+            ),
             confidence = heuristic.confidence,
             threshold = self.confidence_threshold,
             "HybridRouter: low confidence, escalating to LLM"

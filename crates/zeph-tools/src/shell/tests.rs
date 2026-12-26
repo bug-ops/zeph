@@ -2496,6 +2496,7 @@ fn affected_paths_with_scope() {
     let paths = affected_paths(
         "cat ./main.rs > /tmp/backup.txt",
         std::path::Path::new("."),
+        None,
         &scope,
     )
     .named;
@@ -2519,7 +2520,13 @@ fn affected_paths_no_scope() {
     use super::transaction::affected_paths;
 
     // Use a redirect so extract_redirection_targets captures the target path.
-    let paths = affected_paths("echo hello > /tmp/out.txt", std::path::Path::new("."), &[]).named;
+    let paths = affected_paths(
+        "echo hello > /tmp/out.txt",
+        std::path::Path::new("."),
+        None,
+        &[],
+    )
+    .named;
     assert!(
         paths
             .iter()
@@ -4990,6 +4997,62 @@ fn transactional_config(root: &std::path::Path) -> ShellConfig {
     }
 }
 
+/// #7521: a scope cannot exclude a file whose directory is unknown, only one in a known directory.
+#[cfg(unix)]
+#[tokio::test]
+async fn scope_excludes_a_file_only_when_its_directory_is_known() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    std::fs::create_dir(root.join("other")).unwrap();
+    let file = root.join("other/f");
+    std::fs::write(&file, b"original").unwrap();
+    let executor = |snapshot_required| {
+        ShellExecutor::new(&ShellConfig {
+            transaction_scope: vec!["sub/**".into()],
+            snapshot_required,
+            ..transactional_config(&root)
+        })
+    };
+    let unknown = "X=other; cd \"$X\" && rm f";
+
+    let output = executor(false)
+        .execute_tool_call(&run_call(unknown, false, Some(&root)))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        output.summary.contains("not covered by rollback"),
+        "{}",
+        output.summary
+    );
+
+    std::fs::write(&file, b"original").unwrap();
+    let error = executor(true)
+        .execute_tool_call(&run_call(unknown, false, Some(&root)))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, ToolError::SnapshotFailed { .. }),
+        "{error:?}"
+    );
+    assert!(file.exists(), "a refused command must not run");
+
+    for snapshot_required in [false, true] {
+        std::fs::write(&file, b"original").unwrap();
+        let output = executor(snapshot_required)
+            .execute_tool_call(&run_call("cd other && rm f", false, Some(&root)))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            !output.summary.contains("not covered by rollback"),
+            "{}",
+            output.summary
+        );
+        assert!(!file.exists());
+    }
+}
+
 /// Regression for #7468.
 #[cfg(unix)]
 #[tokio::test]
@@ -5150,7 +5213,7 @@ async fn every_refused_call_leaves_one_audit_entry() {
     std::fs::set_permissions(&locked, std::os::unix::fs::PermissionsExt::from_mode(0o000)).unwrap();
     let config = ShellConfig {
         snapshot_required: true,
-        risk_chain_threshold: Some(0.2),
+        risk_chain_threshold: Some(const { zeph_config::NonNegativeF32::literal(0.2) }),
         ..transactional_config(&root)
     };
     let (executor, log_path) = audited_executor_with(&config, &dir).await;
@@ -5584,4 +5647,207 @@ async fn audit_failed_print_of_a_multi_line_value(redirect: &str) {
     assert!(log.contains("<SECRET:"), "placeholder expected: {log}");
     assert!(!log.contains("QJXWVKZP"), "value written in part: {log}");
     assert!(!log.contains("MRTNBLGH"), "value written in part: {log}");
+}
+
+/// A sandbox `root` holding `a`, `f`, `sub/a`, a link `inside` to `f`, a link `down` to `sub`
+/// and a link `out` to a directory outside of it that holds `g`.
+#[cfg(unix)]
+fn rollback_gap_fixture() -> (tempfile::TempDir, PathBuf, PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().canonicalize().unwrap();
+    let (root, outside) = (base.join("root"), base.join("outside"));
+    std::fs::create_dir_all(root.join("sub")).unwrap();
+    std::fs::create_dir(&outside).unwrap();
+    std::fs::write(root.join("a"), b"read").unwrap();
+    std::fs::write(root.join("sub/a"), b"read").unwrap();
+    std::os::unix::fs::symlink(root.join("sub"), root.join("down")).unwrap();
+    std::fs::write(root.join("f"), b"original").unwrap();
+    std::fs::write(outside.join("g"), b"original").unwrap();
+    std::os::unix::fs::symlink(root.join("f"), root.join("inside")).unwrap();
+    std::os::unix::fs::symlink(&outside, root.join("out")).unwrap();
+    (dir, root, outside)
+}
+
+/// #7521: a written target that a rollback cannot cover is named, and refused when a snapshot
+/// is required.
+#[cfg(unix)]
+#[tokio::test]
+async fn written_targets_without_coverage_are_reported_and_refused() {
+    for command in [
+        "cd out && rm g",
+        "cd out && echo x > g",
+        "echo x >inside",
+        "cd out && echo x >../f",
+        "cd down && echo x >../f",
+        "echo x >missing/../f; true",
+        "bash <<'EOF'\ncd out && rm g\nEOF",
+        "cat <<'EOF' | sh\ncd out && rm g\nEOF",
+        "cat <<'EOF' |\ncd out && rm g\nEOF\nsh",
+        "cat >n <<EOF\ndon't $(cd out && rm g)\nEOF",
+        "((n=1<<4))\ncd out && rm g",
+        "echo $((1<<4))\necho x >out/g",
+        "bash -c \"$(cat <<'EOF'\ncd out && rm g\nEOF\n)\"",
+        "eval \"$(cat <<'EOF'\ncd out && rm g\nEOF\n)\"",
+        "bash <(cat <<'EOF'\ncd out && rm g\nEOF\n)",
+        "source <(cat <<'EOF'\ncd out && rm g\nEOF\n)",
+        "dd if=/dev/null of=out/g",
+        "echo x >out/g",
+    ] {
+        for snapshot_required in [false, true] {
+            let (_dir, root, outside) = rollback_gap_fixture();
+            let executor = ShellExecutor::new(&ShellConfig {
+                snapshot_required,
+                allowed_commands: vec!["dd if=".into()],
+                confirm_patterns: Vec::new(),
+                ..transactional_config(&root)
+            });
+
+            let result = executor
+                .execute_tool_call(&run_call(command, false, Some(&root)))
+                .await;
+
+            if snapshot_required {
+                assert!(
+                    matches!(result, Err(ToolError::SnapshotFailed { .. })),
+                    "{command}: {result:?}"
+                );
+                assert_eq!(std::fs::read(root.join("f")).unwrap(), b"original");
+                assert_eq!(std::fs::read(outside.join("g")).unwrap(), b"original");
+            } else {
+                let summary = result.unwrap().unwrap().summary;
+                assert!(
+                    summary.contains("not covered by rollback"),
+                    "{command}: {summary}"
+                );
+            }
+        }
+    }
+}
+
+/// #7521: a `..` that no link can redirect is resolved and covered.
+#[cfg(unix)]
+#[tokio::test]
+async fn parent_components_of_written_targets_are_covered() {
+    for command in [
+        "cd sub && echo x >../f; exit 2",
+        "echo x >sub/../f; exit 2",
+        "cd sub && dd if=/dev/null of=../f; exit 2",
+    ] {
+        for snapshot_required in [false, true] {
+            let (_dir, root, _) = rollback_gap_fixture();
+            let executor = ShellExecutor::new(&ShellConfig {
+                snapshot_required,
+                allowed_commands: vec!["dd if=".into()],
+                confirm_patterns: Vec::new(),
+                ..transactional_config(&root)
+            });
+
+            let summary = executor
+                .execute_tool_call(&run_call(command, false, Some(&root)))
+                .await
+                .unwrap()
+                .unwrap()
+                .summary;
+
+            assert_eq!(
+                std::fs::read(root.join("f")).unwrap(),
+                b"original",
+                "{command}: {summary}"
+            );
+        }
+    }
+}
+
+/// #7521: files that are only read, and devices, never make a command uncovered.
+#[cfg(unix)]
+#[tokio::test]
+async fn read_files_and_devices_do_not_block_a_required_snapshot() {
+    let (_dir, root, _) = rollback_gap_fixture();
+    let read_then_write = format!("D=sub; cd \"$D\" && cat ./a >{}", root.join("f").display());
+    for command in [
+        "echo x >f 2>/dev/null",
+        "cat ./a >f",
+        "echo x >/dev/null; echo y >f",
+        read_then_write.as_str(),
+    ] {
+        for snapshot_required in [false, true] {
+            let executor = ShellExecutor::new(&ShellConfig {
+                snapshot_required,
+                confirm_patterns: Vec::new(),
+                ..transactional_config(&root)
+            });
+            let summary = executor
+                .execute_tool_call(&run_call(command, false, Some(&root)))
+                .await
+                .unwrap()
+                .unwrap()
+                .summary;
+            assert!(
+                !summary.contains("not covered by rollback"),
+                "{command}: {summary}"
+            );
+        }
+    }
+}
+
+/// #7521: the body of a here-document that no shell reads is data, so it reports nothing.
+#[cfg(unix)]
+#[tokio::test]
+async fn here_document_data_does_not_block_a_required_snapshot() {
+    for command in [
+        "cat >s.sh <<'EOF'\ncd \"$(dirname \"$0\")\"\nmake > build.log\nEOF",
+        "cat >p.html <<'EOF'\n<a href=\"x\">/home</a>\nEOF",
+        "cat >n.md <<'EOF'\nold path ->/usr/local/x\nEOF",
+        "cat >s.sh <<EOF\ncd \\$HOME && make > build.log\nEOF\nbash -n s.sh",
+        "echo \"$(cat <<'EOF'\nold ->/usr/local/x\nEOF\n)\" >f; bash -c true",
+        "bash -c \"cat >n <<'EOF'\nold ->/usr/local/x\nEOF\"",
+    ] {
+        for snapshot_required in [false, true] {
+            let (_dir, root, _) = rollback_gap_fixture();
+            let executor = ShellExecutor::new(&ShellConfig {
+                snapshot_required,
+                confirm_patterns: Vec::new(),
+                ..transactional_config(&root)
+            });
+
+            let summary = executor
+                .execute_tool_call(&run_call(command, false, Some(&root)))
+                .await
+                .unwrap()
+                .unwrap()
+                .summary;
+
+            assert!(
+                !summary.contains("not covered by rollback"),
+                "{command}: {summary}"
+            );
+        }
+    }
+}
+
+/// #7521: a scope cannot exclude a path whose `..` may lead elsewhere than the text reads.
+#[cfg(unix)]
+#[tokio::test]
+async fn scope_does_not_hide_an_unresolved_parent_component() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    std::fs::create_dir_all(root.join("a/b")).unwrap();
+    std::fs::write(root.join("a/f"), b"original").unwrap();
+    std::os::unix::fs::symlink(root.join("a/b"), root.join("inner")).unwrap();
+    let executor = ShellExecutor::new(&ShellConfig {
+        transaction_scope: vec!["a/**".into()],
+        snapshot_required: true,
+        confirm_patterns: Vec::new(),
+        ..transactional_config(&root)
+    });
+
+    let result = executor
+        .execute_tool_call(&run_call("cd inner && echo x >../f", false, Some(&root)))
+        .await;
+
+    assert!(
+        matches!(result, Err(ToolError::SnapshotFailed { .. })),
+        "{result:?}"
+    );
+    assert_eq!(std::fs::read(root.join("a/f")).unwrap(), b"original");
 }

@@ -159,9 +159,9 @@ impl ConsolidationHandler {
                     .as_deref()
                     == Some("semantic");
 
-            if score >= self.config.promotion_score_threshold && !already_promoted {
+            if score >= self.config.promotion_score_threshold.get() && !already_promoted {
                 promote_ids.push(MessageId(fact_id));
-            } else if score < self.config.demotion_score_threshold && already_promoted {
+            } else if score < self.config.demotion_score_threshold.get() && already_promoted {
                 demote_ids.push(MessageId(fact_id));
             }
         }

@@ -7,15 +7,18 @@ use crate::bootstrap::{
 };
 use zeph_bench::{
     BenchCommand, BenchMemoryParams, BenchRun, BenchRunner, DatasetRegistry, MemoryMode,
-    ResultWriter, RunOptions, RunStatus, apply_deterministic_overrides,
+    ResultWriter, RunOptions, RunStatus, SkillStateOptions, SkillStateReport,
+    apply_deterministic_overrides,
     baseline::BaselineComparison,
     loaders::{
         AirlineEnv, FramesEvaluator, FramesLoader, GaiaEvaluator, GaiaLoader, LocomoEvaluator,
         LocomoLoader, LongMemEvalEvaluator, LongMemEvalLoader, RetailEnv, Tau2BenchLoader,
         tau2_bench::loader::db_json_path,
     },
+    run_skill_state_bench,
 };
-use zeph_core::config::SecretResolver as _;
+use zeph_core::config::{Config, SecretResolver as _};
+use zeph_llm::any::AnyProvider;
 
 pub(crate) async fn handle_bench_command(
     cmd: &BenchCommand,
@@ -73,8 +76,106 @@ pub(crate) async fn handle_bench_command(
             }
         }
         BenchCommand::Show { results } => handle_show(results),
+        BenchCommand::SkillState {
+            output,
+            provider,
+            embedding_provider,
+            repeats,
+            skill,
+            run_timeout_secs,
+        } => {
+            let config = load_bench_config(
+                config_path,
+                vault_override,
+                vault_key_override,
+                vault_path_override,
+            )
+            .await?;
+            let embedding_name = embedding_provider.as_deref().or(provider.as_deref());
+            Box::pin(handle_skill_state(SkillStateOptions {
+                provider: bench_provider(provider.as_deref(), &config)?,
+                embedding_provider: bench_provider(embedding_name, &config)?,
+                embedding_model: embedding_model_name(embedding_name, &config),
+                skill_path: skill.clone(),
+                output_dir: output.clone(),
+                repeats: *repeats,
+                run_timeout: std::time::Duration::from_secs(run_timeout_secs.get()),
+            }))
+            .await
+        }
         _ => anyhow::bail!("unknown bench subcommand"),
     }
+}
+
+/// Load the user config and resolve its vault secrets. The bench command is dispatched before
+/// `AppBuilder` runs, so the vault is initialized here; a missing vault only warns, because a
+/// local provider needs no secret.
+async fn load_bench_config(
+    config_path: Option<&std::path::Path>,
+    vault_override: Option<&str>,
+    vault_key_override: Option<&std::path::Path>,
+    vault_path_override: Option<&std::path::Path>,
+) -> anyhow::Result<Config> {
+    let path = resolve_config_path(config_path);
+    let mut config = load_config_or_default(&path)?;
+
+    let vault_args = parse_vault_args(
+        &config,
+        vault_override,
+        vault_key_override,
+        vault_path_override,
+    )
+    .map_err(|e| anyhow::anyhow!("invalid vault backend: {e}"))?;
+    if let Some(vault) = crate::bootstrap::build_vault_provider(&vault_args)
+        && let Err(e) = config.resolve_secrets(vault.as_ref()).await
+    {
+        tracing::warn!("vault secret resolution failed: {e}");
+    }
+    Ok(config)
+}
+
+fn bench_provider(name: Option<&str>, config: &Config) -> anyhow::Result<AnyProvider> {
+    match name {
+        Some(name) => create_named_provider(name, config)
+            .map_err(|e| anyhow::anyhow!("failed to resolve provider '{name}': {e}")),
+        None => create_provider(config)
+            .map_err(|e| anyhow::anyhow!("failed to create default provider: {e}")),
+    }
+}
+
+/// The model the named provider embeds with, as recorded in the comparison results.
+fn embedding_model_name(provider_name: Option<&str>, config: &Config) -> String {
+    let Some(name) = provider_name else {
+        return config.llm.effective_embedding_model();
+    };
+    config
+        .llm
+        .providers
+        .iter()
+        .find(|entry| entry.effective_name() == name)
+        .and_then(|entry| entry.embedding_model.clone())
+        .unwrap_or_else(|| config.llm.embedding_model.clone())
+}
+
+async fn handle_skill_state(options: SkillStateOptions) -> anyhow::Result<()> {
+    let output = options.output_dir.clone();
+    let report = Box::pin(run_skill_state_bench(options)).await?;
+    println!("{}", report.summary_markdown());
+    println!(
+        "Results: {}",
+        SkillStateReport::results_path(&output).display()
+    );
+    println!(
+        "Summary: {}",
+        SkillStateReport::summary_path(&output).display()
+    );
+    anyhow::ensure!(
+        report.both_arms_completed(),
+        "nothing to compare: an arm has no completed run ({} of {} runs completed)",
+        report.completed_runs(),
+        report.total_runs()
+    );
+    Ok(())
 }
 
 #[expect(
@@ -112,29 +213,15 @@ async fn handle_run_baseline(
     }
 
     let data_path = resolve_data_path(dataset, data_file)?;
-    let path = resolve_config_path(config_path);
-    let mut config = load_config_or_default(&path)?;
-
-    let vault_args = parse_vault_args(
-        &config,
+    let config = load_bench_config(
+        config_path,
         vault_override,
         vault_key_override,
         vault_path_override,
     )
-    .map_err(|e| anyhow::anyhow!("invalid vault backend: {e}"))?;
-    if let Some(vault) = crate::bootstrap::build_vault_provider(&vault_args)
-        && let Err(e) = config.resolve_secrets(vault.as_ref()).await
-    {
-        tracing::warn!("vault secret resolution failed: {e}");
-    }
+    .await?;
 
-    let raw_provider = if let Some(name) = provider_name {
-        create_named_provider(name, &config)
-            .map_err(|e| anyhow::anyhow!("failed to resolve provider '{name}': {e}"))?
-    } else {
-        create_provider(&config)
-            .map_err(|e| anyhow::anyhow!("failed to create default provider: {e}"))?
-    };
+    let raw_provider = bench_provider(provider_name, &config)?;
     let provider = apply_deterministic_overrides(raw_provider, no_deterministic);
 
     let base_completed_ids = if resume {
@@ -396,32 +483,15 @@ async fn handle_run(
 
     let data_path = resolve_data_path(dataset, data_file)?;
 
-    let path = resolve_config_path(config_path);
-    let mut config = load_config_or_default(&path)?;
-
-    // Resolve vault secrets before building the provider.
-    // The bench command is dispatched before AppBuilder runs, so we must
-    // initialize the vault here to populate config.secrets.
-    let vault_args = parse_vault_args(
-        &config,
+    let config = load_bench_config(
+        config_path,
         vault_override,
         vault_key_override,
         vault_path_override,
     )
-    .map_err(|e| anyhow::anyhow!("invalid vault backend: {e}"))?;
-    if let Some(vault) = crate::bootstrap::build_vault_provider(&vault_args)
-        && let Err(e) = config.resolve_secrets(vault.as_ref()).await
-    {
-        tracing::warn!("vault secret resolution failed: {e}");
-    }
+    .await?;
 
-    let raw_provider = if let Some(name) = provider_name {
-        create_named_provider(name, &config)
-            .map_err(|e| anyhow::anyhow!("failed to resolve provider '{name}': {e}"))?
-    } else {
-        create_provider(&config)
-            .map_err(|e| anyhow::anyhow!("failed to create default provider: {e}"))?
-    };
+    let raw_provider = bench_provider(provider_name, &config)?;
     let provider = apply_deterministic_overrides(raw_provider, no_deterministic);
 
     let writer = ResultWriter::new(output)?;

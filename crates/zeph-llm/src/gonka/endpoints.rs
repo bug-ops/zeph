@@ -144,26 +144,7 @@ impl EndpointPool {
     /// assert_ne!(ep1.base_url, ep2.base_url);
     /// ```
     pub fn next(&self) -> &GonkaEndpoint {
-        let _span = tracing::trace_span!("llm.gonka.endpoint_next").entered();
-        let n = self.nodes.len();
-        let now_ns = now_ns();
-
-        // Scan at most `n` candidates starting from the current cursor position.
-        for _ in 0..n {
-            let idx = self.cursor.fetch_add(1, Ordering::Relaxed) % n;
-            if self.failed_until[idx].load(Ordering::Relaxed) <= now_ns {
-                return &self.nodes[idx];
-            }
-        }
-
-        // All nodes are in cooldown — return the least-recently-failed one.
-        let best = self
-            .failed_until
-            .iter()
-            .enumerate()
-            .min_by_key(|(_, a)| a.load(Ordering::Relaxed))
-            .map_or(0, |(i, _)| i);
-        &self.nodes[best]
+        self.next_indexed().1
     }
 
     /// Mark the endpoint at `idx` as failed for the given `cooldown` duration.
@@ -193,12 +174,12 @@ impl EndpointPool {
     /// assert_eq!(ep.base_url, "https://n2");
     /// ```
     pub fn mark_failed(&self, idx: usize, cooldown: Duration) {
-        if idx >= self.nodes.len() {
+        let Some(failed_until) = self.failed_until.get(idx) else {
             return;
-        }
+        };
         let cooldown_ns = u64::try_from(cooldown.as_nanos()).unwrap_or(u64::MAX);
         let deadline = now_ns().saturating_add(cooldown_ns);
-        self.failed_until[idx].store(deadline, Ordering::Relaxed);
+        failed_until.store(deadline, Ordering::Relaxed);
     }
 
     /// Number of endpoints in the pool.
@@ -240,6 +221,10 @@ impl EndpointPool {
     /// assert!(idx < pool.len());
     /// assert!(!ep.base_url.is_empty());
     /// ```
+    #[expect(
+        clippy::indexing_slicing,
+        reason = "indices are taken modulo nodes.len() or found in failed_until; new() keeps both non-empty and equally long"
+    )]
     pub fn next_indexed(&self) -> (usize, &GonkaEndpoint) {
         let _span = tracing::trace_span!("llm.gonka.endpoint_next").entered();
         let n = self.nodes.len();

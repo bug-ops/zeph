@@ -47,9 +47,11 @@ pub struct AdmissionTrainingRecord {
 pub fn content_hash(content: &str) -> String {
     use sha2::{Digest, Sha256};
     let digest = Sha256::digest(content.as_bytes());
-    let mut bytes = [0u8; 8];
-    bytes.copy_from_slice(&digest[..8]);
-    format!("{:016x}", u64::from_be_bytes(bytes))
+    let prefix = digest
+        .iter()
+        .take(8)
+        .fold(0u64, |acc, &byte| (acc << 8) | u64::from(byte));
+    format!("{prefix:016x}")
 }
 
 impl SqliteStore {

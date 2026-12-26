@@ -2,12 +2,10 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 use super::cache::cache_min_tokens;
+use super::request::split_messages_structured;
 use std::assert_matches;
 
-use super::types::{
-    ApiMessage, ApiUsage, CACHE_MARKER_STABLE, CACHE_MARKER_TOOLS, CACHE_MARKER_VOLATILE,
-    CacheControl, CacheType, ImageSource, StructuredContent, ThinkingParam,
-};
+use super::types::{ApiUsage, CACHE_MARKER_STABLE, CACHE_MARKER_TOOLS, CACHE_MARKER_VOLATILE};
 use super::*;
 use crate::CacheTtl;
 use crate::ThinkingReplay;
@@ -188,84 +186,49 @@ fn debug_includes_model_and_max_tokens() {
     assert!(debug.contains("<anthropic::Client>"));
 }
 
+fn plain_body(messages: &[Message], stream: bool) -> serde_json::Value {
+    ClaudeProvider::new("key".into(), "claude-sonnet-4-5-20250929".into(), 1024).debug_request_json(
+        messages,
+        &[],
+        stream,
+    )
+}
+
 #[test]
 fn request_body_serializes_without_system() {
-    let history = GatedPlainHistory::new(vec![ApiMessage {
-        role: "user",
-        content: "hello".into(),
-    }]);
-    let body = RequestBody {
-        model: "claude-sonnet-4-5-20250929",
-        max_tokens: 1024,
-        system: None,
-        messages: &history,
-        stream: false,
-        thinking: None,
-        output_config: None,
-        context_management: None,
-        speed: None,
-    };
-    let json = serde_json::to_string(&body).unwrap();
-    assert!(!json.contains("system"));
-    assert!(!json.contains("stream"));
-    assert!(json.contains("\"model\":\"claude-sonnet-4-5-20250929\""));
-    assert!(json.contains("\"max_tokens\":1024"));
+    let body = plain_body(&[Message::from_legacy(Role::User, "hello")], false);
+    assert!(body.get("system").is_none());
+    assert!(body.get("stream").is_none());
+    assert_eq!(body["model"], "claude-sonnet-4-5-20250929");
+    assert_eq!(body["max_tokens"], 1024);
 }
 
 #[test]
 fn request_body_serializes_with_system_blocks() {
-    let history = GatedPlainHistory::new(vec![]);
-    let body = RequestBody {
-        model: "claude-sonnet-4-5-20250929",
-        max_tokens: 1024,
-        system: Some(vec![SystemContentBlock {
-            block_type: "text",
-            text: "You are helpful.".into(),
-            cache_control: Some(CacheControl {
-                cache_type: CacheType::Ephemeral,
-                ttl: None,
-            }),
-        }]),
-        messages: &history,
-        stream: false,
-        thinking: None,
-        output_config: None,
-        context_management: None,
-        speed: None,
-    };
-    let json = serde_json::to_string(&body).unwrap();
-    assert!(json.contains("\"system\""));
-    assert!(json.contains("You are helpful."));
-    assert!(json.contains("\"cache_control\""));
+    let body = plain_body(
+        &[
+            Message::from_legacy(Role::System, "You are helpful. ".repeat(2000)),
+            Message::from_legacy(Role::User, "hello"),
+        ],
+        false,
+    );
+    assert_eq!(body["system"][0]["type"], "text");
+    assert_eq!(body["system"][0]["cache_control"]["type"], "ephemeral");
 }
 
 #[test]
 fn request_body_serializes_stream_true() {
-    let history = GatedPlainHistory::new(vec![]);
-    let body = RequestBody {
-        model: "test",
-        max_tokens: 100,
-        system: None,
-        messages: &history,
-        stream: true,
-        thinking: None,
-        output_config: None,
-        context_management: None,
-        speed: None,
-    };
-    let json = serde_json::to_string(&body).unwrap();
-    assert!(json.contains("\"stream\":true"));
+    let body = plain_body(&[Message::from_legacy(Role::User, "hello")], true);
+    assert_eq!(body["stream"], true);
 }
 
 #[test]
-fn api_message_serializes() {
-    let msg = ApiMessage {
-        role: "user",
-        content: "hello world".into(),
-    };
-    let json = serde_json::to_string(&msg).unwrap();
-    assert!(json.contains("\"role\":\"user\""));
-    assert!(json.contains(r#""content":[{"type":"text","text":"hello world"}]"#));
+fn plain_message_serializes_as_a_text_block() {
+    let body = plain_body(&[Message::from_legacy(Role::User, "hello world")], false);
+    assert_eq!(
+        body["messages"],
+        serde_json::json!([{"role": "user", "content": [{"type": "text", "text": "hello world"}]}])
+    );
 }
 
 fn reply(json: &str) -> super::reply::ClaudeReply {
@@ -309,24 +272,6 @@ async fn chat_stream_with_unreachable_endpoint_errors() {
 }
 
 #[test]
-fn request_body_serializes_with_stream_false_omits_stream() {
-    let history = GatedPlainHistory::new(vec![]);
-    let body = RequestBody {
-        model: "test",
-        max_tokens: 100,
-        system: None,
-        messages: &history,
-        stream: false,
-        thinking: None,
-        output_config: None,
-        context_management: None,
-        speed: None,
-    };
-    let json = serde_json::to_string(&body).unwrap();
-    assert!(!json.contains("stream"));
-}
-
-#[test]
 fn split_system_no_markers_caches_entire_block() {
     // Text must meet the 2048-token threshold for sonnet (≈ 8192 chars).
     let long_text = format!("You are Zeph, an AI assistant. {}", "x".repeat(8200));
@@ -341,7 +286,7 @@ fn split_system_no_markers_short_text_skips_cache() {
     let blocks =
         split_system_into_blocks("You are Zeph, an AI assistant.", TEST_CLAUDE_MODEL, None);
     assert_eq!(blocks.len(), 1);
-    assert!(blocks[0].cache_control.is_none());
+    assert!(blocks[0].cache_control.is_unset());
 }
 
 #[test]
@@ -359,7 +304,7 @@ fn split_system_no_markers_opus_skips_short_text() {
     let medium_text = "A".repeat(8192);
     let blocks = split_system_into_blocks(&medium_text, "claude-opus-4-8", None);
     assert_eq!(blocks.len(), 1);
-    assert!(blocks[0].cache_control.is_none());
+    assert!(blocks[0].cache_control.is_unset());
 }
 
 #[test]
@@ -388,7 +333,7 @@ fn split_system_with_all_markers() {
     assert!(blocks[1].text.contains("skills here"));
     assert!(blocks[2].cache_control.is_some());
     assert!(blocks[2].text.contains("tool catalog"));
-    assert!(blocks[3].cache_control.is_none());
+    assert!(blocks[3].cache_control.is_unset());
     assert!(blocks[3].text.contains("volatile stuff"));
 }
 
@@ -399,7 +344,7 @@ fn split_system_partial_markers() {
     let blocks = split_system_into_blocks(&system, TEST_CLAUDE_MODEL, None);
     assert_eq!(blocks.len(), 2);
     assert!(blocks[0].cache_control.is_some());
-    assert!(blocks[1].cache_control.is_none());
+    assert!(blocks[1].cache_control.is_unset());
 }
 
 #[test]
@@ -514,29 +459,35 @@ async fn integration_claude_stream_matches_chat() {
 
 #[test]
 fn anthropic_tool_serialization() {
-    let tool = AnthropicTool {
-        name: "bash",
-        description: "Execute a shell command",
-        input_schema: &serde_json::json!({
-            "type": "object",
-            "properties": {
-                "command": {"type": "string"}
-            },
-            "required": ["command"]
-        }),
-    };
+    let parameters = serde_json::json!({
+        "type": "object",
+        "properties": {
+            "command": {"type": "string"}
+        }
+    });
+    let tool = api_tool("bash", "Execute a shell command".into(), &parameters).unwrap();
     let json = serde_json::to_string(&tool).unwrap();
     assert!(json.contains("\"name\":\"bash\""));
     assert!(json.contains("\"input_schema\""));
 }
 
+/// The wire `tools[]` of `tools` as JSON values.
+fn api_tools(
+    provider: &ClaudeProvider,
+    tools: &[crate::provider::ToolDefinition],
+) -> Vec<serde_json::Value> {
+    provider
+        .get_or_build_api_tools(tools)
+        .unwrap()
+        .iter()
+        .map(|tool| serde_json::to_value(tool).unwrap())
+        .collect()
+}
+
 #[test]
 fn parse_tool_response_text_only() {
     let resp = super::reply::ClaudeReply {
-        content: vec![AnthropicContentBlock::Text {
-            text: "Hello".into(),
-            cache_control: None,
-        }],
+        content: vec![ReplyBlock::Text("Hello".into())],
         stop_reason: None,
         usage: None,
         stop_details: None,
@@ -618,11 +569,8 @@ fn parse_tool_response_truncated_tool_use_reports_the_dropped_thinking() {
 fn parse_tool_response_with_tool_use() {
     let resp = super::reply::ClaudeReply {
         content: vec![
-            AnthropicContentBlock::Text {
-                text: "I'll run that".into(),
-                cache_control: None,
-            },
-            AnthropicContentBlock::ToolUse {
+            ReplyBlock::Text("I'll run that".into()),
+            ReplyBlock::ToolUse {
                 id: "toolu_123".into(),
                 name: "bash".into(),
                 input: serde_json::json!({"command": "ls"}),
@@ -651,7 +599,7 @@ fn parse_tool_response_with_tool_use() {
 #[test]
 fn parse_tool_response_tool_use_only() {
     let resp = super::reply::ClaudeReply {
-        content: vec![AnthropicContentBlock::ToolUse {
+        content: vec![ReplyBlock::ToolUse {
             id: "toolu_456".into(),
             name: "read".into(),
             input: serde_json::json!({"path": "/tmp/file.txt"}),
@@ -685,7 +633,7 @@ fn parse_tool_response_json_deserialization() {
 #[test]
 fn parse_tool_response_with_compaction() {
     let resp = super::reply::ClaudeReply {
-        content: vec![AnthropicContentBlock::Compaction {
+        content: vec![ReplyBlock::Compaction {
             content: Some("Context was summarized for efficiency.".into()),
         }],
         stop_reason: None,
@@ -709,19 +657,20 @@ fn supports_tool_use_returns_true() {
 }
 
 #[test]
-fn anthropic_content_block_image_serializes_correctly() {
-    let block = AnthropicContentBlock::Image {
-        source: ImageSource {
-            source_type: "base64".to_owned(),
-            media_type: "image/jpeg".to_owned(),
-            data: "abc123".to_owned(),
-        },
-    };
-    let json = serde_json::to_value(&block).unwrap();
+fn image_content_block_serializes_correctly() {
+    let message = Message::from_parts(
+        Role::User,
+        vec![MessagePart::Image(Box::new(ImageData {
+            data: vec![0xFF, 0xD8, 0xFF],
+            mime_type: "image/jpeg".into(),
+        }))],
+    );
+    let (_, chat) = split_messages_structured(&[message], false, None);
+    let json = &serde_json::to_value(&chat[0]).unwrap()["content"][0];
     assert_eq!(json["type"], "image");
     assert_eq!(json["source"]["type"], "base64");
     assert_eq!(json["source"]["media_type"], "image/jpeg");
-    assert_eq!(json["source"]["data"], "abc123");
+    assert_eq!(json["source"]["data"], "/9j/");
 }
 
 #[test]
@@ -734,8 +683,8 @@ fn tool_cache_returns_same_values_on_second_call() {
         parameters: serde_json::json!({"type": "object", "properties": {}}),
         output_schema: None,
     }];
-    let first = provider.get_or_build_api_tools(&tools);
-    let second = provider.get_or_build_api_tools(&tools);
+    let first = api_tools(&provider, &tools);
+    let second = api_tools(&provider, &tools);
     assert_eq!(first, second);
     assert_eq!(first[0]["name"], "bash");
     assert_eq!(first[0]["description"], "Run shell commands");
@@ -757,8 +706,8 @@ fn tool_cache_invalidates_when_tools_change() {
         parameters: serde_json::json!({}),
         output_schema: None,
     }];
-    let first = provider.get_or_build_api_tools(&tools_a);
-    let second = provider.get_or_build_api_tools(&tools_b);
+    let first = api_tools(&provider, &tools_a);
+    let second = api_tools(&provider, &tools_b);
     assert_eq!(first[0]["name"], "bash");
     assert_eq!(second[0]["name"], "read");
 }
@@ -779,7 +728,7 @@ fn tool_cache_serialized_shape_snapshot() {
         }),
         output_schema: None,
     }];
-    let cached = provider.get_or_build_api_tools(&tools);
+    let cached = api_tools(&provider, &tools);
     let pretty = serde_json::to_string_pretty(&cached).unwrap();
     insta::assert_snapshot!(pretty);
 }
@@ -992,9 +941,9 @@ async fn chat_with_tools_cache_hit_does_not_re_serialize() {
         },
     ];
 
-    let first = provider.get_or_build_api_tools(&tools);
-    let second = provider.get_or_build_api_tools(&tools);
-    let third = provider.get_or_build_api_tools(&tools);
+    let first = api_tools(&provider, &tools);
+    let second = api_tools(&provider, &tools);
+    let third = api_tools(&provider, &tools);
 
     // All calls return identical values
     assert_eq!(first, second);
@@ -1036,10 +985,10 @@ async fn chat_with_tools_cache_partial_tool_set_change_invalidates() {
         },
     ];
 
-    let v1 = provider.get_or_build_api_tools(&tools_v1);
+    let v1 = api_tools(&provider, &tools_v1);
     assert_eq!(v1.len(), 1);
 
-    let v2 = provider.get_or_build_api_tools(&tools_v2);
+    let v2 = api_tools(&provider, &tools_v2);
     assert_eq!(v2.len(), 2);
     assert_eq!(v2[1]["name"], "browse");
 
@@ -1380,8 +1329,7 @@ fn build_thinking_param_opus_extended_converts_to_adaptive() {
         .unwrap();
     let (param, effort) = p.build_thinking_param();
     let param = param.unwrap();
-    assert_eq!(param.thinking_type, ThinkingType::Adaptive);
-    assert!(param.budget_tokens.is_none());
+    assert_matches!(param, BetaThinkingConfigParam::Adaptive(_));
     assert_eq!(effort, Some(ThinkingEffort::Medium));
 }
 
@@ -1394,8 +1342,7 @@ fn build_thinking_param_opus_adaptive_unchanged() {
         .unwrap();
     let (param, effort) = p.build_thinking_param();
     let param = param.unwrap();
-    assert_eq!(param.thinking_type, ThinkingType::Adaptive);
-    assert!(param.budget_tokens.is_none());
+    assert_matches!(param, BetaThinkingConfigParam::Adaptive(_));
     assert_eq!(effort, Some(ThinkingEffort::High));
 }
 
@@ -1408,8 +1355,7 @@ fn build_thinking_param_sonnet_extended_unchanged() {
         .unwrap();
     let (param, effort) = p.build_thinking_param();
     let param = param.unwrap();
-    assert_eq!(param.thinking_type, ThinkingType::Enabled);
-    assert_eq!(param.budget_tokens, Some(5_000));
+    assert_matches!(&param, BetaThinkingConfigParam::Enabled(e) if e.budget_tokens == 5_000);
     assert!(effort.is_none());
 }
 
@@ -1596,8 +1542,7 @@ fn build_thinking_param_extended_returns_enabled_with_budget() {
         .unwrap();
     let (param, effort) = provider.build_thinking_param();
     let param = param.unwrap();
-    assert_eq!(param.thinking_type, ThinkingType::Enabled);
-    assert_eq!(param.budget_tokens, Some(5000));
+    assert_matches!(&param, BetaThinkingConfigParam::Enabled(e) if e.budget_tokens == 5000);
     assert!(effort.is_none());
 }
 
@@ -1608,8 +1553,7 @@ fn build_thinking_param_adaptive_returns_adaptive_type() {
         .unwrap();
     let (param, effort) = provider.build_thinking_param();
     let param = param.unwrap();
-    assert_eq!(param.thinking_type, ThinkingType::Adaptive);
-    assert!(param.budget_tokens.is_none());
+    assert_matches!(param, BetaThinkingConfigParam::Adaptive(_));
     assert!(effort.is_none());
 }
 
@@ -1622,22 +1566,18 @@ fn build_thinking_param_adaptive_with_effort_returns_effort() {
         .unwrap();
     let (param, effort) = provider.build_thinking_param();
     let param = param.unwrap();
-    assert_eq!(param.thinking_type, ThinkingType::Adaptive);
-    assert!(param.budget_tokens.is_none());
+    assert_matches!(param, BetaThinkingConfigParam::Adaptive(_));
     assert_eq!(effort, Some(ThinkingEffort::High));
 }
 
 #[test]
 fn build_thinking_param_adaptive_serializes_correctly() {
-    let param = ThinkingParam {
-        thinking_type: ThinkingType::Adaptive,
-        budget_tokens: None,
-        block_binding: None,
-        display: None,
-    };
+    let provider = ClaudeProvider::new("k".into(), "claude-opus-4-8".into(), 16_000)
+        .with_thinking(ThinkingConfig::Adaptive { effort: None })
+        .unwrap();
+    let param = provider.build_thinking_param().0.unwrap();
     let json = serde_json::to_value(&param).unwrap();
     assert_eq!(json, serde_json::json!({"type": "adaptive"}));
-    assert!(json.get("budget_tokens").is_none());
 }
 
 #[test]
@@ -1748,11 +1688,11 @@ fn extended_context_enabled_haiku_returns_200k_context_window() {
 fn parse_tool_response_with_thinking_blocks() {
     let resp = super::reply::ClaudeReply {
         content: vec![
-            AnthropicContentBlock::Thinking {
+            ReplyBlock::Thinking {
                 thinking: "let me think".into(),
                 signature: "sig123".into(),
             },
-            AnthropicContentBlock::ToolUse {
+            ReplyBlock::ToolUse {
                 id: "toolu_1".into(),
                 name: "bash".into(),
                 input: serde_json::json!({"command": "ls"}),
@@ -1788,13 +1728,10 @@ fn parse_tool_response_with_thinking_blocks() {
 fn parse_tool_response_with_redacted_thinking() {
     let resp = super::reply::ClaudeReply {
         content: vec![
-            AnthropicContentBlock::RedactedThinking {
+            ReplyBlock::RedactedThinking {
                 data: "redacted".into(),
             },
-            AnthropicContentBlock::Text {
-                text: "result".into(),
-                cache_control: None,
-            },
+            ReplyBlock::Text("result".into()),
         ],
         stop_reason: None,
         usage: None,
@@ -1808,38 +1745,40 @@ fn parse_tool_response_with_redacted_thinking() {
 
 #[test]
 fn thinking_content_block_roundtrip() {
-    let block = AnthropicContentBlock::Thinking {
-        thinking: "internal reasoning".into(),
-        signature: "signature-data".into(),
-    };
-    let json = serde_json::to_value(&block).unwrap();
-    assert_eq!(json["type"], "thinking");
-    let restored: AnthropicContentBlock = serde_json::from_value(json).unwrap();
-    if let AnthropicContentBlock::Thinking {
-        thinking,
-        signature,
-    } = restored
-    {
-        assert_eq!(thinking, "internal reasoning");
-        assert_eq!(signature, "signature-data");
-    } else {
-        panic!("expected Thinking");
-    }
+    let message = Message::from_parts(
+        Role::Assistant,
+        vec![MessagePart::ThinkingBlock {
+            thinking: "internal reasoning".into(),
+            signature: "signature-data".into(),
+        }],
+    );
+    let (_, chat) = split_messages_structured(&[message], false, None);
+    let block = serde_json::to_value(&chat[0]).unwrap()["content"][0].clone();
+    assert_eq!(block["type"], "thinking");
+    let decoded = reply(&serde_json::json!({"content": [block]}).to_string());
+    assert_matches!(
+        &decoded.content[..],
+        [ReplyBlock::Thinking { thinking, signature }]
+            if thinking == "internal reasoning" && signature == "signature-data"
+    );
 }
 
 #[test]
 fn redacted_thinking_content_block_roundtrip() {
-    let block = AnthropicContentBlock::RedactedThinking {
-        data: "opaque-data".into(),
-    };
-    let json = serde_json::to_value(&block).unwrap();
-    assert_eq!(json["type"], "redacted_thinking");
-    let restored: AnthropicContentBlock = serde_json::from_value(json).unwrap();
-    if let AnthropicContentBlock::RedactedThinking { data } = restored {
-        assert_eq!(data, "opaque-data");
-    } else {
-        panic!("expected RedactedThinking");
-    }
+    let message = Message::from_parts(
+        Role::Assistant,
+        vec![MessagePart::RedactedThinkingBlock {
+            data: "opaque-data".into(),
+        }],
+    );
+    let (_, chat) = split_messages_structured(&[message], false, None);
+    let block = serde_json::to_value(&chat[0]).unwrap()["content"][0].clone();
+    assert_eq!(block["type"], "redacted_thinking");
+    let decoded = reply(&serde_json::json!({"content": [block]}).to_string());
+    assert_matches!(
+        &decoded.content[..],
+        [ReplyBlock::RedactedThinking { data }] if data == "opaque-data"
+    );
 }
 
 // ── #1085: anthropic-beta header removed ──────────────────────────────────
@@ -1909,7 +1848,7 @@ fn get_or_build_api_tools_only_last_tool_has_cache_control() {
             output_schema: None,
         },
     ];
-    let result = provider.get_or_build_api_tools(&tools);
+    let result = api_tools(&provider, &tools);
     assert_eq!(result.len(), 3);
     assert!(
         result[0].get("cache_control").is_none(),
@@ -1936,7 +1875,7 @@ fn get_or_build_api_tools_single_tool_has_cache_control() {
         parameters: serde_json::json!({"type": "object", "properties": {}}),
         output_schema: None,
     }];
-    let result = provider.get_or_build_api_tools(&tools);
+    let result = api_tools(&provider, &tools);
     assert_eq!(result.len(), 1);
     assert!(result[0].get("cache_control").is_some());
     assert_eq!(result[0]["cache_control"]["type"], "ephemeral");
@@ -1975,7 +1914,7 @@ fn split_system_opus_block_below_threshold_skips_cache_control() {
     let system = format!("short\n{CACHE_MARKER_STABLE}\nmore content");
     let blocks = split_system_into_blocks(&system, "claude-opus-4-8", None);
     assert!(
-        blocks[0].cache_control.is_none(),
+        blocks[0].cache_control.is_unset(),
         "block below opus threshold must not be cached"
     );
 }
@@ -2188,8 +2127,8 @@ fn tool_cache_invalidates_on_schema_change() {
         parameters: serde_json::json!({"type": "object", "properties": {"b": {"type": "number"}}}),
         output_schema: None,
     }];
-    let first = provider.get_or_build_api_tools(&tools_v1);
-    let second = provider.get_or_build_api_tools(&tools_v2);
+    let first = api_tools(&provider, &tools_v1);
+    let second = api_tools(&provider, &tools_v2);
     // Same names but different schemas — must return different serialized tools.
     assert_eq!(
         first[0]["input_schema"]["properties"]["a"]["type"],
@@ -2213,8 +2152,8 @@ fn tool_cache_hits_on_same_tools() {
         parameters: serde_json::json!({"type": "object"}),
         output_schema: None,
     }];
-    let first = provider.get_or_build_api_tools(&tools);
-    let second = provider.get_or_build_api_tools(&tools);
+    let first = api_tools(&provider, &tools);
+    let second = api_tools(&provider, &tools);
     assert_eq!(first, second);
     let expected = tool_cache_key(&tools);
     let cached_hash = provider.tool_cache.lock().as_ref().map(|(h, _)| *h);
@@ -2542,22 +2481,10 @@ fn no_prefill_true_for_sonnet_4_6_without_thinking() {
 #[test]
 fn strip_trailing_assistant_structured_removes_only_trailing_run() {
     let mut wire = request::WireHistory::from_messages(vec![
-        StructuredApiMessage {
-            role: "user".into(),
-            content: StructuredContent::Text("hi".into()),
-        },
-        StructuredApiMessage {
-            role: "assistant".into(),
-            content: StructuredContent::Text("mid".into()),
-        },
-        StructuredApiMessage {
-            role: "user".into(),
-            content: StructuredContent::Text("follow-up".into()),
-        },
-        StructuredApiMessage {
-            role: "assistant".into(),
-            content: StructuredContent::Text("trailing".into()),
-        },
+        BetaMessageParam::user("hi"),
+        BetaMessageParam::assistant("mid"),
+        BetaMessageParam::user("follow-up"),
+        BetaMessageParam::assistant("trailing"),
     ]);
     ClaudeProvider::strip_trailing_assistant_structured(true, &mut wire);
     assert_eq!(
@@ -2565,16 +2492,14 @@ fn strip_trailing_assistant_structured_removes_only_trailing_run() {
         3,
         "only the trailing assistant run is stripped"
     );
-    assert_eq!(wire.messages().last().unwrap().role, "user");
+    assert_eq!(wire.messages().last().unwrap().kind(), "user");
     assert_eq!(wire.history_indices(), [0, 1, 2]);
 }
 
 #[test]
 fn strip_trailing_assistant_structured_noop_when_gate_false() {
-    let mut wire = request::WireHistory::from_messages(vec![StructuredApiMessage {
-        role: "assistant".into(),
-        content: StructuredContent::Text("trailing".into()),
-    }]);
+    let mut wire =
+        request::WireHistory::from_messages(vec![BetaMessageParam::assistant("trailing")]);
     ClaudeProvider::strip_trailing_assistant_structured(false, &mut wire);
     assert_eq!(
         wire.messages().len(),
@@ -2586,18 +2511,12 @@ fn strip_trailing_assistant_structured_noop_when_gate_false() {
 #[test]
 fn strip_trailing_assistant_plain_removes_only_trailing_run() {
     let mut messages = vec![
-        ApiMessage {
-            role: "user",
-            content: "hi".into(),
-        },
-        ApiMessage {
-            role: "assistant",
-            content: "trailing".into(),
-        },
+        BetaMessageParam::user("hi"),
+        BetaMessageParam::assistant("trailing"),
     ];
     ClaudeProvider::strip_trailing_assistant_plain(true, &mut messages);
     assert_eq!(messages.len(), 1);
-    assert_eq!(messages.last().unwrap().role, "user");
+    assert_eq!(messages.last().unwrap().kind(), "user");
 }
 
 #[test]
@@ -2863,11 +2782,10 @@ fn beta_header_excludes_compact_when_disabled() {
 
 #[test]
 fn compaction_content_block_deserialized() {
-    let json = r#"{"type":"compaction","content":"Context summary here"}"#;
-    let block: AnthropicContentBlock = serde_json::from_str(json).unwrap();
+    let decoded = reply(r#"{"content":[{"type":"compaction","content":"Context summary here"}]}"#);
     assert_matches!(
-        block,
-        AnthropicContentBlock::Compaction { content: Some(c) } if c == "Context summary here"
+        &decoded.content[..],
+        [ReplyBlock::Compaction { content: Some(c) }] if c == "Context summary here"
     );
 }
 
@@ -2881,11 +2799,15 @@ fn compaction_content_block_null_content_yields_no_summary() {
 
 #[test]
 fn compaction_content_block_serializes_with_content_field() {
-    let block = AnthropicContentBlock::Compaction {
-        content: Some("sum".into()),
-    };
+    let message = Message::from_parts(
+        Role::Assistant,
+        vec![MessagePart::Compaction {
+            summary: "sum".into(),
+        }],
+    );
+    let (_, chat) = split_messages_structured(&[message], false, None);
     assert_eq!(
-        serde_json::to_value(&block).unwrap(),
+        serde_json::to_value(&chat[0]).unwrap()["content"][0],
         serde_json::json!({"type": "compaction", "content": "sum"})
     );
 }
@@ -3088,9 +3010,7 @@ fn extended_thinking_on_opus_5_5_converts_to_effort_with_binding() {
         .unwrap();
     let (param, effort) = provider.build_thinking_param();
     let param = param.unwrap();
-    assert_eq!(param.thinking_type, ThinkingType::Adaptive);
-    assert!(param.budget_tokens.is_none());
-    assert!(param.block_binding.is_some());
+    assert_matches!(&param, BetaThinkingConfigParam::Adaptive(a) if a.block_binding.is_some());
     assert_eq!(effort, Some(ThinkingEffort::High));
 }
 
@@ -3407,7 +3327,7 @@ fn output_schema_forwarding_enabled_appends_hint() {
     };
     let provider = crate::claude::ClaudeProvider::new("key".into(), TEST_CLAUDE_MODEL.into(), 1000)
         .with_output_schema_forwarding(true, 512, usize::MAX);
-    let api_tools = provider.get_or_build_api_tools(&[tool]);
+    let api_tools = api_tools(&provider, &[tool]);
     let desc = api_tools[0]["description"].as_str().unwrap();
     assert!(
         desc.contains("Expected output schema (JSON):"),
@@ -3429,7 +3349,7 @@ fn output_schema_forwarding_disabled_no_hint() {
         output_schema: Some(serde_json::json!({"type": "string"})),
     };
     let provider = crate::claude::ClaudeProvider::new("key".into(), TEST_CLAUDE_MODEL.into(), 1000);
-    let api_tools = provider.get_or_build_api_tools(&[tool]);
+    let api_tools = api_tools(&provider, &[tool]);
     let desc = api_tools[0]["description"].as_str().unwrap();
     assert!(
         !desc.contains("Expected output schema"),
@@ -3449,7 +3369,7 @@ fn output_schema_forwarding_truncates_large_schema() {
     };
     let provider = crate::claude::ClaudeProvider::new("key".into(), TEST_CLAUDE_MODEL.into(), 1000)
         .with_output_schema_forwarding(true, 64, usize::MAX);
-    let api_tools = provider.get_or_build_api_tools(&[tool]);
+    let api_tools = api_tools(&provider, &[tool]);
     let desc = api_tools[0]["description"].as_str().unwrap();
     assert!(
         desc.contains("too large"),
@@ -3517,7 +3437,7 @@ fn test_claude_default_output_schema_hint_bytes_is_1024() {
     };
     let provider = crate::claude::ClaudeProvider::new("key".into(), TEST_CLAUDE_MODEL.into(), 1000)
         .with_output_schema_forwarding(true, 1024, usize::MAX);
-    let api_tools = provider.get_or_build_api_tools(&[tool]);
+    let api_tools = api_tools(&provider, &[tool]);
     let desc = api_tools[0]["description"].as_str().unwrap();
     assert!(
         desc.contains("Expected output schema"),
@@ -3541,7 +3461,7 @@ fn test_claude_stub_used_when_schema_exceeds_1024_bytes() {
     };
     let provider = crate::claude::ClaudeProvider::new("key".into(), TEST_CLAUDE_MODEL.into(), 1000)
         .with_output_schema_forwarding(true, 1024, usize::MAX);
-    let api_tools = provider.get_or_build_api_tools(&[tool]);
+    let api_tools = api_tools(&provider, &[tool]);
     let desc = api_tools[0]["description"].as_str().unwrap();
     assert!(
         desc.contains("too large"),
@@ -3639,7 +3559,7 @@ fn tool_cache_control_uses_typed_path_for_one_hour() {
     };
     let provider = ClaudeProvider::new("k".into(), TEST_CLAUDE_MODEL.into(), 1024)
         .with_prompt_cache_ttl(Some(CacheTtl::OneHour));
-    let api_tools = provider.get_or_build_api_tools(&[tool]);
+    let api_tools = api_tools(&provider, &[tool]);
     let cc = &api_tools[0]["cache_control"];
     assert_eq!(cc["type"], "ephemeral");
     assert_eq!(cc["ttl"], "1h");
@@ -3655,43 +3575,27 @@ fn split_system_into_blocks_propagates_one_hour_ttl() {
         .iter()
         .find(|b| b.cache_control.is_some())
         .expect("at least one cached block");
-    let cc = cached.cache_control.as_ref().unwrap();
-    assert_eq!(cc.ttl, Some(CacheTtl::OneHour));
+    assert_eq!(
+        serde_json::to_value(&cached.cache_control).unwrap()["ttl"],
+        "1h"
+    );
 }
 
 #[test]
 fn apply_cache_breakpoint_propagates_one_hour_ttl() {
     use super::cache::apply_cache_breakpoint;
-    use super::types::{AnthropicContentBlock, StructuredContent};
     let mut chat = vec![
-        StructuredApiMessage {
-            role: "user".into(),
-            content: StructuredContent::Text("first".into()),
-        },
-        StructuredApiMessage {
-            role: "assistant".into(),
-            content: StructuredContent::Text("reply".into()),
-        },
-        StructuredApiMessage {
-            role: "user".into(),
-            content: StructuredContent::Text("second".into()),
-        },
+        BetaMessageParam::user("first"),
+        BetaMessageParam::assistant("reply"),
+        BetaMessageParam::user("second"),
     ];
     apply_cache_breakpoint(&mut chat, Some(CacheTtl::OneHour));
     let breakpoint_msg = chat.iter().find(|m| {
-        if let StructuredContent::Blocks(blocks) = &m.content {
-            blocks.iter().any(|b| {
-                if let AnthropicContentBlock::Text { cache_control, .. } = b {
-                    cache_control
-                        .as_ref()
-                        .is_some_and(|cc| cc.ttl == Some(CacheTtl::OneHour))
-                } else {
-                    false
-                }
-            })
-        } else {
-            false
-        }
+        serde_json::to_value(m).is_ok_and(|json| {
+            json["content"]
+                .as_array()
+                .is_some_and(|blocks| blocks.iter().any(|b| b["cache_control"]["ttl"] == "1h"))
+        })
     });
     assert!(
         breakpoint_msg.is_some(),
@@ -3818,14 +3722,8 @@ fn leading_user_anchor_carries_no_cache_control() {
 #[test]
 fn leading_assistant_gets_user_anchor_plain() {
     let history = GatedPlainHistory::new(vec![
-        ApiMessage {
-            role: "assistant",
-            content: "hello".into(),
-        },
-        ApiMessage {
-            role: "user",
-            content: "next".into(),
-        },
+        BetaMessageParam::assistant("hello"),
+        BetaMessageParam::user("next"),
     ]);
     let json = serde_json::to_value(&history).unwrap();
     assert_eq!(json[0]["role"], "user");
@@ -3835,10 +3733,7 @@ fn leading_assistant_gets_user_anchor_plain() {
 
 #[test]
 fn leading_user_history_is_unchanged() {
-    let history = GatedPlainHistory::new(vec![ApiMessage {
-        role: "user",
-        content: "hi".into(),
-    }]);
+    let history = GatedPlainHistory::new(vec![BetaMessageParam::user("hi")]);
     let json = serde_json::to_value(&history).unwrap();
     assert_eq!(json.as_array().unwrap().len(), 1);
 }
@@ -4175,15 +4070,9 @@ async fn compaction_on_a_text_only_response_is_returned() {
 fn adjacent_text_blocks_stay_separate_in_non_stream_parse() {
     let resp = super::reply::ClaudeReply {
         content: vec![
-            AnthropicContentBlock::Text {
-                text: "first".into(),
-                cache_control: None,
-            },
-            AnthropicContentBlock::Text {
-                text: "second".into(),
-                cache_control: None,
-            },
-            AnthropicContentBlock::ToolUse {
+            ReplyBlock::Text("first".into()),
+            ReplyBlock::Text("second".into()),
+            ReplyBlock::ToolUse {
                 id: "t1".into(),
                 name: "bash".into(),
                 input: serde_json::json!({}),
