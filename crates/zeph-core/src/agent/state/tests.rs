@@ -81,7 +81,7 @@ fn make_session_state() -> SessionState {
         caveman_active: false,
         durable_ctx: None,
         durable_subagent: false,
-        durable_turn_replayed: false,
+        durable_subagent_runs: std::collections::HashMap::new(),
         durable_agent_turns_config: None,
         durable_agent_turns_db_url: None,
         durable_agent_turns_sqlite_path: None,

@@ -288,7 +288,7 @@ impl DurableBackendEnum {
         execution_id: ExecutionId,
         resolver_token_hash: [u8; 32],
         created_at_ms: i64,
-    ) -> Result<(), DurableError> {
+    ) -> Result<bool, DurableError> {
         match self {
             Self::Local(backend) => {
                 backend

@@ -1179,6 +1179,20 @@ mod pii_ner_circuit_breaker {
     }
 
     #[tokio::test]
+    async fn answered_ner_call_records_the_pii_classifier_metric() {
+        let mut agent = make_agent_with_ner(Arc::new(SuccessBackend), 5000, 2);
+        let metrics = Arc::new(zeph_llm::ClassifierMetrics::default());
+        let (tx, rx) = tokio::sync::watch::channel(crate::metrics::MetricsSnapshot::default());
+        agent.runtime.metrics.classifier_metrics = Some(Arc::clone(&metrics));
+        agent.runtime.metrics.metrics_tx = Some(tx);
+
+        agent.scrub_pii_union("hello", "test_tool").await;
+
+        assert_eq!(metrics.snapshot().pii.call_count, 1);
+        assert_eq!(rx.borrow().classifier.pii.call_count, 1);
+    }
+
+    #[tokio::test]
     async fn zero_threshold_disables_breaker() {
         // threshold = 0: circuit breaker disabled, NER is always attempted.
         let mut agent = make_agent_with_ner(Arc::new(TimeoutBackend), 5, 0);

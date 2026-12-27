@@ -172,7 +172,7 @@ impl ParameterRange {
     #[must_use]
     pub fn effective_step(&self) -> f64 {
         self.step
-            .unwrap_or_else(|| (self.max - self.min) / Self::DEFAULT_STEP_DIVISIONS)
+            .unwrap_or((self.max - self.min) / Self::DEFAULT_STEP_DIVISIONS)
     }
 
     /// Return the default (baseline) value.

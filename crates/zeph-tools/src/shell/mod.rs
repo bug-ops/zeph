@@ -1097,7 +1097,7 @@ impl ShellExecutor {
             self.log_audit(command, result, duration_ms, None, Some(exit_code), false)
                 .await;
             self.emit_completed(command, &out, false, None, None).await;
-            return Err(err);
+            return Err(warned(err, exit_code, snapshot_warning));
         }
 
         let status = ToolStatus::from_exit_code(exit_code);
@@ -1196,7 +1196,11 @@ impl ShellExecutor {
                     bytes = snap.total_bytes(),
                     "transaction snapshot captured"
                 );
-                uncovered.extend(left_out);
+                uncovered.extend(
+                    left_out
+                        .iter()
+                        .map(|(path, e)| format!("{}: {e}", name_in_warning(path, cwd))),
+                );
                 let warning = not_covered_warning(&uncovered);
                 Ok(((snap.file_count() > 0).then_some(snap), warning))
             }
@@ -1218,7 +1222,7 @@ impl ShellExecutor {
         let mut gaps: Vec<String> = affected
             .uncovered
             .iter()
-            .map(|(name, gap)| format!("{name}: {gap}"))
+            .map(|(name, gap)| format!("{}: {gap}", readable_name(name.clone(), name)))
             .collect();
         if affected.skipped_script {
             gaps.push("a part of the command is too deeply nested or too long to read".to_owned());
@@ -1233,7 +1237,7 @@ impl ShellExecutor {
                 Ok(_) => continue,
                 Err(gap) => gap,
             };
-            gaps.push(format!("{}: {gap}", target.display()));
+            gaps.push(format!("{}: {gap}", name_in_warning(&target, cwd)));
         }
         gaps
     }
@@ -2957,6 +2961,68 @@ fn classify_shell_exit(
 
 fn not_covered_warning(entries: &[String]) -> Option<String> {
     (!entries.is_empty()).then(|| format!("[warn] not covered by rollback: {}", entries.join("; ")))
+}
+
+/// `error` carrying the snapshot warning, as a failed run has no output to hold it.
+///
+/// A cancelled run returns nothing to show.
+fn warned(error: ToolError, exit_code: i32, warning: Option<String>) -> ToolError {
+    let Some(warning) = warning else {
+        return error;
+    };
+    match error {
+        ToolError::Shell {
+            exit_code,
+            category,
+            message,
+        } => ToolError::Shell {
+            exit_code,
+            category,
+            message: format!("{warning}\n{message}"),
+        },
+        // The variant holds no text. The category, which callers act on, stays the same.
+        ToolError::Timeout { .. } => ToolError::Shell {
+            exit_code,
+            category: error.category(),
+            message: format!("{warning}\n{error}"),
+        },
+        other => other,
+    }
+}
+
+/// `path` as the rollback warning names it: from `cwd` when they share more than the root.
+///
+/// Displayed output has absolute paths replaced, so naming the file from the run directory is
+/// what tells the user which one it is.
+fn name_in_warning(path: &std::path::Path, cwd: &std::path::Path) -> String {
+    let shared = path
+        .components()
+        .zip(cwd.components())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let climbs = cwd.components().count().saturating_sub(shared);
+    let name = if climbs == 0 || shared > 1 {
+        let mut relative: PathBuf = std::iter::repeat_n("..", climbs).collect();
+        relative.extend(path.components().skip(shared));
+        if relative.as_os_str().is_empty() {
+            relative.push(".");
+        }
+        relative.display().to_string()
+    } else {
+        path.display().to_string()
+    };
+    readable_name(name, &path.to_string_lossy())
+}
+
+/// `name`, with the file name of `path` added when path redaction would hide it.
+fn readable_name(name: String, path: &str) -> String {
+    if zeph_common::secret_redact::sanitize_paths(&name) == name {
+        return name;
+    }
+    match std::path::Path::new(path).file_name() {
+        Some(file) => format!("{name} (file name: {})", file.to_string_lossy()),
+        None => name,
+    }
 }
 
 fn has_traversal(path: &str) -> bool {

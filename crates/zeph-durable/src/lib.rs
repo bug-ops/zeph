@@ -107,7 +107,7 @@ pub use cipher::{
 pub use config::{DurableBackend, DurableConfig, EncryptionGate, RetentionPolicy, encryption_gate};
 pub use effect::{EffectClass, EffectIntentSubClass, OnAmbiguous};
 pub use error::DurableError;
-pub use handle::{DurableContext, ParallelScope};
+pub use handle::{DurableContext, KeyedPromise, ParallelScope, ResumeMode};
 pub use ids::{ExecutionId, ExecutionKind, IdempotencyKey, JournalSeq, PromiseId, StepId, TimerId};
 pub use journal::{EntryKind, ExecutionStatus, Journal, JournalEntry};
 pub use promise::{DurableHandle, DurablePromise};

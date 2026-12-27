@@ -18,7 +18,8 @@
 //!
 //! # Replay and the divergence guard (INV-3)
 //!
-//! On resume the program re-runs and each step consults the `ReplayCursor`:
+//! How a context treats an existing journal is chosen by [`ResumeMode`]. Under
+//! [`ResumeMode::Replay`] the program re-runs and each step consults the `ReplayCursor`:
 //!
 //! - a committed result replays without invoking the closure (INV-10);
 //! - an intent-only entry means the *ambiguous window* — the step's
@@ -56,7 +57,7 @@ use crate::effect::{EffectClass, OnAmbiguous};
 use crate::error::DurableError;
 use crate::ids::{ExecutionId, ExecutionKind, IdempotencyKey, PromiseId, StepId, TimerId};
 use crate::journal::{EntryKind, ExecutionStatus, Journal as _, JournalEntry};
-use crate::promise::{DurablePromise, RESOLVER_TOKEN_LEN, resolver_token_hash};
+use crate::promise::{DurablePromise, PromiseRecord, RESOLVER_TOKEN_LEN, resolver_token_hash};
 use crate::replay::{DEFAULT_SEGMENT_STEPS, ReplayCursor, StepReplay};
 use crate::retention::step_cap_thresholds;
 use crate::step::{
@@ -66,19 +67,89 @@ use crate::step::{
 use crate::waiters::wait_on_notify_or_poll;
 use crate::writer::JournalWriterHandle;
 
+/// How a [`DurableContext`] treats the journal its execution already has.
+///
+/// Positional replay is only sound when the program re-runs the same steps in the same order. A
+/// consumer whose new process does *new* work under an old execution id (an agent conversation
+/// that is resumed, but whose past turns are never re-driven) must [`Continue`](Self::Continue)
+/// the journal instead, or its first step is compared with an unrelated old entry (#7557).
+///
+/// # Examples
+///
+/// ```
+/// use zeph_durable::{ResumeMode, StepId};
+///
+/// let mode = ResumeMode::Continue { from: StepId::new(12) };
+/// assert_ne!(mode, ResumeMode::Replay);
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResumeMode {
+    /// A new execution with an empty journal.
+    Fresh,
+    /// The program re-runs from the start: steps are numbered from 0 and replayed from the journal.
+    Replay,
+    /// New work appended to an existing journal. Nothing is replayed by position.
+    ///
+    /// The positional operations [`promise`](DurableContext::promise) and
+    /// [`sleep_until`](DurableContext::sleep_until) are unavailable, because the journal does not
+    /// record the positions they consumed earlier. Use
+    /// [`promise_keyed`](DurableContext::promise_keyed) instead.
+    Continue {
+        /// The first unused step position, see
+        /// [`LocalBackend::next_step_id`](crate::LocalBackend::next_step_id). The per-execution
+        /// step cap counts from here.
+        from: StepId,
+    },
+}
+
+/// Outcome of [`DurableContext::promise_keyed`].
+///
+/// # Examples
+///
+/// ```no_run
+/// use zeph_durable::KeyedPromise;
+///
+/// # fn handle(outcome: KeyedPromise<String>) {
+/// match outcome {
+///     KeyedPromise::Created { promise, .. } => println!("start the work for {:?}", promise.id()),
+///     KeyedPromise::Undelivered { value, .. } => println!("deliver {value}"),
+/// }
+/// # }
+/// ```
+#[derive(Debug)]
+pub enum KeyedPromise<T> {
+    /// A new promise: the caller does the work and hands the resolver token to the resolver.
+    Created {
+        /// The new promise, awaitable through [`DurableContext::await_promise`].
+        promise: DurablePromise<T>,
+        /// The capability that resolves it (INV-9).
+        resolver_token: Zeroizing<[u8; RESOLVER_TOKEN_LEN]>,
+        /// An earlier promise for the same key is neither resolved, delivered, nor held by the
+        /// caller, so the work it stood for may have run partly or fully.
+        unresolved_earlier: bool,
+    },
+    /// An earlier promise for the same key was resolved but its value was never delivered.
+    /// Claim it with [`DurableContext::claim_promise_notification`] once it is delivered.
+    Undelivered {
+        /// The resolved promise.
+        id: PromiseId,
+        /// Its resolved value.
+        value: T,
+    },
+}
+
 /// The `&self` durable execution context handed to a consumer's program.
 ///
 /// Construct it with [`DurableContext::new`] from a shared backend (the read path) and a
-/// [`JournalWriterHandle`] (the write path) — both bound to the same `durable.db`. A fresh
-/// execution opens with `is_resume = false`; a resumed one with `is_resume = true`, which activates
-/// the `ReplayCursor`.
+/// [`JournalWriterHandle`] (the write path) — both bound to the same `durable.db`. The
+/// [`ResumeMode`] selects whether the `ReplayCursor` is consulted.
 #[derive(Debug)]
 pub struct DurableContext {
     execution_id: ExecutionId,
     kind: ExecutionKind,
     next_step: AtomicU32,
     diverged: AtomicBool,
-    is_resume: bool,
+    mode: ResumeMode,
     cursor: ReplayCursor,
     backend: Arc<DurableBackendEnum>,
     writer: JournalWriterHandle,
@@ -100,27 +171,27 @@ impl DurableContext {
     /// Build a context for an execution.
     ///
     /// `backend` is the shared read path (the `ReplayCursor` reads segments through it) and must
-    /// be the same `durable.db` instance the `writer` commits to. `is_resume` activates replay:
-    /// pass `true` when reopening an execution that already has journal entries (as
-    /// [`LocalBackend::open_execution`](crate::LocalBackend::open_execution) reports), `false` for a
-    /// brand-new execution.
+    /// be the same `durable.db` instance the `writer` commits to. When
+    /// [`LocalBackend::open_execution`](crate::LocalBackend::open_execution) reports an existing
+    /// execution, pass [`ResumeMode::Replay`] if the program re-runs from its start and
+    /// [`ResumeMode::Continue`] if it does new work; otherwise pass [`ResumeMode::Fresh`].
     #[must_use]
     pub fn new(
         execution_id: ExecutionId,
         kind: ExecutionKind,
-        is_resume: bool,
+        mode: ResumeMode,
         backend: Arc<DurableBackendEnum>,
         writer: JournalWriterHandle,
         config: &DurableConfig,
     ) -> Self {
         let cursor = ReplayCursor::new(backend.clone(), execution_id, DEFAULT_SEGMENT_STEPS);
         let (soft_step_cap, _hard) = step_cap_thresholds(config.max_steps_per_execution);
-        Self {
+        let mut ctx = Self {
             execution_id,
             kind,
             next_step: AtomicU32::new(0),
             diverged: AtomicBool::new(false),
-            is_resume,
+            mode,
             cursor,
             backend,
             writer,
@@ -131,6 +202,24 @@ impl DurableContext {
             max_parked_promises: config.max_parked_promises,
             checkpoint_requested: AtomicBool::new(false),
             fold_tasks: Mutex::new(JoinSet::new()),
+        };
+        *ctx.next_step.get_mut() = ctx.first_step();
+        ctx
+    }
+
+    /// The position of the first step this context assigns.
+    fn first_step(&self) -> u32 {
+        match self.mode {
+            ResumeMode::Fresh | ResumeMode::Replay => 0,
+            ResumeMode::Continue { from } => from.value(),
+        }
+    }
+
+    /// Positional ids are only derivable when every consumed position is re-run or journaled.
+    fn ensure_positional(&self, operation: &'static str) -> Result<(), DurableError> {
+        match self.mode {
+            ResumeMode::Fresh | ResumeMode::Replay => Ok(()),
+            ResumeMode::Continue { .. } => Err(DurableError::PositionalUnavailable { operation }),
         }
     }
 
@@ -240,6 +329,7 @@ impl DurableContext {
     ///
     /// # Errors
     ///
+    /// - [`DurableError::PositionalUnavailable`] under [`ResumeMode::Continue`].
     /// - [`DurableError::StepCapExceeded`] if the promise would exceed the per-execution step cap.
     /// - A storage error if the promise row cannot be read or inserted.
     #[tracing::instrument(
@@ -248,6 +338,7 @@ impl DurableContext {
         fields(execution_id = %self.execution_id.as_uuid())
     )]
     pub async fn promise<T>(&self) -> Result<DurablePromise<T>, DurableError> {
+        self.ensure_positional("promise")?;
         let step_id = self.checked_step_id().await?;
         let promise_id = PromiseId::derive(self.execution_id, step_id);
 
@@ -256,32 +347,113 @@ impl DurableContext {
             return Ok(DurablePromise::resumed(promise_id));
         }
 
-        let mut token = Zeroizing::new([0u8; RESOLVER_TOKEN_LEN]);
-        rand::rng().fill_bytes(&mut *token);
-        let hash = resolver_token_hash(promise_id, self.execution_id, &token);
-        self.backend
-            .insert_promise(
-                promise_id,
-                self.execution_id,
-                *hash.as_bytes(),
-                now_unix_millis(),
-            )
-            .await?;
-        Ok(DurablePromise::fresh(promise_id, token))
+        Ok(match self.create_promise(promise_id).await? {
+            Some(token) => DurablePromise::fresh(promise_id, token),
+            None => DurablePromise::resumed(promise_id),
+        })
     }
 
-    /// Claim the one-time out-of-band notification for a replayed promise result.
+    /// Insert a promise row and return its resolver token, or `None` if the row already exists.
+    async fn create_promise(
+        &self,
+        id: PromiseId,
+    ) -> Result<Option<Zeroizing<[u8; RESOLVER_TOKEN_LEN]>>, DurableError> {
+        let mut token = Zeroizing::new([0u8; RESOLVER_TOKEN_LEN]);
+        rand::rng().fill_bytes(&mut *token);
+        let hash = resolver_token_hash(id, self.execution_id, &token);
+        let inserted = self
+            .backend
+            .insert_promise(id, self.execution_id, *hash.as_bytes(), now_unix_millis())
+            .await?;
+        Ok(inserted.then_some(token))
+    }
+
+    /// Open a promise identified by *what it waits for* instead of by program position.
     ///
-    /// Returns `true` for the first caller (fire the side effects) and `false` on every later call
-    /// (suppress — already claimed). The claim is a single conditional `UPDATE` on the promise's
+    /// Use this when a resumed process does not re-run the same program, so the Nth call of one
+    /// process says nothing about the Nth call of another. The promise consumes no step id. The
+    /// promises sharing `key` form a sequence, walked in order:
+    ///
+    /// - one that was already delivered (claimed by
+    ///   [`claim_promise_notification`](Self::claim_promise_notification)) is skipped;
+    /// - one that `is_held` reports as still owned by the caller is skipped;
+    /// - an unresolved one is skipped and reported through
+    ///   [`unresolved_earlier`](KeyedPromise::Created::unresolved_earlier);
+    /// - a resolved, undelivered one is returned as [`KeyedPromise::Undelivered`];
+    /// - past the last one, a new promise is created.
+    ///
+    /// `key` is hashed into the id; it MUST NOT contain resolved secrets (INV-6).
+    ///
+    /// # Errors
+    ///
+    /// - A storage error if a promise row cannot be read or inserted.
+    /// - A decode/integrity error if a resolved payload cannot be opened into `T`.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// # async fn run(ctx: &zeph_durable::DurableContext) -> Result<(), zeph_durable::DurableError> {
+    /// use zeph_durable::KeyedPromise;
+    ///
+    /// match ctx.promise_keyed::<String>(b"report:daily", |_| false).await? {
+    ///     KeyedPromise::Created { promise, .. } => println!("start {:?}", promise.id()),
+    ///     KeyedPromise::Undelivered { id, value } => {
+    ///         println!("{value}");
+    ///         ctx.claim_promise_notification(id).await?;
+    ///     }
+    /// }
+    /// # Ok(()) }
+    /// ```
+    #[tracing::instrument(
+        name = "durable.context.promise_keyed",
+        skip_all,
+        fields(execution_id = %self.execution_id.as_uuid())
+    )]
+    pub async fn promise_keyed<T: DeserializeOwned>(
+        &self,
+        key: &[u8],
+        is_held: impl Fn(PromiseId) -> bool + Send,
+    ) -> Result<KeyedPromise<T>, DurableError> {
+        let mut unresolved_earlier = false;
+        for occurrence in 0..u32::MAX {
+            let id = PromiseId::derive_keyed(self.execution_id, key, occurrence);
+            if is_held(id) {
+                continue;
+            }
+            match self.backend.promise_state(id).await? {
+                None => {
+                    // A concurrent caller may win the insert; its promise is then in flight.
+                    if let Some(token) = self.create_promise(id).await? {
+                        return Ok(KeyedPromise::Created {
+                            promise: DurablePromise::fresh(id, token.clone()),
+                            resolver_token: token,
+                            unresolved_earlier,
+                        });
+                    }
+                }
+                Some(record) if record.delivered => {}
+                Some(record) if !record.resolved => unresolved_earlier = true,
+                Some(record) => {
+                    let value = self.open_resolved(id, record)?;
+                    return Ok(KeyedPromise::Undelivered { id, value });
+                }
+            }
+        }
+        Err(DurableError::StepCapExceeded { cap: u32::MAX })
+    }
+
+    /// Claim the one-time delivery of a promise's result.
+    ///
+    /// Call it once the result reached its recipient, whether live or replayed; a claimed promise
+    /// is never returned by [`promise_keyed`](Self::promise_keyed) again. Claiming an unresolved
+    /// promise abandons it.
+    ///
+    /// Returns `true` for the first caller and `false` on every later call. The claim is a single
+    /// conditional `UPDATE` on the promise's
     /// `notified_at` column keyed by its [`PromiseId`]; it does **not** allocate a durable step id, so
     /// — unlike wrapping the notice in [`step`](Self::step) — it has zero interaction with the INV-2
     /// step-id counter and can never cause a [`DurableError::ReplayDivergence`], regardless of how many
     /// times the parent restarts (#6027).
-    ///
-    /// Because [`PromiseId::derive`] is deterministic across runs (a resumed execution re-derives the
-    /// same id at the same program position), the claim converges on one row for the fresh run and
-    /// every replay.
     ///
     /// # Errors
     ///
@@ -328,11 +500,9 @@ impl DurableContext {
     ///
     /// Unlike [`await_promise`](Self::await_promise), this performs a single backend read and
     /// returns immediately regardless of resolution state: `Ok(None)` means the promise row
-    /// exists but has not been resolved yet. Callers on an interactive path (e.g. a resumed
-    /// parent deciding whether to replay a journaled subagent result or spawn a fresh one) use
-    /// this to avoid an unbounded park on a promise that may never resolve (INV-9: a resumed
-    /// promise's resolver token is unrecoverable, so nothing can ever resolve it if the
-    /// original resolver is gone).
+    /// exists but has not been resolved yet. Callers on an interactive path use this to avoid an
+    /// unbounded park on a promise that may never resolve (INV-9: a resumed promise's resolver
+    /// token is unrecoverable, so nothing can ever resolve it if the original resolver is gone).
     ///
     /// # Errors
     ///
@@ -351,13 +521,22 @@ impl DurableContext {
         if !record.resolved {
             return Ok(None);
         }
+        self.open_resolved(id, record).map(Some)
+    }
+
+    /// Open and decode the value of a resolved promise row.
+    fn open_resolved<T: DeserializeOwned>(
+        &self,
+        id: PromiseId,
+        record: PromiseRecord,
+    ) -> Result<T, DurableError> {
         let sealed = record.payload.ok_or(DurableError::Decode {
             context: "resolved promise is missing its payload",
         })?;
         let plaintext = self
             .backend
             .open_promise_payload(id, record.execution_id, &sealed)?;
-        deserialize_result(&plaintext).map(Some)
+        deserialize_result(&plaintext)
     }
 
     /// Durably sleep until `due`, surviving a process restart (FR-DE-06).
@@ -370,6 +549,7 @@ impl DurableContext {
     ///
     /// # Errors
     ///
+    /// - [`DurableError::PositionalUnavailable`] under [`ResumeMode::Continue`].
     /// - [`DurableError::StepCapExceeded`] if the timer would exceed the per-execution step cap.
     /// - A storage error if the timer cannot be armed or its state read.
     #[tracing::instrument(
@@ -378,6 +558,7 @@ impl DurableContext {
         fields(execution_id = %self.execution_id.as_uuid())
     )]
     pub async fn sleep_until(&self, due: SystemTime) -> Result<(), DurableError> {
+        self.ensure_positional("sleep_until")?;
         let step_id = self.checked_step_id().await?;
         let timer_id = TimerId::derive(self.execution_id, step_id);
         let due_ms = system_time_to_millis(due);
@@ -463,8 +644,9 @@ impl DurableContext {
     /// transition, is safe — only the first call to observe the execution as `running` applies
     /// (see [`crate::journal::Journal::finalize`]). The retention sweep only reclaims a finalized execution after
     /// its configured TTL, so a finalized-then-reopened execution (e.g. a resumed conversation)
-    /// automatically un-finalizes back to `running` on the next [`DurableContext::new`] with
-    /// `is_resume = true`, protecting it from a stale `finalized_at`.
+    /// automatically un-finalizes back to `running` on the next
+    /// [`LocalBackend::open_execution`](crate::LocalBackend::open_execution), protecting it from a
+    /// stale `finalized_at`.
     ///
     /// # Errors
     ///
@@ -526,7 +708,8 @@ impl DurableContext {
     /// calling `step`/`promise`/`sleep_until` after the cap trips (each hitting this same path)
     /// only finalizes once.
     async fn enforce_step_cap(&self, step_id: StepId) -> Result<(), DurableError> {
-        if self.max_steps_per_execution != 0 && step_id.value() >= self.max_steps_per_execution {
+        let used = step_id.value().saturating_sub(self.first_step());
+        if self.max_steps_per_execution != 0 && used >= self.max_steps_per_execution {
             if let Err(error) = self
                 .backend
                 .finalize(self.execution_id, ExecutionStatus::Aborted)
@@ -548,7 +731,7 @@ impl DurableContext {
     /// on drop). It fires exactly once per execution; the hard cap aborts any execution that keeps
     /// growing past it.
     fn maybe_checkpoint(&self, step_id: StepId) {
-        if step_id.value() < self.soft_step_cap {
+        if step_id.value().saturating_sub(self.first_step()) < self.soft_step_cap {
             return;
         }
         if self.checkpoint_requested.swap(true, Ordering::AcqRel) {
@@ -556,7 +739,7 @@ impl DurableContext {
         }
         let backend = self.backend.clone();
         let execution_id = self.execution_id;
-        let up_to = self.soft_step_cap;
+        let up_to = self.first_step().saturating_add(self.soft_step_cap);
         let mut guard = self
             .fold_tasks
             .lock()
@@ -577,9 +760,9 @@ impl DurableContext {
         });
     }
 
-    /// Whether replay is currently consulted (a resume that has not diverged).
+    /// Whether replay is currently consulted (a replaying resume that has not diverged).
     fn replay_active(&self) -> bool {
-        self.is_resume && !self.diverged.load(Ordering::Acquire)
+        self.mode == ResumeMode::Replay && !self.diverged.load(Ordering::Acquire)
     }
 
     /// The core step state machine shared by the sequential and parallel entry points.
@@ -970,7 +1153,11 @@ mod tests {
             let ctx = DurableContext::new(
                 exec,
                 ExecutionKind::AgentTurn,
-                is_resume,
+                if is_resume {
+                    ResumeMode::Replay
+                } else {
+                    ResumeMode::Fresh
+                },
                 backend,
                 handle.clone(),
                 &fast_config(),
@@ -989,7 +1176,7 @@ mod tests {
             DurableContext::new(
                 self.ctx.execution_id,
                 ExecutionKind::AgentTurn,
-                true,
+                ResumeMode::Replay,
                 backend,
                 self.handle.clone(),
                 &fast_config(),
@@ -1216,7 +1403,7 @@ mod tests {
         let fresh = DurableContext::new(
             exec,
             ExecutionKind::AgentTurn,
-            false,
+            ResumeMode::Fresh,
             backend,
             h.handle.clone(),
             &fast_config(),
@@ -1359,14 +1546,14 @@ mod tests {
         local: &Arc<LocalBackend>,
         handle: &JournalWriterHandle,
         exec: ExecutionId,
-        is_resume: bool,
+        mode: ResumeMode,
         config: &DurableConfig,
     ) -> DurableContext {
         let dispatch = Arc::new(DurableBackendEnum::Local(local.clone()));
         DurableContext::new(
             exec,
             ExecutionKind::AgentTurn,
-            is_resume,
+            mode,
             dispatch,
             handle.clone(),
             config,
@@ -1559,7 +1746,7 @@ mod tests {
             max_steps_per_execution: 10,
             ..fast_config()
         };
-        let ctx = context_with(&local, &handle, exec, false, &config);
+        let ctx = context_with(&local, &handle, exec, ResumeMode::Fresh, &config);
 
         let desc = |i: u32| StepDescriptor::idempotent("s", format!("op:{i}").into_bytes());
         // Steps 0..=8 run and are committed before the soft-cap step triggers the fold.
@@ -1593,7 +1780,7 @@ mod tests {
         assert_eq!(surviving, vec![9], "only the post-fold step row survives");
 
         // Resume: the folded steps replay from the checkpoint without re-running their ops.
-        let resumed = context_with(&local, &handle, exec, true, &config);
+        let resumed = context_with(&local, &handle, exec, ResumeMode::Replay, &config);
         let reran = Arc::new(AtomicU32::new(0));
         for i in 0..9 {
             let counter = reran.clone();
@@ -1636,7 +1823,7 @@ mod tests {
         let ctx = DurableContext::new(
             exec,
             ExecutionKind::AgentTurn,
-            false,
+            ResumeMode::Fresh,
             backend,
             handle.clone(),
             &DurableConfig {
@@ -1702,7 +1889,7 @@ mod tests {
         let ctx = DurableContext::new(
             exec,
             ExecutionKind::AgentTurn,
-            false,
+            ResumeMode::Fresh,
             backend,
             handle.clone(),
             &DurableConfig {
@@ -1717,5 +1904,145 @@ mod tests {
         drop(ctx);
         drop(handle);
         task.await.unwrap();
+    }
+
+    async fn number_step(ctx: &DurableContext, fingerprint: &[u8]) -> Result<u32, DurableError> {
+        ctx.step(
+            StepDescriptor::idempotent("number", fingerprint.to_vec()),
+            |_| async { Ok(1) },
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn continue_mode_appends_steps_and_caps_only_its_own() {
+        // #7557: a later process continues the journal instead of replaying it.
+        let exec = ExecutionId::new();
+        let h = Harness::open(exec, false).await;
+        assert_eq!(h.backend.next_step_id(exec).await.unwrap(), StepId::new(0));
+        number_step(&h.ctx, b"first").await.unwrap();
+        h.handle.flush().await.unwrap();
+        let from = h.backend.next_step_id(exec).await.unwrap();
+        assert_eq!(from, StepId::new(1));
+
+        let config = DurableConfig {
+            max_steps_per_execution: 1,
+            ..fast_config()
+        };
+        let ctx = context_with(
+            &h.backend,
+            &h.handle,
+            exec,
+            ResumeMode::Continue { from },
+            &config,
+        );
+        number_step(&ctx, b"other").await.unwrap();
+        h.handle.flush().await.unwrap();
+        assert_eq!(h.backend.next_step_id(exec).await.unwrap(), StepId::new(2));
+        assert_matches!(
+            number_step(&ctx, b"over").await,
+            Err(DurableError::StepCapExceeded { cap: 1 })
+        );
+        h.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn positional_operations_are_unavailable_in_continue_mode() {
+        let exec = ExecutionId::new();
+        let h = Harness::open(exec, false).await;
+        let ctx = context_with(
+            &h.backend,
+            &h.handle,
+            exec,
+            ResumeMode::Continue {
+                from: StepId::new(0),
+            },
+            &fast_config(),
+        );
+        assert_matches!(
+            ctx.promise::<u32>().await,
+            Err(DurableError::PositionalUnavailable {
+                operation: "promise"
+            })
+        );
+        assert_matches!(
+            ctx.sleep_until(SystemTime::now()).await,
+            Err(DurableError::PositionalUnavailable {
+                operation: "sleep_until"
+            })
+        );
+        h.shutdown().await;
+    }
+
+    /// Open a keyed promise that the caller must get as new, returning its id and flag.
+    async fn create_keyed(
+        ctx: &DurableContext,
+        key: &[u8],
+        held: Option<PromiseId>,
+    ) -> (PromiseId, Zeroizing<[u8; RESOLVER_TOKEN_LEN]>, bool) {
+        match ctx
+            .promise_keyed::<u32>(key, |id| Some(id) == held)
+            .await
+            .unwrap()
+        {
+            KeyedPromise::Created {
+                promise,
+                resolver_token,
+                unresolved_earlier,
+            } => (promise.id(), resolver_token, unresolved_earlier),
+            KeyedPromise::Undelivered { .. } => panic!("expected a new promise"),
+        }
+    }
+
+    #[tokio::test]
+    async fn keyed_promise_is_returned_until_its_delivery_is_claimed() {
+        let exec = ExecutionId::new();
+        let h = Harness::open(exec, false).await;
+        let (id, token, _) = create_keyed(&h.ctx, b"a", None).await;
+        h.ctx
+            .resolver_handle()
+            .resolve(id, &token, 5_u32)
+            .await
+            .unwrap();
+
+        let later = h.resume();
+        let (other, _, unresolved) = create_keyed(&later, b"b", None).await;
+        assert!(other != id && !unresolved);
+        assert_matches!(
+            later.promise_keyed::<u32>(b"a", |_| false).await.unwrap(),
+            KeyedPromise::Undelivered { id: found, value: 5 } if found == id
+        );
+        assert!(later.claim_promise_notification(id).await.unwrap());
+        let (next, _, unresolved) = create_keyed(&later, b"a", None).await;
+        assert!(next != id && !unresolved);
+        h.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn keyed_promise_skips_one_the_caller_holds() {
+        let exec = ExecutionId::new();
+        let h = Harness::open(exec, false).await;
+        let (id, token, _) = create_keyed(&h.ctx, b"a", None).await;
+        h.ctx
+            .resolver_handle()
+            .resolve(id, &token, 5_u32)
+            .await
+            .unwrap();
+        let (next, _, unresolved) = create_keyed(&h.ctx, b"a", Some(id)).await;
+        assert!(next != id && !unresolved);
+        h.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn keyed_promise_reports_an_unresolved_predecessor_without_consuming_a_step() {
+        let exec = ExecutionId::new();
+        let h = Harness::open(exec, false).await;
+        let (id, _, _) = create_keyed(&h.ctx, b"a", None).await;
+        let (next, _, unresolved) = create_keyed(&h.ctx, b"a", None).await;
+        assert!(next != id && unresolved);
+        number_step(&h.ctx, b"first").await.unwrap();
+        h.handle.flush().await.unwrap();
+        assert_eq!(h.backend.next_step_id(exec).await.unwrap(), StepId::new(1));
+        h.shutdown().await;
     }
 }

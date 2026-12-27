@@ -10,8 +10,10 @@ mod capture_common;
 use billing_common::{FakeClaude, reply};
 use capture_common::{Capture, FakeApi, NoTools};
 use serde_json::json;
+use std::mem::DropGuard;
 use zeph_config::{ProviderEntry, ProviderKind};
 use zeph_core::{Agent, ProviderConfigSnapshot};
+use zeph_llm::model_cache::{ModelCache, writer_slug};
 use zeph_skills::registry::SkillRegistry;
 
 fn text_reply(text: &str) -> serde_json::Value {
@@ -85,8 +87,23 @@ fn pool() -> (Vec<ProviderEntry>, ProviderConfigSnapshot) {
     (vec![entry("")], snapshot)
 }
 
-#[tokio::test]
-async fn model_switch_sends_later_requests_with_the_new_model() {
+/// The model list cache lives in the user cache directory and is keyed by the server port, which
+/// a later run can get again: a test starts and ends without it.
+#[expect(clippy::unwrap_used, reason = "test helper: a failure fails the test")]
+fn isolated_model_cache(uri: &str) -> DropGuard<ModelCache, impl FnOnce(ModelCache)> {
+    let cache = ModelCache::for_slug(&writer_slug(ProviderKind::OpenAi, Some(uri)).unwrap());
+    cache.invalidate();
+    DropGuard::new(cache, |cache| cache.invalidate())
+}
+
+/// Runs `/model new-model` then one turn against a fake endpoint, after `seed` prepared its
+/// model list cache, and asserts the turn asked for the new model.
+#[expect(
+    clippy::unwrap_used,
+    clippy::indexing_slicing,
+    reason = "test helper: a failure fails the test"
+)]
+async fn assert_model_switch_reaches_the_wire(seed: impl AsyncFnOnce(&ModelCache)) {
     let server = FakeApi::start(json!({
         "id": "x", "object": "chat.completion", "model": "old-model",
         "choices": [{"index": 0, "finish_reason": "stop",
@@ -96,6 +113,8 @@ async fn model_switch_sends_later_requests_with_the_new_model() {
     let (channel, output) = Capture::new(&["/model new-model", "hello"]);
     let (mut entries, snapshot) = pool();
     entries[0].base_url = Some(server.uri.clone());
+    let cache = isolated_model_cache(&server.uri);
+    seed(&cache).await;
     let initial =
         zeph_core::provider_factory::build_provider_for_switch(&entries[0], &snapshot, None)
             .unwrap();
@@ -112,4 +131,18 @@ async fn model_switch_sends_later_requests_with_the_new_model() {
         "output: {:?}",
         output.lock().unwrap()
     );
+}
+
+#[tokio::test]
+async fn model_switch_sends_later_requests_with_the_new_model() {
+    Box::pin(assert_model_switch_reaches_the_wire(async |_| {})).await;
+}
+
+/// #7545: an empty cached list, as an earlier run leaves behind, rejects no model.
+#[tokio::test]
+async fn model_switch_is_not_blocked_by_an_empty_cached_list() {
+    Box::pin(assert_model_switch_reaches_the_wire(async |cache| {
+        cache.save(&[]).await.unwrap();
+    }))
+    .await;
 }

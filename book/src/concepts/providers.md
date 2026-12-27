@@ -91,7 +91,7 @@ max_tokens = 8192
 # thinking_level = "medium"              # minimal, low, medium, high (Gemini 3+)
 # thinking_budget = 8192                 # token budget (Gemini 2.5); -1 = dynamic, 0 = off
 # include_thoughts = true                # surface thinking chunks in TUI
-# base_url = "https://generativelanguage.googleapis.com/v1beta"  # default
+# base_url = "https://generativelanguage.googleapis.com"  # default
 ```
 
 Store the API key in the vault (recommended):

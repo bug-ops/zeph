@@ -75,7 +75,11 @@ lives in thin adapter modules inside each consuming crate.
 N), never at completion. The `next_step: AtomicU32` counter increments via `fetch_add` in
 argument order. For `parallel()`, a contiguous `[base..base+n)` block is reserved upfront so each
 child future gets a stable id before any of them is polled. This makes StepId independent of
-concurrent completion order.
+concurrent completion order. Counting starts at 0 under `ResumeMode::Fresh` and
+`ResumeMode::Replay`. A context that appends new work to an existing journal
+(`ResumeMode::Continue`) starts at the first unused journaled position, the per-execution step cap
+counts from there, and the positional `promise()` and `sleep_until()` are rejected with
+`DurableError::PositionalUnavailable`. Keyed promises (`promise_keyed()`) consume no StepId (#7557).
 
 **INV-3 — Replay MUST verify descriptor-fingerprint equality per StepId.**
 Before returning a journaled result for StepId N, the `ReplayCursor` MUST assert the replayed
@@ -83,7 +87,8 @@ step's `StepDescriptor` fingerprint matches the fingerprint stored in the journa
 (one BLAKE3 compare). On mismatch, emit `DurableError::ReplayDivergence` and fall back to
 discard-and-restart-fresh (today's pre-durable behavior). Never return a journaled result for
 a structurally different step — that is silent corruption. A non-determinism lint/`#[durable]`
-macro is post-v1 defense-in-depth; this fingerprint check is the v1 safeguard.
+macro is post-v1 defense-in-depth; this fingerprint check is the v1 safeguard. Replay happens only
+under `ResumeMode::Replay`; a `Continue` context never returns a journaled step result by position.
 
 **INV-4 — EffectIntent flush-before-commit ordering.**
 Before the `JournalWriter` commits any `ExactlyOnceGuarded` `EffectIntent`, it MUST flush all
@@ -557,6 +562,8 @@ impl DurableContext {
 
     fn parallel(&self) -> ParallelScope<'_>;
     async fn promise<T>(&self) -> DurablePromise<T>;
+    async fn promise_keyed<T>(&self, key: &[u8], is_held: impl Fn(PromiseId) -> bool)
+        -> Result<KeyedPromise<T>, DurableError>;
     async fn await_promise<T: DeserializeOwned>(&self, p: DurablePromise<T>)
         -> Result<T, DurableError>;
     async fn sleep_until(&self, due: SystemTime) -> Result<(), DurableError>;
@@ -574,9 +581,8 @@ struct StepDescriptor {
 ```
 
 `StepOutcome<T>` typestate (internal): `Live(T)` vs `Replayed(T)`. Consumers that MUST NOT
-re-emit side effects (e.g. printing to channel) branch on it. `RuntimeLayer` uses the
-`Replayed` discriminator to suppress double-printing already-emitted assistant output; replay
-control does not flow through `RuntimeLayer`.
+re-emit side effects (e.g. printing to channel) branch on it. Replay control does not flow through
+`RuntimeLayer`.
 
 `parallel()` reserves a contiguous `[base..base+n)` StepId block upfront; each child `scope.step`
 gets the next id from the reserved block. Ids are assigned eagerly at future-construction time,
@@ -1046,18 +1052,14 @@ This integration is an **explicit rewrite of the agent-loop control flow**, not 
 `ctx.step(...)`. Concretely:
 
 - LLM call: `ExactlyOnceGuarded`, `CostBearingOrBoundaryIdempotent`, `on_ambiguous: Skip`.
-  Payload stores a `MessageId` reference to the already-persisted `messages` row, NOT the full
-  `ChatResponse` bytes (avoids doubling WAL pressure; resolves on replay by rehydrating from
-  `messages` by `MessageId`).
+  The result carries no value: the journal records that a call was dispatched, not the
+  `ChatResponse` (the `messages` table stays the record of the conversation).
 - Tool dispatch: `EffectClass` determined by tool metadata (destructive tools → `ExactlyOnce
   Guarded` + `Destructive`; read-only tools → `Idempotent`; queue-injection tools → `AtLeastOnce`).
-- On crash mid-turn: the next startup opens the `ExecutionId` from the in-progress session, builds
-  a `ReplayCursor`, and steps through the journal — replaying journaled steps without re-invoking
-  `op`, resuming at the first un-journaled step. The discard-and-sanitize behavior of
-  `sanitize_tool_pairs()` becomes a resume.
-- `StepOutcome::Replayed` discriminator is surfaced through `RuntimeLayer` for the single purpose
-  of suppressing user-visible re-emission of already-printed assistant output. Replay *control*
-  does not flow through `RuntimeLayer`.
+- After a restart, past turns are never re-driven, so an existing journal is not replayed: the
+  context opens in `ResumeMode::Continue` and journals every new call at a new position. No call is
+  answered from the journal and no output is re-emitted. An unfinished tool round is repaired by
+  `sanitize_tool_pairs()` as without durable execution (#7557).
 - `ExecutionId` derivation (`Agent::ensure_session_durable_ctx`,
   `crates/zeph-core/src/agent/durable_bootstrap.rs`) folds `ConversationId` and `sqlite_path` — two
   processes agreeing on both derive the same id. `ensure_session_durable_ctx` opens it via
@@ -1140,15 +1142,23 @@ is already firing it), and MUST NOT map to `SchedulerError::TaskFailed`. A test 
 ### P4 — Subagent Durable Promise (`zeph-subagent`)
 
 Parent opens a `DurablePromise<SubagentResult>` at spawn time; the subagent resolves it on
-completion via the `DurableHandle` resolver. On parent crash: restarted execution replays to the
-journaled resolution if the child finished (via a non-blocking check,
-`try_replay_durable_subagent` in `zeph-subagent`, wrapping `DurableContext::take_resolved_promise`)
-before spawning a fresh child. If the promise is still pending, the general re-park behavior
-described above applies to distributed backends; the v1 `LocalBackend`-only integration
-(`resolve_durable_spawn_gate` in `zeph-core`, #5944) falls back to a plain spawn instead of
-parking — subagents run as in-process tokio tasks, so a still-pending promise after a real
-process crash always means the child died with the parent (never "genuinely still running"),
-and INV-9 makes its resolver token unrecoverable either way, so parking would hang forever.
+completion via the `DurableHandle` resolver. The promise is **keyed**, not positional: its id
+derives from the execution, the spawn request (agent, prompt, spawn overrides) and an occurrence
+number, so a restarted parent finds it whatever it did in between (`make_durable_promise` over
+`DurableContext::promise_keyed`). For one request the occurrences are walked in order:
+
+- delivered (`notified_at` set) or held by a run of this process: skipped;
+- unresolved: skipped; the new spawn is logged as possibly repeating side effects;
+- resolved but undelivered: its result is delivered and no child is spawned (#5944);
+- none left: a new promise is created and the child is spawned.
+
+Every delivery of a result — foreground reply, background notice, cancel, replay — MUST claim
+`notified_at`, so a delivered result never answers a later spawn (#7557). The claim precedes the
+channel send (at most once). A spawn that fails to start claims its promise too. A cancelled run
+(quit, `/clear`, session close, Ctrl+C, `/agent cancel`) MUST NOT resolve its promise: its loop ends
+with partial or empty output, so the next identical spawn runs again. A child still running when its parent crashed cannot be re-attached
+to: subagents run as in-process tokio tasks, so it died with the parent, and INV-9 makes its
+resolver token unrecoverable.
 
 The JSONL transcript remains the human-readable record; the durable journal carries resumable
 control state. Reconciles with spec-063 (worktree teardown) and spec-044 (MCP re-inherit on
@@ -1514,7 +1524,7 @@ wiring; `zeph-durable` provides the key via `StepHandle`, not a config field.
 |------|--------------------|--------------------------|
 | **001** §10 concurrency | Single-threaded async; concurrent tasks, not parallel OS threads | `DurableContext` is `&self` + `AtomicU32`; concurrent `step()` calls are safe; `parallel()` uses `fetch_add(n)` for contiguous reserved blocks. |
 | **001** §13 DB backend | SQLite/Postgres parity; `zeph_db::DbPool`; all SQL through `sql!()` macro | Dedicated `durable.db` pool using `DatabaseDriver`/`DbPool`/`sql!()`; durable schema files in `zeph-db/migrations/` applied via `zeph_db::run_migrations`; Postgres variant uses same types. |
-| **001** §15 RuntimeLayer | `&self` hooks, non-fatal, observation-only | RuntimeLayer receives `StepOutcome::Replayed` to suppress double-print. No replay *control* flows through it. |
+| **001** §15 RuntimeLayer | `&self` hooks, non-fatal, observation-only | P1 never re-emits journaled output. No replay *control* flows through RuntimeLayer. |
 | **009** orchestration | `GraphPersistence::save()` after every transition; `DagScheduler::resume_from` | P2 adds a parallel journal; `resume_from` restores replan counters from journal instead of zeroing. `pending_permits` use existing lazy re-acquisition. #6254 converts `journal_budget`'s execution-open to `open_execution_exclusive`, making `DagRun` liveness observable to the crash-orphan sweep (INV-17); `ExecutionLocked` degrades to a graceful `Ok(())` skip, never a task failure. |
 | **018** scheduler | `JobStore.record_run()` sole persistence path | P3 wraps `record_run()` as a `DurableStep`; `JobStore` retains sole ownership of `scheduled_jobs`. #6254 converts `fire_with_durable`'s execution-open to `open_execution_exclusive`, making `ScheduledJob` liveness observable to the crash-orphan sweep (INV-17) and closing a latent cross-daemon double-fire gap; `ExecutionLocked` degrades to a graceful `Ok(())` skip, never `SchedulerError::TaskFailed`. |
 | **029** feature flags | Flags gate real optional deps; no behavioral markers | `restate` flag gates `dep:restate-sdk`. Core has no flag. |
@@ -1522,7 +1532,7 @@ wiring; `zeph-durable` provides the key via `StepHandle`, not a config field.
 | **038** vault | All secrets vault-resolved; `ZEPH_*` keys | `ZEPH_DURABLE_KEY`, `ZEPH_RESTATE_*` are vault-resolved; never inline TOML. |
 | **039** background-task-supervisor | Tracked via `TaskSupervisor`; supervised restart | `JournalWriter` tokio task is tracked via `zeph-common::TaskSupervisor` (the unified `JoinSet` wrapper, spec-039) under the daemon supervisor; on panic, supervisor restarts the writer, which re-reads the last committed `JournalSeq` and resumes (INV-12, FR-DE-12). #6254's crash-orphan sweep introduces NO new spawn site: it folds into the already-supervised retention loop (`sweep_orphans()` called before `prune()` each tick), inheriting that loop's existing `TaskSupervisor::spawn` restart policy at both existing spawn call sites. |
 | **044** subagent lifecycle | Transcript JSONL + `.meta.json` remains the human record | P4 adds a durable promise for control state; transcript unchanged. |
-| **057** agent persistence | `NEVER double-persist`; `sanitize_tool_pairs` discards orphans | P1 replays journaled steps (no re-insert). `Idempotent` step replay skips `op`. The discard becomes a resume (INV-10). |
+| **057** agent persistence | `NEVER double-persist`; `sanitize_tool_pairs` discards orphans | P1 does not re-drive past turns, so nothing is re-inserted; `sanitize_tool_pairs` keeps repairing unfinished tool rounds. `Idempotent` step replay skips `op` under `ResumeMode::Replay` (INV-10). |
 | **063** worktree subsystem | Subagent spawning, cwd isolation | P4 durable resume reuses the existing respawn path; CwdGuard discipline is unaffected. |
 | **068** session persistence | Mirrors the `zeph-durable` append-only journal, bounded-buffer replay cursor, and single-writer actor — but at the conversation/context level, not the task/step level. `zeph-session` MUST NOT depend on `zeph-durable` (INV-1: no agent types). The two journals are independent and reference each other only by opaque IDs. If shared primitives are extracted, they belong in `zeph-common`. See `specs/068-session-persistence/spec.md §3` and `§16` (NEVER). |
 

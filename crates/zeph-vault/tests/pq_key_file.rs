@@ -2,10 +2,16 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Key and vault file handling of the post-quantum migration (#7266).
 
+#[cfg_attr(
+    not(unix),
+    expect(dead_code, reason = "only the unix symlink tests read the legacy key")
+)]
 mod pq_common;
 
 use pq_common::{legacy_vault, temp_paths};
-use zeph_vault::{AgeVaultError, AgeVaultProvider, KeyWrap};
+#[cfg(unix)]
+use zeph_vault::KeyWrap;
+use zeph_vault::{AgeVaultError, AgeVaultProvider};
 
 #[test]
 fn load_key_file_with_garbage_line_names_the_line_without_echoing_it() {

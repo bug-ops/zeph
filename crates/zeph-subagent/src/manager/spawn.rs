@@ -44,6 +44,22 @@ use crate::durable::{DurableResolverSeat, resolve_durable_promise};
 
 // ── Private helpers ───────────────────────────────────────────────────────────
 
+/// Resolve the run's durable promise unless the run was cancelled. A cancelled loop returns partial
+/// or empty output as success, so its promise stays unresolved and the next identical spawn runs
+/// again instead of replaying it (spec-064 §P4).
+async fn resolve_unless_cancelled(
+    seat: Option<DurableResolverSeat>,
+    cancel: &CancellationToken,
+    task_id: &str,
+    result: &Result<String, SubAgentError>,
+) {
+    if let Some(seat) = seat
+        && !cancel.is_cancelled()
+    {
+        resolve_durable_promise(seat, task_id, result).await;
+    }
+}
+
 pub(crate) struct MemoryAwareExecutor {
     inner: Arc<dyn ErasedToolExecutor>,
     memory_executor: FileExecutor,
@@ -871,6 +887,7 @@ impl SubAgentManager {
         // INV-9: extract the resolver seat here so it enters only the background task closure.
         // It MUST NOT be accessible from the agent loop, tool executor, or LLM surface.
         let durable_resolver: Option<DurableResolverSeat> = ctx.durable_resolver;
+        let resolver_cancel = cancel.clone();
 
         let cwd_lock = Arc::clone(&self.cwd_lock);
         let worktree_manager_for_task: Option<Arc<zeph_worktree::DefaultWorktreeManager>> =
@@ -1077,9 +1094,13 @@ impl SubAgentManager {
                         drop(guard);
                         // INV-9: resolve the durable promise after the agent loop exits,
                         // before returning so the parent's await_promise wakes promptly.
-                        if let Some(seat) = durable_resolver {
-                            resolve_durable_promise(seat, &task_id_for_worktree, &result).await;
-                        }
+                        resolve_unless_cancelled(
+                            durable_resolver,
+                            &resolver_cancel,
+                            &task_id_for_worktree,
+                            &result,
+                        )
+                        .await;
                         return result;
                     }
 
@@ -1100,9 +1121,13 @@ impl SubAgentManager {
 
             let result = run_agent_loop(agent_loop_args).await;
             // INV-9: resolve the durable promise after the agent loop exits.
-            if let Some(seat) = durable_resolver {
-                resolve_durable_promise(seat, &task_id_for_worktree, &result).await;
-            }
+            resolve_unless_cancelled(
+                durable_resolver,
+                &resolver_cancel,
+                &task_id_for_worktree,
+                &result,
+            )
+            .await;
             result
         });
 

@@ -230,7 +230,7 @@ embedding_model = "qwen3-embedding"    # model for text embeddings
 # thinking_level = "medium"             # minimal, low, medium, high (Gemini 2.5+ only)
 # thinking_budget = 8192               # token budget; -1 = dynamic, 0 = disabled (Gemini 2.5+ only)
 # include_thoughts = true              # surface thinking chunks in TUI
-# base_url = "https://generativelanguage.googleapis.com/v1beta"
+# base_url = "https://generativelanguage.googleapis.com"
 
 # [[llm.providers]]
 # name = "groq"

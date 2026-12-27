@@ -462,7 +462,7 @@ async fn check_gateway_auth(
             "gateway.auth",
             "gateway enabled but no auth_token and no age vault found to resolve \
              ZEPH_GATEWAY_TOKEN from — the gateway will refuse to start; run `zeph vault set \
-             ZEPH_GATEWAY_TOKEN <token>`",
+             ZEPH_GATEWAY_TOKEN --stdin < secret-file`",
             elapsed_ms(start),
         );
     };
@@ -475,7 +475,7 @@ async fn check_gateway_auth(
         Ok(_) => CheckResult::fail(
             "gateway.auth",
             "gateway enabled but ZEPH_GATEWAY_TOKEN is not set in the vault — the gateway will \
-             refuse to start; run `zeph vault set ZEPH_GATEWAY_TOKEN <token>`",
+             refuse to start; run `zeph vault set ZEPH_GATEWAY_TOKEN --stdin < secret-file`",
             elapsed_ms(start),
         ),
         Err(e) => CheckResult::warn(
@@ -1901,7 +1901,11 @@ mod tests {
              pipeline, got detail: {}",
             gateway_auth.detail
         );
-        assert!(gateway_auth.detail.contains("vault set ZEPH_GATEWAY_TOKEN"));
+        assert!(
+            gateway_auth
+                .detail
+                .contains("vault set ZEPH_GATEWAY_TOKEN --stdin")
+        );
     }
 
     // #6487: gateway.auth doctor check.
@@ -1948,7 +1952,11 @@ mod tests {
         )
         .await;
         assert_eq!(result.status, CheckStatus::Fail);
-        assert!(result.detail.contains("vault set ZEPH_GATEWAY_TOKEN"));
+        assert!(
+            result
+                .detail
+                .contains("vault set ZEPH_GATEWAY_TOKEN --stdin")
+        );
     }
 
     #[tokio::test]

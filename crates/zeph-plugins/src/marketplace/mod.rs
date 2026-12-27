@@ -112,7 +112,7 @@ pub enum RegistryError {
     /// credential was rejected.
     #[error(
         "registry requires authentication; set skills.registry.auth_vault_key in config.toml \
-         and store the token with `zeph vault set <KEY> <token>`"
+         and store the token with `zeph vault set <KEY> --stdin < secret-file`"
     )]
     AuthRequired,
 

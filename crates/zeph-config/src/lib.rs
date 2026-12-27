@@ -50,7 +50,7 @@
 //! | `ZEPH_QDRANT_URL` | `memory.qdrant_url` |
 //!
 //! The Qdrant API key is vault-only (not an env-var override):
-//! `zeph vault set ZEPH_QDRANT_API_KEY "<key>"` → `memory.qdrant_api_key`.
+//! `zeph vault set ZEPH_QDRANT_API_KEY --stdin < secret-file` → `memory.qdrant_api_key`.
 //!
 //! # Config migration
 //!

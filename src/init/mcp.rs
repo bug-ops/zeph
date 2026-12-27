@@ -171,7 +171,7 @@ fn prompt_preregistered_auth(server_id: &str) -> anyhow::Result<PreRegisteredAut
         .with_prompt("Issuer URL of the authorization server that issued the secret")
         .validate_with(|s: &String| OAuthIssuer::parse(s).map(drop))
         .interact_text()?;
-    println!("Store the secret with: zeph vault set {client_secret_key} <secret>");
+    println!("Store the secret with: zeph vault set {client_secret_key} --stdin < secret-file");
     Ok(PreRegisteredAuth::Confidential {
         client_secret_key,
         issuer: OAuthIssuer::parse(&issuer)?,

@@ -847,6 +847,48 @@ impl LocalBackend {
         Ok(())
     }
 
+    /// The first step position of `id` that no journal entry uses: one past the highest
+    /// journaled [`StepId`], or `StepId(0)` for an empty journal.
+    ///
+    /// A consumer that continues an existing execution with new work passes it as
+    /// [`ResumeMode::Continue`](crate::ResumeMode::Continue). Every entry kind counts, so intents
+    /// without a result and checkpoints are never overwritten.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DurableError::Storage`] if the query fails, or [`DurableError::Decode`] if the
+    /// stored position is out of range.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// # async fn run(backend: &zeph_durable::LocalBackend) -> Result<(), zeph_durable::DurableError> {
+    /// let from = backend.next_step_id(zeph_durable::ExecutionId::new()).await?;
+    /// assert_eq!(from.value(), 0);
+    /// # Ok(()) }
+    /// ```
+    #[tracing::instrument(
+        name = "durable.journal.next_step_id",
+        skip_all,
+        fields(execution_id = %id.as_uuid())
+    )]
+    pub async fn next_step_id(&self, id: ExecutionId) -> Result<StepId, DurableError> {
+        let highest: Option<i64> = zeph_db::query_scalar(sql!(
+            "SELECT MAX(step_id) FROM durable_journal WHERE execution_id = ?"
+        ))
+        .bind(id.as_uuid().to_string())
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|e| DurableError::storage("next_step_id", e))?;
+        let Some(highest) = highest else {
+            return Ok(StepId::new(0));
+        };
+        let highest = u32::try_from(highest).map_err(|_| DurableError::Decode {
+            context: "journaled step_id out of u32 range",
+        })?;
+        Ok(StepId::new(highest.saturating_add(1)))
+    }
+
     /// Look up a committed `StepResult` anywhere in an execution by its [`IdempotencyKey`].
     ///
     /// Backs INV-13: a guarded effect that already committed its result must not re-fire after a
@@ -919,8 +961,8 @@ impl LocalBackend {
 
     /// Insert a freshly-created promise row (INV-9: only the resolver-token hash is stored).
     ///
-    /// Called by `promise()` for a brand-new promise; a resumed execution detects the existing row
-    /// via [`promise_state`](Self::promise_state) and never re-inserts. Span: `durable.promise.create`.
+    /// Returns `false`, leaving the row untouched, when a promise with `id` already exists.
+    /// Span: `durable.promise.create`.
     ///
     /// # Errors
     ///
@@ -931,13 +973,14 @@ impl LocalBackend {
         execution_id: ExecutionId,
         resolver_token_hash: [u8; 32],
         created_at_ms: i64,
-    ) -> Result<(), DurableError> {
+    ) -> Result<bool, DurableError> {
         let span = tracing::info_span!("durable.promise.create", promise_id = %id.as_uuid());
         async move {
-            zeph_db::query(sql!(
+            let affected = zeph_db::query(sql!(
                 "INSERT INTO durable_promises
                     (promise_id, execution_id, resolver_token_hash, resolved, payload, created_at, resolved_at)
-                 VALUES (?, ?, ?, 0, NULL, ?, NULL)"
+                 VALUES (?, ?, ?, 0, NULL, ?, NULL)
+                 ON CONFLICT (promise_id) DO NOTHING"
             ))
             .bind(id.as_uuid().to_string())
             .bind(execution_id.as_uuid().to_string())
@@ -945,8 +988,9 @@ impl LocalBackend {
             .bind(created_at_ms)
             .execute(&self.pool)
             .await
-            .map_err(|e| DurableError::storage("insert_promise", e))?;
-            Ok(())
+            .map_err(|e| DurableError::storage("insert_promise", e))?
+            .rows_affected();
+            Ok(affected > 0)
         }
         .instrument(span)
         .await
@@ -963,14 +1007,14 @@ impl LocalBackend {
         id: PromiseId,
     ) -> Result<Option<PromiseRecord>, DurableError> {
         let row: Option<PromiseRowRead> = zeph_db::query_as(sql!(
-            "SELECT execution_id, resolver_token_hash, resolved, payload
+            "SELECT execution_id, resolver_token_hash, resolved, payload, notified_at
              FROM durable_promises WHERE promise_id = ?"
         ))
         .bind(id.as_uuid().to_string())
         .fetch_optional(&self.pool)
         .await
         .map_err(|e| DurableError::storage("promise_state", e))?;
-        let Some((exec, hash, resolved, payload)) = row else {
+        let Some((exec, hash, resolved, payload, notified_at)) = row else {
             return Ok(None);
         };
         Ok(Some(PromiseRecord {
@@ -978,6 +1022,7 @@ impl LocalBackend {
             resolver_token_hash: slice_to_array32(&hash, "promise resolver_token_hash")?,
             resolved: resolved != 0,
             payload,
+            delivered: notified_at.is_some(),
         }))
     }
 
@@ -1023,7 +1068,7 @@ impl LocalBackend {
         .await
     }
 
-    /// Claim the one-time replay notification for a promise, returning whether this call won.
+    /// Claim the one-time delivery of a promise's result, returning whether this call won.
     ///
     /// The conditional `WHERE notified_at IS NULL` makes the claim single-winner: the first caller
     /// transitions the row (returns `true`); every later caller is a no-op (returns `false`). This
@@ -2779,8 +2824,8 @@ type JournalRowRead = (
 type ControlHmacScanRow = (String, i64, Option<Vec<u8>>, Vec<u8>);
 
 /// A `durable_promises` row read back from storage, in `SELECT` column order:
-/// `(execution_id, resolver_token_hash, resolved, payload)`.
-type PromiseRowRead = (String, Vec<u8>, i64, Option<Vec<u8>>);
+/// `(execution_id, resolver_token_hash, resolved, payload, notified_at)`.
+type PromiseRowRead = (String, Vec<u8>, i64, Option<Vec<u8>>, Option<i64>);
 
 /// A foldable `durable_journal` step-result row, in `SELECT` column order:
 /// `(step_id, idem_key, payload_version, payload)`.

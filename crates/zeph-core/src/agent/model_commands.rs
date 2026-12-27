@@ -84,6 +84,19 @@ impl<C: crate::channel::Channel> Agent<C> {
         zeph_llm::model_cache::ModelCache::for_slug(&slug)
     }
 
+    /// The model list in `cache`, unless it is stale, unreadable or empty.
+    ///
+    /// An empty list says nothing about which models exist, so it must not reject one.
+    async fn cached_models(
+        cache: &zeph_llm::model_cache::ModelCache,
+    ) -> Option<Vec<zeph_llm::model_cache::RemoteModelInfo>> {
+        if cache.is_stale_async().await {
+            return None;
+        }
+        let models = cache.load_async().await.unwrap_or(None)?;
+        (!models.is_empty()).then_some(models)
+    }
+
     /// Refresh the active provider's remote model cache, then return a result message.
     ///
     /// The fetch replaces only that provider's list; a failed one leaves the old list in place.
@@ -96,12 +109,7 @@ impl<C: crate::channel::Channel> Agent<C> {
 
     /// List available models, returning a formatted string.
     pub(crate) async fn model_list_as_string(&mut self) -> String {
-        let cache = self.model_cache();
-        let cached = if cache.is_stale_async().await {
-            None
-        } else {
-            cache.load_async().await.unwrap_or(None)
-        };
+        let cached = Self::cached_models(&self.model_cache()).await;
         let models = if let Some(m) = cached {
             m
         } else {
@@ -125,16 +133,15 @@ impl<C: crate::channel::Channel> Agent<C> {
         if self.provider_is_routed() {
             return format!("Error: {ROUTED_PROVIDER}");
         }
-        let cache = self.model_cache();
-        let known_models: Option<Vec<zeph_llm::model_cache::RemoteModelInfo>> =
-            if cache.is_stale_async().await {
-                match self.provider.list_models_remote().await {
-                    Ok(m) if !m.is_empty() => Some(m),
-                    _ => None,
-                }
-            } else {
-                cache.load_async().await.unwrap_or(None)
-            };
+        let known_models = match Self::cached_models(&self.model_cache()).await {
+            Some(models) => Some(models),
+            None => self
+                .provider
+                .list_models_remote()
+                .await
+                .ok()
+                .filter(|models| !models.is_empty()),
+        };
         let list_unavailable = known_models.is_none();
         if let Some(models) = known_models {
             if !models.iter().any(|m| m.id == model_id) {

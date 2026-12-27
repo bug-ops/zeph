@@ -78,7 +78,7 @@ pub(crate) struct WizardState {
     pub(crate) sessions_title_max_chars: usize,
     pub(crate) qdrant_url: Option<String>,
     /// Tracks whether the user provided a Qdrant API key during a previous wizard run.
-    /// The key itself is never stored here — it must be set via `zeph vault set ZEPH_QDRANT_API_KEY`.
+    /// The key itself is never stored here — it must be set via `zeph vault set ZEPH_QDRANT_API_KEY --stdin`.
     pub(crate) qdrant_api_key: bool,
     pub(crate) semantic_enabled: bool,
     pub(crate) channel: ChannelChoice,
@@ -1796,7 +1796,7 @@ fn step_skills_registry(state: &mut WizardState) -> anyhow::Result<()> {
         println!(
             "  Registry enabled with the default backend (skills.sh). If the backend \
              requires an auth token, store it with:\n    \
-             zeph vault set ZEPH_SKILL_REGISTRY_TOKEN <token>\n  \
+             zeph vault set ZEPH_SKILL_REGISTRY_TOKEN --stdin < secret-file\n  \
              then set skills.registry.auth_vault_key = \"ZEPH_SKILL_REGISTRY_TOKEN\" in \
              config.toml. This wizard never prompts for the raw token."
         );
@@ -1828,7 +1828,7 @@ fn step_search(state: &mut WizardState) -> anyhow::Result<()> {
     if state.search_enabled {
         println!(
             "  Search enabled with the default backend (Brave Search API). Store the API key \
-             with:\n    zeph vault set ZEPH_WEB_SEARCH_API_KEY <key>\n  \
+             with:\n    zeph vault set ZEPH_WEB_SEARCH_API_KEY --stdin < secret-file\n  \
              This wizard never prompts for the raw key. Override the backend, endpoint, or \
              vault key name under `[tools.search]` in config.toml."
         );
@@ -2240,7 +2240,7 @@ fn step_prometheus(state: &mut WizardState) -> anyhow::Result<()> {
     if state.prometheus_enabled {
         println!(
             "  The gateway refuses to start without a bearer token (#6487). Store one with:\n    \
-             zeph vault set ZEPH_GATEWAY_TOKEN <token>\n  \
+             zeph vault set ZEPH_GATEWAY_TOKEN --stdin < secret-file\n  \
              This wizard never prompts for the raw token — see CLAUDE.md Secrets & Vault."
         );
 
@@ -2733,9 +2733,11 @@ fn print_secrets_instructions(state: &WizardState) {
 
     if use_age {
         println!("\nFirst run `zeph vault init` if you haven't already.");
-        println!("Then store secrets:");
+        println!(
+            "Then store secrets (--stdin reads a file or a pipe; delete the file afterwards):"
+        );
         for var in &secrets {
-            println!("  zeph vault set {var} <value>"); // lgtm[rust/cleartext-logging]
+            println!("  zeph vault set {var} --stdin < secret-file"); // lgtm[rust/cleartext-logging]
         }
     } else {
         println!("\nAdd the following to your shell profile:");

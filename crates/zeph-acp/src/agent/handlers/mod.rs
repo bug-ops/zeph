@@ -17,5 +17,6 @@ pub(crate) mod logout;
 pub(crate) mod new_session;
 pub(crate) mod prompt;
 pub(crate) mod resume_session;
+pub(crate) mod session_options;
 pub(crate) mod set_session_config_option;
 pub(crate) mod set_session_mode;

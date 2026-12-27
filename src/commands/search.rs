@@ -28,7 +28,7 @@ pub(crate) async fn handle_search(
     ) else {
         anyhow::bail!(
             "web_search is not usable: set `[tools.search] enabled = true` in config.toml and \
-             store an API key with `zeph vault set {} <key>`",
+             store an API key with `zeph vault set {} --stdin < secret-file`",
             config.tools.search.api_key_vault_key
         );
     };

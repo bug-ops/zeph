@@ -22,6 +22,9 @@ const IDEMPOTENCY_CONTEXT: &str = "zeph-durable v1 idempotency-key 2026";
 /// Domain-separation context for the deterministic [`PromiseId::derive`] correlation id.
 const PROMISE_DERIVE_CONTEXT: &str = "zeph-durable v1 promise-id 2026";
 
+/// Domain-separation context for the content-bound [`PromiseId::derive_keyed`] id.
+const PROMISE_KEYED_CONTEXT: &str = "zeph-durable v1 keyed promise-id 2026";
+
 /// Domain-separation context for the deterministic [`TimerId::derive`] correlation id.
 const TIMER_DERIVE_CONTEXT: &str = "zeph-durable v1 timer-id 2026";
 
@@ -354,6 +357,36 @@ impl PromiseId {
             execution_id,
             step_id,
         ))
+    }
+
+    /// Derive the promise id for the `occurrence`-th promise of `execution_id` that waits for
+    /// `key`, independent of any program position.
+    ///
+    /// Used by [`DurableContext::promise_keyed`](crate::DurableContext::promise_keyed). Like
+    /// [`derive`](Self::derive), the id is not a bearer capability (INV-9).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use zeph_durable::{ExecutionId, PromiseId};
+    ///
+    /// let exec = ExecutionId::new();
+    /// let first = PromiseId::derive_keyed(exec, b"job", 0);
+    /// assert_eq!(first, PromiseId::derive_keyed(exec, b"job", 0));
+    /// assert_ne!(first, PromiseId::derive_keyed(exec, b"job", 1));
+    /// assert_ne!(first, PromiseId::derive_keyed(exec, b"other", 0));
+    /// ```
+    #[must_use]
+    pub fn derive_keyed(execution_id: ExecutionId, key: &[u8], occurrence: u32) -> Self {
+        // Fixed-width fields first, so the variable-length key has an unambiguous boundary.
+        let mut input = Vec::with_capacity(20 + key.len());
+        input.extend_from_slice(execution_id.as_bytes());
+        input.extend_from_slice(&occurrence.to_le_bytes());
+        input.extend_from_slice(key);
+        let hash = blake3::derive_key(PROMISE_KEYED_CONTEXT, &input);
+        let mut bytes = [0u8; 16];
+        bytes.copy_from_slice(&hash[..16]);
+        Self(Uuid::new_v8(bytes))
     }
 
     /// Return the underlying UUID.

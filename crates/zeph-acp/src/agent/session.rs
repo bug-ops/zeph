@@ -32,6 +32,7 @@ use zeph_memory::ConversationId;
 #[cfg(feature = "unstable-elicitation")]
 use super::elicitation;
 use super::output::{SessionForwarder, SessionOutput};
+use super::session_options::InitialOptions;
 
 /// A live session keeps the system prompt it was created with; the protocol requires an error
 /// when a client supplies another one the agent cannot apply.
@@ -51,7 +52,7 @@ use super::{AgentSpawner, ZephAcpAgent};
 use super::{
     DEFAULT_MODE_ID, NotifyReceiver, NotifySender, OpenPrompts, SESSION_ENTRY_GENERATION,
     SessionConfigSeed, SessionContext, SessionEntry, SessionMap, ZephAcpAgentState,
-    build_config_options, build_mode_state, cancel_turn, model_meta, session_event_to_updates,
+    build_mode_state, cancel_turn, model_meta, session_event_to_updates,
 };
 
 const LOOPBACK_CHANNEL_CAPACITY: usize = 64;
@@ -397,11 +398,18 @@ impl ZephAcpAgentState {
             last_active_ms: Arc::clone(&entry.last_active_ms),
             #[cfg(feature = "unstable-session-usage")]
             usage: Arc::clone(&entry.usage_accumulator),
+            #[cfg(feature = "unstable-session-usage")]
+            token_usage_supported: self
+                .client_caps
+                .read()
+                .session
+                .as_ref()
+                .is_some_and(|session| session.token_usage.is_some()),
         }
     }
 
     /// Refuse new work once [`Self::close_connection`] has begun.
-    fn ensure_open(&self) -> acp::Result<()> {
+    pub(super) fn ensure_open(&self) -> acp::Result<()> {
         if self.connection_closed.is_cancelled() {
             return Err(acp::Error::internal_error().data("the connection is closing"));
         }
@@ -533,16 +541,8 @@ impl ZephAcpAgentState {
     fn build_new_session_response(
         &self,
         session_id: acp::v1::schema::SessionId,
-        initial_model: &str,
+        config_options: Vec<acp::v1::schema::SessionConfigOption>,
     ) -> acp::v1::schema::NewSessionResponse {
-        let available_models = self.available_models_snapshot();
-        let config_options = build_config_options(
-            &available_models,
-            initial_model,
-            false,
-            "suggest",
-            self.model_config.default_temperature_preset,
-        );
         let default_mode_id = acp::v1::schema::SessionModeId::new(DEFAULT_MODE_ID);
         let mut resp = acp::v1::schema::NewSessionResponse::new(session_id)
             .modes(build_mode_state(&default_mode_id));
@@ -595,6 +595,7 @@ impl ZephAcpAgentState {
         self.ensure_open()?;
         let client_system_prompt =
             crate::client_prompt::ClientSystemPrompt::from_request(args.system_prompt.as_ref())?;
+        let initial_options = InitialOptions::parse(&args.config_options)?;
         self.validate_additional_directories(&args.additional_directories)
             .await?;
         self.evict_oldest_idle_session_if_full()?;
@@ -639,7 +640,7 @@ impl ZephAcpAgentState {
         );
         let mut entry = Self::make_session_entry(
             io,
-            initial_model.clone(),
+            initial_model,
             session_cwd.clone(),
             provider_override,
             SessionConfigSeed {
@@ -654,6 +655,9 @@ impl ZephAcpAgentState {
         {
             entry.elicitation_bridge_handle = elicitation_bridge_handle;
         }
+
+        self.apply_initial_options(&entry, initial_options, &session_id);
+        let config_options = self.entry_config_options(&entry);
 
         self.spawn_session_tasks(&session_id, &entry, cx)?;
         let attachment = self
@@ -683,7 +687,7 @@ impl ZephAcpAgentState {
         );
         self.set_agent_loop_handle(&session_id, agent_loop_handle);
 
-        let resp = self.build_new_session_response(session_id.clone(), &initial_model);
+        let resp = self.build_new_session_response(session_id.clone(), config_options);
         self.send_commands_update_nowait(&session_id);
         Ok(resp)
     }
@@ -803,11 +807,13 @@ impl ZephAcpAgentState {
         self.ensure_open()?;
         let client_system_prompt =
             crate::client_prompt::ClientSystemPrompt::from_request(args.system_prompt.as_ref())?;
+        let initial_options = InitialOptions::parse(&args.config_options)?;
         self.validate_additional_directories(&args.additional_directories)
             .await?;
         if self.is_live(&args.session_id)? {
             reject_prompt_for_live_session(client_system_prompt.as_ref())?;
-            return Ok(acp::v1::schema::LoadSessionResponse::new());
+            let config_options = self.configure_live_session(&args.session_id, initial_options);
+            return Ok(acp::v1::schema::LoadSessionResponse::new().config_options(config_options));
         }
 
         let Some(ref store) = self.store else {
@@ -886,6 +892,9 @@ impl ZephAcpAgentState {
             entry.elicitation_bridge_handle = elicitation_bridge_handle;
         }
 
+        self.apply_initial_options(&entry, initial_options, &args.session_id);
+        let config_options = self.entry_config_options(&entry);
+
         self.spawn_session_tasks(&args.session_id, &entry, cx)?;
         let attachment = self
             .attach_ide_mcp_servers(&args.session_id, &args.mcp_servers)
@@ -917,8 +926,9 @@ impl ZephAcpAgentState {
         self.replay_session_events(&args.session_id, events).await;
 
         let default_mode_id = acp::v1::schema::SessionModeId::new(DEFAULT_MODE_ID);
-        let load_resp =
-            acp::v1::schema::LoadSessionResponse::new().modes(build_mode_state(&default_mode_id));
+        let load_resp = acp::v1::schema::LoadSessionResponse::new()
+            .modes(build_mode_state(&default_mode_id))
+            .config_options(config_options);
 
         self.send_commands_update_nowait(&args.session_id);
 
@@ -993,7 +1003,7 @@ impl ZephAcpAgentState {
     /// config-snapshot migration).
     ///
     /// Returns `(model, thinking_enabled, auto_approve_level, temperature_preset)`.
-    async fn inherited_session_config(
+    pub(super) async fn inherited_session_config(
         &self,
         source_id: &acp::v1::schema::SessionId,
     ) -> (String, bool, String, zeph_config::AcpTemperaturePreset) {
@@ -1026,15 +1036,8 @@ impl ZephAcpAgentState {
             None
         };
 
-        let (model, thinking_enabled, auto_approve_level, temperature_preset) = inherited
-            .unwrap_or_else(|| {
-                (
-                    self.initial_model(),
-                    false,
-                    "suggest".to_owned(),
-                    self.model_config.default_temperature_preset,
-                )
-            });
+        let (model, thinking_enabled, auto_approve_level, temperature_preset) =
+            inherited.unwrap_or_else(|| self.default_session_config());
 
         // The inherited model may no longer be configured (removed from the provider list
         // since the source session was created) — fall back to the current default rather
@@ -1054,6 +1057,18 @@ impl ZephAcpAgentState {
         )
     }
 
+    /// The config of a new session: `(model, thinking_enabled, auto_approve_level, preset)`.
+    pub(super) fn default_session_config(
+        &self,
+    ) -> (String, bool, String, zeph_config::AcpTemperaturePreset) {
+        (
+            self.initial_model(),
+            false,
+            "suggest".to_owned(),
+            self.model_config.default_temperature_preset,
+        )
+    }
+
     #[cfg(feature = "unstable-session-fork")]
     #[expect(
         clippy::too_many_lines,
@@ -1068,6 +1083,7 @@ impl ZephAcpAgentState {
         self.ensure_open()?;
         let client_system_prompt =
             crate::client_prompt::ClientSystemPrompt::from_request(args.system_prompt.as_ref())?;
+        let initial_options = InitialOptions::parse(&args.config_options)?;
         self.validate_additional_directories(&args.additional_directories)
             .await?;
         self.ensure_not_closing(&args.session_id)?;
@@ -1124,16 +1140,15 @@ impl ZephAcpAgentState {
             )
             .await;
         acp_ctx.client_system_prompt = client_system_prompt;
-        let initial_model = inherited_model;
-        self.prime_provider_override(&provider_override, &initial_model, inherited_preset);
+        self.prime_provider_override(&provider_override, &inherited_model, inherited_preset);
         let mut entry = Self::make_session_entry(
             io,
-            initial_model.clone(),
+            inherited_model,
             args.cwd.clone(),
             provider_override,
             SessionConfigSeed {
                 thinking_enabled: inherited_thinking,
-                auto_approve_level: inherited_auto_approve.clone(),
+                auto_approve_level: inherited_auto_approve,
                 temperature_preset: inherited_preset,
             },
             notify_tx,
@@ -1144,6 +1159,9 @@ impl ZephAcpAgentState {
         {
             entry.elicitation_bridge_handle = elicitation_bridge_handle;
         }
+
+        self.apply_initial_options(&entry, initial_options, &new_id);
+        let config_options = self.entry_config_options(&entry);
 
         self.spawn_session_tasks(&new_id, &entry, cx)?;
         let attachment = self
@@ -1173,14 +1191,6 @@ impl ZephAcpAgentState {
         );
         self.set_agent_loop_handle(&new_id, agent_loop_handle);
 
-        let available_models = self.available_models_snapshot();
-        let config_options = build_config_options(
-            &available_models,
-            &initial_model,
-            inherited_thinking,
-            &inherited_auto_approve,
-            inherited_preset,
-        );
         let default_mode_id = acp::v1::schema::SessionModeId::new(DEFAULT_MODE_ID);
         let mut resp = acp::v1::schema::ForkSessionResponse::new(new_id)
             .modes(build_mode_state(&default_mode_id));
@@ -1199,11 +1209,13 @@ impl ZephAcpAgentState {
         self.ensure_open()?;
         let client_system_prompt =
             crate::client_prompt::ClientSystemPrompt::from_request(args.system_prompt.as_ref())?;
+        let initial_options = InitialOptions::parse(&args.config_options)?;
         self.validate_additional_directories(&args.additional_directories)
             .await?;
         if self.is_live(&args.session_id)? {
             reject_prompt_for_live_session(client_system_prompt.as_ref())?;
-            return Ok(acp::v1::schema::ResumeSessionResponse::new());
+            let config_options = self.configure_live_session(&args.session_id, initial_options);
+            return Ok(acp::v1::schema::ResumeSessionResponse::new().config_options(config_options));
         }
 
         let Some(ref store) = self.store else {
@@ -1276,6 +1288,9 @@ impl ZephAcpAgentState {
             entry.elicitation_bridge_handle = elicitation_bridge_handle;
         }
 
+        self.apply_initial_options(&entry, initial_options, &args.session_id);
+        let config_options = self.entry_config_options(&entry);
+
         self.spawn_session_tasks(&args.session_id, &entry, cx)?;
         let attachment = self
             .attach_ide_mcp_servers(&args.session_id, &args.mcp_servers)
@@ -1304,7 +1319,7 @@ impl ZephAcpAgentState {
         );
         self.set_agent_loop_handle(&args.session_id, agent_loop_handle);
 
-        Ok(acp::v1::schema::ResumeSessionResponse::new())
+        Ok(acp::v1::schema::ResumeSessionResponse::new().config_options(config_options))
     }
 
     #[tracing::instrument(skip_all, name = "acp.handler.set_session_config_option")]
@@ -1324,7 +1339,7 @@ impl ZephAcpAgentState {
         };
         let value: &str = &value_str;
 
-        let (current_model, thinking, auto_approve, temperature_preset) = {
+        let (current_model, config_options) = {
             let sessions = self.sessions.lock();
             let entry = sessions
                 .get(&args.session_id)
@@ -1332,21 +1347,10 @@ impl ZephAcpAgentState {
 
             self.apply_session_config(entry, config_id.as_ref(), value, &args.session_id)?;
 
-            (
-                entry.current_model.lock().clone(),
-                entry.thinking_enabled.load(Ordering::Relaxed),
-                entry.auto_approve_level.lock().clone(),
-                *entry.temperature_preset.lock(),
-            )
+            // Must run before `current_model` is locked below: it takes the same mutex.
+            let config_options = self.entry_config_options(entry);
+            (entry.current_model.lock().clone(), config_options)
         };
-
-        let config_options = build_config_options(
-            &self.available_models_snapshot(),
-            &current_model,
-            thinking,
-            &auto_approve,
-            temperature_preset,
-        );
 
         let changed_option = config_options.iter().find(|o| o.id.0 == config_id).cloned();
 
@@ -1413,7 +1417,7 @@ impl ZephAcpAgentState {
     /// Each requested path is canonicalized and checked with `Path::starts_with` (component-aware)
     /// against every entry in `self.additional_directories_allow`. Returns an `invalid_params`
     /// error if any path is not covered by the allowlist.
-    async fn validate_additional_directories(
+    pub(super) async fn validate_additional_directories(
         &self,
         requested: &[std::path::PathBuf],
     ) -> acp::Result<Vec<std::path::PathBuf>> {
@@ -1447,7 +1451,7 @@ impl ZephAcpAgentState {
 }
 
 impl ZephAcpAgentState {
-    fn apply_session_config(
+    pub(super) fn apply_session_config(
         &self,
         entry: &SessionEntry,
         config_id: &str,

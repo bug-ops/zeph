@@ -175,7 +175,7 @@ pub struct MemoryConfig {
     ///
     /// Required when `qdrant_url` points to a non-localhost host (e.g. Qdrant Cloud).
     /// Leave `None` for local dev instances. The actual key is resolved from the vault:
-    /// `zeph vault set ZEPH_QDRANT_API_KEY "<key>"`.
+    /// `zeph vault set ZEPH_QDRANT_API_KEY --stdin < secret-file`.
     ///
     /// The value is wrapped in [`Secret`] to prevent accidental logging.
     /// `skip_serializing` prevents the key from being written back to TOML on config save.

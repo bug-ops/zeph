@@ -8,7 +8,7 @@
 //! sub-agents, and construction of the bounded parent-message context handed to a
 //! freshly spawned sub-agent.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use zeph_sanitizer::pii::PiiFilter;
@@ -22,6 +22,7 @@ use zeph_llm::provider::LlmProvider as _;
 use zeph_subagent::SpawnOverrides;
 
 use super::builder::build_pre_execution_verifiers;
+use super::state::DurableSubagentRun;
 use super::{Agent, error};
 use crate::channel::Channel;
 
@@ -176,6 +177,7 @@ impl<C: Channel> Agent<C> {
             })
             .collect();
 
+        let finished_ids: Vec<String> = finished.iter().map(|(id, _)| id.clone()).collect();
         let mut results = vec![];
         for (task_id, state) in finished {
             if self
@@ -211,6 +213,9 @@ impl<C: Channel> Agent<C> {
                     results.push((task_id, name, e.to_string(), state));
                 }
             }
+        }
+        for task_id in &finished_ids {
+            self.consume_durable_subagent_result(task_id).await;
         }
         results
     }
@@ -510,6 +515,7 @@ impl<C: Channel> Agent<C> {
                 }
             }
         };
+        self.consume_durable_subagent_result(task_id).await;
         if !result.1 {
             self.services
                 .orchestration
@@ -538,6 +544,7 @@ impl<C: Channel> Agent<C> {
             Ok(output) => (output, true),
             Err(e) => (e.to_string(), false),
         };
+        self.consume_durable_subagent_result(task_id).await;
         let text = scrub_subagent_text(
             &text,
             self.services.security.secret_registry.as_deref(),
@@ -722,7 +729,7 @@ impl<C: Channel> Agent<C> {
                     .await
             }
             AgentCommand::Status => self.handle_agent_status(),
-            AgentCommand::Cancel { id } => self.handle_agent_cancel(&id),
+            AgentCommand::Cancel { id } => self.handle_agent_cancel(&id).await,
             AgentCommand::Approve { id } => self.handle_agent_approve(&id),
             AgentCommand::Deny { id } => self.handle_agent_deny(&id),
             AgentCommand::Resume { id, prompt } => self.handle_agent_resume(&id, &prompt).await,
@@ -857,18 +864,24 @@ impl<C: Channel> Agent<C> {
         let cfg = self.services.orchestration.subagent_config.clone();
         let mut spawn_ctx = self.build_spawn_context(&cfg);
         spawn_ctx.skill_scope = skills.scope;
-        // Background durable: seat wired so child can resolve; on a fresh run the promise
-        // (await side) is dropped — background results are collected via poll_subagents. On a
-        // resumed run whose child already finished, replay short-circuits below instead.
+        // The child resolves the promise; its result is delivered by `poll_subagents`.
         self.ensure_session_durable_ctx().await;
+        let mut durable_run = None;
         match resolve_durable_spawn_gate(
             self.services.session.durable_subagent,
-            self.services.session.durable_ctx.as_deref(),
+            self.services.session.durable_ctx.as_ref(),
+            name,
+            prompt,
+            overrides,
+            &self.services.session.durable_subagent_runs,
         )
         .await
         {
-            DurableSpawnGate::Fresh(seat) => spawn_ctx.durable_resolver = Some(seat),
-            DurableSpawnGate::Replayed { result, .. } => {
+            DurableSpawnGate::Fresh { seat, run } => {
+                spawn_ctx.durable_resolver = Some(seat);
+                durable_run = Some(run);
+            }
+            DurableSpawnGate::Replayed(result) => {
                 let short = zeph_common::text::truncate_to_bytes_ref(
                     &result.task_id,
                     zeph_common::text::ByteLimit::new(8),
@@ -891,7 +904,7 @@ impl<C: Channel> Agent<C> {
             DurableSpawnGate::None => {}
         }
         let mgr = self.services.orchestration.subagent_manager.as_mut()?;
-        match mgr
+        let spawned = mgr
             .spawn(
                 name,
                 prompt,
@@ -901,8 +914,10 @@ impl<C: Channel> Agent<C> {
                 &cfg,
                 spawn_ctx,
             )
-            .await
-        {
+            .await;
+        self.track_durable_spawn(durable_run, spawned.as_deref().ok())
+            .await;
+        match spawned {
             Ok(id) => Some(format!(
                 "Sub-agent '{name}' started in background (id: {short})",
                 short = zeph_common::text::truncate_to_bytes_ref(
@@ -913,42 +928,41 @@ impl<C: Channel> Agent<C> {
             Err(e) => Some(format!("Failed to spawn sub-agent: {e}")),
         }
     }
-    /// Handle a [`DurableSpawnGate::Replayed`] result for a foreground spawn.
-    ///
-    /// Gates the channel side effects (user notice + TUI completion event) behind an
-    /// out-of-band `notified_at` claim on the sub-agent's durable promise, so a parent that
-    /// restarts *again* after already taking the replay branch once does not re-fire them
-    /// (#6027). The claim consumes no durable step id, so unlike a `ctx.step()`-based guard it
-    /// cannot perturb INV-2 step-id determinism or cause `ReplayDivergence`. Returns the
-    /// journaled output/error text either way.
+
+    /// Remember which promise a spawned run resolves; a spawn that never started abandons it.
+    async fn track_durable_spawn(
+        &mut self,
+        run: Option<DurableSubagentRun>,
+        task_id: Option<&str>,
+    ) {
+        let Some(run) = run else { return };
+        match task_id {
+            Some(id) => {
+                self.services
+                    .session
+                    .durable_subagent_runs
+                    .insert(id.to_owned(), run);
+            }
+            None => claim_durable_delivery(&run).await,
+        }
+    }
+
+    /// Mark a durable run's result as delivered, so a later identical spawn runs the child again
+    /// instead of replaying it (spec-064 §P4).
+    async fn consume_durable_subagent_result(&mut self, task_id: &str) {
+        if let Some(run) = self.services.session.durable_subagent_runs.remove(task_id) {
+            claim_durable_delivery(&run).await;
+        }
+    }
+    /// Deliver a [`DurableSpawnGate::Replayed`] result for a foreground spawn: the user notice,
+    /// the TUI completion event, and the journaled output or error text.
     async fn notify_replayed_foreground_subagent(
         &mut self,
         name: &str,
         result: zeph_subagent::SubagentResult,
-        promise_id: zeph_durable::PromiseId,
     ) -> String {
         let success = result.state == zeph_subagent::SubAgentState::Completed;
         let task_id = result.task_id.clone();
-
-        // Out-of-band, step-counter-independent claim: the FIRST caller to set `notified_at` fires
-        // the channel side effects; every later replay is suppressed. Unlike a ctx.step this consumes
-        // no StepId, so it cannot cause ReplayDivergence under any restart count (#6027). Degrade to
-        // firing directly when durable is off (no replay can happen) or the claim errors.
-        let should_notify = if let Some(ctx) = self.services.session.durable_ctx.clone() {
-            match ctx.claim_promise_notification(promise_id).await {
-                Ok(claimed) => claimed,
-                Err(e) => {
-                    tracing::warn!(
-                        error = %e,
-                        "durable: promise-notification claim failed; \
-                         firing the replayed sub-agent notice directly"
-                    );
-                    true
-                }
-            }
-        } else {
-            true
-        };
 
         let text = scrub_subagent_text(
             &if success {
@@ -960,19 +974,17 @@ impl<C: Channel> Agent<C> {
             &self.services.security.pii_filter,
         );
 
-        if should_notify {
-            let _ = self
-                .channel
-                .send(&format!(
-                    "Sub-agent '{name}' replayed from durable journal (already finished \
-                     before the parent restarted)."
-                ))
-                .await;
-            let _ = self
-                .channel
-                .notify_foreground_subagent_completed(&task_id, name, success)
-                .await;
-        }
+        let _ = self
+            .channel
+            .send(&format!(
+                "Sub-agent '{name}' replayed from durable journal (already finished before the \
+                 parent restarted)."
+            ))
+            .await;
+        let _ = self
+            .channel
+            .notify_foreground_subagent_completed(&task_id, name, success)
+            .await;
         text
     }
 
@@ -996,28 +1008,30 @@ impl<C: Channel> Agent<C> {
         if let Some(ask) = self.subagent_ask_user_offer() {
             grant_ask_user(&mut spawn_ctx, ask);
         }
-        // Wire the durable resolver seat so the child can resolve its promise on exit. On a
-        // fresh run the promise (await side) is dropped here; foreground result is collected
-        // via poll_subagent_until_done which reads the join-handle output directly. On a
-        // resumed run whose child already finished, replay short-circuits below instead.
+        // The child resolves the promise; its result is delivered by `poll_subagent_until_done`.
         self.ensure_session_durable_ctx().await;
+        let mut durable_run = None;
         match resolve_durable_spawn_gate(
             self.services.session.durable_subagent,
-            self.services.session.durable_ctx.as_deref(),
+            self.services.session.durable_ctx.as_ref(),
+            name,
+            prompt,
+            overrides,
+            &self.services.session.durable_subagent_runs,
         )
         .await
         {
-            DurableSpawnGate::Fresh(seat) => spawn_ctx.durable_resolver = Some(seat),
-            DurableSpawnGate::Replayed { result, promise_id } => {
-                return Some(
-                    self.notify_replayed_foreground_subagent(name, result, promise_id)
-                        .await,
-                );
+            DurableSpawnGate::Fresh { seat, run } => {
+                spawn_ctx.durable_resolver = Some(seat);
+                durable_run = Some(run);
+            }
+            DurableSpawnGate::Replayed(result) => {
+                return Some(self.notify_replayed_foreground_subagent(name, result).await);
             }
             DurableSpawnGate::None => {}
         }
         let mgr = self.services.orchestration.subagent_manager.as_mut()?;
-        let task_id = match mgr
+        let spawned = mgr
             .spawn(
                 name,
                 prompt,
@@ -1027,8 +1041,10 @@ impl<C: Channel> Agent<C> {
                 &cfg,
                 spawn_ctx,
             )
-            .await
-        {
+            .await;
+        self.track_durable_spawn(durable_run, spawned.as_deref().ok())
+            .await;
+        let task_id = match spawned {
             Ok(id) => id,
             Err(e) => return Some(format!("Failed to spawn sub-agent: {e}")),
         };
@@ -1060,7 +1076,7 @@ impl<C: Channel> Agent<C> {
             .await;
         Some(result)
     }
-    fn handle_agent_cancel(&mut self, id: &str) -> Option<String> {
+    async fn handle_agent_cancel(&mut self, id: &str) -> Option<String> {
         let mgr = self.services.orchestration.subagent_manager.as_mut()?;
         // Accept prefix match on task_id.
         let ids: Vec<String> = mgr
@@ -1074,7 +1090,10 @@ impl<C: Channel> Agent<C> {
             [full_id] => {
                 let full_id = full_id.clone();
                 match mgr.cancel(&full_id) {
-                    Ok(()) => Some(format!("Cancelled sub-agent {full_id}.")),
+                    Ok(()) => {
+                        self.consume_durable_subagent_result(&full_id).await;
+                        Some(format!("Cancelled sub-agent {full_id}."))
+                    }
                     Err(e) => Some(format!("Cancel failed: {e}")),
                 }
             }
@@ -1807,28 +1826,30 @@ impl<C: Channel> Agent<C> {
 
 /// Outcome of checking the durable-execution gate before a sub-agent spawn (spec-064 §P4).
 enum DurableSpawnGate {
-    /// Fresh run: wire this seat into `SpawnContext::durable_resolver` so the child resolves
-    /// the promise on exit (INV-9 channel rule).
-    Fresh(zeph_subagent::DurableResolverSeat),
-    /// Resumed run whose child already resolved its promise before the parent crashed. The
-    /// caller must skip `spawn` entirely and replay this result instead — spawning here would
-    /// duplicate the LLM calls and any side-effecting tool calls the finished child already
-    /// performed (#5944). `promise_id` lets the foreground caller claim a one-time replay
-    /// notification (#6027) via [`zeph_durable::DurableContext::claim_promise_notification`].
-    Replayed {
-        result: zeph_subagent::SubagentResult,
-        promise_id: zeph_durable::PromiseId,
+    /// Spawn the child.
+    Fresh {
+        /// Goes into `SpawnContext::durable_resolver` so the child resolves the promise on exit
+        /// (INV-9 channel rule).
+        seat: zeph_subagent::DurableResolverSeat,
+        /// Claimed once the child's result is delivered.
+        run: DurableSubagentRun,
     },
-    /// Gate closed: durable subagent support disabled, a resumed run whose child promise is
-    /// still pending (out of v1 scope — see `durable.rs` module docs "Scope boundary"), or an
-    /// error (logged at `warn`). The caller degrades to a plain spawn with no durable wiring.
-    ///
-    /// The still-pending case is safe only because the current architecture is
-    /// LocalBackend-only, in-process tokio tasks (spec-064 INV-9): a parent-process crash
-    /// necessarily kills its in-process children too, so a still-pending promise on resume
-    /// means the original child is genuinely gone, and re-spawning cannot duplicate a live
-    /// child. See `durable.rs` "Scope boundary".
+    /// An identical spawn finished but its result never reached the user. The caller must deliver
+    /// this result and not spawn, which would repeat the child's LLM and tool calls (#5944). The
+    /// promise is already claimed.
+    Replayed(zeph_subagent::SubagentResult),
+    /// Durable sub-agent support is disabled or failed (logged at `warn`): spawn without durable
+    /// wiring.
     None,
+}
+
+/// Claim a durable sub-agent result as it is handed over for delivery. The claim precedes the
+/// channel send, so a crash in between loses the result; a failed claim is logged and the result
+/// may be delivered once more after a restart.
+async fn claim_durable_delivery(run: &DurableSubagentRun) {
+    if let Err(e) = run.ctx.claim_promise_notification(run.promise_id).await {
+        tracing::warn!(error = %e, "durable: failed to mark the sub-agent result as delivered");
+    }
 }
 
 /// The notice for a background sub-agent that reached `state`; a cancelled or failed run is
@@ -1869,49 +1890,47 @@ pub(super) fn scrub_subagent_text(
 
 /// Check the durable-execution gate for the next sub-agent spawn.
 ///
-/// See [`DurableSpawnGate`] for the three possible outcomes.
+/// `runs` are the durable runs this process has not delivered yet; their promises are not offered
+/// again. See [`DurableSpawnGate`] for the possible outcomes.
 async fn resolve_durable_spawn_gate(
     enabled: bool,
-    ctx: Option<&zeph_durable::DurableContext>,
+    ctx: Option<&Arc<zeph_durable::DurableContext>>,
+    name: &str,
+    prompt: &str,
+    overrides: &SpawnOverrides,
+    runs: &HashMap<String, DurableSubagentRun>,
 ) -> DurableSpawnGate {
     let Some(ctx) = ctx.filter(|_| enabled) else {
         return DurableSpawnGate::None;
     };
-    let (promise, seat) = match zeph_subagent::make_durable_promise(ctx).await {
-        Ok(pair) => pair,
-        Err(e) => {
-            tracing::warn!(error = %e, "durable: make_durable_promise failed — degrading to non-durable spawn");
-            return DurableSpawnGate::None;
-        }
+    let run = |promise_id| DurableSubagentRun {
+        ctx: Arc::clone(ctx),
+        promise_id,
     };
-    if let Some(seat) = seat {
-        return DurableSpawnGate::Fresh(seat);
-    }
-    // Resumed: token unrecoverable (INV-9). Check without blocking whether the child already
-    // resolved the promise before the crash — replay it instead of re-spawning a duplicate.
-    match zeph_subagent::try_replay_durable_subagent(ctx, &promise).await {
-        Ok(Some(result)) => DurableSpawnGate::Replayed {
-            result,
-            promise_id: promise.id(),
-        },
-        Ok(None) => {
-            // Safe to fall back to a plain spawn here only because the current architecture
-            // is LocalBackend-only, in-process tokio tasks: the parent process crashing kills
-            // its in-process children too, so a still-pending promise on resume means the
-            // original child is genuinely gone, not merely unreachable. Re-attaching to a
-            // live child would require cross-process liveness detection, which is out of v1
-            // scope — see `durable.rs` module docs "Scope boundary" and spec-064 INV-9 (the
-            // resolver token is unrecoverable by design, so it cannot be re-minted to attempt
-            // reattachment).
-            tracing::warn!(
-                "durable: resumed sub-agent promise still pending after restart — original \
-                 child did not resolve before the crash; re-spawning may duplicate side effects \
-                 (#5944 residual v1 gap)"
-            );
-            DurableSpawnGate::None
+    let held = |id| runs.values().any(|r| r.promise_id == id);
+    match zeph_subagent::make_durable_promise(ctx, name, prompt, overrides, held).await {
+        Ok(zeph_subagent::DurableSpawn::Fresh {
+            seat,
+            unresolved_earlier,
+            ..
+        }) => {
+            if unresolved_earlier {
+                tracing::warn!(
+                    "durable: an earlier identical sub-agent spawn never resolved; spawning again \
+                     may duplicate its side effects (#5944 residual v1 gap)"
+                );
+            }
+            DurableSpawnGate::Fresh {
+                run: run(seat.promise_id),
+                seat,
+            }
+        }
+        Ok(zeph_subagent::DurableSpawn::Replay { promise_id, result }) => {
+            claim_durable_delivery(&run(promise_id)).await;
+            DurableSpawnGate::Replayed(result)
         }
         Err(e) => {
-            tracing::warn!(error = %e, "durable: replay check failed on resumed sub-agent promise — degrading to non-durable spawn");
+            tracing::warn!(error = %e, "durable: sub-agent promise failed, spawning without it");
             DurableSpawnGate::None
         }
     }
@@ -2313,18 +2332,60 @@ mod tests {
         agent
     }
 
+    async fn gate_for(agent: &Agent<MockChannel>) -> DurableSpawnGate {
+        resolve_durable_spawn_gate(
+            agent.services.session.durable_subagent,
+            agent.services.session.durable_ctx.as_ref(),
+            "helper",
+            "do work",
+            &SpawnOverrides::default(),
+            &agent.services.session.durable_subagent_runs,
+        )
+        .await
+    }
+
+    /// Open the promise of a `helper` / `do work` spawn, as a parent does before it crashes.
+    async fn open_child_promise(agent: &Agent<MockChannel>) -> zeph_subagent::DurableResolverSeat {
+        let ctx = agent.services.session.durable_ctx.clone().unwrap();
+        let spawn = zeph_subagent::make_durable_promise(
+            &ctx,
+            "helper",
+            "do work",
+            &SpawnOverrides::default(),
+            |_| false,
+        )
+        .await
+        .unwrap();
+        let zeph_subagent::DurableSpawn::Fresh { seat, .. } = spawn else {
+            panic!("test setup: run 1 must be fresh and yield a resolver seat");
+        };
+        seat
+    }
+
+    /// Resolve a `helper` / `do work` child and flush the journal.
+    async fn finish_child(agent: &Agent<MockChannel>, output: &str, task: &str) {
+        let seat = open_child_promise(agent).await;
+        let loop_result: Result<String, zeph_subagent::SubAgentError> = Ok(output.to_owned());
+        zeph_subagent::resolve_durable_promise(seat, task, &loop_result).await;
+        agent
+            .services
+            .session
+            .durable_writer
+            .as_ref()
+            .unwrap()
+            .flush()
+            .await
+            .unwrap();
+    }
+
     #[tokio::test]
     async fn seat_wired_when_subagent_enabled_and_durable_ctx_populated() {
         let agent = Box::pin(agent_with_durable_ctx_ready(true)).await;
 
-        let gate = resolve_durable_spawn_gate(
-            agent.services.session.durable_subagent,
-            agent.services.session.durable_ctx.as_deref(),
-        )
-        .await;
+        let gate = gate_for(&agent).await;
 
         assert!(
-            matches!(gate, DurableSpawnGate::Fresh(_)),
+            matches!(gate, DurableSpawnGate::Fresh { .. }),
             "US-002: [durable] subagent=true with a populated durable_ctx must yield a seat, \
              not just wire the config-to-builder plumbing"
         );
@@ -2334,11 +2395,7 @@ mod tests {
     async fn seat_absent_when_subagent_disabled() {
         let agent = Box::pin(agent_with_durable_ctx_ready(false)).await;
 
-        let gate = resolve_durable_spawn_gate(
-            agent.services.session.durable_subagent,
-            agent.services.session.durable_ctx.as_deref(),
-        )
-        .await;
+        let gate = gate_for(&agent).await;
 
         assert!(
             matches!(gate, DurableSpawnGate::None),
@@ -2352,7 +2409,7 @@ mod tests {
     // These simulate a real parent-process restart: two *separate* `Agent` instances
     // pointed at the same on-disk sqlite durable journal and the same `conversation_id`,
     // so the second instance's `DurableContext` genuinely re-derives the first's
-    // `ExecutionId`/`PromiseId` (mirrors `try_replay_durable_subagent_sees_already_resolved_promise_on_resume`
+    // `ExecutionId`/`PromiseId` (mirrors `finished_child_replays_to_identical_spawn_until_claimed`
     // in `zeph-subagent/src/durable.rs`, but at the `handle_agent_background`/
     // `handle_agent_spawn_foreground` call-site level rather than the adapter level).
 
@@ -2418,21 +2475,7 @@ mod tests {
 
         // "Run 1": the child finishes and resolves its promise before the parent crashes.
         let agent1 = Box::pin(agent_with_durable_and_manager(&db_url, 100)).await;
-        let ctx1 = agent1.services.session.durable_ctx.clone().unwrap();
-        let (_promise1, seat) = zeph_subagent::make_durable_promise(&ctx1).await.unwrap();
-        let seat = seat.expect("test setup: run 1 must be fresh and yield a resolver seat");
-        let loop_result: Result<String, zeph_subagent::SubAgentError> =
-            Ok("child finished before crash".to_owned());
-        zeph_subagent::resolve_durable_promise(seat, "task-e2e-01", &loop_result).await;
-        agent1
-            .services
-            .session
-            .durable_writer
-            .as_ref()
-            .unwrap()
-            .flush()
-            .await
-            .unwrap();
+        finish_child(&agent1, "child finished before crash", "task-e2e-01").await;
         // Drop run 1 to release its process-exclusivity lock on the execution (INV-15, #6122) —
         // a real crash closes the process's file descriptors (and thus the flock) before the
         // restarted parent below re-opens the same execution; without this, run 2's
@@ -2475,37 +2518,7 @@ mod tests {
 
         // "Run 1": the child finishes and resolves its promise before the parent crashes.
         let agent1 = Box::pin(agent_with_durable_and_manager(&db_url, 200)).await;
-        let ctx1 = agent1.services.session.durable_ctx.clone().unwrap();
-        let (_promise1, seat) = zeph_subagent::make_durable_promise(&ctx1).await.unwrap();
-        let seat = seat.expect("test setup: run 1 must be fresh and yield a resolver seat");
-        let loop_result: Result<String, zeph_subagent::SubAgentError> =
-            Ok("foreground child output".to_owned());
-        zeph_subagent::resolve_durable_promise(seat, "task-e2e-02", &loop_result).await;
-        // C1 regression guard (#6027): journal a durable step AFTER the promise, exactly the
-        // foreground-spawn-followed-by-another-turn topology that triggered the original
-        // ReplayDivergence bug (a replay-only `ctx.step()` used to land at this same ordinal
-        // position and collide with whatever the fresh run had already recorded there). The
-        // `notified_at` claim consumes no step id, so it can never collide with this marker —
-        // if it regressed to a step-based mechanism, the assertions below would fail with a
-        // `ReplayDivergence` error instead of the expected replayed output.
-        ctx1.step(
-            zeph_durable::StepDescriptor::idempotent(
-                "post_spawn_marker",
-                b"post_spawn_marker".to_vec(),
-            ),
-            |_handle| async move { Ok::<i64, zeph_durable::StepError>(42) },
-        )
-        .await
-        .unwrap();
-        agent1
-            .services
-            .session
-            .durable_writer
-            .as_ref()
-            .unwrap()
-            .flush()
-            .await
-            .unwrap();
+        finish_child(&agent1, "foreground child output", "task-e2e-02").await;
         // Drop run 1 to release its process-exclusivity lock on the execution (INV-15, #6122) —
         // see the comment in `handle_agent_background_replays_finished_child_without_respawning`.
         drop(agent1);
@@ -2545,29 +2558,234 @@ mod tests {
         );
         drop(agent2);
 
-        // "Run 3": the parent restarts *again* after already taking the replay branch once.
-        // Per #6027, the channel side effects (notice + completion event) must not re-fire on
-        // this second replay — only the first winner of the out-of-band `notified_at` claim
-        // fires them; the journaled output is still returned.
+        // "Run 3": the result was delivered, so the same command runs a new child (#7557).
         let mut agent3 = Box::pin(agent_with_durable_and_manager(&db_url, 200)).await;
 
         let resp = agent3
             .handle_agent_spawn_foreground("helper", "do work", &SpawnOverrides::default())
             .await
             .unwrap();
-        assert_eq!(resp, "foreground child output");
+        assert!(resp.starts_with("Sub-agent 'helper' completed: "), "{resp}");
+        assert!(!resp.contains("foreground child output"), "{resp}");
         assert!(
             !agent3
                 .channel
                 .sent_messages()
                 .iter()
                 .any(|m| m.contains("replayed from durable journal")),
-            "replay notice must not re-fire on a second replay after a parent restart"
+            "a delivered result must not be replayed"
         );
-        assert!(
-            agent3.channel.notify_completed_calls().is_empty(),
-            "TUI completion event must not re-fire on a second replay after a parent restart"
+    }
+
+    /// Run one process that spawns `prompt` in the background and waits for its delivery.
+    async fn spawn_and_deliver(db_url: &str, base: i64, prompt: &str) -> String {
+        let mut agent = Box::pin(agent_with_durable_and_manager(db_url, base)).await;
+        let resp = agent
+            .handle_agent_background("helper", prompt, &SpawnOverrides::default())
+            .await
+            .unwrap();
+        if resp.contains("started in background") {
+            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                while agent.poll_subagents().await.is_empty() {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("the background sub-agent must finish");
+        }
+        resp
+    }
+
+    /// #7557: a delivered result must not answer a later spawn, neither a different one nor a
+    /// repetition of the same command.
+    #[tokio::test]
+    async fn delivered_subagent_result_is_not_replayed_after_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_url = dir.path().join("durable.db").to_string_lossy().into_owned();
+
+        let first = Box::pin(spawn_and_deliver(&db_url, 400, "alpha")).await;
+        assert!(first.contains("started in background"), "{first}");
+
+        let different = Box::pin(spawn_and_deliver(&db_url, 400, "beta")).await;
+        assert!(different.contains("started in background"), "{different}");
+
+        let identical = Box::pin(spawn_and_deliver(&db_url, 400, "alpha")).await;
+        assert!(identical.contains("started in background"), "{identical}");
+    }
+
+    #[tokio::test]
+    async fn identical_spawns_of_one_process_get_their_own_children() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_url = dir.path().join("durable.db").to_string_lossy().into_owned();
+        let mut agent = Box::pin(agent_with_durable_and_manager(&db_url, 500)).await;
+
+        for _ in 0..2 {
+            let resp = agent
+                .handle_agent_background("helper", "alpha", &SpawnOverrides::default())
+                .await
+                .unwrap();
+            assert!(resp.contains("started in background"), "{resp}");
+            // Resolved but not delivered yet.
+            wait_for_child_tasks(&agent).await;
+        }
+    }
+
+    /// Wait until no sub-agent task is running, so nothing can resolve a promise any more.
+    async fn wait_for_child_tasks(agent: &Agent<MockChannel>) {
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            let mgr = agent
+                .services
+                .orchestration
+                .subagent_manager
+                .as_ref()
+                .unwrap();
+            while mgr.statuses().iter().any(|(id, _)| mgr.is_task_running(id)) {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the background sub-agent tasks must end");
+    }
+
+    /// An agent whose background `helper` child waits for a model answer that never comes.
+    async fn agent_with_running_child(db_url: &str, base: i64) -> Agent<MockChannel> {
+        let mut agent = Box::pin(agent_with_durable_and_manager(db_url, base)).await;
+        agent.provider = zeph_llm::any::AnyProvider::Mock(
+            zeph_llm::mock::MockProvider::with_responses(vec!["late".into()]).with_delay(60_000),
         );
+        let resp = agent
+            .handle_agent_background("helper", "do work", &SpawnOverrides::default())
+            .await
+            .unwrap();
+        assert!(resp.contains("started in background"), "{resp}");
+        agent
+    }
+
+    /// #7557: a run cancelled by quit or session close must not answer the next identical spawn.
+    #[tokio::test]
+    async fn subagent_cancelled_by_shutdown_runs_again_after_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_url = dir.path().join("durable.db").to_string_lossy().into_owned();
+        let mut agent = Box::pin(agent_with_running_child(&db_url, 600)).await;
+
+        agent.shutdown().await;
+        wait_for_child_tasks(&agent).await;
+        drop(agent);
+
+        Box::pin(assert_runs_again(&db_url, 600)).await;
+    }
+
+    #[tokio::test]
+    async fn subagent_cancelled_by_clear_runs_again_after_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_url = dir.path().join("durable.db").to_string_lossy().into_owned();
+        let mut agent = Box::pin(agent_with_running_child(&db_url, 700)).await;
+
+        agent.reset_conversation(false, true).await.unwrap();
+        wait_for_child_tasks(&agent).await;
+        drop(agent);
+
+        Box::pin(assert_runs_again(&db_url, 700)).await;
+    }
+
+    /// Restart the parent and repeat `do work`: it must start a child, not replay a result.
+    async fn assert_runs_again(db_url: &str, base: i64) {
+        let resp = Box::pin(spawn_and_deliver(db_url, base, "do work")).await;
+        assert!(resp.contains("started in background"), "{resp}");
+    }
+
+    #[tokio::test]
+    async fn collected_foreground_reply_is_not_replayed_after_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_url = dir.path().join("durable.db").to_string_lossy().into_owned();
+        let mut agent = Box::pin(agent_with_durable_and_manager(&db_url, 800)).await;
+
+        let resp = agent
+            .handle_agent_spawn_foreground("helper", "do work", &SpawnOverrides::default())
+            .await
+            .unwrap();
+        assert!(resp.starts_with("Sub-agent 'helper' completed: "), "{resp}");
+        drop(agent);
+
+        Box::pin(assert_runs_again(&db_url, 800)).await;
+    }
+
+    #[tokio::test]
+    async fn failed_foreground_reply_is_not_replayed_after_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_url = dir.path().join("durable.db").to_string_lossy().into_owned();
+        let mut agent = Box::pin(agent_with_durable_and_manager(&db_url, 900)).await;
+        agent.provider = zeph_llm::any::AnyProvider::Mock(zeph_llm::mock::MockProvider::failing());
+
+        let resp = agent
+            .handle_agent_spawn_foreground("helper", "do work", &SpawnOverrides::default())
+            .await
+            .unwrap();
+        assert!(resp.starts_with("Sub-agent 'helper' failed: "), "{resp}");
+        // The child resolves its promise after it publishes the failure.
+        wait_for_child_tasks(&agent).await;
+        drop(agent);
+
+        Box::pin(assert_runs_again(&db_url, 900)).await;
+    }
+
+    #[tokio::test]
+    async fn result_discarded_by_cancel_is_not_replayed_after_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_url = dir.path().join("durable.db").to_string_lossy().into_owned();
+        let mut agent = Box::pin(agent_with_durable_and_manager(&db_url, 1000)).await;
+
+        let resp = agent
+            .handle_agent_background("helper", "do work", &SpawnOverrides::default())
+            .await
+            .unwrap();
+        assert!(resp.contains("started in background"), "{resp}");
+        wait_for_child_tasks(&agent).await;
+        let mgr = agent.services.orchestration.subagent_manager.as_ref();
+        let id = mgr.unwrap().statuses()[0].0.clone();
+        let reply = agent.handle_agent_cancel(&id).await.unwrap();
+        assert!(reply.starts_with("Cancelled"), "{reply}");
+        drop(agent);
+
+        Box::pin(assert_runs_again(&db_url, 1000)).await;
+    }
+
+    /// A spawn that never started must not be taken for one that may have run.
+    #[tokio::test]
+    async fn failed_spawn_abandons_its_promise() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_url = dir.path().join("durable.db").to_string_lossy().into_owned();
+        let mut agent = Box::pin(agent_with_durable_and_manager(&db_url, 1100)).await;
+        let mut full = zeph_subagent::SubAgentManager::new(0);
+        full.definitions_mut().push(subagent_def("helper"));
+        agent.services.orchestration.subagent_manager = Some(full);
+
+        let resp = agent
+            .handle_agent_background("helper", "do work", &SpawnOverrides::default())
+            .await
+            .unwrap();
+        assert!(resp.starts_with("Failed to spawn sub-agent"), "{resp}");
+        drop(agent);
+
+        let restarted = Box::pin(agent_with_durable_and_manager(&db_url, 1100)).await;
+        // The gate only logs the flag, so ask the adapter.
+        let ctx = restarted.services.session.durable_ctx.clone().unwrap();
+        let spawn = zeph_subagent::make_durable_promise(
+            &ctx,
+            "helper",
+            "do work",
+            &SpawnOverrides::default(),
+            |_| false,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            spawn,
+            zeph_subagent::DurableSpawn::Fresh {
+                unresolved_earlier: false,
+                ..
+            }
+        ));
     }
 
     #[tokio::test]
@@ -2578,12 +2796,7 @@ mod tests {
         // "Run 1": the promise is created (child spawned) but never resolved — simulates a
         // child that was still genuinely running (or lost) when the parent crashed.
         let agent1 = Box::pin(agent_with_durable_and_manager(&db_url, 300)).await;
-        let ctx1 = agent1.services.session.durable_ctx.clone().unwrap();
-        let (_promise1, seat) = zeph_subagent::make_durable_promise(&ctx1).await.unwrap();
-        assert!(
-            seat.is_some(),
-            "test setup: run 1 must be fresh and yield a resolver seat"
-        );
+        let _unresolved = open_child_promise(&agent1).await;
         agent1
             .services
             .session
@@ -3443,20 +3656,7 @@ mod tests {
         task: &str,
     ) -> Agent<MockChannel> {
         let agent1 = Box::pin(agent_with_durable_and_manager(db_url, base)).await;
-        let ctx1 = agent1.services.session.durable_ctx.clone().unwrap();
-        let (_promise, seat) = zeph_subagent::make_durable_promise(&ctx1).await.unwrap();
-        let seat = seat.expect("test setup: run 1 must be fresh and yield a resolver seat");
-        let loop_result: Result<String, zeph_subagent::SubAgentError> = Ok(output.to_owned());
-        zeph_subagent::resolve_durable_promise(seat, task, &loop_result).await;
-        agent1
-            .services
-            .session
-            .durable_writer
-            .as_ref()
-            .unwrap()
-            .flush()
-            .await
-            .unwrap();
+        finish_child(&agent1, output, task).await;
         drop(agent1);
         Box::pin(agent_with_durable_and_manager(db_url, base)).await
     }

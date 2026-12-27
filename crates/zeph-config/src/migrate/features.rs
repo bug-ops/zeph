@@ -1175,7 +1175,7 @@ pub fn migrate_skills_registry(toml_src: &str) -> Result<MigrationResult, Migrat
          # enabled = false\n\
          # backend_kind = \"skills-sh\"\n\
          # backend_url = \"https://www.skills.sh\"\n\
-         # auth_vault_key = \"ZEPH_SKILL_REGISTRY_TOKEN\"  # set via `zeph vault set <key> <token>`\n\
+         # auth_vault_key = \"ZEPH_SKILL_REGISTRY_TOKEN\"  # set via `zeph vault set <key> --stdin < secret-file`\n\
          # registry_timeout_secs = 30\n";
     let output = format!("{raw}{comment}");
 

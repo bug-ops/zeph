@@ -478,7 +478,7 @@ fn step_cocoon(state: &mut WizardState, use_age: bool) -> anyhow::Result<()> {
     if wants_access_hash {
         println!(
             "  Access hash will not be stored in config. After setup, run:\n  \
-             zeph vault set ZEPH_COCOON_ACCESS_HASH <your-hash>\n  \
+             zeph vault set ZEPH_COCOON_ACCESS_HASH --stdin < secret-file\n  \
              Then set cocoon_access_hash = \"\" in config to enable vault lookup."
         );
     }

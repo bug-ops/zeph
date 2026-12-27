@@ -464,7 +464,7 @@ pub fn migrate_search_config(toml_src: &str) -> Result<MigrationResult, MigrateE
         # [tools.search]\n\
         # enabled = false\n\
         # backend = \"brave\"\n\
-        # api_key_vault_key = \"ZEPH_WEB_SEARCH_API_KEY\"  # set via `zeph vault set <key> <token>`\n\
+        # api_key_vault_key = \"ZEPH_WEB_SEARCH_API_KEY\"  # set via `zeph vault set <key> --stdin < secret-file`\n\
         # endpoint = \"https://api.search.brave.com/res/v1/web/search\"\n\
         # max_results = 10\n\
         # timeout = 15\n";

@@ -266,39 +266,6 @@ fn lsp_notes_are_drained_into_the_note_deduplicated_per_turn() {
 }
 
 #[test]
-fn durable_fingerprint_tokens_exclude_every_note_in_history() {
-    let mut agent = make_agent(10);
-    agent.attach_runtime_note(0);
-    let mut stripped_total = 0;
-    for i in 1..=3 {
-        push_tool_round(&mut agent, &format!("t{i}"));
-        if i <= 2 {
-            agent
-                .services
-                .session
-                .runtime_notes
-                .push_utility_hint(format!("hint {i}"));
-        }
-        agent.recompute_prompt_tokens();
-        agent.attach_runtime_note(i);
-        let mut without_notes = agent.msg.messages.clone();
-        for m in &mut without_notes {
-            m.parts
-                .retain(|p| !matches!(p, MessagePart::RuntimeNote { .. }));
-        }
-        stripped_total = without_notes
-            .iter()
-            .map(|m| agent.runtime.metrics.token_counter.count_message_tokens(m) as u64)
-            .sum::<u64>();
-    }
-    assert_eq!(note_count(&agent), 2, "notes on iterations 1 and 2");
-
-    // Iteration 3 has no note of its own, but the earlier two are still in history.
-    assert!(agent.runtime.providers.cached_prompt_tokens > stripped_total);
-    assert_eq!(agent.durable_fingerprint_tokens(), stripped_total);
-}
-
-#[test]
 fn append_updates_prompt_tokens_incrementally() {
     let mut agent = make_agent(10);
     for i in 1..=5 {

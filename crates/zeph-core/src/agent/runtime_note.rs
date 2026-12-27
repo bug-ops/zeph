@@ -336,23 +336,4 @@ impl<C: Channel> Agent<C> {
     pub(in crate::agent) fn flush_runtime_note(&mut self) {
         self.append_runtime_note_to_tail(None);
     }
-
-    /// Prompt tokens used by the durable LLM-step fingerprint: `cached_prompt_tokens` minus the
-    /// tokens of every runtime note in history. Notes are never persisted, so a crash-resumed
-    /// run rebuilds the history without them and must still compute the same fingerprint.
-    pub(in crate::agent) fn durable_fingerprint_tokens(&self) -> u64 {
-        let counter = &self.runtime.metrics.token_counter;
-        let note_tokens: u64 = self
-            .msg
-            .messages
-            .iter()
-            .flat_map(|m| &m.parts)
-            .filter(|p| matches!(p, MessagePart::RuntimeNote { .. }))
-            .map(|p| counter.count_part_tokens(p) as u64)
-            .sum();
-        self.runtime
-            .providers
-            .cached_prompt_tokens
-            .saturating_sub(note_tokens)
-    }
 }

@@ -203,6 +203,30 @@ fn apply_dedicated_embed_provider(
     }
 }
 
+/// Attach reputation scoring to a `RouterProvider` when `[llm.router.reputation]` enables it.
+///
+/// Only the EMA and Thompson orderings read reputation; the other strategies ignore the section.
+fn apply_reputation(router: RouterProvider, config: &Config) -> RouterProvider {
+    let Some(reputation) = enabled_reputation(config) else {
+        return router;
+    };
+    router.with_reputation(
+        reputation.decay_factor.get(),
+        reputation.weight.get(),
+        reputation.min_observations,
+        reputation.state_path.as_deref().map(std::path::Path::new),
+    )
+}
+
+fn enabled_reputation(config: &Config) -> Option<&zeph_config::providers::ReputationConfig> {
+    config
+        .llm
+        .router
+        .as_ref()
+        .and_then(|r| r.reputation.as_ref())
+        .filter(|r| r.enabled)
+}
+
 /// Apply ASI and `quality_gate` configuration to a `RouterProvider` from `[llm.routing]` config.
 fn apply_routing_signals(router: RouterProvider, config: &Config) -> RouterProvider {
     let router_cfg = config.llm.router.as_ref();
@@ -435,12 +459,25 @@ fn create_provider_from_pool(config: &Config) -> Result<AnyProvider, BootstrapEr
         )));
     }
 
+    if enabled_reputation(config).is_some()
+        && !matches!(
+            config.llm.routing,
+            LlmRoutingStrategy::Ema | LlmRoutingStrategy::Thompson
+        )
+    {
+        tracing::warn!(
+            routing = ?config.llm.routing,
+            "[llm.router.reputation] is enabled but only the ema and thompson strategies use it"
+        );
+    }
+
     match config.llm.routing {
         LlmRoutingStrategy::Ema => {
             let providers = build_all_pool_providers(pool, config)?;
             let alpha = config.llm.router_ema_alpha.get();
             let router =
                 RouterProvider::new(providers).with_ema(alpha, config.llm.router_reorder_interval);
+            let router = apply_reputation(router, config);
             let router = apply_coe(router, config);
             let router = apply_dedicated_embed_provider(router, pool, config);
             Ok(AnyProvider::Router(Box::new(apply_routing_signals(
@@ -456,6 +493,7 @@ fn create_provider_from_pool(config: &Config) -> Result<AnyProvider, BootstrapEr
                 .and_then(|r| r.thompson_state_path.as_deref())
                 .map(std::path::Path::new);
             let router = RouterProvider::new(providers).with_thompson(state_path);
+            let router = apply_reputation(router, config);
             let router = apply_coe(router, config);
             let router = apply_dedicated_embed_provider(router, pool, config);
             Ok(AnyProvider::Router(Box::new(apply_routing_signals(
@@ -1052,6 +1090,51 @@ mod tests {
     }
 
     // ── apply_dedicated_embed_provider / embed routing (#5859) ────────────────
+
+    #[tokio::test]
+    async fn configured_reputation_reaches_the_router() {
+        use zeph_core::config::LlmRoutingStrategy;
+        use zeph_llm::router::QualityTarget;
+
+        for routing in [LlmRoutingStrategy::Ema, LlmRoutingStrategy::Thompson] {
+            for enabled in [true, false] {
+                let dir = tempfile::tempdir().unwrap();
+                let state = dir.path().join("reputation.json");
+                let mut config = Config::load(Path::new("/nonexistent")).unwrap();
+                config.llm.routing = routing;
+                let mut router: zeph_config::RouterConfig = toml::from_str("").unwrap();
+                router.thompson_state_path = Some(
+                    dir.path()
+                        .join("thompson.json")
+                        .to_string_lossy()
+                        .into_owned(),
+                );
+                router.reputation = Some(
+                    toml::from_str(&format!(
+                        "enabled = {enabled}\nstate_path = '{}'",
+                        state.display()
+                    ))
+                    .unwrap(),
+                );
+                config.llm.router = Some(router);
+                config.llm.providers = vec![ProviderEntry {
+                    provider_type: ProviderKind::Ollama,
+                    name: Some("chat".into()),
+                    model: Some("qwen3:8b".into()),
+                    ..ProviderEntry::default()
+                }];
+
+                let provider = super::create_provider_from_pool(&config).unwrap();
+                provider.record_quality_outcome(QualityTarget::Provider("chat"), false);
+                provider.save_router_state().await;
+
+                assert_eq!(state.exists(), enabled, "{routing:?} enabled={enabled}");
+                if enabled {
+                    assert!(std::fs::read_to_string(&state).unwrap().contains("chat"));
+                }
+            }
+        }
+    }
 
     /// End-to-end regression for #5859 symptom 1: `build_all_pool_providers` excludes
     /// `embed = true` entries from the router's chat pool, so without

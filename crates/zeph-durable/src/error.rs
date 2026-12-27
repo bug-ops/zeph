@@ -69,6 +69,15 @@ pub enum DurableError {
     #[error("control-entry integrity check failed: row HMAC did not authenticate")]
     ControlIntegrity,
 
+    /// A position-derived operation was called on a context that continues an existing journal
+    /// ([`ResumeMode::Continue`](crate::ResumeMode::Continue)), where positions of earlier runs
+    /// are not reproducible.
+    #[error("durable {operation} is position-derived and unavailable when continuing a journal")]
+    PositionalUnavailable {
+        /// The rejected operation.
+        operation: &'static str,
+    },
+
     /// An execution exceeded the hard per-execution step cap and was aborted rather than allowed to
     /// grow unboundedly.
     #[error("execution exceeded the step cap of {cap} steps")]

@@ -75,7 +75,7 @@ pub(super) fn step_serve(state: &mut WizardState) -> anyhow::Result<()> {
             .default(state.serve_auth_token_vault_key.clone())
             .interact_text()?;
         println!(
-            "  (set the actual token with: zeph vault set {} <token>)",
+            "  (set the actual token with: zeph vault set {} --stdin < secret-file)",
             state.serve_auth_token_vault_key
         );
     }

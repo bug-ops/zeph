@@ -83,6 +83,8 @@ pub(crate) struct PiiScrubResult {
     pub(crate) ner_timeouts: u32,
     /// Whether the circuit breaker tripped during this call (`pii_ner_circuit_breaker_trips` increment).
     pub(crate) circuit_breaker_tripped: bool,
+    /// Duration of the NER inference that answered, if one did (`ClassifierTask::Pii` metric).
+    pub(crate) ner_latency: Option<std::time::Duration>,
 }
 
 impl SecurityState {
@@ -116,6 +118,7 @@ impl SecurityState {
                 scrubbed: false,
                 ner_timeouts: 0,
                 circuit_breaker_tripped: false,
+                ner_latency: None,
             };
         }
 
@@ -145,14 +148,17 @@ impl SecurityState {
         let mut circuit_breaker_tripped = false;
 
         #[cfg(feature = "classifiers")]
-        self.run_ner_classifier(
-            text,
-            tool_name,
-            &mut spans,
-            &mut ner_timeouts,
-            &mut circuit_breaker_tripped,
-        )
-        .await;
+        let ner_latency = self
+            .run_ner_classifier(
+                text,
+                tool_name,
+                &mut spans,
+                &mut ner_timeouts,
+                &mut circuit_breaker_tripped,
+            )
+            .await;
+        #[cfg(not(feature = "classifiers"))]
+        let ner_latency = None;
 
         let merged = merge_spans(spans);
         if merged.is_empty() {
@@ -161,6 +167,7 @@ impl SecurityState {
                 scrubbed: false,
                 ner_timeouts,
                 circuit_breaker_tripped,
+                ner_latency,
             };
         }
 
@@ -170,12 +177,14 @@ impl SecurityState {
             scrubbed: true,
             ner_timeouts,
             circuit_breaker_tripped,
+            ner_latency,
         }
     }
 
     /// Run the NER classifier backend and append any detected spans.
     ///
-    /// Updates `ner_timeouts` and `circuit_breaker_tripped` accumulators in place.
+    /// Updates `ner_timeouts` and `circuit_breaker_tripped` accumulators in place and returns how
+    /// long an answered inference took.
     /// No-op when the circuit breaker is already tripped or no backend is configured.
     ///
     /// Callers are responsible for excluding any Zeph-generated (non-command-output) text
@@ -186,6 +195,7 @@ impl SecurityState {
     /// the rest of `bash`/`shell` output is genuine command output that can legitimately
     /// contain real PII and must still be fully scanned here.
     #[cfg(feature = "classifiers")]
+    #[tracing::instrument(name = "core.security.pii_ner", skip_all, level = "debug")]
     async fn run_ner_classifier(
         &mut self,
         text: &str,
@@ -193,26 +203,26 @@ impl SecurityState {
         spans: &mut Vec<zeph_sanitizer::pii::PiiSpan>,
         ner_timeouts: &mut u32,
         circuit_breaker_tripped: &mut bool,
-    ) {
+    ) -> Option<std::time::Duration> {
         use zeph_sanitizer::pii::build_char_to_byte_map;
 
-        let Some(ref backend) = self.pii_ner_backend else {
-            return;
-        };
+        let backend = self.pii_ner_backend.as_ref()?;
 
         if self.pii_ner_tripped {
             tracing::debug!(tool = %tool_name, "PII NER circuit breaker open, regex only");
-            return;
+            return None;
         }
 
         let timeout_ms = self.pii_ner_timeout_ms;
         let ner_input = truncate_to_bytes_ref(text, self.pii_ner_max_bytes);
-        match tokio::time::timeout(
+        let started = std::time::Instant::now();
+        let outcome = tokio::time::timeout(
             std::time::Duration::from_millis(timeout_ms),
             backend.classify(ner_input),
         )
-        .await
-        {
+        .await;
+        let latency = matches!(outcome, Ok(Ok(_))).then(|| started.elapsed());
+        match outcome {
             Ok(Ok(result)) if result.is_positive => {
                 let char_to_byte = build_char_to_byte_map(ner_input);
                 for ner_span in &result.spans {
@@ -270,6 +280,7 @@ impl SecurityState {
                 }
             }
         }
+        latency
     }
 
     /// Run the guardrail filter against a tool output body. Returns the body (possibly replaced).
@@ -427,7 +438,7 @@ mod tests {
     #[tokio::test]
     async fn allowlist_never_drops_a_regex_span() {
         assert_eq!(
-            scrub_allowing("mail a@b.io", vec![(5, 11)], &["a@b.io"]).await,
+            scrub_allowing("mail ab@b.io", vec![(5, 12)], &["ab@b.io"]).await,
             "mail [PII:email]"
         );
     }

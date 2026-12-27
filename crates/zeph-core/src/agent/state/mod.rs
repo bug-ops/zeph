@@ -1055,6 +1055,14 @@ impl Default for ToolState {
     }
 }
 
+/// A durable sub-agent run whose result is not delivered yet (spec-064 §P4).
+pub(crate) struct DurableSubagentRun {
+    /// The execution context that opened the run's promise.
+    pub(crate) ctx: std::sync::Arc<zeph_durable::DurableContext>,
+    /// The promise to claim on delivery.
+    pub(crate) promise_id: zeph_durable::PromiseId,
+}
+
 /// Groups per-session I/O and policy state.
 #[expect(
     clippy::struct_excessive_bools,
@@ -1126,12 +1134,9 @@ pub(crate) struct SessionState {
     /// When `true` and `durable_ctx` is `Some`, sub-agent spawns are wrapped in a durable
     /// promise so a resumed parent can replay the child result without re-running the child.
     pub(crate) durable_subagent: bool,
-    /// Set to `true` for the duration of a turn whose LLM step was replayed from the journal.
-    ///
-    /// Used by `process_single_native_turn` to suppress re-printing already-emitted assistant
-    /// output (spec-064 §INV-001 §15 `RuntimeLayer` double-print suppression). Cleared at the
-    /// start of each turn.
-    pub(crate) durable_turn_replayed: bool,
+    /// Durable promises of sub-agent runs whose result is not delivered yet, keyed by task id
+    /// (spec-064 §P4). Survives a conversation switch: each run keeps its own execution context.
+    pub(crate) durable_subagent_runs: std::collections::HashMap<String, DurableSubagentRun>,
     /// `DurableConfig`/db url/cipher stashed cheaply (no I/O) by
     /// `AgentBuilder::with_durable_agent_turns` when `[durable] enabled = true` and
     /// `agent_turns = true`. Consumed by `ensure_session_durable_ctx` to lazily open the backend
@@ -1868,7 +1873,7 @@ impl SessionState {
             owner_key: persistence::DEFAULT_OWNER_KEY.to_owned(),
             durable_ctx: None,
             durable_subagent: false,
-            durable_turn_replayed: false,
+            durable_subagent_runs: std::collections::HashMap::new(),
             durable_agent_turns_config: None,
             durable_agent_turns_db_url: None,
             durable_agent_turns_sqlite_path: None,

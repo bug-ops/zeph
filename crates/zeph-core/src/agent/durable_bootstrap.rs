@@ -313,10 +313,27 @@ impl<C: Channel> Agent<C> {
             }
         };
 
+        // Past turns are never re-driven, so an existing journal is continued, not replayed (#7557).
+        let mode = if is_resume {
+            match local_backend.next_step_id(exec_id).await {
+                Ok(from) => zeph_durable::ResumeMode::Continue { from },
+                Err(e) => {
+                    tracing::warn!(
+                        error = %e,
+                        "durable agent_turns: cannot read the journal position; degrading to \
+                         non-durable"
+                    );
+                    return;
+                }
+            }
+        } else {
+            zeph_durable::ResumeMode::Fresh
+        };
+
         let ctx = zeph_durable::DurableContext::new(
             exec_id,
             zeph_durable::ExecutionKind::AgentTurn,
-            is_resume,
+            mode,
             backend,
             writer.clone(),
             &cfg,
@@ -454,6 +471,66 @@ mod tests {
             names.contains(&RETENTION_TASK_NAME.to_owned()),
             "expected {RETENTION_TASK_NAME:?} among supervised tasks, got {names:?}"
         );
+    }
+
+    /// #7557: a restarted process must append to the conversation's journal, not replay the
+    /// unrelated entries an earlier process wrote there.
+    #[tokio::test]
+    async fn restarted_process_journals_llm_calls_at_new_steps() {
+        async fn run_one_llm_call(db_url: &str, history: &str) {
+            let mut agent = agent_with_conversation();
+            agent.services.session.durable_agent_turns_config = Some(zeph_config::DurableConfig {
+                enabled: true,
+                agent_turns: true,
+                ..zeph_config::DurableConfig::default()
+            });
+            agent.services.session.durable_agent_turns_db_url = Some(db_url.to_owned());
+            agent
+                .msg
+                .messages
+                .push(zeph_llm::provider::Message::from_legacy(
+                    zeph_llm::provider::Role::User,
+                    history,
+                ));
+            agent.recompute_prompt_tokens();
+
+            agent.call_llm_durable(&[], 0).await.unwrap();
+            agent
+                .services
+                .session
+                .durable_writer
+                .as_ref()
+                .expect("durable_writer should be populated")
+                .flush()
+                .await
+                .unwrap();
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let db_url = dir.path().join("durable.db").to_string_lossy().into_owned();
+
+        Box::pin(run_one_llm_call(&db_url, "hi")).await;
+        Box::pin(run_one_llm_call(
+            &db_url,
+            "a much longer history than the first process had",
+        ))
+        .await;
+
+        let backend = zeph_durable::LocalBackend::open(&db_url, 1_048_576)
+            .await
+            .unwrap();
+        let summaries = backend.list_executions(None, None, 10).await.unwrap();
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(summaries[0].status, zeph_durable::ExecutionStatus::Running);
+        let results: Vec<u32> = backend
+            .read_execution_redacted(summaries[0].execution_id)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.entry_kind == "step_result")
+            .map(|e| e.step_id.value())
+            .collect();
+        assert_eq!(results, vec![0, 1], "each process must record its own step");
     }
 
     /// #6451 regression (critic finding 2): agent replay is one of the three runtime read

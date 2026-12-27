@@ -27,7 +27,7 @@ Manages the full lifecycle of sub-agents: loading YAML definitions from disk, sp
 | `resolve` | Definition discovery and 4-level priority resolution (CLI > project > user > config) |
 | `command` | `AgentsCommand` enum driving `/agent` and `zeph agents` CLI subcommands |
 | `fleet` | `FleetRegistry`, `SharedFleetRegistry`, `FleetSessionInfo`, `FleetSessionStatus` — live registry of running sub-agent sessions |
-| `durable` | `DurableResolverSeat`, `SubagentResult`, `make_durable_promise`/`resolve_durable_promise`/`await_durable_subagent` — durable promises for crash-resumable spawns via `zeph-durable` |
+| `durable` | `DurableResolverSeat`, `SubagentResult`, `DurableSpawn`, `make_durable_promise`/`resolve_durable_promise`/`await_durable_subagent` — durable promises for crash-resumable spawns via `zeph-durable` |
 | `cwd_guard` | `CwdLock` — process-wide working-directory lock for sub-agents that run without a dedicated worktree |
 | `budget` | `SessionSpawnBudget` — session-wide cumulative spawn counter behind `max_spawns_per_session` (see [Session-wide spawn cap](#session-wide-spawn-cap)) |
 

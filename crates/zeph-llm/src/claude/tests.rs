@@ -4566,6 +4566,43 @@ async fn rejected_speed_parameter_latches_and_retries_once_without_it() {
     );
 }
 
+#[tokio::test]
+async fn structured_call_drops_rejected_speed_on_retry() {
+    use wiremock::matchers::{body_partial_json, method, path};
+    use wiremock::{Mock, MockServer};
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .and(body_partial_json(serde_json::json!({"speed": "fast"})))
+        .respond_with(error_400("speed: fast mode is not available"))
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(crate::testing::claude_messages_response(
+            r#"{"value":"ok"}"#,
+        ))
+        .with_priority(2)
+        .mount(&server)
+        .await;
+
+    let provider = ClaudeProvider::new("k".into(), "claude-fable-5-2".into(), 1024)
+        .with_api_url(format!("{}/v1/messages", server.uri()))
+        .with_speed(zeph_config::ServiceSpeed::Fast);
+    let out: TypedOut = provider
+        .chat_typed(&[Message::from_legacy(Role::User, "go")])
+        .await
+        .expect("retry without speed must succeed");
+    assert_eq!(out.value, "ok");
+
+    let reqs = server.received_requests().await.unwrap();
+    assert_eq!(reqs.len(), 2);
+    let second: serde_json::Value = serde_json::from_slice(&reqs[1].body).unwrap();
+    assert!(second.get("speed").is_none());
+}
+
 #[test]
 fn speed_rejection_is_anchored_to_the_root_field() {
     use super::beta::names_rejected_speed;
