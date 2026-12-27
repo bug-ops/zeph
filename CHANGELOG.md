@@ -8,12 +8,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
-- `acp`: **BREAKING:** `PromptResponse.usage` is removed (agent-client-protocol 5.10.0); token counts are sent as `token_usage` updates to clients that advertise `session.tokenUsage`. (#7362)
-- `tools`: **BREAKING:** shell rollback reports written directories and shell-expanded targets, and `snapshot_required` refuses them; a mentioned directory no longer drops the snapshot. (#7532, #7533, #7535)
-- `tools`: **BREAKING:** in a write command, an existing directory (including `.`) or `~` path named to a command not known to leave it alone (`rsync`, `tar -C`) is reported, and refused under `snapshot_required`. (#7533)
-- `llm`: `[llm.router.reputation]` is now applied to `ema` and `thompson` routing; it was ignored before. (#7542)
-- `durable`: **BREAKING:** `DurableContext::new` takes `ResumeMode` and sub-agent promises are keyed by spawn request; `try_replay_durable_subagent` is removed. (#7557)
-- `ci`: clippy also runs on macOS and Windows. (#7563)
+- `acp`: **BREAKING:** `PromptResponse.usage` is removed (agent-client-protocol 5.10.0); token counts are sent as `token_usage` updates to clients that advertise `session.tokenUsage`. (#7362) (#7581)
+- `tools`: **BREAKING:** shell rollback reports written directories and shell-expanded targets, and `snapshot_required` refuses them; a mentioned directory no longer drops the snapshot. (#7532, #7533, #7535) (#7581)
+- `tools`: **BREAKING:** in a write command, an existing directory (including `.`) or `~` path named to a command not known to leave it alone (`rsync`, `tar -C`) is reported, and refused under `snapshot_required`. (#7533) (#7581)
+- `llm`: `[llm.router.reputation]` is now applied to `ema` and `thompson` routing; it was ignored before. (#7542) (#7581)
+- `durable`: **BREAKING:** `DurableContext::new` takes `ResumeMode` and sub-agent promises are keyed by spawn request; `try_replay_durable_subagent` is removed. (#7557) (#7581)
+- `ci`: clippy also runs on macOS and Windows. (#7563) (#7581)
 - `vault`: **BREAKING:** unmigrated x25519 vaults are read-only; OAuth login and refresh, `durable rotate-key` and `seal-integrity` fail until `zeph vault migrate-pq`; `AgeVaultProvider::remove_secret_mut` returns `Result<bool, _>`. (#7290) (#7555)
 - `classifiers`: **BREAKING:** `pii_enabled = false` now turns NER off (default `true`); `migrate-config` removes a wizard-written `false` once, so set it again afterwards to keep NER off. (#7516) (#7555)
 - `config`: **BREAKING:** float settings that are NaN, infinite or out of range fail at load and public fields use bounded types; an invalid float environment override is ignored with a warning. (#7255) (#7555)
@@ -32,17 +32,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
-- `durable`: agent turns no longer diverge after a restart or replay another spawn's sub-agent result. (#7557)
-- `tools`: shell rollback reads `$'...'`, expands `~` in written paths, and does not trust the directory in loops or functions that change it. (#7529, #7534, #7530)
-- `tools`: the `not covered by rollback` warning names files from the working directory, so path redaction no longer hides them. (#7556)
-- `llm`: Claude typed and structured calls no longer resend `speed: fast` after the API rejects it. (#7528)
-- `classifiers`: NER PII calls record latency metrics. (#7539)
-- `llm`: an empty cached model list no longer makes `/model <id>` reject every model. (#7545)
-- `init`: setup hints store secrets with `vault set --stdin` and never print a secret value. (#7552)
-- `init`: durable execution stays disabled when `ZEPH_DURABLE_KEY` cannot be provided. (#7558)
-- `commands`: fleet goal truncation counts characters. (#7543)
-- `config`: changes made right after a file watch starts on macOS are no longer reported late (notify 9.0.1). (#7541)
-- `book`: the documented Gemini `base_url` no longer includes `/v1beta`. (#7559)
+- `durable`: agent turns no longer diverge after a restart or replay another spawn's sub-agent result. (#7557) (#7581)
+- `tools`: shell rollback reads `$'...'`, expands `~` in written paths, and does not trust the directory in loops or functions that change it. (#7529, #7534, #7530) (#7581)
+- `tools`: the `not covered by rollback` warning names files from the working directory, so path redaction no longer hides them. (#7556) (#7581)
+- `llm`: Claude typed and structured calls no longer resend `speed: fast` after the API rejects it. (#7528) (#7581)
+- `classifiers`: NER PII calls record latency metrics. (#7539) (#7581)
+- `llm`: an empty cached model list no longer makes `/model <id>` reject every model. (#7545) (#7581)
+- `init`: setup hints store secrets with `vault set --stdin` and never print a secret value. (#7552) (#7581)
+- `init`: durable execution stays disabled when `ZEPH_DURABLE_KEY` cannot be provided. (#7558) (#7581)
+- `commands`: fleet goal truncation counts characters. (#7543) (#7581)
+- `config`: changes made right after a file watch starts on macOS are no longer reported late (notify 9.0.1). (#7541) (#7581)
+- `book`: the documented Gemini `base_url` no longer includes `/v1beta`. (#7559) (#7581)
 - `classifiers`: `pii_ner_allowlist` and `pii_model_sha256` apply to NER detection of tool output; NER spans use character offsets. (#7516) (#7555)
 - `goals`: **BREAKING:** ACP and `serve` turns count toward the active goal and its budget, and its text enters their prompts. (#7523) (#7555)
 - CLI and TUI save agent state for up to 5 s when stopped by `SIGTERM`/`SIGHUP`; `zeph init` restores the terminal when stopped at a prompt and continues past a read-only vault. (#7513, #7522) (#7555)
@@ -60,7 +60,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
-- `acp`: `session/options` and initial `configOptions` on session setup. (#7362)
+- `acp`: `session/options` and initial `configOptions` on session setup. (#7362) (#7581)
 - `vault set KEY --stdin`. (#7518) (#7555)
 - `zeph bench skill-state`, an A/B harness for skill execution state. (#6879) (#7555)
 - `vault`: new vaults use the post-quantum ML-KEM-768 + X25519 recipient; `zeph vault migrate-pq` and a `vault.key_wrap` doctor check for existing ones. **BREAKING:** older releases cannot read them, and every non-comment key file line must be an age identity. (#7266) (#7317)
