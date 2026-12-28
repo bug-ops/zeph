@@ -24,7 +24,6 @@ blake3.workspace = true
 bytes.workspace = true
 metrics.workspace = true
 rand.workspace = true
-rustix = { workspace = true, features = ["fs", "std"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 thiserror.workspace = true
@@ -35,6 +34,9 @@ zeph-common.workspace = true
 zeph-config.workspace = true
 zeph-db.workspace = true
 zeroize.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true, features = ["fs", "std"] }
 
 [dev-dependencies]
 bytes.workspace = true

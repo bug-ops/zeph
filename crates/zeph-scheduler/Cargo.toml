@@ -21,7 +21,6 @@ default = ["sqlite"]
 chrono = { workspace = true, features = ["std", "clock"] }
 cron.workspace = true
 reqwest = { workspace = true, features = ["json", "rustls"] }
-rustix = { workspace = true, features = ["fs", "process", "std"] }
 semver.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
@@ -33,6 +32,9 @@ zeph-config.workspace = true
 zeph-db.workspace = true
 zeph-durable.workspace = true
 # See https://github.com/bug-ops/zeph (workspace dependencies only contain versions)
+
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true, features = ["fs", "process", "std"] }
 
 [dev-dependencies]
 sqlx = { workspace = true, features = ["runtime-tokio", "tls-rustls-aws-lc-rs", "sqlite"] }

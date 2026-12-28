@@ -20,7 +20,6 @@ postgres = ["zeph-db/postgres"]
 test-utils = ["dep:testcontainers", "dep:testcontainers-modules", "postgres"]
 
 [dependencies]
-rustix = { workspace = true, features = ["fs", "std"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 sqlx = { workspace = true, features = ["macros"] }
@@ -41,6 +40,9 @@ testcontainers = { workspace = true, features = ["aws-lc-rs", "watchdog"], optio
 
 [target.'cfg(windows)'.dependencies]
 testcontainers = { workspace = true, features = ["aws-lc-rs"], optional = true }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true, features = ["fs", "std"] }
 
 [dev-dependencies]
 serial_test.workspace = true

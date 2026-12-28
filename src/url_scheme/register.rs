@@ -572,23 +572,39 @@ fn lsregister_with_timeout(args: &[&str]) -> anyhow::Result<bool> {
 // ── Windows ──────────────────────────────────────────────────────────────────
 
 #[cfg(target_os = "windows")]
+fn run_reg(args: &[&str]) -> anyhow::Result<()> {
+    let status = std::process::Command::new("reg")
+        .args(args)
+        .status()
+        .map_err(|e| anyhow::anyhow!("reg.exe failed: {e}"))?;
+    if !status.success() {
+        anyhow::bail!("reg.exe exited with status {status}");
+    }
+    Ok(())
+}
+
+/// The executable that the command line in the output of `reg query` starts.
+#[cfg(target_os = "windows")]
+fn registered_exe(query_output: &str) -> &str {
+    let command = query_output
+        .lines()
+        .find(|l| l.contains("REG_SZ"))
+        .and_then(|l| l.split("REG_SZ").nth(1))
+        .map_or("<unknown>", str::trim);
+    command
+        .trim_start_matches('"')
+        .split('"')
+        .next()
+        .unwrap_or(command)
+}
+
+#[cfg(target_os = "windows")]
 fn register_windows(exe_str: &str) -> anyhow::Result<()> {
     // Use reg.exe to avoid pulling in the winreg crate for this v1 implementation.
     // The Windows approach for v1 is to shell out to reg.exe (always present on Windows).
     let base = "HKCU\\Software\\Classes\\zeph";
     let cmd_key = format!("{base}\\shell\\open\\command");
     let cmd_value = format!("\"{exe_str}\" url-open \"%1\"");
-
-    fn run_reg(args: &[&str]) -> anyhow::Result<()> {
-        let status = std::process::Command::new("reg")
-            .args(args)
-            .status()
-            .map_err(|e| anyhow::anyhow!("reg.exe failed: {e}"))?;
-        if !status.success() {
-            anyhow::bail!("reg.exe exited with status {status}");
-        }
-        Ok(())
-    }
 
     run_reg(&["add", base, "/ve", "/d", "URL:Zeph Protocol", "/f"])?;
     run_reg(&["add", base, "/v", "URL Protocol", "/d", "", "/f"])?;
@@ -623,18 +639,7 @@ fn status_windows(current_exe: Option<&std::path::Path>) -> bool {
     match output {
         Ok(o) if o.status.success() => {
             let text = String::from_utf8_lossy(&o.stdout);
-            // Extract the default value from reg.exe output.
-            let registered_cmd = text
-                .lines()
-                .find(|l| l.contains("REG_SZ"))
-                .and_then(|l| l.splitn(3, "REG_SZ").nth(1))
-                .map(str::trim)
-                .unwrap_or("<unknown>");
-            let registered_exe = registered_cmd
-                .trim_start_matches('"')
-                .split('"')
-                .next()
-                .unwrap_or(registered_cmd);
+            let registered_exe = registered_exe(&text);
             let registered_path = std::path::Path::new(registered_exe);
             let binary_missing = !registered_path.exists();
             if let Some(current) = current_exe {
@@ -678,30 +683,20 @@ fn scheme_status_windows(current_exe: Option<&std::path::Path>) -> SchemeStatus 
     match output {
         Ok(o) if o.status.success() => {
             let text = String::from_utf8_lossy(&o.stdout);
-            let registered_cmd = text
-                .lines()
-                .find(|l| l.contains("REG_SZ"))
-                .and_then(|l| l.splitn(3, "REG_SZ").nth(1))
-                .map(str::trim)
-                .unwrap_or("<unknown>");
-            let registered_exe = registered_cmd
-                .trim_start_matches('"')
-                .split('"')
-                .next()
-                .unwrap_or(registered_cmd);
+            let registered_exe = registered_exe(&text);
             let registered_path = std::path::Path::new(registered_exe);
             if !registered_path.exists() {
                 return SchemeStatus::Stale(format!(
                     "registered binary not found on disk: {registered_exe}"
                 ));
             }
-            if let Some(current) = current_exe {
-                if current != registered_path {
-                    return SchemeStatus::Stale(format!(
-                        "registered: {registered_exe}, current: {}",
-                        current.display()
-                    ));
-                }
+            if let Some(current) = current_exe
+                && current != registered_path
+            {
+                return SchemeStatus::Stale(format!(
+                    "registered: {registered_exe}, current: {}",
+                    current.display()
+                ));
             }
             SchemeStatus::Ok
         }

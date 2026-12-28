@@ -2808,54 +2808,22 @@ async fn delete_session_cross_owner_fails() {
 #[tokio::test(flavor = "current_thread")]
 async fn fork_session_cross_owner_fails() {
     let local = tokio::task::LocalSet::new();
-    local
-        .run_until(async {
-            let workdir = temp_workdir();
-            let db_dir = tempfile::tempdir().expect("failed to create temp db dir");
-            let sqlite_path = db_dir
-                .path()
-                .join("acp-owner-fork-test.db")
-                .to_string_lossy()
-                .into_owned();
+    Box::pin(local.run_until(async {
+        let workdir = temp_workdir();
+        let db_dir = tempfile::tempdir().expect("failed to create temp db dir");
+        let sqlite_path = db_dir
+            .path()
+            .join("acp-owner-fork-test.db")
+            .to_string_lossy()
+            .into_owned();
 
-            let session_id = {
-                let (sw, sr, cw, cr) = duplex_pair();
-                let config = AcpServerConfig {
-                    sqlite_path: Some(sqlite_path.clone()),
-                    ..test_config("test-agent")
-                };
-                let server_fut =
-                    serve_connection(noop_spawner(), config, sw, sr, "alice".to_owned());
-                let client_fut =
-                    acp::Client
-                        .v1()
-                        .connect_with(acp::ByteStreams::new(cw, cr), async |cx| {
-                            cx.send_request(acp::v1::schema::InitializeRequest::new(
-                                acp::schema::ProtocolVersion::LATEST,
-                            ))
-                            .block_task()
-                            .await?;
-                            let session_id = cx
-                                .send_request(acp::v1::schema::NewSessionRequest::new(
-                                    workdir.path(),
-                                ))
-                                .block_task()
-                                .await?
-                                .session_id;
-                            Ok(session_id)
-                        });
-                tokio::select! {
-                    res = server_fut => panic!("server exited before client: {res:?}"),
-                    result = client_fut => result.expect("session/new failed"),
-                }
-            };
-
+        let session_id = {
             let (sw, sr, cw, cr) = duplex_pair();
             let config = AcpServerConfig {
                 sqlite_path: Some(sqlite_path.clone()),
                 ..test_config("test-agent")
             };
-            let server_fut = serve_connection(noop_spawner(), config, sw, sr, "bob".to_owned());
+            let server_fut = serve_connection(noop_spawner(), config, sw, sr, "alice".to_owned());
             let client_fut =
                 acp::Client
                     .v1()
@@ -2865,24 +2833,51 @@ async fn fork_session_cross_owner_fails() {
                         ))
                         .block_task()
                         .await?;
-                        cx.send_request(acp::v1::schema::ForkSessionRequest::new(
-                            session_id,
-                            workdir.path(),
-                        ))
-                        .block_task()
-                        .await
+                        let session_id = cx
+                            .send_request(acp::v1::schema::NewSessionRequest::new(workdir.path()))
+                            .block_task()
+                            .await?
+                            .session_id;
+                        Ok(session_id)
                     });
             tokio::select! {
                 res = server_fut => panic!("server exited before client: {res:?}"),
-                result = client_fut => {
-                    assert!(
-                        result.is_err(),
-                        "bob must not be able to fork alice's session, got: {result:?}"
-                    );
-                }
+                result = client_fut => result.expect("session/new failed"),
             }
-        })
-        .await;
+        };
+
+        let (sw, sr, cw, cr) = duplex_pair();
+        let config = AcpServerConfig {
+            sqlite_path: Some(sqlite_path.clone()),
+            ..test_config("test-agent")
+        };
+        let server_fut = serve_connection(noop_spawner(), config, sw, sr, "bob".to_owned());
+        let client_fut = acp::Client
+            .v1()
+            .connect_with(acp::ByteStreams::new(cw, cr), async |cx| {
+                cx.send_request(acp::v1::schema::InitializeRequest::new(
+                    acp::schema::ProtocolVersion::LATEST,
+                ))
+                .block_task()
+                .await?;
+                cx.send_request(acp::v1::schema::ForkSessionRequest::new(
+                    session_id,
+                    workdir.path(),
+                ))
+                .block_task()
+                .await
+            });
+        tokio::select! {
+            res = server_fut => panic!("server exited before client: {res:?}"),
+            result = client_fut => {
+                assert!(
+                    result.is_err(),
+                    "bob must not be able to fork alice's session, got: {result:?}"
+                );
+            }
+        }
+    }))
+    .await;
 }
 
 /// #6656 regression: a permission-gated tool call must not deadlock the `session/prompt`

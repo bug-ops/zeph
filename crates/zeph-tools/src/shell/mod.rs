@@ -3127,10 +3127,10 @@ pub struct ShellOutputEnvelope {
 }
 
 #[cfg_attr(
-    not(test),
+    not(all(test, unix)),
     expect(
         dead_code,
-        reason = "This helper is used only by the shell test module."
+        reason = "This helper is used only by the Unix tests of the shell module."
     )
 )]
 #[expect(
@@ -3489,10 +3489,10 @@ impl BashRun {
     }
 
     #[cfg_attr(
-        not(test),
+        not(all(test, unix)),
         expect(
             dead_code,
-            reason = "This helper is used only by the shell test module."
+            reason = "This helper is used only by the Unix tests of the shell module."
         )
     )]
     fn into_pair(self) -> (ShellOutputEnvelope, String) {

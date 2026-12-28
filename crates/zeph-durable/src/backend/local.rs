@@ -3164,13 +3164,14 @@ mod tests {
         backend.init().await.unwrap();
 
         let exec = ExecutionId::new();
-        let (is_resume, lock) = backend
-            .open_execution_exclusive(exec, ExecutionKind::AgentTurn)
-            .await
-            .unwrap();
-        assert!(!is_resume);
-        assert!(lock.is_some(), "a file-backed backend must derive a lock");
-        drop(lock);
+        {
+            let (is_resume, lock) = backend
+                .open_execution_exclusive(exec, ExecutionKind::AgentTurn)
+                .await
+                .unwrap();
+            assert!(!is_resume);
+            assert!(lock.is_some(), "a file-backed backend must derive a lock");
+        }
 
         let (is_resume, _lock) = backend
             .open_execution_exclusive(exec, ExecutionKind::AgentTurn)

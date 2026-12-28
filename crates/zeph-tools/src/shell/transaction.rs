@@ -109,10 +109,18 @@ impl FileAttributes {
         Self {}
     }
 
+    #[expect(
+        clippy::unused_self,
+        reason = "The signature matches the Unix implementation, which reads the attributes."
+    )]
     fn matches(&self, _path: &Path, _meta: &std::fs::Metadata) -> bool {
         true
     }
 
+    #[expect(
+        clippy::unused_self,
+        reason = "The signature matches the Unix implementation, which reads the attributes."
+    )]
     fn apply(
         &self,
         file: &std::fs::File,

@@ -88,14 +88,6 @@ pub(crate) enum FixTarget {
 /// It carries a path and its kind and nothing else, so a fix can never express a content or
 /// vault change.
 #[derive(Debug, Clone, PartialEq, Eq)]
-// Only read by the Unix-only `--fix` flow.
-#[cfg_attr(
-    not(unix),
-    expect(
-        dead_code,
-        reason = "The permission-fix UI is available only on Unix platforms."
-    )
-)]
 pub(crate) struct PermissionFix {
     pub path: PathBuf,
     pub target: FixTarget,

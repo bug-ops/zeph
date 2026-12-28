@@ -6275,14 +6275,15 @@ async fn harmless_commands_are_not_refused() {
 #[cfg(unix)]
 #[tokio::test]
 async fn a_mentioned_tilde_path_is_restored() {
-    // Exit code 1 rolls nothing back, which shows that the command does empty the file.
-    for (exit, expected) in [(1, ""), (2, "original")] {
+    // Exit code 1 rolls nothing back, which shows that the command does rewrite the file.
+    // The input is not empty: uutils `sort` leaves the `-o` file alone on empty input.
+    for (exit, expected) in [(1, "changed\n"), (2, "original")] {
         let (_dir, root, _) = rollback_gap_fixture();
         let executor = ShellExecutor::new(&ShellConfig {
             confirm_patterns: Vec::new(),
             ..transactional_config(&root)
         });
-        let command = format!("printf '' | sort -o ~/f >log; exit {exit}");
+        let command = format!("echo changed | sort -o ~/f >log; exit {exit}");
         let call = ToolCall {
             context: Some(
                 crate::ExecutionContext::new()
