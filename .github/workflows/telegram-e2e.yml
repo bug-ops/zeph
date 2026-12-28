@@ -75,7 +75,7 @@ jobs:
             echo "skip=false" >> "$GITHUB_OUTPUT"
           fi
 
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         if: steps.secrets-check.outputs.skip == 'false'
 
       # Cache cargo registry/git sources only (no target dir — sccache handles compilation).
@@ -96,7 +96,7 @@ jobs:
         if: steps.secrets-check.outputs.skip == 'false'
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
-          python-version: "3.15.2"
+          python-version: "3.15.3"
           cache: pip
 
       - name: Install Telethon
