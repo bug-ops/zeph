@@ -28,7 +28,7 @@ use tracing::instrument;
 use zeph_durable::DurableError;
 use zeph_durable::{
     DurableBackendEnum, DurableConfig, DurableContext, ExecutionId, ExecutionKind, Journal as _,
-    JournalWriterHandle, StepDescriptor,
+    JournalWriterHandle, ResumeMode, StepDescriptor,
 };
 
 use super::graph::{GraphId, TaskId};
@@ -163,7 +163,11 @@ fn build_budget_ctx(
     DurableContext::new(
         exec_id,
         ExecutionKind::DagRun,
-        is_resume,
+        if is_resume {
+            ResumeMode::Replay
+        } else {
+            ResumeMode::Fresh
+        },
         backend,
         writer,
         config,

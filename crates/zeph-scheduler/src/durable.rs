@@ -27,7 +27,8 @@ use tracing::Instrument as _;
 use zeph_config::DurableConfig;
 use zeph_durable::{
     DurableBackendEnum, DurableContext, DurableError, EffectIntentSubClass, ExecutionId,
-    ExecutionKind, ExecutionStatus, JournalWriterHandle, LocalBackend, StepDescriptor, StepError,
+    ExecutionKind, ExecutionStatus, JournalWriterHandle, LocalBackend, ResumeMode, StepDescriptor,
+    StepError,
 };
 
 use crate::error::SchedulerError;
@@ -182,7 +183,11 @@ where
         let ctx = DurableContext::new(
             exec_id,
             ExecutionKind::ScheduledJob,
-            is_resume,
+            if is_resume {
+                ResumeMode::Replay
+            } else {
+                ResumeMode::Fresh
+            },
             adapter.backend.clone(),
             adapter.writer.clone(),
             &adapter.config,

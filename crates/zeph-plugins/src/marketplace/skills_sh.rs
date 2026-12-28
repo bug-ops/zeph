@@ -39,7 +39,7 @@
 //! just an opaque bearer string — Zeph does not and cannot run `@vercel/oidc`'s
 //! `getVercelOidcToken()` (a Vercel-deployment-only Node API); the user is expected to obtain a
 //! token out-of-band (e.g. via the Vercel CLI) and store it with
-//! `zeph vault set <key> <token>`, referenced by `skills.registry.auth_vault_key`.
+//! `zeph vault set <key> --stdin < secret-file`, referenced by `skills.registry.auth_vault_key`.
 //!
 //! ## NOT independently verified — flagged, not guessed silently
 //!

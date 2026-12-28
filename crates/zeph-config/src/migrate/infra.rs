@@ -41,7 +41,7 @@ pub fn migrate_database_url(toml_src: &str) -> Result<MigrationResult, MigrateEr
 
     let comment = "\n# PostgreSQL connection URL (used when binary is compiled with --features postgres).\n\
          # Leave empty and store the actual URL in the vault:\n\
-         #   zeph vault set ZEPH_DATABASE_URL \"postgres://user:pass@localhost:5432/zeph\"\n\
+         #   zeph vault set ZEPH_DATABASE_URL --stdin < secret-file\n\
          # database_url = \"\"\n";
     let raw = doc.to_string();
     let output = format!("{raw}{comment}");

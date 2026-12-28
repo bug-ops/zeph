@@ -153,13 +153,12 @@ pub fn is_process_alive(pid: u32) -> bool {
         std::process::Command::new("tasklist")
             .args(["/FI", &format!("PID eq {pid}"), "/NH", "/FO", "CSV"])
             .output()
-            .map(|o| {
+            .is_ok_and(|o| {
                 let stdout = String::from_utf8_lossy(&o.stdout);
                 // tasklist outputs lines like: "process.exe","PID","..."
                 // We look for the PID appearing as a quoted field.
                 stdout.contains(&format!("\"{pid}\""))
             })
-            .unwrap_or(false)
     }
     #[cfg(not(any(unix, windows)))]
     {

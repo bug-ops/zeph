@@ -86,7 +86,9 @@ pub(crate) async fn handle_skill_command(
                     "  Note: this skill requires secrets: {}",
                     meta.requires_secrets.join(", ")
                 );
-                println!("  Run `zeph vault set ZEPH_SECRET_<NAME> <value>` for each.");
+                println!(
+                    "  Run `zeph vault set ZEPH_SECRET_<NAME> --stdin < secret-file` for each."
+                );
             }
         }
 
@@ -681,7 +683,7 @@ async fn registry_get_with(
             "  Note: this skill requires secrets: {}",
             meta.requires_secrets.join(", ")
         );
-        println!("  Run `zeph vault set ZEPH_SECRET_<NAME> <value>` for each.");
+        println!("  Run `zeph vault set ZEPH_SECRET_<NAME> --stdin < secret-file` for each.");
     }
 
     Ok(())

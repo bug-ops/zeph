@@ -22,7 +22,6 @@ use zeph_core::{ContentIsolationConfig, ContentSanitizer};
 use zeph_core::{ContentSource, ContentSourceKind};
 use zeph_tools::is_private_ip;
 
-use super::build_prompt_response;
 use super::output::TurnOutcome;
 use super::{
     DIAGNOSTICS_MIME_TYPE, OpenPrompts, ZephAcpAgentState, compute_stop_reason,
@@ -361,10 +360,8 @@ impl ZephAcpAgentState {
         let (text, attachments) = tokio::select! {
             biased;
             () = prompt.cancelled() => {
-                return Ok(build_prompt_response(
+                return Ok(acp::v1::schema::PromptResponse::new(
                     acp::v1::schema::StopReason::Cancelled,
-                    #[cfg(feature = "unstable-session-usage")]
-                    zeph_llm::provider::TokenUsage::default(),
                 ));
             }
             content = self.collect_prompt_content(&args.prompt, &session_cwd) => content?,
@@ -451,11 +448,7 @@ impl ZephAcpAgentState {
             self.maybe_generate_session_title(&args.session_id, &text);
         }
 
-        Ok(build_prompt_response(
-            stop_reason,
-            #[cfg(feature = "unstable-session-usage")]
-            outcome.usage,
-        ))
+        Ok(acp::v1::schema::PromptResponse::new(stop_reason))
     }
 
     /// Collect text and attachments from ACP content blocks.
@@ -1327,12 +1320,6 @@ mod prompt_turn_tests {
         channel.flush_chunks().await.unwrap();
         let response = queued.await.unwrap().unwrap();
         assert_eq!(response.stop_reason, acp::v1::schema::StopReason::EndTurn);
-        #[cfg(feature = "unstable-session-usage")]
-        assert_eq!(
-            response.usage.map_or(0, |usage| usage.input_tokens),
-            0,
-            "the other turn's usage is not the prompt's"
-        );
     }
 
     /// #7448: a cancel that arrives between the request and the start of its task is kept, and

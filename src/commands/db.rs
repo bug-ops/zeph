@@ -26,7 +26,7 @@ pub(crate) async fn handle_db_migrate(config_path: Option<&std::path::Path>) -> 
         anyhow::bail!(
             "postgres build requires a postgres:// or postgresql:// URL, but got: {safe:?}. \
              Set database_url in [memory] config or run: \
-             zeph vault set ZEPH_DATABASE_URL \"postgres://user:pass@localhost:5432/zeph\""
+             zeph vault set ZEPH_DATABASE_URL --stdin < secret-file"
         );
     }
     #[cfg(feature = "sqlite")]

@@ -31,7 +31,7 @@ pub enum GatewayError {
     #[error(
         "refusing to start gateway: no auth_token configured — every request would be \
          unauthenticated. Set [gateway] auth_token or store one at vault key ZEPH_GATEWAY_TOKEN \
-         (`zeph vault set ZEPH_GATEWAY_TOKEN <token>`)"
+         (`zeph vault set ZEPH_GATEWAY_TOKEN --stdin < secret-file`)"
     )]
     MissingAuthToken,
 }

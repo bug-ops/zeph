@@ -381,7 +381,7 @@ The `initialize` response includes an `auth_hint` key in its metadata map. For s
 |---------|--------|-------------|
 | `acp-http` | stable | Enables the HTTP+SSE and WebSocket transports (axum-based). Required for `post_handler`, `get_handler`, `ws_upgrade_handler`, and `router`. |
 | `unstable-session-fork` | unstable | Forwards the SDK `unstable_session_fork` gate and enables the `fork_session` ACP method. See below. |
-| `unstable-session-usage` | unstable | Enables `UsageUpdate` events — token counts (input, output, cache) sent to the IDE after each turn. See below. |
+| `unstable-session-usage` | unstable | Enables `usage_update` and `token_usage` session updates. See below. |
 | `unstable-elicitation` | unstable | Local-only gate for elicitation support (no upstream feature in SDK 5.x). |
 | `unstable-llm-providers` | unstable | Forwards the SDK `unstable_llm_providers` gate to advertise available LLM providers to the IDE. |
 | `unstable-auth-methods` | unstable | Enables the ACP auth-methods extension. |
@@ -438,13 +438,16 @@ history as `session/update` events:
 
 ### `unstable-session-usage`
 
-Enables `UsageUpdate` session events. After each agent turn `ZephAcpAgent` emits a `SessionUpdate::UsageUpdate` carrying token counts for the turn:
+Enables two `session/update` notifications after each model call:
 
-- `input_tokens` — tokens consumed from the prompt.
-- `output_tokens` — tokens produced by the model.
-- `cache_read_tokens` / `cache_write_tokens` — cache activity when the provider supports prompt caching.
+- `usage_update` — tokens in context, the context window size and the cumulative session cost.
+- `token_usage` — the tokens of that call (total, input, output, cache read and cache write). Sent only to clients that advertise `clientCapabilities.session.tokenUsage`.
 
-The IDE can use this data to display running cost estimates or token budgets without polling a separate endpoint.
+`PromptResponse` carries no usage: ACP schema 1.26 removed the field.
+
+### `session/options` (stable)
+
+The agent advertises `sessionCapabilities.options`: a client can query the modes and config options before a session exists, and pass initial `configOptions` to `session/new`, `load`, `resume` and `fork`.
 
 ### Session info update
 

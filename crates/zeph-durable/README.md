@@ -174,8 +174,10 @@ assert_eq!(cfg.max_payload_bytes, 1_048_576);
 ```
 
 A `DurableContext` wraps each unit of work in a step. A fresh run executes the closure and journals
-its result; a resumed run replays the journaled result without re-running it. The closure receives a
-`StepHandle` carrying the step's idempotency key for boundary deduplication:
+its result; a `ResumeMode::Replay` run replays the journaled result without re-running it, while
+`ResumeMode::Continue` appends new work after the journaled positions and offers `promise_keyed()`
+in place of the positional `promise()`. The closure receives a `StepHandle` carrying the step's
+idempotency key for boundary deduplication:
 
 ```rust,ignore
 use zeph_durable::{DurableContext, EffectIntentSubClass, OnAmbiguous, StepDescriptor};

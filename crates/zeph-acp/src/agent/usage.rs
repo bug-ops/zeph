@@ -4,13 +4,26 @@
 //! Token usage accounting for ACP sessions.
 //!
 //! Gated behind the `unstable-session-usage` feature. Per-turn token deltas (from
-//! `LoopbackEvent::Usage` events) are summed as [`TokenUsage`] and attached to the
-//! `PromptResponse.usage` field, while [`SessionUsageAccumulator`] tracks lifetime totals used
+//! `LoopbackEvent::Usage` events) are reported as `token_usage` session updates to clients that
+//! advertise `session.tokenUsage`, while [`SessionUsageAccumulator`] tracks lifetime totals used
 //! to populate the session-close usage summary. Isolating this type keeps the feature's
 //! surface out of the main agent dispatch logic in [`super`].
 
+use agent_client_protocol as acp;
 use zeph_common::money::Cents;
 use zeph_llm::provider::TokenUsage;
+
+/// The `token_usage` update for the tokens of one model call.
+pub(super) fn token_usage_update(call: TokenUsage) -> acp::v1::schema::TokenUsage {
+    let total = call.input.saturating_add(call.output);
+    // thought_tokens: not tracked — providers may fold them into output_tokens
+    let usage = acp::v1::schema::Usage::new(total)
+        .input_tokens(call.input)
+        .output_tokens(call.output)
+        .cached_read_tokens((call.cache_read > 0).then_some(call.cache_read))
+        .cached_write_tokens((call.cache_write > 0).then_some(call.cache_write));
+    acp::v1::schema::TokenUsage::new(usage)
+}
 
 /// Per-session token and cost totals used to populate the session-close usage summary.
 ///
@@ -38,9 +51,7 @@ impl SessionUsageAccumulator {
 
 #[cfg(test)]
 mod tests {
-    use super::{Cents, SessionUsageAccumulator, TokenUsage};
-    use crate::agent::build_prompt_response;
-    use agent_client_protocol as acp;
+    use super::{Cents, SessionUsageAccumulator, TokenUsage, token_usage_update};
 
     #[test]
     fn session_accumulator_sums_tokens_and_overwrites_cost_and_context_window() {
@@ -87,35 +98,19 @@ mod tests {
     }
 
     #[test]
-    fn build_prompt_response_attaches_usage() {
-        let turn_usage = TokenUsage {
+    fn token_usage_update_reports_counts_of_one_call() {
+        let u = token_usage_update(TokenUsage {
             input: 100,
             output: 50,
             cache_read: 10,
             cache_write: 0,
-        };
-        let resp = build_prompt_response(acp::v1::schema::StopReason::EndTurn, turn_usage);
-        let u = resp.usage.expect("usage should be set");
+        })
+        .usage;
         assert_eq!(u.total_tokens, 150);
-        assert_eq!(u.input_tokens, 100);
-        assert_eq!(u.output_tokens, 50);
-        // cache_read_tokens > 0 → field should be set
+        assert_eq!(u.input_tokens, Some(100));
+        assert_eq!(u.output_tokens, Some(50));
         assert_eq!(u.cached_read_tokens, Some(10));
-        // cache_write_tokens == 0 → field should be None
         assert_eq!(u.cached_write_tokens, None);
-        // thought_tokens not tracked for MVP
         assert_eq!(u.thought_tokens, None);
-    }
-
-    #[test]
-    fn build_prompt_response_zero_usage_still_attaches() {
-        let turn_usage = TokenUsage::default();
-        let resp = build_prompt_response(acp::v1::schema::StopReason::EndTurn, turn_usage);
-        let u = resp
-            .usage
-            .expect("usage should be set even for zero tokens");
-        assert_eq!(u.total_tokens, 0);
-        assert_eq!(u.cached_read_tokens, None);
-        assert_eq!(u.cached_write_tokens, None);
     }
 }

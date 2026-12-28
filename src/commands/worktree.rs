@@ -185,10 +185,10 @@ mod tests {
 
         let orig_cwd = std::env::current_dir().expect("current_dir");
         std::env::set_current_dir(&repo_root).expect("set_current_dir");
-        let result = super::handle_worktree_command(
+        let result = Box::pin(super::handle_worktree_command(
             WorktreeCommand::Clean { force: false },
             Some(&config_path),
-        )
+        ))
         .await;
         std::env::set_current_dir(orig_cwd).expect("restore current_dir");
         result.expect("handle_worktree_command(Clean) must succeed");
@@ -230,8 +230,11 @@ mod tests {
         f.write_all(b"[[[[invalid toml}}}").expect("write");
         let path = f.path().to_owned();
 
-        let result =
-            super::handle_worktree_command(crate::cli::WorktreeCommand::List, Some(&path)).await;
+        let result = Box::pin(super::handle_worktree_command(
+            crate::cli::WorktreeCommand::List,
+            Some(&path),
+        ))
+        .await;
 
         assert!(
             result.is_err(),

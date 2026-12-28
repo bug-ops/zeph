@@ -100,7 +100,7 @@ impl<C: Channel> Agent<C> {
                     use std::fmt::Write;
                     let _ = write!(
                         msg,
-                        "\n⚠ Missing secrets: {}. Run `zeph vault set ZEPH_SECRET_<NAME> <value>` for each.",
+                        "\n⚠ Missing secrets: {}. Run `zeph vault set ZEPH_SECRET_<NAME> --stdin < secret-file` for each.",
                         missing_secrets.join(", ")
                     );
                 }

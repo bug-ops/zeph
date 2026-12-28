@@ -1616,6 +1616,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn load_with_boundary_rejects_symlink_escape() {
         // Create two separate dirs. Place a real file in dir_b, then create a symlink in
@@ -1630,24 +1631,13 @@ mod tests {
         )
         .unwrap();
 
-        #[cfg(not(unix))]
-        {
-            // Symlink boundary test is unix-specific; skip on other platforms.
-            let _ = (dir_a, dir_b, real_file);
-            return;
-        }
-
-        #[cfg(unix)]
-        {
-            let link_path = dir_a.path().join("agent.md");
-            std::os::unix::fs::symlink(&real_file, &link_path).unwrap();
-            let boundary = std::fs::canonicalize(dir_a.path()).unwrap();
-            let err =
-                SubAgentDef::load_with_boundary(&link_path, Some(&boundary), None).unwrap_err();
-            assert_matches!(&err, SubAgentError::Parse { reason, .. } if reason.contains("escapes allowed directory boundary"),
-                "expected boundary violation error, got: {err}"
-            );
-        }
+        let link_path = dir_a.path().join("agent.md");
+        std::os::unix::fs::symlink(&real_file, &link_path).unwrap();
+        let boundary = std::fs::canonicalize(dir_a.path()).unwrap();
+        let err = SubAgentDef::load_with_boundary(&link_path, Some(&boundary), None).unwrap_err();
+        assert_matches!(&err, SubAgentError::Parse { reason, .. } if reason.contains("escapes allowed directory boundary"),
+            "expected boundary violation error, got: {err}"
+        );
     }
 
     #[test]

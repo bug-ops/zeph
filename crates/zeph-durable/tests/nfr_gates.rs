@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 
 use zeph_durable::{
     DurableBackendEnum, DurableConfig, DurableContext, EffectIntentSubClass, ExecutionId,
-    ExecutionKind, JournalWriter, LocalBackend, OnAmbiguous, StepDescriptor,
+    ExecutionKind, JournalWriter, LocalBackend, OnAmbiguous, ResumeMode, StepDescriptor,
 };
 
 fn bench_config() -> DurableConfig {
@@ -78,7 +78,7 @@ async fn nfr_de_01_exactly_once_n5_p99_le_5ms() {
         let ctx = DurableContext::new(
             exec,
             ExecutionKind::AgentTurn,
-            false,
+            ResumeMode::Fresh,
             backend,
             handle.clone(),
             &bench_config(),
@@ -144,7 +144,7 @@ async fn nfr_de_02_replay_cursor_5000_steps_le_5ms() {
     let ctx = DurableContext::new(
         exec,
         ExecutionKind::AgentTurn,
-        false,
+        ResumeMode::Fresh,
         backend.clone(),
         handle.clone(),
         &bench_config(),
@@ -167,7 +167,7 @@ async fn nfr_de_02_replay_cursor_5000_steps_le_5ms() {
     let resume_ctx = DurableContext::new(
         exec,
         ExecutionKind::AgentTurn,
-        true,
+        ResumeMode::Replay,
         backend,
         handle.clone(),
         &bench_config(),

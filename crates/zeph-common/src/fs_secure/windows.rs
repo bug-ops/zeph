@@ -216,7 +216,7 @@ fn to_verbatim(wide: &[u16]) -> Vec<u16> {
         return wide.to_vec();
     }
     let (prefix, rest) = if starts_with(r"\\") {
-        (r"\\?\UNC\", &wide[2..])
+        (r"\\?\UNC\", wide.get(2..).unwrap_or_default())
     } else {
         (r"\\?\", wide)
     };

@@ -250,24 +250,27 @@ The per-session cap keeps the first `max_servers_per_session` servers of a reque
 
 ## Session Management and Reporting
 
-### Session/Usage Reporting
+### Usage reporting
 
-Zeph reports session usage metrics to the IDE via the `SessionUpdate::UsageReport` message type. This allows IDEs to display token counts, cost estimates, and API quota usage in real-time:
+With `unstable-session-usage` (part of the `acp` feature) Zeph reports usage in two `session/update` notifications after each model call:
 
-```json
-{
-  "type": "UsageReport",
-  "session_id": "...",
-  "usage": {
-    "input_tokens": 1245,
-    "output_tokens": 387,
-    "cache_hit_tokens": 150,
-    "cost_usd": 0.015
-  }
-}
+- `usage_update` — tokens currently in context, the context window size and, when cost tracking is on, the cumulative session cost.
+- `token_usage` — the tokens of that call (total, input, output, cache read and cache write). Sent only to clients that advertise `clientCapabilities.session.tokenUsage`.
+
+`PromptResponse` no longer carries a `usage` field: ACP schema 1.26 removed it.
+
+### Session options
+
+Zeph advertises `sessionCapabilities.options`, so a client can list and preselect the [config options](#config-option-categories) before a session exists:
+
+```jsonc
+// Request: add "sessionId" to query an existing session
+{ "method": "session/options", "params": { "cwd": "/path/to/project" } }
 ```
 
-Usage is reported after each agent turn and can be aggregated by the IDE across a session. The `cache_hit_tokens` field indicates tokens served from semantic caching (when enabled).
+The response holds the `modes` and `configOptions` a session would start with. The query creates no session and connects to no MCP server. An unknown `sessionId` returns `-32002` (resource not found).
+
+`session/new`, `session/load`, `session/resume` and `session/fork` accept initial values in `configOptions`, applied in order. An entry with an unknown `configId` or a value the option does not accept is ignored; two entries with the same `configId` reject the request with `-32602`. The response always reports the values the session has.
 
 ### Session Deletion
 
@@ -306,7 +309,8 @@ Zeph advertises the following capabilities in the `initialize` response:
       "list": {},
       "fork": {},
       "resume": {},
-      "delete": {}
+      "delete": {},
+      "options": {}
     },
     "mcp_capabilities": {
       "http": true,

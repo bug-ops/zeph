@@ -893,6 +893,57 @@ fn cli_parse_vault_set_stdin() {
     ));
 }
 
+/// #7552: a hint that names a key must not have the user type its value on the command line.
+#[test]
+fn vault_set_hints_read_the_value_from_stdin() {
+    fn collect(dir: &Path, extension: &str, files: &mut Vec<PathBuf>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                collect(&path, extension, files);
+            } else if path.extension().is_some_and(|e| e == extension) {
+                files.push(path);
+            }
+        }
+    }
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut files = Vec::new();
+    collect(&root.join("src"), "rs", &mut files);
+    collect(&root.join("config"), "toml", &mut files);
+    for krate in std::fs::read_dir(root.join("crates")).unwrap() {
+        let src = krate.unwrap().path().join("src");
+        if src.is_dir() {
+            collect(&src, "rs", &mut files);
+        }
+    }
+
+    let mut offenders = Vec::new();
+    for file in &files {
+        // A string continued with a trailing backslash is one hint.
+        let source = std::fs::read_to_string(file).unwrap();
+        let joined = source
+            .split("\\\n")
+            .map(str::trim_start)
+            .collect::<String>();
+        for after in joined.split(concat!("vault ", "set ")).skip(1) {
+            let line = after.lines().next().unwrap_or_default();
+            if !line.starts_with(|c: char| c.is_ascii_uppercase() || c == '{' || c == '<') {
+                continue;
+            }
+            if !line
+                .split_whitespace()
+                .nth(1)
+                .is_some_and(|next| next.starts_with("--stdin"))
+            {
+                offenders.push(format!("{}: {line}", file.display()));
+            }
+        }
+    }
+
+    assert!(offenders.is_empty(), "{offenders:#?}");
+}
+
 #[test]
 fn cli_parse_vault_set_requires_exactly_one_value_source() {
     assert!(Cli::try_parse_from(["zeph", "vault", "set", "MY_KEY"]).is_err());

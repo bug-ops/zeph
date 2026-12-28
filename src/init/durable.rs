@@ -14,8 +14,11 @@
 //! previously-sealed payloads readable during a drain window, use `zeph durable rotate-key`
 //! (#6447) instead of this wizard step.
 
+use std::path::Path;
+
 use dialoguer::{Confirm, Input, Select};
 use zeph_core::config::DurableBackend;
+use zeph_core::vault::AgeVaultProvider;
 
 use super::WizardState;
 
@@ -31,10 +34,12 @@ fn wants_rotation(input: &str) -> bool {
 
 /// Collect durable-execution settings and generate the AEAD key when enabled.
 ///
+/// Durable execution stays disabled when startup would find no `ZEPH_DURABLE_KEY` (see
+/// [`settle_key_slot`]).
+///
 /// # Errors
 ///
-/// Returns an error if a prompt cannot be read, or if an existing `ZEPH_DURABLE_KEY` cannot be
-/// detected because the age vault exists but fails to load.
+/// Returns an error if a prompt cannot be read, or if the age vault exists but fails to load.
 pub(super) fn step_durable(state: &mut WizardState) -> anyhow::Result<()> {
     println!("== Durable Execution ==\n");
 
@@ -47,6 +52,10 @@ pub(super) fn step_durable(state: &mut WizardState) -> anyhow::Result<()> {
         println!();
         return Ok(());
     }
+
+    let Some(slot) = settle_key_slot(state, &zeph_core::vault::default_vault_dir())? else {
+        return Ok(());
+    };
 
     let backends = ["local (dedicated durable.db)", "restate (external server)"];
     let backend = Select::new()
@@ -93,32 +102,37 @@ pub(super) fn step_durable(state: &mut WizardState) -> anyhow::Result<()> {
     // A pre-existing key must be preserved by default: it is the AEAD key sealing every payload
     // already written to durable_journal, and replacing it silently orphans them all
     // irrecoverably ("replay integrity check failed: sealed payload did not authenticate", #5874).
-    if state.vault_backend == "age"
-        && vault_has_durable_key(&zeph_core::vault::default_vault_dir())?
-    {
-        println!(
-            "A ZEPH_DURABLE_KEY already exists in the age vault. Reusing it by default — \
-             replacing it here is a DESTRUCTIVE RESET (discards existing sealed payloads, no \
-             rotation window): it PERMANENTLY and IRRECOVERABLY orphans every durable payload \
-             already sealed under the old key. For a safe rotation that keeps old payloads \
-             readable during a drain window, run `zeph durable rotate-key` instead of this \
-             wizard step."
-        );
-        let confirmation: String = Input::new()
-            .with_prompt(format!(
-                "Type \"{ROTATE_CONFIRMATION_PHRASE}\" to perform the destructive reset and \
-                 discard all existing sealed payloads, or leave blank to keep the existing key"
-            ))
-            .allow_empty(true)
-            .interact_text()?;
-        if !wants_rotation(&confirmation) {
-            println!("Keeping the existing ZEPH_DURABLE_KEY.\n");
+    match slot {
+        KeySlot::Present { replaceable: false } => {
+            println!("Keeping the ZEPH_DURABLE_KEY already in the age vault.\n");
             return Ok(());
         }
-        println!(
-            "Performing destructive reset of ZEPH_DURABLE_KEY — previously sealed durable \
-             payloads will be lost."
-        );
+        KeySlot::Present { replaceable: true } => {
+            println!(
+                "A ZEPH_DURABLE_KEY already exists in the age vault. Reusing it by default — \
+                 replacing it here is a DESTRUCTIVE RESET (discards existing sealed payloads, no \
+                 rotation window): it PERMANENTLY and IRRECOVERABLY orphans every durable payload \
+                 already sealed under the old key. For a safe rotation that keeps old payloads \
+                 readable during a drain window, run `zeph durable rotate-key` instead of this \
+                 wizard step."
+            );
+            let confirmation: String = Input::new()
+                .with_prompt(format!(
+                    "Type \"{ROTATE_CONFIRMATION_PHRASE}\" to perform the destructive reset and \
+                     discard all existing sealed payloads, or leave blank to keep the existing key"
+                ))
+                .allow_empty(true)
+                .interact_text()?;
+            if !wants_rotation(&confirmation) {
+                println!("Keeping the existing ZEPH_DURABLE_KEY.\n");
+                return Ok(());
+            }
+            println!(
+                "Performing destructive reset of ZEPH_DURABLE_KEY — previously sealed durable \
+                 payloads will be lost."
+            );
+        }
+        KeySlot::Empty => {}
     }
 
     state.durable_key_b64 = Some(zeph_core::durable::generate_durable_key_b64());
@@ -127,30 +141,70 @@ pub(super) fn step_durable(state: &mut WizardState) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Whether the age vault under `dir` already holds a `ZEPH_DURABLE_KEY` entry.
-///
-/// Returns `false` when the vault has not been initialized yet, in which case there is nothing
-/// to preserve and a fresh key is safe to generate.
+/// A vault that startup can take `ZEPH_DURABLE_KEY` from.
+#[derive(Debug, PartialEq, Eq)]
+enum KeySlot {
+    /// No key yet, and the wizard can store one.
+    Empty,
+    /// A key exists; the wizard may replace it only when it can write the vault.
+    Present { replaceable: bool },
+}
+
+/// Find the [`KeySlot`] in the age vault under `dir`, which startup reads whatever the secrets
+/// backend is. Without one, disables durable execution in `state` and says why: the written
+/// config could not start.
 ///
 /// # Errors
 ///
-/// Returns an error if the vault exists but cannot be loaded (corrupt file, wrong key, etc.).
-fn vault_has_durable_key(dir: &std::path::Path) -> anyhow::Result<bool> {
+/// Returns an error if the age backend is selected and the vault fails to load.
+fn settle_key_slot(state: &mut WizardState, dir: &Path) -> anyhow::Result<Option<KeySlot>> {
+    let age = state.vault_backend == "age";
+    let no_age = "the key lives in the age vault; select the age secrets backend";
     let key_path = dir.join("vault-key.txt");
     let vault_path = dir.join("secrets.age");
-    if !key_path.exists() || !vault_path.exists() {
-        return Ok(false);
+
+    let slot = match (key_path.exists(), vault_path.exists()) {
+        (false, false) if age => Ok(KeySlot::Empty),
+        (false, false) => Err(no_age.to_owned()),
+        (true, true) => match AgeVaultProvider::load(&key_path, &vault_path) {
+            Ok(provider) => {
+                let writable = provider.ensure_writable();
+                if provider.list_keys().contains(&"ZEPH_DURABLE_KEY") {
+                    Ok(KeySlot::Present {
+                        replaceable: age && writable.is_ok(),
+                    })
+                } else if age {
+                    writable.map(|()| KeySlot::Empty).map_err(|e| e.to_string())
+                } else {
+                    Err(no_age.to_owned())
+                }
+            }
+            Err(e) if age => anyhow::bail!("failed to load age vault: {e}"),
+            Err(e) => Err(format!("failed to load age vault: {e}")),
+        },
+        _ => Err(format!(
+            "{} holds only one of vault-key.txt and secrets.age",
+            dir.display()
+        )),
+    };
+
+    match slot {
+        Ok(slot) => Ok(Some(slot)),
+        Err(reason) => {
+            println!(
+                "Durable execution stays disabled: startup would find no ZEPH_DURABLE_KEY \
+                 ({reason}). Run `zeph init` again once the key can be stored.\n"
+            );
+            state.durable.enabled = false;
+            Ok(None)
+        }
     }
-    let provider = zeph_core::vault::AgeVaultProvider::load(&key_path, &vault_path)
-        .map_err(|e| anyhow::anyhow!("failed to load age vault: {e}"))?;
-    Ok(provider.list_keys().contains(&"ZEPH_DURABLE_KEY"))
 }
 
 /// Store the generated `ZEPH_DURABLE_KEY` in the age vault (INV-5 / vault contract spec-038).
 ///
 /// Initializes the vault if it does not yet exist. A no-op unless durable execution is enabled with
-/// a generated key. When the `env` secrets backend is selected, prints guidance instead of writing,
-/// since the durable key must live in the age vault.
+/// a generated key, which [`step_durable`] does only for the age backend.
 ///
 /// # Errors
 ///
@@ -162,14 +216,6 @@ pub(super) fn store_durable_key(state: &WizardState) -> anyhow::Result<()> {
     if !state.durable.enabled {
         return Ok(());
     }
-    if state.vault_backend != "age" {
-        println!(
-            "Durable execution stores its AEAD key in the age vault. Re-run `zeph --init` with the \
-             age backend, then the key will be stored automatically."
-        );
-        return Ok(());
-    }
-
     let dir = zeph_core::vault::default_vault_dir();
     let key_path = dir.join("vault-key.txt");
     let vault_path = dir.join("secrets.age");
@@ -183,10 +229,10 @@ pub(super) fn store_durable_key(state: &WizardState) -> anyhow::Result<()> {
         // wizard failure for the alternative of silently destroying whichever file survived —
         // but it does mean a partial vault state is not self-healing through this path; the
         // operator must resolve it manually (e.g. `zeph vault init --force`) before retrying.
-        zeph_core::vault::AgeVaultProvider::init_vault(&dir)
+        AgeVaultProvider::init_vault(&dir)
             .map_err(|e| anyhow::anyhow!("failed to initialize age vault: {e}"))?;
     }
-    let mut provider = zeph_core::vault::AgeVaultProvider::load(&key_path, &vault_path)
+    let mut provider = AgeVaultProvider::load(&key_path, &vault_path)
         .map_err(|e| anyhow::anyhow!("failed to load age vault: {e}"))?;
     if let Err(e) = provider.ensure_writable() {
         println!("ZEPH_DURABLE_KEY was not stored: {e}. Then run `zeph --init` again.");
@@ -213,7 +259,9 @@ pub(super) fn store_durable_key(state: &WizardState) -> anyhow::Result<()> {
 mod tests {
     use serial_test::serial;
 
-    use super::{WizardState, store_durable_key, vault_has_durable_key, wants_rotation};
+    use std::assert_matches;
+
+    use super::{KeySlot, WizardState, settle_key_slot, store_durable_key, wants_rotation};
 
     /// RAII guard that points `zeph_core::vault::default_vault_dir()` at a temp dir for the
     /// duration of a test (via `XDG_CONFIG_HOME`) and restores the prior value on drop, mirroring
@@ -353,7 +401,7 @@ mod tests {
     fn store_durable_key_generates_fresh_key_when_no_existing_vault() {
         let _guard = VaultDirGuard::new();
         let vault_root = zeph_core::vault::default_vault_dir();
-        assert!(!vault_has_durable_key(&vault_root).expect("vault must not exist yet"));
+        assert_eq!(settle(&vault_root), Some(KeySlot::Empty));
 
         let new_key = zeph_core::durable::generate_durable_key_b64();
         let state = durable_state(Some(new_key.clone()));
@@ -402,45 +450,79 @@ mod tests {
         assert!(!wants_rotation("rotate key"));
     }
 
-    #[test]
-    fn vault_has_durable_key_false_when_vault_missing() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        assert!(!vault_has_durable_key(dir.path()).expect("should not error"));
+    fn settle(dir: &std::path::Path) -> Option<KeySlot> {
+        settle_key_slot(&mut durable_state(None), dir).expect("should not error")
+    }
+
+    fn init_vault_with(dir: &std::path::Path, key: &str) {
+        zeph_core::vault::AgeVaultProvider::init_vault(dir).expect("init vault");
+        let mut provider = zeph_core::vault::AgeVaultProvider::load(
+            &dir.join("vault-key.txt"),
+            &dir.join("secrets.age"),
+        )
+        .expect("load vault");
+        provider
+            .set_secret_mut(key.to_owned(), "value".to_owned(), false)
+            .expect("set secret");
+        provider.save().expect("save vault");
     }
 
     #[test]
-    fn vault_has_durable_key_true_when_key_present() {
+    fn key_slot_is_empty_when_vault_missing() {
         let dir = tempfile::tempdir().expect("tempdir");
-        zeph_core::vault::AgeVaultProvider::init_vault(dir.path()).expect("init vault");
-        let key_path = dir.path().join("vault-key.txt");
-        let vault_path = dir.path().join("secrets.age");
-        let mut provider =
-            zeph_core::vault::AgeVaultProvider::load(&key_path, &vault_path).expect("load vault");
-        provider
-            .set_secret_mut(
-                "ZEPH_DURABLE_KEY".to_owned(),
-                "existing-key".to_owned(),
-                false,
-            )
-            .expect("set secret");
-        provider.save().expect("save vault");
-
-        assert!(vault_has_durable_key(dir.path()).expect("should not error"));
+        assert_eq!(settle(dir.path()), Some(KeySlot::Empty));
     }
 
     #[test]
-    fn vault_has_durable_key_false_when_other_secrets_present() {
+    fn key_slot_is_present_when_key_present() {
         let dir = tempfile::tempdir().expect("tempdir");
-        zeph_core::vault::AgeVaultProvider::init_vault(dir.path()).expect("init vault");
-        let key_path = dir.path().join("vault-key.txt");
-        let vault_path = dir.path().join("secrets.age");
-        let mut provider =
-            zeph_core::vault::AgeVaultProvider::load(&key_path, &vault_path).expect("load vault");
-        provider
-            .set_secret_mut("ZEPH_OTHER_KEY".to_owned(), "value".to_owned(), false)
-            .expect("set secret");
-        provider.save().expect("save vault");
+        init_vault_with(dir.path(), "ZEPH_DURABLE_KEY");
+        assert_eq!(
+            settle(dir.path()),
+            Some(KeySlot::Present { replaceable: true })
+        );
+    }
 
-        assert!(!vault_has_durable_key(dir.path()).expect("should not error"));
+    #[test]
+    fn key_slot_is_empty_when_other_secrets_present() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        init_vault_with(dir.path(), "ZEPH_OTHER_KEY");
+        assert_eq!(settle(dir.path()), Some(KeySlot::Empty));
+    }
+
+    /// #7558: the wizard must not write a config that asks for a key it cannot store.
+    #[test]
+    fn durable_is_disabled_when_the_key_cannot_be_stored() {
+        let classical = tempfile::tempdir().expect("tempdir");
+        crate::tests::classical_vault(classical.path(), "{}");
+        let partial = tempfile::tempdir().expect("tempdir");
+        std::fs::write(partial.path().join("vault-key.txt"), "").expect("write");
+        let empty = tempfile::tempdir().expect("tempdir");
+
+        for (backend, dir) in [
+            ("age", classical.path()),
+            ("age", partial.path()),
+            ("env", empty.path()),
+            ("env", classical.path()),
+        ] {
+            let mut state = durable_state(None);
+            state.vault_backend = backend.into();
+
+            assert_eq!(settle_key_slot(&mut state, dir).expect("no error"), None);
+            assert!(!state.durable.enabled, "{backend} {}", dir.display());
+        }
+    }
+
+    #[test]
+    fn a_key_in_a_read_only_vault_is_kept() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        crate::tests::classical_vault(dir.path(), r#"{"ZEPH_DURABLE_KEY":"k"}"#);
+        let mut state = durable_state(None);
+
+        assert_matches!(
+            settle_key_slot(&mut state, dir.path()),
+            Ok(Some(KeySlot::Present { replaceable: false }))
+        );
+        assert!(state.durable.enabled);
     }
 }

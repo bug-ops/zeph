@@ -125,7 +125,7 @@ async fn resolve_vault_secrets(
     } else {
         CheckResult::fail(
             "gonka.vault.private_key",
-            "ZEPH_GONKA_PRIVATE_KEY not found in vault; run `zeph vault set ZEPH_GONKA_PRIVATE_KEY <hex>`",
+            "ZEPH_GONKA_PRIVATE_KEY not found in vault; run `zeph vault set ZEPH_GONKA_PRIVATE_KEY --stdin < secret-file`",
             elapsed_ms(start_key),
         )
     };

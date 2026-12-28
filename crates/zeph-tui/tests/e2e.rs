@@ -26,6 +26,17 @@ fn spawn_tui() -> OsSession {
     session
 }
 
+fn is_running(session: &OsSession) -> bool {
+    #[cfg(unix)]
+    {
+        session.get_process().is_alive().unwrap_or(true)
+    }
+    #[cfg(not(unix))]
+    {
+        session.get_process().is_alive()
+    }
+}
+
 #[test]
 #[ignore = "requires full build and TUI runtime config"]
 fn tui_shows_splash_on_startup() {
@@ -51,10 +62,7 @@ fn tui_quit_with_q() {
     session.send("q").expect("send q");
     std::thread::sleep(Duration::from_millis(500));
 
-    assert!(
-        !session.get_process().is_alive().unwrap_or(true),
-        "process should have exited"
-    );
+    assert!(!is_running(&session), "process should have exited");
 }
 
 #[test]
@@ -69,7 +77,7 @@ fn tui_ctrl_c_exits() {
     std::thread::sleep(Duration::from_millis(500));
 
     assert!(
-        !session.get_process().is_alive().unwrap_or(true),
+        !is_running(&session),
         "process should have exited on ctrl-c"
     );
 }

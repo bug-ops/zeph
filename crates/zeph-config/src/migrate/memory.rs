@@ -694,7 +694,7 @@ pub fn migrate_qdrant_api_key(toml_src: &str) -> Result<MigrationResult, Migrate
 
     let comment = "\n# Qdrant API key (optional; required when connecting to remote/managed Qdrant clusters).\n\
          # Leave empty for local Qdrant instances. Store the actual key in the vault:\n\
-         #   zeph vault set ZEPH_QDRANT_API_KEY \"<key>\"\n\
+         #   zeph vault set ZEPH_QDRANT_API_KEY --stdin < secret-file\n\
          # qdrant_api_key = \"\"\n";
     let raw = doc.to_string();
     let output = format!("{raw}{comment}");

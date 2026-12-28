@@ -23,7 +23,7 @@ pub(super) fn step_memory(state: &mut WizardState) -> anyhow::Result<()> {
         // Instruct the user to store the URL in the vault instead of writing it to plaintext config.
         println!(
             "\nStore the PostgreSQL URL in the vault after init:\n  \
-             zeph vault set ZEPH_DATABASE_URL \"postgres://user:pass@localhost:5432/zeph\"\n"
+             zeph vault set ZEPH_DATABASE_URL --stdin < secret-file\n"
         );
         println!(
             "Note: binary must be compiled with --features postgres for PostgreSQL support.\n"
@@ -79,7 +79,7 @@ pub(super) fn step_memory(state: &mut WizardState) -> anyhow::Result<()> {
         if !raw.is_empty() {
             println!(
                 "\nTo store the Qdrant API key securely, run after init completes:\n  \
-                 zeph vault set ZEPH_QDRANT_API_KEY \"{raw}\"\n"
+                 zeph vault set ZEPH_QDRANT_API_KEY --stdin < secret-file\n"
             );
             // Track that a key was provided so re-runs show the correct prompt.
             state.qdrant_api_key = true;

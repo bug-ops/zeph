@@ -23,8 +23,8 @@ use zeph_durable::journal::Journal as _;
 use zeph_durable::{
     DurableBackendEnum, DurableConfig, DurableContext, EffectIntentSubClass, EntryKindTag,
     ExecutionId, ExecutionKind, ExecutionStatus, IdempotencyKey, JournalWriter,
-    JournalWriterHandle, LocalBackend, OnAmbiguous, PayloadAad, PayloadCipher, RetentionPolicy,
-    StepDescriptor, StepId,
+    JournalWriterHandle, LocalBackend, OnAmbiguous, PayloadAad, PayloadCipher, ResumeMode,
+    RetentionPolicy, StepDescriptor, StepId,
 };
 
 // ── cipher stub ─────────────────────────────────────────────────────────────
@@ -111,7 +111,7 @@ struct Harness {
 }
 
 impl Harness {
-    async fn open(exec: ExecutionId, is_resume: bool) -> Self {
+    async fn open(exec: ExecutionId) -> Self {
         let local = Arc::new(LocalBackend::open(":memory:", 1_048_576).await.unwrap());
         local.init().await.unwrap();
         local
@@ -124,7 +124,7 @@ impl Harness {
         let ctx = DurableContext::new(
             exec,
             ExecutionKind::AgentTurn,
-            is_resume,
+            ResumeMode::Fresh,
             backend,
             handle.clone(),
             &bench_config(),
@@ -142,7 +142,7 @@ impl Harness {
         DurableContext::new(
             self.ctx.execution_id(),
             ExecutionKind::AgentTurn,
-            true,
+            ResumeMode::Replay,
             backend,
             self.handle.clone(),
             &bench_config(),
@@ -174,7 +174,7 @@ fn bench_step_run_idempotent(c: &mut Criterion) {
         b.iter(|| {
             rt.block_on(async {
                 let exec = ExecutionId::new();
-                let h = Harness::open(exec, false).await;
+                let h = Harness::open(exec).await;
                 let v: u32 = h
                     .ctx
                     .step(
@@ -195,7 +195,7 @@ fn bench_step_run_idempotent(c: &mut Criterion) {
         b.iter(|| {
             rt.block_on(async {
                 let exec = ExecutionId::new();
-                let h = Harness::open(exec, false).await;
+                let h = Harness::open(exec).await;
                 let desc =
                     || StepDescriptor::idempotent("bench_step", b"bench:idempotent".to_vec());
                 let _: u32 = h.ctx.step(desc(), |_| async { Ok(42) }).await.unwrap();
@@ -221,7 +221,7 @@ fn bench_step_run_atleastonce(c: &mut Criterion) {
         b.iter(|| {
             rt.block_on(async {
                 let exec = ExecutionId::new();
-                let h = Harness::open(exec, false).await;
+                let h = Harness::open(exec).await;
                 let v: u32 = h
                     .ctx
                     .step(
@@ -241,7 +241,7 @@ fn bench_step_run_atleastonce(c: &mut Criterion) {
         b.iter(|| {
             rt.block_on(async {
                 let exec = ExecutionId::new();
-                let h = Harness::open(exec, false).await;
+                let h = Harness::open(exec).await;
                 let desc =
                     || StepDescriptor::at_least_once("bench_alo", b"bench:atleastonce".to_vec());
                 let _: u32 = h.ctx.step(desc(), |_| async { Ok(1) }).await.unwrap();
@@ -268,7 +268,7 @@ fn bench_step_run_exactly_once_n(c: &mut Criterion) {
         b.iter(|| {
             rt.block_on(async {
                 let exec = ExecutionId::new();
-                let h = Harness::open(exec, false).await;
+                let h = Harness::open(exec).await;
                 for i in 0..N {
                     let fp = format!("bench:exactly_once:{i}").into_bytes();
                     let desc = StepDescriptor::exactly_once_guarded(
@@ -307,7 +307,7 @@ fn bench_parallel_n(c: &mut Criterion) {
         b.iter(|| {
             rt.block_on(async {
                 let exec = ExecutionId::new();
-                let h = Harness::open(exec, false).await;
+                let h = Harness::open(exec).await;
                 let scope = h.ctx.parallel();
                 // Ids are assigned eagerly, in construction order, before any future is polled.
                 let futs: Vec<_> = (0..N)
@@ -354,7 +354,7 @@ fn bench_replay_cursor_n(c: &mut Criterion) {
             let ctx = DurableContext::new(
                 exec,
                 ExecutionKind::AgentTurn,
-                false,
+                ResumeMode::Fresh,
                 backend,
                 handle.clone(),
                 &bench_config(),
@@ -382,7 +382,7 @@ fn bench_replay_cursor_n(c: &mut Criterion) {
                 let ctx = DurableContext::new(
                     exec,
                     ExecutionKind::AgentTurn,
-                    true,
+                    ResumeMode::Replay,
                     backend_enum,
                     handle.clone(),
                     &bench_config(),

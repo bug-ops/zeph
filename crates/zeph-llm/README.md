@@ -256,7 +256,7 @@ provider = "gemini"
 [llm.gemini]
 model = "gemini-3.6-flash"   # default; or "gemini-3.8-flash"
 max_tokens = 8192
-# base_url = "https://generativelanguage.googleapis.com/v1beta"
+# base_url = "https://generativelanguage.googleapis.com"
 ```
 
 Store the API key in the vault: `zeph vault set ZEPH_GEMINI_API_KEY AIza...`

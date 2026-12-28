@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Andrei G <bug-ops>
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+#[cfg(unix)]
 use std::io::IsTerminal as _;
 
 use tracing_appender::non_blocking::WorkerGuard;

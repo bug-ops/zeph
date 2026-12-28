@@ -473,7 +473,7 @@ fn build_gonka_provider(
             .as_ref()
             .ok_or_else(|| {
                 BootstrapError::Provider(
-                    "ZEPH_GONKA_PRIVATE_KEY not found in vault; set it with: zeph vault set ZEPH_GONKA_PRIVATE_KEY <hex>".into(),
+                    "ZEPH_GONKA_PRIVATE_KEY not found in vault; set it with: zeph vault set ZEPH_GONKA_PRIVATE_KEY --stdin < secret-file".into(),
                 )
             })?
             .expose()
@@ -588,7 +588,7 @@ fn resolve_cocoon_client_params(
         tracing::warn!(
             "cocoon_access_hash in config file appears to contain a raw value; \
              this field should be empty — the actual hash must be stored in the vault: \
-             zeph vault set ZEPH_COCOON_ACCESS_HASH <hash>"
+             zeph vault set ZEPH_COCOON_ACCESS_HASH --stdin < secret-file"
         );
     }
 
@@ -600,7 +600,7 @@ fn resolve_cocoon_client_params(
             .ok_or_else(|| {
                 BootstrapError::Provider(
                     "ZEPH_COCOON_ACCESS_HASH not found in vault; set it with: \
-                     zeph vault set ZEPH_COCOON_ACCESS_HASH <hash>"
+                     zeph vault set ZEPH_COCOON_ACCESS_HASH --stdin < secret-file"
                         .into(),
                 )
             })?

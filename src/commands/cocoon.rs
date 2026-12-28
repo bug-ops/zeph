@@ -316,7 +316,7 @@ async fn check_vault_key(
         results.push(CheckResult::fail(
             "cocoon.vault",
             "ZEPH_COCOON_ACCESS_HASH not found in vault; \
-             set it with: zeph vault set ZEPH_COCOON_ACCESS_HASH <hash>",
+             set it with: zeph vault set ZEPH_COCOON_ACCESS_HASH --stdin < secret-file",
             elapsed_ms(start),
         ));
     }

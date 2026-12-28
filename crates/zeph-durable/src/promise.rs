@@ -55,6 +55,8 @@ pub(crate) struct PromiseRecord {
     pub(crate) resolved: bool,
     /// The AEAD-sealed resolved value, present once `resolved` is `true`.
     pub(crate) payload: Option<Vec<u8>>,
+    /// Whether the one-time delivery of the result was claimed (`notified_at` is set).
+    pub(crate) delivered: bool,
 }
 
 /// Compute the domain-separated, position-bound hash of a resolver token.

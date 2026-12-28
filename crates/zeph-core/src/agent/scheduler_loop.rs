@@ -4739,6 +4739,10 @@ mod tests {
         /// `is_error` of the `ToolResult` the model received on its second request.
         result_is_error: bool,
         /// `content` of that `ToolResult`.
+        #[cfg_attr(
+            not(unix),
+            expect(dead_code, reason = "Only the Unix hook tests read the content.")
+        )]
         result_content: String,
     }
 

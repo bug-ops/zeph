@@ -8,6 +8,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::time::Duration;
 
+use zeph_common::text::{CharLimit, truncate_to_chars};
 use zeph_config::autonomous::AutonomousState;
 
 use crate::context::CommandContext;
@@ -106,12 +107,10 @@ fn format_elapsed(d: Duration) -> String {
 }
 
 fn truncate_display(s: &str, max_chars: usize) -> String {
-    let char_count = s.chars().count();
-    if char_count <= max_chars {
+    if s.chars().count() <= max_chars {
         s.to_owned()
     } else {
-        let end = s.floor_char_boundary(max_chars.saturating_sub(1));
-        format!("{}…", s.get(..end).unwrap_or_default())
+        truncate_to_chars(s, CharLimit::new(max_chars.saturating_sub(1)))
     }
 }
 
@@ -267,6 +266,13 @@ mod tests {
         let entries = vec![entry("eeee5555", &long, AutonomousState::Running, 0, 5, 0)];
         let out = format_fleet_section(&entries);
         assert!(out.contains('…'), "truncation indicator missing");
+    }
+
+    #[test]
+    fn truncate_display_counts_characters_not_bytes() {
+        let text = "é".repeat(10);
+        assert_eq!(truncate_display(&text, 5), format!("{}…", "é".repeat(4)));
+        assert_eq!(truncate_display(&text, 10), text);
     }
 
     #[test]

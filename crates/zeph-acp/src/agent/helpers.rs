@@ -448,7 +448,10 @@ pub(super) fn loopback_event_to_updates(event: LoopbackEvent) -> Vec<SessionUpda
             if cost_cents > zeph_common::money::Cents::ZERO {
                 update = update.cost(Cost::new(cost_cents.usd(), "USD"));
             }
-            vec![SessionUpdate::UsageUpdate(update)]
+            vec![
+                SessionUpdate::UsageUpdate(update),
+                SessionUpdate::TokenUsage(super::usage::token_usage_update(usage)),
+            ]
         }
         #[cfg(not(feature = "unstable-session-usage"))]
         LoopbackEvent::Usage { .. } => vec![],

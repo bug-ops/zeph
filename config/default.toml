@@ -146,7 +146,7 @@ embedding_model = "qwen3-embedding"
 
 # GonkaGate — OpenAI-compatible decentralized inference gateway (USD billing).
 # Sign up at https://gonkagate.com/en/register, create an API key, then:
-#   zeph vault set ZEPH_COMPATIBLE_GONKAGATE_API_KEY gp-...
+#   zeph vault set ZEPH_COMPATIBLE_GONKAGATE_API_KEY --stdin < secret-file
 # [[llm.providers]]
 # name = "gonkagate"
 # type = "compatible"
@@ -156,7 +156,7 @@ embedding_model = "qwen3-embedding"
 
 # Cocoon — decentralized AI inference via local TEE sidecar (https://cocoon.org)
 # Requires the Cocoon client runner at localhost:10000.
-# Set access hash in vault: zeph vault set ZEPH_COCOON_ACCESS_HASH <hash>
+# Set access hash in vault: zeph vault set ZEPH_COCOON_ACCESS_HASH --stdin < secret-file
 # [[llm.providers]]
 # name = "cocoon"
 # type = "cocoon"
@@ -343,7 +343,7 @@ injection_patterns = true
 # enabled = false
 # backend_kind = "skills-sh"
 # backend_url = "https://www.skills.sh"
-# auth_vault_key = "ZEPH_SKILL_REGISTRY_TOKEN"  # set via `zeph vault set <key> <token>`
+# auth_vault_key = "ZEPH_SKILL_REGISTRY_TOKEN"  # set via `zeph vault set <key> --stdin < secret-file`
 # registry_timeout_secs = 30
 
 [memory]
@@ -353,7 +353,7 @@ injection_patterns = true
 # %LOCALAPPDATA%\Zeph\data\zeph.db on Windows).
 # sqlite_path = "/absolute/path/to/zeph.db"
 # PostgreSQL connection URL (used when binary is compiled with --features postgres).
-# Leave empty and store the actual URL in the vault: zeph vault set ZEPH_DATABASE_URL "postgres://..."
+# Leave empty and store the actual URL in the vault: zeph vault set ZEPH_DATABASE_URL --stdin < secret-file
 # database_url = ""
 # Maximum number of recent messages to load into context
 history_limit = 50
@@ -646,7 +646,7 @@ strict = false
 #                                # providers (spec-072). Hard-blocked when trust_level = "sandboxed".
 
 # HTTP transport with static auth header (Mode A — static Bearer token):
-# Store the token in the vault: `zeph vault set TODOIST_API_TOKEN <value>`
+# Store the token in the vault: `zeph vault set TODOIST_API_TOKEN --stdin < secret-file`
 # [[mcp.servers]]
 # id = "todoist"
 # url = "https://api.todoist.com/mcp"
@@ -797,7 +797,7 @@ max_body_bytes = 1048576
 # [tools.search]
 # enabled = false
 # backend = "brave"
-# api_key_vault_key = "ZEPH_WEB_SEARCH_API_KEY"  # set via `zeph vault set <key> <token>`
+# api_key_vault_key = "ZEPH_WEB_SEARCH_API_KEY"  # set via `zeph vault set <key> --stdin < secret-file`
 # endpoint = "https://api.search.brave.com/res/v1/web/search"
 # max_results = 10
 # timeout = 15

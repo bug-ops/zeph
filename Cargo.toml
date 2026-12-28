@@ -18,7 +18,7 @@ publish = true
 [workspace.dependencies]
 age = { version = "0.13.0", default-features = false }
 # unstable_* may break in 5.x minors; zeph-acp exposes them in the `acp` bundle, so stay on one minor.
-agent-client-protocol = "~5.6.1"
+agent-client-protocol = "~5.10.0"
 anthropic = { version = "=0.4.0", default-features = false, features = ["rustls", "reqwest-0_13"] }
 anyhow = "1.0.105"
 arboard = "3.7.0"
@@ -69,7 +69,7 @@ lru = "0.19.2"
 metrics = "0.24.6"
 metrics-util = "0.20.4"
 nix = { version = "0.32.0", default-features = false }
-notify = "9.0.0"
+notify = "9.0.1"
 notify-debouncer-mini = "0.8.0"
 nucleo-matcher = "0.3.1"
 ollama-rs = { version = "0.3.7", default-features = false }

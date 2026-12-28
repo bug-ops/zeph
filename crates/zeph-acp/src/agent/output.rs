@@ -62,6 +62,9 @@ pub(crate) struct SessionForwarder {
     pub(crate) last_active_ms: Arc<AtomicU64>,
     #[cfg(feature = "unstable-session-usage")]
     pub(crate) usage: Arc<Mutex<SessionUsageAccumulator>>,
+    /// Whether the client advertised `session.tokenUsage`.
+    #[cfg(feature = "unstable-session-usage")]
+    pub(crate) token_usage_supported: bool,
 }
 
 impl SessionForwarder {
@@ -83,6 +86,12 @@ impl SessionForwarder {
     /// Show `event` to the client. Persisting the history is the agent's `SessionSink`'s job.
     async fn deliver(&self, event: LoopbackEvent) {
         for update in loopback_event_to_updates(event) {
+            #[cfg(feature = "unstable-session-usage")]
+            if !self.token_usage_supported
+                && matches!(update, acp::v1::schema::SessionUpdate::TokenUsage(_))
+            {
+                continue;
+            }
             let notification =
                 acp::v1::schema::SessionNotification::new(self.session_id.clone(), update);
             if let Err(e) =
@@ -120,18 +129,12 @@ impl SessionForwarder {
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct TurnOutcome {
     pub(crate) stop_hint: Option<StopHint>,
-    #[cfg(feature = "unstable-session-usage")]
-    pub(crate) usage: zeph_llm::provider::TokenUsage,
 }
 
 impl TurnOutcome {
     fn record(&mut self, event: &LoopbackEvent) {
         if let LoopbackEvent::Stop(hint) = event {
             self.stop_hint = Some(*hint);
-        }
-        #[cfg(feature = "unstable-session-usage")]
-        if let LoopbackEvent::Usage { usage, .. } = event {
-            self.usage += *usage;
         }
     }
 }

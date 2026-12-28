@@ -788,6 +788,7 @@ impl ZephAcpAgentState {
             }
             session_caps =
                 session_caps.system_prompt(acp::v1::schema::SessionSystemPromptCapabilities::new());
+            session_caps = session_caps.options(acp::v1::schema::SessionOptionsCapabilities::new());
             caps.session_capabilities(session_caps)
         };
 
@@ -1057,25 +1058,6 @@ fn compute_stop_reason(
     }
 }
 
-/// Construct the `PromptResponse`, attaching per-turn token usage when the
-/// `unstable-session-usage` feature is enabled.
-fn build_prompt_response(
-    stop_reason: acp::v1::schema::StopReason,
-    #[cfg(feature = "unstable-session-usage")] turn_usage: zeph_llm::provider::TokenUsage,
-) -> acp::v1::schema::PromptResponse {
-    let r = acp::v1::schema::PromptResponse::new(stop_reason);
-    #[cfg(feature = "unstable-session-usage")]
-    let r = {
-        let total = turn_usage.input.saturating_add(turn_usage.output);
-        let usage = acp::v1::schema::Usage::new(total, turn_usage.input, turn_usage.output)
-            // thought_tokens: not tracked for MVP — provider may fold them into output_tokens
-            .cached_read_tokens((turn_usage.cache_read > 0).then_some(turn_usage.cache_read))
-            .cached_write_tokens((turn_usage.cache_write > 0).then_some(turn_usage.cache_write));
-        r.usage(usage)
-    };
-    r
-}
-
 #[cfg(feature = "unstable-elicitation")]
 pub(crate) mod elicitation;
 #[cfg(feature = "unstable-llm-providers")]
@@ -1088,8 +1070,8 @@ mod usage;
 pub(crate) use usage::SessionUsageAccumulator;
 pub(super) mod helpers;
 use helpers::{
-    DEFAULT_MODE_ID, DIAGNOSTICS_MIME_TYPE, build_available_commands, build_config_options,
-    build_mode_state, format_diagnostics_block, loopback_event_to_updates, mime_to_ext, model_meta,
+    DEFAULT_MODE_ID, DIAGNOSTICS_MIME_TYPE, build_available_commands, build_mode_state,
+    format_diagnostics_block, loopback_event_to_updates, mime_to_ext, model_meta,
 };
 use zeph_common::text::xml_escape;
 
@@ -1106,6 +1088,7 @@ mod output;
 mod reaper;
 pub use reaper::CONNECTION_CLOSE_TIMEOUT;
 mod session;
+mod session_options;
 mod slash;
 mod turn;
 
@@ -1185,8 +1168,8 @@ pub(crate) async fn run_agent_until(
     use handlers::fork_session;
     use handlers::{
         authenticate, cancel, close_session, delete_session, dispatch, initialize, list_sessions,
-        load_session, logout, new_session, prompt, resume_session, set_session_config_option,
-        set_session_mode,
+        load_session, logout, new_session, prompt, resume_session, session_options,
+        set_session_config_option, set_session_mode,
     };
 
     let builder = acp::Agent
@@ -1220,6 +1203,10 @@ pub(crate) async fn run_agent_until(
                 state,
                 set_session_config_option::handle_set_session_config_option
             ),
+            acp::on_receive_request!(),
+        )
+        .on_receive_request(
+            req_handler!(state, session_options::handle_session_options),
             acp::on_receive_request!(),
         )
         .on_receive_request(

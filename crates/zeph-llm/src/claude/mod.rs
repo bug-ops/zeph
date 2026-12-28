@@ -1244,8 +1244,12 @@ impl ClaudeProvider {
         (!headers.is_empty()).then(|| headers.join(","))
     }
 
-    /// Set `betas` of `params` to the features this provider currently sends.
-    fn apply_betas(&self, params: &mut MessageCreateParams, has_tools: bool) {
+    /// Set `betas` and `speed` of `params` to the features this provider currently sends.
+    fn apply_latched_features(&self, params: &mut MessageCreateParams, has_tools: bool) {
+        params.speed = match self.speed_wire() {
+            Some(speed) => Nullable::Some(speed),
+            None => Nullable::Unset,
+        };
         let betas: Vec<AnthropicBeta> = self
             .beta_list(has_tools)
             .into_iter()
@@ -1271,10 +1275,7 @@ impl ClaudeProvider {
         params.system = system.map(MessageCreateSystem::Blocks);
         params.thinking = thinking.thinking;
         params.output_config = thinking.output_config;
-        if let Some(speed) = self.speed_wire() {
-            params.speed = Nullable::Some(speed);
-        }
-        self.apply_betas(&mut params, has_tools);
+        self.apply_latched_features(&mut params, has_tools);
         params
     }
 
@@ -1840,7 +1841,7 @@ impl ClaudeProvider {
         params.tools = Some(vec![BetaToolUnion::from(api_tool)]);
         params.tool_choice = Some(tool_choice);
         loop {
-            self.apply_betas(&mut params, true);
+            self.apply_latched_features(&mut params, true);
             let resp = match self.post_sdk(params.clone()).await? {
                 Ok(resp) => resp,
                 Err((status, text)) => {
@@ -1923,7 +1924,7 @@ impl ClaudeProvider {
     ) -> Result<String, LlmError> {
         let mut schema_retries_left = STRUCTURED_SCHEMA_RETRIES;
         loop {
-            self.apply_betas(&mut params, false);
+            self.apply_latched_features(&mut params, false);
             let resp = match self.post_sdk(params.clone()).await? {
                 Ok(resp) => resp,
                 Err((status, text)) => {

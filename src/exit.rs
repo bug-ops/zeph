@@ -456,6 +456,7 @@ mod tests {
     use crate::agent_setup::execution_fixture::bash_call;
 
     /// A supervisor with a task that runs until it is cancelled.
+    #[cfg(unix)]
     fn busy_supervisor() -> (TaskSupervisor, CancellationToken) {
         let cancel = CancellationToken::new();
         let supervisor = TaskSupervisor::new(cancel.clone());

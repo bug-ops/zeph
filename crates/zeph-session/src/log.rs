@@ -1168,12 +1168,20 @@ struct AdvisoryLock;
 
 #[cfg(not(unix))]
 impl AdvisoryLock {
+    #[expect(
+        clippy::unnecessary_wraps,
+        reason = "The signature matches the Unix implementation, which can fail."
+    )]
     fn acquire(_session_dir: &Path) -> Result<Self, SessionError> {
         Ok(Self)
     }
 }
 
 #[cfg(not(unix))]
+#[expect(
+    clippy::unused_async,
+    reason = "Callers await the Unix implementation, which does I/O."
+)]
 pub(crate) async fn set_permissions(_path: &Path, _mode: u32) -> Result<(), SessionError> {
     Ok(())
 }

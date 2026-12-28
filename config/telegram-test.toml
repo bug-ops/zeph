@@ -4,7 +4,7 @@
 #   cp config/telegram-test.toml .local/config/telegram-test.toml
 #
 # Then store the bot token in the vault:
-#   cargo run --features full -- vault set ZEPH_TELEGRAM_TOKEN '<TOKEN>'
+#   cargo run --features full -- vault set ZEPH_TELEGRAM_TOKEN --stdin < secret-file
 #
 # Run Zeph with this config:
 #   cargo run --features full -- --config .local/config/telegram-test.toml \

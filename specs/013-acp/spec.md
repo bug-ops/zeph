@@ -50,6 +50,7 @@ related:
 | 1.21 | 2026-12-24 | developer | Over HTTP the event streams stay open until their agent has drained (#7480); an ended agent closes its WebSocket (#7479); a session whose agent runs its own turn is busy (#7488); a drained agent's output is discarded, not refused (#7485); `bash_stdin` runs with its batch, takes an optional `terminal_id` and fails when the data was not taken; quarantine denies it (#7486). |
 | 1.22 | 2026-12-25 | developer | `both` serves one set of agent dependencies, so each MCP server starts once (#7382); the HTTP transport calibrates MCP trust (#7502); the HTTP listener outlasts the connection drain (#7504); sessions have no local shell (#7501); `bash_stdin` needs a client capability (#7505); between-turn messages are delivered (#7487); the session limit default is 4 (#7481); `_agent/mcp/add` and `_agent/mcp/remove` are served on stdio only; other connections start granted IDE MCP servers only. |
 | 1.23 | 2026-12-25 | developer | ACP sessions carry goal accounting: turns count against the active goal, which is re-read every turn, and the goal auto-check runs (#7523). |
+| 1.24 | 2026-12-27 | developer | SDK `~5.10.0` / schema 1.26.1: `session/options`, `sessionCapabilities.options` and initial `configOptions` (#7362); `PromptResponse.usage` removed upstream, per-call usage moved to the `token_usage` update. |
 
 > [!note] 2026-07 stale-body audit — resolved in v1.10
 > A 2026-07 audit found the top summary (line 22) and changelog table were updated for the 1.8
@@ -559,6 +560,18 @@ field in relevant messages is now optional (stabilized in SDK 0.12.1 schema 0.12
   stays off; any future crate bump must re-verify this invariant before merging (see the pre-merge
   wire gate in the Addendum's "Version Upgrade Note (1.2.0 → 2.0.0)")
 
+### Session Options (#7362)
+
+**Status: implemented** (ACP schema 1.26)
+
+- `initialize` advertises `sessionCapabilities.options`
+- `session/options` returns the `modes` and `configOptions` of a new session, or with a `sessionId` those of the live session, or those `session/resume` would restore from the stored snapshot
+- `session/new`, `load`, `resume` and `fork` apply initial `configOptions` in order, through the same code as `session/set_config_option`, and always return the resulting `configOptions`
+- A repeated `configId` is rejected with `-32602`; an unknown `configId`, a non-select value or a value not accepted is ignored
+- An unknown `sessionId` returns `-32002`; another owner's session is unknown
+
+**NEVER** let `session/options` create, resume, claim or change a session, send `session/update`, or connect to an MCP server.
+
 ### Input Schemas for Tools
 
 **Status: stable**
@@ -574,7 +587,7 @@ exposing tools over ACP.
 | Flag | Status | Notes |
 |------|--------|-------|
 | `unstable-session-fork` | **active** | Forwards `agent-client-protocol/unstable_session_fork` |
-| `unstable-session-usage` | **active** | Gate renamed upstream: now forwards `agent-client-protocol/unstable_end_turn_token_usage` (was `unstable_session_usage`). `Usage` struct + `PromptResponse.usage` field are ALL gated — not unconditional. |
+| `unstable-session-usage` | **active** | Forwards `agent-client-protocol/unstable_token_usage` (SDK 5.10). Gates the `usage_update` cumulative fields and the `token_usage` update; `PromptResponse.usage` no longer exists. |
 | `unstable-elicitation` | **active** | Local-only gate (SDK 5.x has no upstream feature of this name) |
 | `unstable-llm-providers` | **active** | Forwards `agent-client-protocol/unstable_llm_providers`; provider type renames apply here (see Providers API) |
 | `unstable-auth-methods` | **active** | Local-only gate |
@@ -856,30 +869,13 @@ silently) skips any `McpServer::Acp` variant a host might send; since Zeph does 
 
 ### Session Usage (Token/Cost Reporting)
 
-**Status: implemented** (commit #4522, PR #4522; `session/usage` wired from `zeph-core` cost tracker)
+**Status: implemented** (#4522; schema 1.26 wire shape since #7362)
 
-Schema 0.10.8 (PR #454) introduced session usage messages for token consumption and context
-window tracking.
+Zeph is the agent side: it reports usage to the IDE from the `zeph-core` cost tracker, never consuming it.
 
-**Direction clarification**: Zeph is the **agent** (server side), not the client. The correct
-implementation direction is: Zeph **reports** usage TO the IDE client. Zeph consuming
-ACP-reported usage from an upstream source is not applicable here.
-
-Zeph already tracks token usage and costs internally in `zeph-core` metrics. The implementation
-work is wiring this existing data to ACP session usage protocol messages.
-
-**Protocol messages** (unstable):
-- `session/usage` notification: agent → client, reports `{ prompt_tokens, completion_tokens, total_tokens, context_window_used, context_window_total }`
-
-**Open questions**:
-- Does ACP session usage include cost estimates, or token counts only?
-- Is usage reported per-turn or as a cumulative session total?
-- Does SDK 0.12.1 expose a typed `SessionUsage` struct, or is it raw JSON?
-
-**Acceptance criteria** (for implementation):
-- Zeph emits `session/usage` after each LLM round-trip
-- Usage data comes from existing `zeph-core` cost tracker — no duplicate tracking
-- `[cost]` config section in ACP mode changes from **Ignored** to **Active** in the Config Coverage table
+- After each model call: `usage_update` (context used and window size, cumulative cost) and, only for a client that advertises `clientCapabilities.session.tokenUsage`, `token_usage` with the counts of that call
+- A call of a cancelled prompt is not reported to the client once the prompt gave up; it is still recorded for the session
+- `token_usage` is never replayed by `session/load`
 
 ---
 
@@ -981,6 +977,13 @@ Upgrade Note (1.2.0 → 2.0.0)".
 | Larger SDK futures | `clippy::large_futures` fired in `tests/integration.rs` under the unstable feature set; one `Box::pin` around a `LocalSet::run_until` | **Resolved** |
 | Wire protocol version | Unchanged: `ProtocolVersion::LATEST == V1 == 1` | **N/A — no action** |
 | `unstable_*` gates may break in 5.x minors | The version is pinned to one minor (`~5.5.1`) and the Renovate ACP rule is narrowed to `agent-client-protocol` | **Mitigated** |
+
+## Breaking Changes Resolution (SDK 5.6.1 → 5.10.0)
+
+| Change | Impact on Zeph | Status |
+|--------|----------------|--------|
+| `PromptResponse.usage` removed (schema 1.26) | **BREAKING** for ACP clients: per-call counts are now the `token_usage` update, sent only to clients advertising `clientCapabilities.session.tokenUsage`; no `_meta` fallback | **Resolved** |
+| `unstable_end_turn_token_usage` renamed to `unstable_token_usage` | `unstable-session-usage` re-pointed | **Resolved** |
 
 ## Implementation Gap Tracker
 

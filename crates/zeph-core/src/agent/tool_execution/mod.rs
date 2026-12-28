@@ -419,6 +419,12 @@ impl<C: Channel> Agent<C> {
         if result.circuit_breaker_tripped {
             self.update_metrics(|m| m.pii_ner_circuit_breaker_trips += 1);
         }
+        if let Some(latency) = result.ner_latency
+            && let Some(ref metrics) = self.runtime.metrics.classifier_metrics
+        {
+            metrics.record(zeph_llm::classifier::ClassifierTask::Pii, latency);
+            self.push_classifier_metrics();
+        }
         if result.scrubbed {
             self.update_metrics(|m| m.pii_scrub_count += 1);
             self.push_classifier_metrics();

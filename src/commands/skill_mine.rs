@@ -139,7 +139,7 @@ async fn github_token_from_vault(vault: &dyn VaultProvider) -> anyhow::Result<Gi
             .await
             .map_err(|e| anyhow::anyhow!("vault error resolving {GITHUB_TOKEN_KEY}: {e}"))?
             .with_context(|| {
-                format!("{GITHUB_TOKEN_KEY} not found in the vault; set it with `zeph vault set`")
+                format!("{GITHUB_TOKEN_KEY} not found in the vault; set it with `zeph vault set {GITHUB_TOKEN_KEY} --stdin < secret-file`")
             })?,
     );
     GithubToken::read_from(value.expose().as_bytes())

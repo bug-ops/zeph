@@ -33,6 +33,14 @@ const SHELL_PREFIXES: &[&str] = &[
     "!", "{", "do", "elif", "else", "eval", "if", "sudo", "then", "timeout", "until", "while",
 ];
 
+/// Words that may stand before the `[[` of a condition.
+const CONDITION_KEYWORDS: &[&str] = &[
+    "!", "{", "do", "elif", "else", "if", "then", "time", "until", "while",
+];
+
+/// How much all `((` of a command may be read ahead.
+const MAX_ARITHMETIC_BYTES: usize = 4 * 1024 * 1024;
+
 /// Words after which `cd` still changes the directory of the running shell.
 const IN_SHELL_PREFIXES: &[&str] = &[
     "!", "{", "builtin", "command", "do", "elif", "else", "eval", "if", "then", "time", "until",
@@ -60,6 +68,15 @@ impl Directory {
             }
         }
         Self::Known(found.into())
+    }
+
+    /// Whether every directory this one stands for is one that `other` stands for.
+    fn is_within(&self, other: &Self) -> bool {
+        match (self, other) {
+            (_, Self::Unknown) => true,
+            (Self::Known(a), Self::Known(b)) => a.iter().all(|directory| b.contains(directory)),
+            (Self::Unknown, Self::Known(_)) => false,
+        }
     }
 
     fn union(&self, other: &Self) -> Self {
@@ -93,9 +110,9 @@ pub(super) struct Word {
     /// Contents of the quoted parts, which may hold redirections of their own.
     pub quoted: Vec<String>,
     /// The shell expands it, so its value is not known from the text.
-    expands: bool,
+    pub expands: bool,
     /// Starts with an unquoted `~`.
-    tilde: bool,
+    pub tilde: bool,
 }
 
 /// A redirection of a command.
@@ -122,7 +139,18 @@ pub(super) struct SimpleCommand {
     pub words: Vec<Word>,
     pub redirections: Vec<Redirection>,
     pub directory: Directory,
+    /// Where it would run had a loop or a function not moved the shell unseen; set only when
+    /// `directory` is unknown for that reason, and only worth capturing.
+    pub guess: Option<Directory>,
     pub origin: Origin,
+}
+
+impl SimpleCommand {
+    fn forget_directory(&mut self) {
+        if self.directory != Directory::Unknown {
+            self.guess = Some(std::mem::replace(&mut self.directory, Directory::Unknown));
+        }
+    }
 }
 
 /// What was read of a command.
@@ -156,11 +184,22 @@ pub(super) fn simple_commands(command: &str, cwd: &Path, home: Option<&Path>) ->
         origin: Origin::Run,
         substitutions_read: false,
         search_bytes_left: MAX_SEARCH_BYTES,
+        loops: Vec::new(),
+        lost: None,
+        arithmetic_bytes_left: MAX_ARITHMETIC_BYTES,
+        moves: Moves::default(),
     };
     walker.script(
         &command.replace("\\\n", ""),
         Directory::Known(Rc::from([Rc::from(cwd)])),
     );
+    // A function runs wherever the shell is when it is called, and may move it from there.
+    if walker.moves.defines_function && walker.moves.changes_directory {
+        walker
+            .commands
+            .iter_mut()
+            .for_each(SimpleCommand::forget_directory);
+    }
     Walked {
         commands: walker.commands,
         skipped_script: walker.skipped_script || walker.search_bytes_left == 0,
@@ -190,6 +229,42 @@ pub(super) fn read_quoted(chars: &mut Peekable<Chars<'_>>, quote: char) -> Strin
     text
 }
 
+/// Read the rest of a `$'...'` string. The flag is set when it holds an escape that is not
+/// decoded here, so that the text does not tell its value.
+pub(super) fn read_ansi_c(chars: &mut Peekable<Chars<'_>>) -> (String, bool) {
+    let mut text = String::new();
+    let mut opaque = false;
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' => break,
+            '\\' => match chars.next() {
+                Some(escaped @ ('\\' | '\'' | '"' | '?')) => text.push(escaped),
+                Some('n') => text.push('\n'),
+                Some('t') => text.push('\t'),
+                Some('r') => text.push('\r'),
+                other => {
+                    opaque = true;
+                    text.push(c);
+                    text.extend(other);
+                }
+            },
+            _ => text.push(c),
+        }
+    }
+    (text, opaque)
+}
+
+/// `text`, which starts with an unquoted `~`, with `home` in its place; `None` when the text
+/// does not tell where that is.
+pub(super) fn expand_tilde(text: &str, home: Option<&Path>) -> Option<PathBuf> {
+    let rest = text.strip_prefix('~')?;
+    // `~name` is the home of another user.
+    if !(rest.is_empty() || rest.starts_with('/')) {
+        return None;
+    }
+    Some(home?.join(rest.trim_start_matches('/')))
+}
+
 /// Whether the word after a `>` names a file: `>&2` and `>&-` name a descriptor.
 pub(super) fn is_redirection_file(target: &str, after_ampersand: bool) -> bool {
     let is_descriptor = after_ampersand && target.bytes().all(|b| b.is_ascii_digit() || b == b'-');
@@ -201,6 +276,28 @@ pub(super) fn is_command_prefix(word: &str) -> bool {
         || SHELL_PREFIXES.contains(&word)
         || word.starts_with(|c: char| c == '-' || c.is_ascii_digit())
         || word.contains('=')
+}
+
+/// Whether `[[` in `word` opens a condition: it does where a command may start.
+fn opens_condition(word: &Word, pending: &Pending) -> bool {
+    word.text == "[["
+        && word.quoted.is_empty()
+        && pending.redirections.is_empty()
+        && pending
+            .words
+            .iter()
+            .all(|word| CONDITION_KEYWORDS.contains(&word.text.as_str()))
+}
+
+/// Whether `body`, read from between one pair of parentheses, is in a pair of its own, which
+/// makes the two an arithmetic expression.
+fn is_arithmetic(body: &str, search_bytes_left: &mut usize) -> bool {
+    let Some(rest) = body.strip_prefix('(') else {
+        return false;
+    };
+    let mut chars = rest.chars().peekable();
+    read_parenthesized(&mut chars, search_bytes_left);
+    rest.ends_with(')') && chars.next().is_none()
 }
 
 /// Read the body of a `$(` or `<(` up to its closing parenthesis.
@@ -220,15 +317,18 @@ fn read_parenthesized(chars: &mut Peekable<Chars<'_>>, search_bytes_left: &mut u
             }
             '\'' | '"' => {
                 body.push(c);
-                while let Some(quoted) = chars.next() {
-                    body.push(quoted);
-                    if quoted == c {
-                        break;
-                    }
-                    if quoted == '\\' && c == '"' {
-                        body.extend(chars.next());
-                    }
-                }
+                copy_quoted(chars, c, c == '"', &mut body);
+                continue;
+            }
+            // `$$` is the process id, so a quote after it opens a plain string.
+            '$' if chars.peek() == Some(&'$') => {
+                body.push(c);
+                body.extend(chars.next());
+                continue;
+            }
+            '$' if chars.next_if_eq(&'\'').is_some() => {
+                body.push_str("$'");
+                copy_quoted(chars, '\'', true, &mut body);
                 continue;
             }
             '#' if body.chars().next_back().is_none_or(is_word_break) => {
@@ -268,6 +368,19 @@ fn read_parenthesized(chars: &mut Peekable<Chars<'_>>, search_bytes_left: &mut u
         body.push(c);
     }
     body
+}
+
+/// Copy the rest of a string up to and including its closing `quote`.
+fn copy_quoted(chars: &mut Peekable<Chars<'_>>, quote: char, escapes: bool, copy: &mut String) {
+    while let Some(c) = chars.next() {
+        copy.push(c);
+        if c == quote {
+            break;
+        }
+        if c == '\\' && escapes {
+            copy.extend(chars.next());
+        }
+    }
 }
 
 /// A here-document whose body has not been reached yet.
@@ -409,6 +522,8 @@ struct Pending {
     redirections: Vec<Redirection>,
     /// A subshell ended here.
     subshell: bool,
+    /// The redirection that follows is of a descriptor other than standard output.
+    other_descriptor: bool,
     /// Commands recorded from this index on were read from substitutions of this one.
     from: usize,
 }
@@ -417,6 +532,13 @@ impl Pending {
     fn is_empty(&self) -> bool {
         self.words.is_empty() && self.redirections.is_empty() && !self.subshell
     }
+}
+
+/// What the commands that run say about where their functions run.
+#[derive(Default)]
+struct Moves {
+    defines_function: bool,
+    changes_directory: bool,
 }
 
 struct Walker<'a> {
@@ -429,6 +551,13 @@ struct Walker<'a> {
     /// The substitutions of the text at hand have been read already.
     substitutions_read: bool,
     search_bytes_left: usize,
+    /// Where each open loop started, and the index of the first command of it.
+    loops: Vec<(Directory, usize)>,
+    /// Where the shell may have been when a loop lost track of it.
+    lost: Option<Directory>,
+    /// How much may still be read ahead to tell `((` apart from two subshells.
+    arithmetic_bytes_left: usize,
+    moves: Moves,
 }
 
 impl Walker<'_> {
@@ -454,6 +583,8 @@ impl Walker<'_> {
             return (Directory::Unknown, Directory::Unknown);
         }
         self.depth += 1;
+        // A script of its own cannot close a loop of the text around it.
+        let outer_loops = std::mem::take(&mut self.loops);
         let mut level = Level::new(start);
         let mut outer = Vec::new();
         let mut pending = Pending {
@@ -505,17 +636,18 @@ impl Walker<'_> {
                 }
                 '(' => {
                     chars.next();
-                    if !pending.is_empty() {
-                        self.command(&mut pending, &level.current);
+                    if self.arithmetic_command(&mut chars, &level.current) {
+                        pending.subshell = true;
+                        continue;
                     }
+                    self.function_parentheses(&pending, &chars);
+                    self.end_command(&mut pending, &level.current);
                     let inner = Level::new(level.current.clone());
                     outer.push(std::mem::replace(&mut level, inner));
                 }
                 ')' => {
                     chars.next();
-                    if !pending.is_empty() {
-                        self.command(&mut pending, &level.current);
-                    }
+                    self.end_command(&mut pending, &level.current);
                     // A `case` pattern closes a parenthesis that was never opened.
                     if let Some(parent) = outer.pop() {
                         level = parent;
@@ -529,16 +661,7 @@ impl Walker<'_> {
                 c if c.is_whitespace() => {
                     chars.next();
                 }
-                _ => {
-                    let word = self.word(&mut chars, &level.current);
-                    // `2>file`: the number belongs to the redirection.
-                    let is_descriptor = word.text.bytes().all(|b| b.is_ascii_digit())
-                        && word.quoted.is_empty()
-                        && matches!(chars.peek(), Some('<' | '>'));
-                    if !is_descriptor {
-                        pending.words.push(word);
-                    }
-                }
+                _ => self.pending_word(&mut chars, &level.current, &mut pending),
             }
         }
         let end = if pending.is_empty() {
@@ -550,7 +673,148 @@ impl Walker<'_> {
             level.close_pipeline(last)
         };
         self.depth -= 1;
+        self.loops = outer_loops;
         end
+    }
+
+    /// Read the word that starts here into the command that is pending.
+    fn pending_word(
+        &mut self,
+        chars: &mut Peekable<Chars<'_>>,
+        directory: &Directory,
+        pending: &mut Pending,
+    ) {
+        let word = self.word(chars, directory);
+        // `2>file`: the number belongs to the redirection.
+        let is_descriptor = word.text.bytes().all(|b| b.is_ascii_digit())
+            && word.quoted.is_empty()
+            && matches!(chars.peek(), Some('<' | '>'));
+        if is_descriptor {
+            pending.other_descriptor = word.text != "1";
+        } else if opens_condition(&word, pending) {
+            pending.words.push(word);
+            self.condition(chars, directory, &mut pending.words);
+        } else {
+            pending.words.push(word);
+        }
+    }
+
+    /// Read the rest of a `[[ ]]`, where `<`, `>`, `&&`, `||` and parentheses compare and
+    /// group.
+    fn condition(
+        &mut self,
+        chars: &mut Peekable<Chars<'_>>,
+        directory: &Directory,
+        words: &mut Vec<Word>,
+    ) {
+        while let Some(&c) = chars.peek() {
+            if c == '#' {
+                while chars.next_if(|&n| n != '\n').is_some() {}
+            } else if is_word_break(c) {
+                chars.next();
+                // `<(` and `>(` still run what they hold.
+                if matches!(c, '<' | '>') && chars.next_if_eq(&'(').is_some() {
+                    let body = read_parenthesized(chars, &mut self.search_bytes_left);
+                    self.script(&body, directory.clone());
+                }
+            } else {
+                let word = self.word(chars, directory);
+                let closes = word.text == "]]" && word.quoted.is_empty();
+                words.push(word);
+                if closes {
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Read a `(( ))` whose first `(` was just read, and tell whether there was one.
+    fn arithmetic_command(
+        &mut self,
+        chars: &mut Peekable<Chars<'_>>,
+        directory: &Directory,
+    ) -> bool {
+        if chars.peek() != Some(&'(') || self.arithmetic_bytes_left == 0 {
+            return false;
+        }
+        let mut ahead = chars.clone();
+        let body = read_parenthesized(&mut ahead, &mut self.search_bytes_left);
+        self.arithmetic_bytes_left = self.arithmetic_bytes_left.saturating_sub(body.len());
+        if !is_arithmetic(&body, &mut self.search_bytes_left) {
+            return false;
+        }
+        *chars = ahead;
+        let body = &mut body.chars().peekable();
+        self.expression(body, directory, None, true, &mut Word::default());
+        true
+    }
+
+    /// Read text in which `<`, `>` and `|` are no operators into `word`: an arithmetic
+    /// expression, or what follows `${` or `$[` up to the `end` that closes it. Only the
+    /// substitutions in it run.
+    fn expression(
+        &mut self,
+        chars: &mut Peekable<Chars<'_>>,
+        directory: &Directory,
+        end: Option<char>,
+        arithmetic: bool,
+        word: &mut Word,
+    ) {
+        if self.depth == MAX_DEPTH {
+            self.skipped_script |= self.origin == Origin::Run;
+            return;
+        }
+        self.depth += 1;
+        let mut open = 1_usize;
+        while let Some(c) = chars.next() {
+            if self.quoting(c, chars, directory, arithmetic, word) {
+                continue;
+            }
+            word.text.push(c);
+            match c {
+                '[' if end == Some(']') => open += 1,
+                '<' | '>' if end == Some('}') && chars.next_if_eq(&'(').is_some() => {
+                    let body = read_parenthesized(chars, &mut self.search_bytes_left);
+                    self.script(&body, directory.clone());
+                }
+                _ if Some(c) == end => {
+                    open -= 1;
+                    if open == 0 {
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.depth -= 1;
+    }
+
+    /// Drop a `function name` header, so that what follows it is read as the command it is.
+    fn function_header(&mut self, words: &mut Vec<Word>) {
+        let head = words
+            .iter()
+            .position(|word| !matches!(word.text.as_str(), "do" | "then" | "else" | "{"));
+        let Some(at) = head.filter(|at| words.get(*at).is_some_and(|w| w.text == "function"))
+        else {
+            return;
+        };
+        words.drain(at..words.len().min(at + 2));
+        self.moves.defines_function |= self.origin == Origin::Run;
+    }
+
+    /// Record the command read so far, if any, at a parenthesis that ends it.
+    fn end_command(&mut self, pending: &mut Pending, current: &Directory) {
+        if !pending.is_empty() {
+            self.command(pending, current);
+        }
+    }
+
+    /// Note the `name()` that declares a function, seen just past its `(`.
+    fn function_parentheses(&mut self, pending: &Pending, chars: &Peekable<Chars<'_>>) {
+        let named = pending.words.last().is_some_and(|w| !w.text.contains('='));
+        if named && chars.clone().find(|c| !matches!(c, ' ' | '\t')) == Some(')') {
+            self.moves.defines_function |= self.origin == Origin::Run;
+        }
     }
 
     /// Read the bodies that follow a line, as scripts when `run` says a shell may read them.
@@ -593,7 +857,9 @@ impl Walker<'_> {
                     '\\' => {
                         chars.next();
                     }
-                    '$' | '`' => self.substitution(c, &mut chars, &directory),
+                    '$' | '`' => {
+                        self.substitution(c, &mut chars, &directory);
+                    }
                     _ => {}
                 }
             }
@@ -614,6 +880,7 @@ impl Walker<'_> {
         pending: &mut Pending,
         heredocs: &mut Vec<(Heredoc, Directory)>,
     ) {
+        let other_descriptor = std::mem::take(&mut pending.other_descriptor);
         let skip_blanks = |chars: &mut Peekable<Chars<'_>>| {
             while chars.next_if(|&n| n == ' ' || n == '\t').is_some() {}
         };
@@ -642,7 +909,9 @@ impl Walker<'_> {
             return;
         }
         let target = self.word(chars, directory);
-        let writes = writes && is_redirection_file(&target.text, after_ampersand);
+        // bash takes a file name after `>&` and `1>&` only; after any other it is a descriptor.
+        let duplicates = after_ampersand && other_descriptor && target.expands;
+        let writes = writes && !duplicates && is_redirection_file(&target.text, after_ampersand);
         pending.redirections.push(Redirection { target, writes });
     }
 
@@ -652,27 +921,84 @@ impl Walker<'_> {
             ..Word::default()
         };
         while let Some(c) = chars.next_if(|&c| !is_word_break(c)) {
-            match c {
-                '\\' => word.text.extend(chars.next()),
-                '\'' => {
-                    let quoted = read_quoted(chars, c);
-                    word.text.push_str(&quoted);
-                    word.quoted.push(quoted);
-                }
-                '"' => self.double_quoted(chars, directory, &mut word),
-                '$' | '`' => {
-                    word.expands = true;
-                    word.text.push('$');
-                    self.substitution(c, chars, directory);
-                }
-                '*' | '?' | '[' | '{' => {
-                    word.expands = true;
-                    word.text.push(c);
-                }
-                _ => word.text.push(c),
+            if !self.quoting(c, chars, directory, false, &mut word) {
+                word.expands |= matches!(c, '*' | '?' | '[' | '{');
+                word.text.push(c);
             }
         }
         word
+    }
+
+    /// Read what `c` opens into `word`: an escape, a quoted string or an expansion. Tells
+    /// whether it opened one.
+    ///
+    /// This is the one reader of quoting for words and expressions, so that both take the same
+    /// text for a string. `arithmetic` says that `c` stands in an arithmetic expression.
+    fn quoting(
+        &mut self,
+        c: char,
+        chars: &mut Peekable<Chars<'_>>,
+        directory: &Directory,
+        arithmetic: bool,
+        word: &mut Word,
+    ) -> bool {
+        match c {
+            '\\' => word.text.extend(chars.next()),
+            '\'' => {
+                let quoted = read_quoted(chars, c);
+                self.single_quoted(quoted, directory, arithmetic, word);
+            }
+            '"' => self.double_quoted(chars, directory, word),
+            '$' if chars.next_if_eq(&'$').is_some() => {
+                word.expands = true;
+                word.text.push_str("$$");
+            }
+            '$' if chars.next_if_eq(&'\'').is_some() => {
+                let (quoted, opaque) = read_ansi_c(chars);
+                word.expands |= opaque;
+                self.single_quoted(quoted, directory, arithmetic, word);
+            }
+            '$' if matches!(chars.peek(), Some('{' | '[')) => {
+                word.expands = true;
+                word.text.push('$');
+                if let Some(open) = chars.next() {
+                    word.text.push(open);
+                    let (end, arithmetic) = if open == '{' {
+                        ('}', arithmetic)
+                    } else {
+                        (']', true)
+                    };
+                    self.expression(chars, directory, Some(end), arithmetic, word);
+                }
+            }
+            '$' | '`' => {
+                word.expands = true;
+                word.text.push('$');
+                if self.substitution(c, chars, directory) {
+                    word.text.push('\u{2026}');
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    /// Add what stood between single quotes to `word`. In an arithmetic expression they do not
+    /// keep a substitution from running.
+    fn single_quoted(
+        &mut self,
+        quoted: String,
+        directory: &Directory,
+        arithmetic: bool,
+        word: &mut Word,
+    ) {
+        if arithmetic {
+            let chars = &mut quoted.chars().peekable();
+            self.expression(chars, directory, None, arithmetic, word);
+        } else {
+            word.text.push_str(&quoted);
+            word.quoted.push(quoted);
+        }
     }
 
     fn double_quoted(
@@ -692,7 +1018,9 @@ impl Walker<'_> {
                 '$' | '`' => {
                     word.expands = true;
                     quoted.push('$');
-                    self.substitution(c, chars, directory);
+                    if self.substitution(c, chars, directory) {
+                        quoted.push('\u{2026}');
+                    }
                 }
                 _ => quoted.push(c),
             }
@@ -701,23 +1029,28 @@ impl Walker<'_> {
         word.quoted.push(quoted);
     }
 
-    /// Read the command substitution that `first` may open; a `cd` in it stays inside.
+    /// Read the command substitution that `first` may open, and tell whether it did; a `cd` in
+    /// it stays inside.
     fn substitution(
         &mut self,
         first: char,
         chars: &mut Peekable<Chars<'_>>,
         directory: &Directory,
-    ) {
+    ) -> bool {
         let body = if first == '`' {
             read_quoted(chars, first)
         } else if chars.next_if_eq(&'(').is_some() {
             read_parenthesized(chars, &mut self.search_bytes_left)
         } else {
-            return;
+            return false;
         };
-        if !self.substitutions_read {
+        if first != '`' && is_arithmetic(&body, &mut self.search_bytes_left) {
+            let body = &mut body.chars().peekable();
+            self.expression(body, directory, None, true, &mut Word::default());
+        } else if !self.substitutions_read {
             self.script(&body, directory.clone());
         }
+        true
     }
 
     /// Record the command read so far and return the directories it leaves.
@@ -729,6 +1062,8 @@ impl Walker<'_> {
             ..
         } = std::mem::take(pending);
         let substituted = from..self.commands.len();
+        self.function_header(&mut words);
+        let looped = self.loop_boundary(&words, current);
         let outcome = self.effect(&mut words, current);
         // A here-document inside a substitution that a shell is given is a script after all.
         if runs_its_arguments(&words) {
@@ -736,14 +1071,64 @@ impl Walker<'_> {
                 command.origin = self.origin;
             }
         }
+        let (directory, outcome) = match looped {
+            Some((start, moved)) => (start, moved.unwrap_or(outcome)),
+            None => (current.clone(), outcome),
+        };
+        let guess = match directory {
+            Directory::Unknown => self.lost.clone(),
+            Directory::Known(_) => None,
+        };
         self.commands.push(SimpleCommand {
             words,
             redirections,
-            directory: current.clone(),
+            directory,
+            guess,
             origin: self.origin,
         });
         pending.from = self.commands.len();
         outcome
+    }
+
+    /// Open or close a loop at `words`, which run in `current`.
+    ///
+    /// The body is read once, which covers every pass only while each starts where the first
+    /// one did. When the loop closes elsewhere, none of its commands has a known directory, nor
+    /// has what follows it. Returns, for the end of a loop, where its own redirections are opened
+    /// and, if the directory was lost, what it leaves behind.
+    fn loop_boundary(
+        &mut self,
+        words: &[Word],
+        current: &Directory,
+    ) -> Option<(Directory, Option<Outcome>)> {
+        let head = words.iter().find(|word| {
+            !matches!(
+                word.text.as_str(),
+                "do" | "then" | "else" | "elif" | "{" | "!" | "time"
+            )
+        })?;
+        match head.text.as_str() {
+            "for" | "select" | "while" | "until" => {
+                self.loops.push((current.clone(), self.commands.len()));
+            }
+            "done" => {
+                let (start, from) = self.loops.pop()?;
+                if current.is_within(&start) {
+                    return Some((start, None));
+                }
+                self.commands
+                    .iter_mut()
+                    .skip(from)
+                    .for_each(SimpleCommand::forget_directory);
+                self.lost = Some(match current {
+                    Directory::Known(_) => start.union(current),
+                    Directory::Unknown => start.clone(),
+                });
+                return Some((start, Some((Directory::Unknown, Directory::Unknown))));
+            }
+            _ => {}
+        }
+        None
     }
 
     /// What the command of `words` leaves behind, reading the scripts that it runs.
@@ -798,6 +1183,7 @@ impl Walker<'_> {
             "pushd" | "popd" => None,
             _ => return None,
         };
+        self.moves.changes_directory |= self.origin == Origin::Run;
         let changed = self.charge(current.after_cd(target.as_deref()));
         let negated = words.iter().take(at).any(|word| word.text == "!");
         // The operands name directories and none of them is written.
@@ -821,15 +1207,11 @@ impl Walker<'_> {
         if operands.next().is_some() || operand.expands || operand.text.starts_with('-') {
             return None;
         }
-        if !operand.tilde {
-            return Some(PathBuf::from(&operand.text));
+        if operand.tilde {
+            expand_tilde(&operand.text, self.home)
+        } else {
+            Some(PathBuf::from(&operand.text))
         }
-        let rest = operand.text.strip_prefix('~')?;
-        // `~name` is the home of another user.
-        if !(rest.is_empty() || rest.starts_with('/')) {
-            return None;
-        }
-        Some(self.home?.join(rest.trim_start_matches('/')))
     }
 }
 
@@ -975,6 +1357,75 @@ mod tests {
         }
     }
 
+    /// #7529: a `\'` does not end a `$'...'` string.
+    #[test]
+    fn ansi_c_quotes_do_not_hide_what_follows() {
+        for command in [
+            r"echo $'it\'s'; cd sub; rm f",
+            r"x=$(echo $'it\'s)'); cd sub; rm f",
+            r"echo $'\x27'; cd sub; rm f",
+            r"echo $$'a\'; cd sub; rm f",
+            r"x=$(echo $$'a\'); cd sub; rm f",
+            "cd $'sub'; rm f",
+        ] {
+            assert_eq!(
+                rm_directories(command),
+                [known(&["/w/sub", "/w"])],
+                "{command:?}"
+            );
+        }
+    }
+
+    /// #7530: a body that ends elsewhere than it started runs in unknown directories.
+    #[test]
+    fn a_loop_that_changes_directory_has_no_known_directory() {
+        for command in [
+            "for i in 1 2; do rm -f f; cd sub; done",
+            "while true; do rm f; cd ..; done",
+            "until false\ndo\n rm f\n cd sub\ndone",
+            "for i in 1 2; do for j in 1; do rm f; done; cd sub; done",
+            "for i in 1 2; do cd sub && true; done; rm f",
+            "x=$(for i in 1 2; do rm f; cd sub; done)",
+        ] {
+            assert_eq!(rm_directories(command), [Directory::Unknown], "{command:?}");
+        }
+    }
+
+    #[test]
+    fn a_loop_that_stays_where_it_started_keeps_its_directory() {
+        for command in [
+            "for i in 1 2; do rm f; done",
+            "for i in 1 2; do (cd sub && make); rm f; done",
+            "for i in 1 2; do x=$(cd sub); rm f; done",
+            "while read x; do rm f; done < input",
+            "echo for; cat done; rm f",
+        ] {
+            assert_eq!(rm_directories(command), [known(&["/w"])], "{command:?}");
+        }
+    }
+
+    /// #7530: a function runs where it is called, not where it is defined.
+    #[test]
+    fn a_function_in_a_command_that_changes_directory_has_no_known_directory() {
+        for command in [
+            "function g { rm f; }; cd sub; g",
+            "g() { rm f; }; cd sub; g",
+            "g ( ) { rm f; }\ncd sub && g",
+            "g() { cd sub; }; g; rm f",
+            "function g { cd sub; }; g; rm f",
+            "cleanup() { rm f; }; trap cleanup EXIT; cd sub",
+        ] {
+            assert_eq!(rm_directories(command), [Directory::Unknown], "{command:?}");
+        }
+        for command in [
+            "g() { rm f; }; g",
+            "a=(); cd sub && rm f",
+            "cat <<'EOF' >x.py\nmain()\nEOF\ncd sub && rm f",
+        ] {
+            assert_ne!(rm_directories(command), [Directory::Unknown], "{command:?}");
+        }
+    }
+
     #[test]
     fn a_directory_the_text_does_not_tell_is_unknown() {
         for command in [
@@ -990,6 +1441,126 @@ mod tests {
             "cd a; cd b; cd c; cd d; rm f",
         ] {
             assert_eq!(rm_directories(command), [Directory::Unknown], "{command:?}");
+        }
+    }
+
+    /// The targets of the redirections that `command` writes.
+    fn written_redirections(command: &str) -> Vec<String> {
+        simple_commands(command, Path::new("/w"), None)
+            .commands
+            .into_iter()
+            .flat_map(|c| c.redirections)
+            .filter(|r| r.writes)
+            .map(|r| r.target.text)
+            .collect()
+    }
+
+    #[test]
+    fn a_comparison_is_no_redirection() {
+        for command in [
+            "[[ a > b ]] && true",
+            "[[ -n x && ( a < b ) ]]",
+            "if [[ a > b ]]; then true; fi",
+            "! [[ a > b ]]",
+            "(( a > b )) || true",
+            "while (( i > 0 )); do true; done",
+            "for ((i=9; i>0; i--)); do true; done",
+            "echo $((a > b)) $[2>1]",
+            "echo $(( (a) > (b) ))",
+            "echo ${x:->} ${x:-a>b} ${x:-${y:->}}",
+            "x=$(( 1 > 0 ))",
+        ] {
+            assert!(
+                written_redirections(command).is_empty(),
+                "{command:?}: {:?}",
+                written_redirections(command)
+            );
+        }
+    }
+
+    #[test]
+    fn a_redirection_around_or_inside_a_comparison_is_read() {
+        for command in [
+            "[[ a > b ]] >f",
+            "[[ a > b ]] && echo x >f",
+            "[[ $(echo >f) > b ]]",
+            "[[ -n <(echo >f) ]]",
+            "(( 1 > 0 )) >f",
+            "(( $(echo >f; echo 1) > 0 ))",
+            "echo $((1 > 0)) >f",
+            "echo $(( $(echo >f; echo 1) > 0 ))",
+            "echo ${x:-$(echo >f)}",
+            "echo ${x:-<(echo >f)}",
+            "echo ${x} >f",
+            "((echo >f) && true)",
+            "echo $((echo >f) )",
+            "echo [[ >f",
+            "command [[ a >f",
+        ] {
+            assert_eq!(written_redirections(command), ["f"], "{command:?}");
+        }
+    }
+
+    /// Nothing quoted inside an expression hides what follows it.
+    #[test]
+    fn quoting_inside_an_expression_ends_where_bash_ends_it() {
+        let forms = [
+            "'a'",
+            "'}'",
+            "']'",
+            "')'",
+            r#""a""#,
+            r#""a\"b""#,
+            r#""}""#,
+            r"$'a'",
+            r"$'\''",
+            r"$'\n'",
+            r"\'",
+            r#"\""#,
+            r"$$'a\'",
+            r#"$"a""#,
+            "`echo`",
+            "$(echo ')')",
+        ];
+        for form in forms {
+            for construct in [
+                format!("echo ${{x:-{form}}}"),
+                format!("echo ${{n//{form}/_}}"),
+                format!("echo ${{x:-${{y:-{form}}}}}"),
+                format!("x=$(echo ${{x:-{form}}})"),
+                format!("echo $[ {form} ]"),
+                format!("echo $(( {form} ))"),
+                format!("(( {form} ))"),
+                format!("[[ x == {form} ]]"),
+            ] {
+                let command = format!("{construct}; rm f >g");
+                assert_eq!(written_redirections(&command), ["g"], "{command:?}");
+                assert_eq!(rm_directories(&command).len(), 1, "{command:?}");
+            }
+        }
+    }
+
+    /// Single quotes keep a substitution from running, except in arithmetic.
+    #[test]
+    fn a_quoted_substitution_is_read_where_bash_runs_it() {
+        for command in [
+            "echo $(( '$(echo >f)' ))",
+            r"echo $(( $'$(echo >f)' ))",
+            "echo $(( ${x:-'$(echo >f)'} ))",
+            "(( '$(echo >f)' ))",
+            "echo $[ '$(echo >f)' ]",
+            r#"echo "${x:-'$(echo >f)'}""#,
+            r#"echo ${x:-"$(echo >f)"}"#,
+        ] {
+            assert_eq!(written_redirections(command), ["f"], "{command:?}");
+        }
+        for command in [
+            "echo ${x:-'$(echo >f)'}",
+            r"echo ${x:-$'$(echo >f)'}",
+            "echo ${x//'$(echo >f)'/_}",
+            "[[ '$(echo >f)' ]]",
+        ] {
+            assert!(written_redirections(command).is_empty(), "{command:?}");
         }
     }
 }

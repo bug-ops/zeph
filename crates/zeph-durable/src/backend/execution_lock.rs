@@ -106,6 +106,10 @@ pub struct ExecutionLock;
 
 #[cfg(not(unix))]
 impl ExecutionLock {
+    #[expect(
+        clippy::unnecessary_wraps,
+        reason = "The signature matches the Unix implementation, which can fail."
+    )]
     pub(crate) fn acquire(_lock_dir: &Path, _id: ExecutionId) -> Result<Self, DurableError> {
         Ok(Self)
     }

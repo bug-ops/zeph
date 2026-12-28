@@ -18,6 +18,29 @@ env:
   CARGO_INCREMENTAL: "0"
 
 jobs:
+  lint-clippy:
+    name: Lint (clippy, ${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    # Unmeasured initial budget; tighten after the first run.
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ inputs.ref || github.ref }}
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: "1.100"
+          components: clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          cache-targets: "false"
+      - name: Clippy
+        run: cargo clippy --profile ci --workspace --all-targets --features full -- -D warnings
+
   build-tests:
     name: Build Tests (${{ matrix.os }})
     runs-on: ${{ matrix.os }}

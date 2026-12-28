@@ -2177,18 +2177,17 @@ impl<C: Channel> Agent<C> {
         Ok(())
     }
 
-    /// Drive an LLM chat call through the durable step journal when a [`DurableContext`] is
-    /// attached to the session.
+    /// Record an LLM chat call in the durable step journal when a [`DurableContext`] is attached
+    /// to the session.
     ///
-    /// The step commits an `ExactlyOnceGuarded` / `CostBearingOrBoundaryIdempotent` intent
-    /// before the real call runs, so a crash between the API response and journal acknowledgement
-    /// is handled safely (`OnAmbiguous::Skip` — the cost is already incurred). The closure payload
-    /// is `None` — the actual call always executes in every branch because `&mut self` cannot be
-    /// captured inside the durable closure. The [`DurableStep::was_replayed`] flag is used to
-    /// suppress double-printing in the caller.
+    /// The step commits an `ExactlyOnceGuarded` / `CostBearingOrBoundaryIdempotent` intent and a
+    /// result without a value: the journal records that a call was dispatched, and the call itself
+    /// always executes because `&mut self` cannot be captured inside the durable closure. A
+    /// resumed conversation continues the journal at new step positions, so no call is ever
+    /// answered from it (#7557).
     ///
     /// When `durable_ctx` is `None` the call is forwarded directly without any journaling.
-    async fn call_llm_durable(
+    pub(in crate::agent) async fn call_llm_durable(
         &mut self,
         tool_defs: &[ToolDefinition],
         iteration: usize,
@@ -2203,8 +2202,6 @@ impl<C: Channel> Agent<C> {
             iteration,
             execution_id = %ctx.execution_id().as_uuid(),
         );
-        let cached_tokens = self.durable_fingerprint_tokens();
-        let fp_input = format!("llm_call:iter={iteration}:tokens={cached_tokens}").into_bytes();
         #[expect(
             clippy::expect_used,
             reason = "`CostBearingOrBoundaryIdempotent` never requires an explicit policy"
@@ -2213,27 +2210,18 @@ impl<C: Channel> Agent<C> {
             "llm_call",
             EffectIntentSubClass::CostBearingOrBoundaryIdempotent,
             Some(OnAmbiguous::Skip),
-            fp_input,
+            format!("llm_call:iter={iteration}").into_bytes(),
         )
         .expect("CostBearingOrBoundaryIdempotent never requires explicit policy");
 
         let step = ctx
-            .step_recorded::<Option<i64>, _, _>(desc, |_handle| async move { Ok(None::<i64>) })
+            .step::<Option<i64>, _, _>(desc, |_handle| async move { Ok(None::<i64>) })
             .instrument(turn_span)
             .await;
-
-        match step {
-            Ok(record) if record.was_replayed() => {
-                // Already delivered to the user in a prior run; suppress re-printing.
-                self.services.session.durable_turn_replayed = true;
-                self.call_chat_with_tools_retry(tool_defs, 2).await
-            }
-            Ok(_) => self.call_chat_with_tools_retry(tool_defs, 2).await,
-            Err(e) => {
-                tracing::warn!(error = %e, "durable LLM step error; degrading to non-durable");
-                self.call_chat_with_tools_retry(tool_defs, 2).await
-            }
+        if let Err(e) = step {
+            tracing::warn!(error = %e, "durable LLM step error; degrading to non-durable");
         }
+        self.call_chat_with_tools_retry(tool_defs, 2).await
     }
 
     async fn stop_on_context_budget(
@@ -2278,9 +2266,6 @@ impl<C: Channel> Agent<C> {
         iteration: usize,
         query_embedding: Option<Vec<f32>>,
     ) -> Result<Option<()>, crate::agent::error::AgentError> {
-        // Clear the per-turn replay flag; it is set below when the LLM step is replayed.
-        self.services.session.durable_turn_replayed = false;
-
         self.channel.send_typing().await?;
 
         if self.stop_on_context_budget(iteration).await? {
@@ -2328,7 +2313,7 @@ impl<C: Channel> Agent<C> {
             }
             let cleaned = self.scan_output_and_warn(text);
             // An empty assistant message is never kept: some providers reject it on replay.
-            if cleaned.trim().is_empty() && !self.services.session.durable_turn_replayed {
+            if cleaned.trim().is_empty() {
                 self.record_unpaired_usage().await;
                 self.forward_thinking(thinking).await;
                 // After a tool result the model may end the turn on purpose, and a retry would
@@ -2341,17 +2326,11 @@ impl<C: Channel> Agent<C> {
                 self.channel.send(notice).await?;
                 return Ok(Some(()));
             }
-            // Double-print suppression: when the LLM step was replayed from the journal, the
-            // assistant text was already delivered in a previous run; skip re-sending it to the
-            // channel. Persistence and in-memory push still run so the context is consistent
-            // (spec-064 §001 §15 RuntimeLayer observe-only; replay control is NOT in RuntimeLayer).
-            if !self.services.session.durable_turn_replayed {
-                self.forward_thinking(thinking).await;
-                let display = self.maybe_redact(&cleaned);
-                self.channel.send(&display).await?;
-                self.store_response_in_cache(&cleaned, query_embedding)
-                    .await;
-            }
+            self.forward_thinking(thinking).await;
+            let display = self.maybe_redact(&cleaned);
+            self.channel.send(&display).await?;
+            self.store_response_in_cache(&cleaned, query_embedding)
+                .await;
             self.persist_message(Role::Assistant, &cleaned, &[], false)
                 .await;
             self.push_message(Message::from_legacy(Role::Assistant, cleaned.as_str()));
@@ -2370,9 +2349,7 @@ impl<C: Channel> Agent<C> {
             );
             return Ok(Some(()));
         };
-        if !self.services.session.durable_turn_replayed {
-            self.forward_thinking(&content.thinking_texts()).await;
-        }
+        self.forward_thinking(&content.thinking_texts()).await;
         let window_exhausted = self.handle_native_content(content).await?;
         self.clear_absorbed_results();
 

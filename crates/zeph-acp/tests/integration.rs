@@ -2808,54 +2808,22 @@ async fn delete_session_cross_owner_fails() {
 #[tokio::test(flavor = "current_thread")]
 async fn fork_session_cross_owner_fails() {
     let local = tokio::task::LocalSet::new();
-    local
-        .run_until(async {
-            let workdir = temp_workdir();
-            let db_dir = tempfile::tempdir().expect("failed to create temp db dir");
-            let sqlite_path = db_dir
-                .path()
-                .join("acp-owner-fork-test.db")
-                .to_string_lossy()
-                .into_owned();
+    Box::pin(local.run_until(async {
+        let workdir = temp_workdir();
+        let db_dir = tempfile::tempdir().expect("failed to create temp db dir");
+        let sqlite_path = db_dir
+            .path()
+            .join("acp-owner-fork-test.db")
+            .to_string_lossy()
+            .into_owned();
 
-            let session_id = {
-                let (sw, sr, cw, cr) = duplex_pair();
-                let config = AcpServerConfig {
-                    sqlite_path: Some(sqlite_path.clone()),
-                    ..test_config("test-agent")
-                };
-                let server_fut =
-                    serve_connection(noop_spawner(), config, sw, sr, "alice".to_owned());
-                let client_fut =
-                    acp::Client
-                        .v1()
-                        .connect_with(acp::ByteStreams::new(cw, cr), async |cx| {
-                            cx.send_request(acp::v1::schema::InitializeRequest::new(
-                                acp::schema::ProtocolVersion::LATEST,
-                            ))
-                            .block_task()
-                            .await?;
-                            let session_id = cx
-                                .send_request(acp::v1::schema::NewSessionRequest::new(
-                                    workdir.path(),
-                                ))
-                                .block_task()
-                                .await?
-                                .session_id;
-                            Ok(session_id)
-                        });
-                tokio::select! {
-                    res = server_fut => panic!("server exited before client: {res:?}"),
-                    result = client_fut => result.expect("session/new failed"),
-                }
-            };
-
+        let session_id = {
             let (sw, sr, cw, cr) = duplex_pair();
             let config = AcpServerConfig {
                 sqlite_path: Some(sqlite_path.clone()),
                 ..test_config("test-agent")
             };
-            let server_fut = serve_connection(noop_spawner(), config, sw, sr, "bob".to_owned());
+            let server_fut = serve_connection(noop_spawner(), config, sw, sr, "alice".to_owned());
             let client_fut =
                 acp::Client
                     .v1()
@@ -2865,24 +2833,51 @@ async fn fork_session_cross_owner_fails() {
                         ))
                         .block_task()
                         .await?;
-                        cx.send_request(acp::v1::schema::ForkSessionRequest::new(
-                            session_id,
-                            workdir.path(),
-                        ))
-                        .block_task()
-                        .await
+                        let session_id = cx
+                            .send_request(acp::v1::schema::NewSessionRequest::new(workdir.path()))
+                            .block_task()
+                            .await?
+                            .session_id;
+                        Ok(session_id)
                     });
             tokio::select! {
                 res = server_fut => panic!("server exited before client: {res:?}"),
-                result = client_fut => {
-                    assert!(
-                        result.is_err(),
-                        "bob must not be able to fork alice's session, got: {result:?}"
-                    );
-                }
+                result = client_fut => result.expect("session/new failed"),
             }
-        })
-        .await;
+        };
+
+        let (sw, sr, cw, cr) = duplex_pair();
+        let config = AcpServerConfig {
+            sqlite_path: Some(sqlite_path.clone()),
+            ..test_config("test-agent")
+        };
+        let server_fut = serve_connection(noop_spawner(), config, sw, sr, "bob".to_owned());
+        let client_fut = acp::Client
+            .v1()
+            .connect_with(acp::ByteStreams::new(cw, cr), async |cx| {
+                cx.send_request(acp::v1::schema::InitializeRequest::new(
+                    acp::schema::ProtocolVersion::LATEST,
+                ))
+                .block_task()
+                .await?;
+                cx.send_request(acp::v1::schema::ForkSessionRequest::new(
+                    session_id,
+                    workdir.path(),
+                ))
+                .block_task()
+                .await
+            });
+        tokio::select! {
+            res = server_fut => panic!("server exited before client: {res:?}"),
+            result = client_fut => {
+                assert!(
+                    result.is_err(),
+                    "bob must not be able to fork alice's session, got: {result:?}"
+                );
+            }
+        }
+    }))
+    .await;
 }
 
 /// #6656 regression: a permission-gated tool call must not deadlock the `session/prompt`
@@ -3265,4 +3260,503 @@ async fn byte_stream_connections_cannot_add_or_remove_mcp_servers() {
             }
         })
         .await;
+}
+
+#[expect(clippy::expect_used, reason = "test helper: a failure fails the test")]
+fn value_of(options: Option<&Vec<acp::v1::schema::SessionConfigOption>>, id: &str) -> String {
+    let option = options
+        .and_then(|o| o.iter().find(|o| o.id.0.as_ref() == id))
+        .expect("option is advertised");
+    select_current_value(option).to_owned()
+}
+
+/// #7362: `session/options` is advertised and answers without creating a session.
+#[tokio::test(flavor = "current_thread")]
+async fn session_options_are_offered_before_a_session_exists() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let workdir = temp_workdir();
+            let (sw, sr, cw, cr) = duplex_pair();
+            let config = test_config_with_models("test-agent", vec!["a:one", "a:two"]);
+            let server_fut =
+                serve_connection(noop_spawner(), config, sw, sr, "acp-local".to_owned());
+            let client_fut =
+                acp::Client
+                    .v1()
+                    .connect_with(acp::ByteStreams::new(cw, cr), async |cx| {
+                        let init = cx
+                            .send_request(acp::v1::schema::InitializeRequest::new(
+                                acp::schema::ProtocolVersion::LATEST,
+                            ))
+                            .block_task()
+                            .await?;
+                        assert!(
+                            init.agent_capabilities
+                                .session_capabilities
+                                .options
+                                .is_some(),
+                            "session.options must be advertised"
+                        );
+
+                        let resp = cx
+                            .send_request(acp::v1::schema::SessionOptionsRequest::new(
+                                workdir.path(),
+                            ))
+                            .block_task()
+                            .await?;
+                        assert!(resp.modes.is_some());
+                        assert_eq!(value_of(resp.config_options.as_ref(), "model"), "a:one");
+                        assert_eq!(value_of(resp.config_options.as_ref(), "thinking"), "off");
+
+                        let listed = cx
+                            .send_request(acp::v1::schema::ListSessionsRequest::new())
+                            .block_task()
+                            .await?;
+                        assert!(listed.sessions.is_empty(), "no session may be created");
+
+                        let unknown = acp::v1::schema::SessionOptionsRequest::new(workdir.path())
+                            .session_id(acp::v1::schema::SessionId::new("missing"));
+                        let error = cx.send_request(unknown).block_task().await.unwrap_err();
+                        assert_eq!(error.code, acp::v1::schema::ErrorCode::ResourceNotFound);
+                        Ok(())
+                    });
+            tokio::select! {
+                result = client_fut => result.expect("client failed"),
+                result = server_fut => panic!("server ended first: {result:?}"),
+            }
+        })
+        .await;
+}
+
+/// #7362: initial `configOptions` are applied in order, entries the session cannot take are
+/// ignored, and a repeated `configId` rejects the request.
+#[tokio::test(flavor = "current_thread")]
+async fn initial_config_options_seed_the_session() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let workdir = temp_workdir();
+            let (sw, sr, cw, cr) = duplex_pair();
+            let config = test_config_with_models("test-agent", vec!["a:one", "a:two"]);
+            let server_fut =
+                serve_connection(noop_spawner(), config, sw, sr, "acp-local".to_owned());
+            let client_fut =
+                acp::Client
+                    .v1()
+                    .connect_with(acp::ByteStreams::new(cw, cr), async |cx| {
+                        cx.send_request(acp::v1::schema::InitializeRequest::new(
+                            acp::schema::ProtocolVersion::LATEST,
+                        ))
+                        .block_task()
+                        .await?;
+                        let initial = |id: &'static str, value: &'static str| {
+                            acp::v1::schema::InitialSessionConfigOption::new(
+                                id,
+                                acp::v1::schema::SessionConfigOptionValue::value_id(value),
+                            )
+                        };
+
+                        let created = cx
+                            .send_request(
+                                acp::v1::schema::NewSessionRequest::new(workdir.path())
+                                    .config_options(vec![
+                                        initial("model", "a:two"),
+                                        initial("thinking", "on"),
+                                        initial("auto_approve", "always"),
+                                        initial("unknown", "x"),
+                                    ]),
+                            )
+                            .block_task()
+                            .await?;
+                        let options = created.config_options.as_ref();
+                        assert_eq!(value_of(options, "model"), "a:two");
+                        assert_eq!(value_of(options, "thinking"), "on");
+                        assert_eq!(value_of(options, "auto_approve"), "suggest");
+
+                        let loaded = cx
+                            .send_request(
+                                acp::v1::schema::LoadSessionRequest::new(
+                                    created.session_id.clone(),
+                                    workdir.path(),
+                                )
+                                .config_options(vec![initial("auto_approve", "full-auto")]),
+                            )
+                            .block_task()
+                            .await?;
+                        let options = loaded.config_options.as_ref();
+                        assert_eq!(value_of(options, "model"), "a:two");
+                        assert_eq!(value_of(options, "auto_approve"), "full-auto");
+
+                        let queried = cx
+                            .send_request(
+                                acp::v1::schema::SessionOptionsRequest::new(workdir.path())
+                                    .session_id(created.session_id.clone()),
+                            )
+                            .block_task()
+                            .await?;
+                        let options = queried.config_options.as_ref();
+                        assert_eq!(value_of(options, "model"), "a:two");
+                        assert_eq!(value_of(options, "auto_approve"), "full-auto");
+
+                        let repeated =
+                            acp::v1::schema::NewSessionRequest::new(workdir.path()).config_options(
+                                vec![initial("thinking", "on"), initial("thinking", "off")],
+                            );
+                        let error = cx.send_request(repeated).block_task().await.unwrap_err();
+                        assert_eq!(error.code, acp::v1::schema::ErrorCode::InvalidParams);
+                        Ok(())
+                    });
+            tokio::select! {
+                result = client_fut => result.expect("client failed"),
+                result = server_fut => panic!("server ended first: {result:?}"),
+            }
+        })
+        .await;
+}
+
+fn initial_option(
+    id: &'static str,
+    value: &'static str,
+) -> acp::v1::schema::InitialSessionConfigOption {
+    acp::v1::schema::InitialSessionConfigOption::new(
+        id,
+        acp::v1::schema::SessionConfigOptionValue::value_id(value),
+    )
+}
+
+/// #7362: initial `configOptions` of `session/resume` change a live session.
+#[tokio::test(flavor = "current_thread")]
+async fn initial_config_options_apply_on_resume_of_a_live_session() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let workdir = temp_workdir();
+            let (sw, sr, cw, cr) = duplex_pair();
+            let config = test_config_with_models("test-agent", vec!["a:one", "a:two"]);
+            let server_fut =
+                serve_connection(noop_spawner(), config, sw, sr, "acp-local".to_owned());
+            let client_fut =
+                acp::Client
+                    .v1()
+                    .connect_with(acp::ByteStreams::new(cw, cr), async |cx| {
+                        cx.send_request(acp::v1::schema::InitializeRequest::new(
+                            acp::schema::ProtocolVersion::LATEST,
+                        ))
+                        .block_task()
+                        .await?;
+                        let session_id = cx
+                            .send_request(acp::v1::schema::NewSessionRequest::new(workdir.path()))
+                            .block_task()
+                            .await?
+                            .session_id;
+
+                        let resumed = cx
+                            .send_request(
+                                acp::v1::schema::ResumeSessionRequest::new(
+                                    session_id,
+                                    workdir.path(),
+                                )
+                                .config_options(vec![initial_option("model", "a:two")]),
+                            )
+                            .block_task()
+                            .await?;
+                        assert_eq!(value_of(resumed.config_options.as_ref(), "model"), "a:two");
+                        Ok(())
+                    });
+            tokio::select! {
+                result = client_fut => result.expect("client failed"),
+                result = server_fut => panic!("server ended first: {result:?}"),
+            }
+        })
+        .await;
+}
+
+/// #7362: initial `configOptions` override what `session/fork` inherits from its source.
+#[cfg(feature = "unstable-session-fork")]
+#[tokio::test(flavor = "current_thread")]
+async fn initial_config_options_override_the_forked_config() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let workdir = temp_workdir();
+            let (sw, sr, cw, cr) = duplex_pair();
+            let config = test_config_with_models("test-agent", vec!["a:one", "a:two"]);
+            let server_fut =
+                serve_connection(noop_spawner(), config, sw, sr, "acp-local".to_owned());
+            let client_fut =
+                acp::Client
+                    .v1()
+                    .connect_with(acp::ByteStreams::new(cw, cr), async |cx| {
+                        cx.send_request(acp::v1::schema::InitializeRequest::new(
+                            acp::schema::ProtocolVersion::LATEST,
+                        ))
+                        .block_task()
+                        .await?;
+                        let source_id = cx
+                            .send_request(
+                                acp::v1::schema::NewSessionRequest::new(workdir.path())
+                                    .config_options(vec![
+                                        initial_option("thinking", "on"),
+                                        initial_option("auto_approve", "full-auto"),
+                                    ]),
+                            )
+                            .block_task()
+                            .await?
+                            .session_id;
+
+                        let forked = cx
+                            .send_request(
+                                acp::v1::schema::ForkSessionRequest::new(source_id, workdir.path())
+                                    .config_options(vec![initial_option("thinking", "off")]),
+                            )
+                            .block_task()
+                            .await?;
+                        let options = forked.config_options.as_ref();
+                        assert_eq!(value_of(options, "thinking"), "off");
+                        assert_eq!(value_of(options, "auto_approve"), "full-auto");
+                        Ok(())
+                    });
+            tokio::select! {
+                result = client_fut => result.expect("client failed"),
+                result = server_fut => panic!("server ended first: {result:?}"),
+            }
+        })
+        .await;
+}
+
+/// #7362: initial `configOptions` apply when `session/resume` and `session/load` rebuild a
+/// session from the store.
+#[tokio::test(flavor = "current_thread")]
+async fn initial_config_options_apply_to_a_stored_session() {
+    let local = tokio::task::LocalSet::new();
+    Box::pin(local.run_until(async {
+        let workdir = temp_workdir();
+        let db_dir = tempfile::tempdir().expect("failed to create temp db dir");
+        let sqlite_path = db_dir
+            .path()
+            .join("acp-options.db")
+            .to_string_lossy()
+            .into_owned();
+        let session_data_dir = db_dir.path().join("sessions");
+
+        let resumed_id = create_owned_session(&sqlite_path, "acp-local", workdir.path()).await;
+        let loaded_id = create_owned_session(&sqlite_path, "acp-local", workdir.path()).await;
+        let session_dir = zeph_session::session_dir(&session_data_dir, &loaded_id.to_string());
+        zeph_session::SessionEventLog::open(&session_dir)
+            .await
+            .expect("open event log")
+            .append(
+                None,
+                None,
+                zeph_session::SessionEvent::UserMessage {
+                    text: "hello".to_owned(),
+                    image_refs: vec![],
+                },
+            )
+            .await
+            .expect("append UserMessage");
+
+        let (sw, sr, cw, cr) = duplex_pair();
+        let config = AcpServerConfig {
+            sqlite_path: Some(sqlite_path),
+            session_data_dir: Some(session_data_dir),
+            ..test_config_with_models("test-agent", vec!["a:one", "a:two"])
+        };
+        let server_fut = serve_connection(noop_spawner(), config, sw, sr, "acp-local".to_owned());
+        let client_fut = acp::Client
+            .v1()
+            .connect_with(acp::ByteStreams::new(cw, cr), async |cx| {
+                cx.send_request(acp::v1::schema::InitializeRequest::new(
+                    acp::schema::ProtocolVersion::LATEST,
+                ))
+                .block_task()
+                .await?;
+
+                let resumed = cx
+                    .send_request(
+                        acp::v1::schema::ResumeSessionRequest::new(resumed_id, workdir.path())
+                            .config_options(vec![initial_option("model", "a:two")]),
+                    )
+                    .block_task()
+                    .await?;
+                assert_eq!(value_of(resumed.config_options.as_ref(), "model"), "a:two");
+
+                let loaded = cx
+                    .send_request(
+                        acp::v1::schema::LoadSessionRequest::new(loaded_id, workdir.path())
+                            .config_options(vec![initial_option("model", "a:two")]),
+                    )
+                    .block_task()
+                    .await?;
+                assert_eq!(value_of(loaded.config_options.as_ref(), "model"), "a:two");
+                Ok(())
+            });
+        tokio::select! {
+            result = client_fut => result.expect("client failed"),
+            result = server_fut => panic!("server ended first: {result:?}"),
+        }
+    }))
+    .await;
+}
+
+/// #7362: `session/options` checks additional directories against the allowlist.
+#[tokio::test(flavor = "current_thread")]
+async fn session_options_rejects_a_disallowed_additional_directory() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let workdir = temp_workdir();
+            let allowed = temp_workdir();
+            let outside = temp_workdir();
+            let (sw, sr, cw, cr) = duplex_pair();
+            let config = AcpServerConfig {
+                additional_directories: vec![
+                    zeph_core::config::AdditionalDir::parse(allowed.path())
+                        .expect("temp dir is a valid additional directory"),
+                ],
+                ..test_config("test-agent")
+            };
+            let server_fut =
+                serve_connection(noop_spawner(), config, sw, sr, "acp-local".to_owned());
+            let client_fut =
+                acp::Client
+                    .v1()
+                    .connect_with(acp::ByteStreams::new(cw, cr), async |cx| {
+                        cx.send_request(acp::v1::schema::InitializeRequest::new(
+                            acp::schema::ProtocolVersion::LATEST,
+                        ))
+                        .block_task()
+                        .await?;
+                        let request = |dir: &TempDir| {
+                            acp::v1::schema::SessionOptionsRequest::new(workdir.path())
+                                .additional_directories(vec![dir.path().to_path_buf()])
+                        };
+
+                        cx.send_request(request(&allowed)).block_task().await?;
+                        let error = cx
+                            .send_request(request(&outside))
+                            .block_task()
+                            .await
+                            .unwrap_err();
+                        assert_eq!(error.code, acp::v1::schema::ErrorCode::InvalidParams);
+                        Ok(())
+                    });
+            tokio::select! {
+                result = client_fut => result.expect("client failed"),
+                result = server_fut => panic!("server ended first: {result:?}"),
+            }
+        })
+        .await;
+}
+
+/// Runs one prompt whose turn reports the usage of one LLM call and returns the `usage_update`
+/// and `token_usage` updates the client received.
+#[cfg(feature = "unstable-session-usage")]
+#[expect(clippy::expect_used, reason = "test helper: a failure fails the test")]
+async fn usage_updates_of_one_turn(
+    capabilities: acp::v1::schema::ClientCapabilities,
+) -> Vec<acp::v1::schema::SessionUpdate> {
+    let spawner: AgentSpawner = Arc::new(|mut channel, _ctx, _session| {
+        Box::pin(async move {
+            let _ = channel.recv().await;
+            let usage = zeph_llm::provider::TokenUsage {
+                input: 100,
+                output: 50,
+                ..Default::default()
+            };
+            let _ = channel
+                .send_usage(usage, 200_000, zeph_common::money::Cents::new(1.5))
+                .await;
+            let _ = channel.flush_chunks().await;
+        })
+    });
+    let collected = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let collected_for_handler = Arc::clone(&collected);
+    let local = tokio::task::LocalSet::new();
+    Box::pin(local.run_until(async {
+        let workdir = temp_workdir();
+        let (sw, sr, cw, cr) = duplex_pair();
+        let server_fut = serve_connection(
+            spawner,
+            test_config("test-agent"),
+            sw,
+            sr,
+            "acp-local".to_owned(),
+        );
+        let client_fut = acp::Client
+            .v1()
+            .on_receive_notification(
+                move |notification: acp::v1::schema::SessionNotification, _cx| {
+                    let collected = Arc::clone(&collected_for_handler);
+                    async move {
+                        if matches!(
+                            notification.update,
+                            acp::v1::schema::SessionUpdate::UsageUpdate(_)
+                                | acp::v1::schema::SessionUpdate::TokenUsage(_)
+                        ) {
+                            collected.lock().push(notification.update);
+                        }
+                        Ok(())
+                    }
+                },
+                acp::on_receive_notification!(),
+            )
+            .connect_with(acp::ByteStreams::new(cw, cr), async |cx| {
+                cx.send_request(
+                    acp::v1::schema::InitializeRequest::new(acp::schema::ProtocolVersion::LATEST)
+                        .client_capabilities(capabilities),
+                )
+                .block_task()
+                .await?;
+                let session_id = cx
+                    .send_request(acp::v1::schema::NewSessionRequest::new(workdir.path()))
+                    .block_task()
+                    .await?
+                    .session_id;
+                let content = vec![acp::v1::schema::ContentBlock::Text(
+                    acp::v1::schema::TextContent::new("go"),
+                )];
+                cx.send_request(acp::v1::schema::PromptRequest::new(session_id, content))
+                    .block_task()
+                    .await?;
+                Ok(())
+            });
+        tokio::select! {
+            result = client_fut => result.expect("client failed"),
+            result = server_fut => panic!("server ended first: {result:?}"),
+        }
+    }))
+    .await;
+    std::mem::take(&mut *collected.lock())
+}
+
+/// #7362: `token_usage` updates go only to clients that advertise `session.tokenUsage`.
+#[cfg(feature = "unstable-session-usage")]
+#[tokio::test(flavor = "current_thread")]
+async fn token_usage_is_sent_only_to_clients_that_advertise_it() {
+    use acp::v1::schema::{
+        ClientCapabilities, ClientSessionCapabilities, SessionUpdate, TokenUsageCapabilities, Usage,
+    };
+
+    let advertising = ClientCapabilities::new()
+        .session(ClientSessionCapabilities::new().token_usage(TokenUsageCapabilities::new()));
+    let updates = Box::pin(usage_updates_of_one_turn(advertising)).await;
+    let reported: Vec<_> = updates
+        .iter()
+        .filter_map(|update| match update {
+            SessionUpdate::TokenUsage(token_usage) => Some(&token_usage.usage),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        reported,
+        [&Usage::new(150).input_tokens(100).output_tokens(50)]
+    );
+
+    let updates = Box::pin(usage_updates_of_one_turn(ClientCapabilities::new())).await;
+    assert!(
+        matches!(updates.as_slice(), [SessionUpdate::UsageUpdate(_)]),
+        "only usage_update is expected, got {updates:?}"
+    );
 }

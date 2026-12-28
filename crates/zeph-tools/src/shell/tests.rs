@@ -5851,3 +5851,481 @@ async fn scope_does_not_hide_an_unresolved_parent_component() {
     );
     assert_eq!(std::fs::read(root.join("a/f")).unwrap(), b"original");
 }
+
+/// The output of `command` run transactionally in `root`, or the reason it was refused.
+#[cfg(unix)]
+async fn transact(
+    config: &ShellConfig,
+    command: &str,
+    root: &std::path::Path,
+) -> Result<String, String> {
+    let executor = ShellExecutor::new(&ShellConfig {
+        confirm_patterns: Vec::new(),
+        ..config.clone()
+    });
+    match executor
+        .execute_tool_call(&run_call(command, false, Some(root)))
+        .await
+    {
+        Ok(output) => Ok(output.unwrap().summary),
+        Err(ToolError::SnapshotFailed { reason }) => Err(reason),
+        Err(e) => panic!("{command}: {e}"),
+    }
+}
+
+/// #7532, #7535, #7530, #7534, #7537: a write that a rollback cannot cover is named with its
+/// reason, and refused when a snapshot is required.
+#[cfg(unix)]
+#[tokio::test]
+async fn uncovered_targets_are_named_with_their_reason() {
+    let nested = format!("{}rm f{}", "$(".repeat(40), ")".repeat(40));
+    let cases: &[(&str, &str)] = &[
+        ("rm -rf sub", "sub: it is a directory"),
+        ("rm -rf ./sub", "./sub: it is a directory"),
+        ("mv f sub", "sub: it is a directory"),
+        ("chmod -R u+w .", ".: it is a directory"),
+        ("rm *.txt", "*.txt: the shell expands it"),
+        ("F=f; rm $F", "$F: the shell expands it"),
+        ("echo x >$(echo f)", "$\u{2026}: the shell expands it"),
+        ("echo x >\"$F\"", "$F: the shell expands it"),
+        ("rm ~nobody/f", "~nobody/f: the shell expands it"),
+        (r"rm $'\x66'", r"\x66: the shell expands it"),
+        ("F=f; echo x >&$F", "$F: the shell expands it"),
+        ("F=f; echo x >&\"$F\"", "$F: the shell expands it"),
+        ("F=f; echo x 1>&$F", "$F: the shell expands it"),
+        ("F=f; git checkout HEAD $F", "$F: the shell expands it"),
+        (
+            "true || rsync -a --delete ./sub/ ./new/ >log",
+            "./sub/: it is a directory",
+        ),
+        (
+            "true || tar -C ./sub -xf x.tar >log",
+            "./sub: it is a directory",
+        ),
+        ("true || cp -t ./sub f", "./sub: it is a directory"),
+        (
+            "true || git clean -fd ./sub >log",
+            "./sub: it is a directory",
+        ),
+        (
+            "true || find ./sub -delete >log",
+            "./sub: it is a directory",
+        ),
+        (
+            "true || git -C ./sub checkout . >log",
+            "./sub: it is a directory",
+        ),
+        ("true || find . -delete >log", ".: it is a directory"),
+        ("true || git clean -fdq . >log", ".: it is a directory"),
+        (
+            "true || tar -C sub -xf x.tar >log",
+            "sub: it is a directory",
+        ),
+        (
+            "for i in 1 2; do rm -f f; cd sub; done",
+            "f: its directory cannot be determined",
+        ),
+        (
+            "function g { rm f; }; cd sub; g",
+            "f: its directory cannot be determined",
+        ),
+        (
+            "g() { rm f; }; cd sub && g",
+            "f: its directory cannot be determined",
+        ),
+        (&nested, "too deeply nested"),
+    ];
+    for (command, expected) in cases {
+        for snapshot_required in [false, true] {
+            let (_dir, root, _) = rollback_gap_fixture();
+            let config = ShellConfig {
+                snapshot_required,
+                ..transactional_config(&root)
+            };
+
+            // Some of these commands fail, and a failed call returns no summary.
+            let result = transact(&config, &format!("{command}; true"), &root).await;
+
+            if snapshot_required {
+                let reason = result.unwrap_err();
+                assert!(reason.contains(expected), "{command}: {reason}");
+                assert_eq!(std::fs::read(root.join("f")).unwrap(), b"original");
+                assert!(root.join("sub/a").exists(), "{command}");
+            } else {
+                let summary = result.unwrap();
+                assert!(
+                    summary.contains("not covered by rollback") && summary.contains(expected),
+                    "{command}: {summary}"
+                );
+            }
+        }
+    }
+}
+
+/// #7532: a scope that covers what a directory holds covers the directory.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_scope_of_directory_contents_covers_the_directory() {
+    let (_dir, root, _) = rollback_gap_fixture();
+    let config = ShellConfig {
+        transaction_scope: vec!["sub/**".into()],
+        snapshot_required: true,
+        ..transactional_config(&root)
+    };
+
+    let reason = transact(&config, "rm -rf sub", &root).await.unwrap_err();
+
+    assert!(reason.contains("sub: it is a directory"), "{reason}");
+    assert!(root.join("sub/a").exists());
+}
+
+/// #7529, #7533, #7534, #7535: what is covered is restored, and nothing is reported.
+#[cfg(unix)]
+#[tokio::test]
+async fn covered_targets_are_restored_without_a_warning() {
+    for (name, command) in [
+        ("sub/a", r"echo $'it\'s'; cd sub; rm a; exit 2"),
+        ("f", "rm f && ls sub/; exit 2"),
+        ("f", "rm f; ls ./sub; exit 2"),
+        (
+            "f",
+            "cat >n <<'EOF'\nsee ./sub for details\nEOF\nrm f; exit 2",
+        ),
+        ("f", "rm f >/dev/null; exit 2"),
+        ("f", "for i in 1 2; do rm -f f; done; exit 2"),
+        (
+            "f",
+            "for i in 1 2; do (cd sub && ls); rm -f f; done; exit 2",
+        ),
+    ] {
+        for snapshot_required in [false, true] {
+            let (_dir, root, _) = rollback_gap_fixture();
+            let original = std::fs::read(root.join(name)).unwrap();
+            let config = ShellConfig {
+                snapshot_required,
+                ..transactional_config(&root)
+            };
+
+            let summary = transact(&config, command, &root).await.unwrap();
+
+            assert!(!summary.contains("[warn]"), "{command}: {summary}");
+            assert_eq!(
+                std::fs::read(root.join(name)).ok(),
+                Some(original),
+                "{command}: {summary}"
+            );
+        }
+    }
+}
+
+/// #7533: a directory that is only mentioned leaves the rest of the snapshot in place, and a
+/// written one does not take the others with it.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_written_directory_does_not_drop_the_rest_of_the_snapshot() {
+    let (_dir, root, _) = rollback_gap_fixture();
+    let config = transactional_config(&root);
+
+    let summary = transact(&config, "rm -rf ./sub; rm f; exit 2", &root)
+        .await
+        .unwrap();
+
+    assert!(!summary.contains("snapshot failed"), "{summary}");
+    assert_eq!(std::fs::read(root.join("f")).unwrap(), b"original");
+}
+
+/// #7534: a leading `~` of a written target is the home of the run.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_written_tilde_path_is_restored() {
+    let (_dir, root, _) = rollback_gap_fixture();
+    let home = root.to_str().unwrap().to_owned();
+    for command in ["rm ~/f; exit 2", "echo x >~/f; exit 2"] {
+        let executor = ShellExecutor::new(&ShellConfig {
+            snapshot_required: true,
+            confirm_patterns: Vec::new(),
+            ..transactional_config(&root)
+        });
+        let call = ToolCall {
+            context: Some(
+                crate::ExecutionContext::new()
+                    .with_cwd(root.join("sub"))
+                    .with_env("HOME", &home),
+            ),
+            ..run_call(command, false, None)
+        };
+
+        executor.execute_tool_call(&call).await.unwrap();
+
+        assert_eq!(
+            std::fs::read(root.join("f")).unwrap(),
+            b"original",
+            "{command}"
+        );
+    }
+}
+
+/// #7556: the warning names the file in a form that path redaction leaves alone.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_warning_survives_path_redaction() {
+    let (_dir, root, _) = rollback_gap_fixture();
+
+    let summary = transact(&transactional_config(&root), "cd out && rm g", &root)
+        .await
+        .unwrap();
+
+    let warning = summary.lines().next().unwrap();
+    assert_eq!(
+        warning,
+        "[warn] not covered by rollback: out/g: it is outside the allowed paths"
+    );
+    assert_eq!(zeph_common::secret_redact::sanitize_paths(warning), warning);
+}
+
+/// #7556
+#[cfg(unix)]
+#[test]
+fn a_file_is_named_from_the_run_directory() {
+    let cwd = std::path::Path::new("/Users/me/proj");
+    for (path, expected) in [
+        ("/Users/me/proj/sub/f", "sub/f"),
+        ("/Users/me/proj", "."),
+        ("/Users/me/proj/../g", "../g"),
+        ("/Users/me/other/f", "../other/f"),
+        ("/etc/hosts", "/etc/hosts"),
+        ("/tmp/x/f", "/tmp/x/f (file name: f)"),
+        ("/Users/me/proj/var/log", "var/log"),
+        ("/Users/me/proj/a/tmp/f", "a/tmp/f (file name: f)"),
+    ] {
+        assert_eq!(
+            name_in_warning(std::path::Path::new(path), cwd),
+            expected,
+            "{path}"
+        );
+    }
+}
+
+/// #7537: shared memory holds real files, unlike the rest of `/dev`.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_shared_memory_target_is_reported() {
+    let (_dir, root, _) = rollback_gap_fixture();
+    let config = ShellConfig {
+        snapshot_required: true,
+        ..transactional_config(&root)
+    };
+
+    let reason = transact(
+        &config,
+        "true || echo x >/dev/shm/zeph-7537; echo y >f",
+        &root,
+    )
+    .await
+    .unwrap_err();
+
+    assert!(
+        reason.contains("/dev/shm/zeph-7537: it is outside the allowed paths"),
+        "{reason}"
+    );
+}
+
+/// #7537: a pipe or a socket holds nothing to restore, so it is neither reported nor refused.
+#[cfg(unix)]
+#[tokio::test]
+async fn pipe_and_socket_targets_are_not_reported() {
+    // A socket path has a small length limit, which the usual temporary directory exceeds.
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    std::fs::write(root.join("f"), b"original").unwrap();
+    let _socket = std::os::unix::net::UnixListener::bind(root.join("s")).unwrap();
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(root.join("p"))
+            .status()
+            .unwrap()
+            .success()
+    );
+    let config = ShellConfig {
+        snapshot_required: true,
+        ..transactional_config(&root)
+    };
+
+    for command in [
+        "true || echo x >p; rm f; exit 2",
+        "true || echo x >s; rm f; exit 2",
+        "true || rm p; rm f; exit 2",
+        "true || tee s; rm f; exit 2",
+    ] {
+        let summary = transact(&config, command, &root).await.unwrap();
+
+        assert!(!summary.contains("[warn]"), "{command}: {summary}");
+        assert_eq!(std::fs::read(root.join("f")).unwrap(), b"original");
+    }
+}
+
+/// #7529 batch: a failed run has no output, so its error carries the warning.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_failed_run_keeps_the_rollback_warning() {
+    for command in [
+        "rm *.txt; ls nonexist; exit 2",
+        "rm *.txt; echo permission denied; exit 2",
+        "rm *.txt; exit 126",
+        "rm *.txt; exit 127",
+        "rm *.txt; sleep 5",
+        "for i in 1 2; do rm -f f; cd sub; done; exit 2",
+    ] {
+        let (_dir, root, _) = rollback_gap_fixture();
+        let executor = ShellExecutor::new(&ShellConfig {
+            timeout: 1,
+            confirm_patterns: Vec::new(),
+            ..transactional_config(&root)
+        });
+
+        let error = executor
+            .execute_tool_call(&run_call(command, false, Some(&root)))
+            .await
+            .unwrap_err();
+
+        assert!(
+            error.to_string().contains("[warn] not covered by rollback"),
+            "{command}: {error}"
+        );
+    }
+}
+
+/// #7530: what a command in a guessed directory writes is still captured there.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_lost_directory_still_restores_what_the_text_reaches() {
+    for (name, command) in [
+        ("f", "for i in 1 2; do rm -f f; cd sub; done; exit 2"),
+        ("sub/a", "for i in 1; do cd sub; done; rm a; exit 2"),
+        ("f", "g() { rm f; }; cd sub; cd ..; g; exit 2"),
+    ] {
+        let (_dir, root, _) = rollback_gap_fixture();
+        let original = std::fs::read(root.join(name)).unwrap();
+        let executor = ShellExecutor::new(&transactional_config(&root));
+
+        let result = executor
+            .execute_tool_call(&run_call(command, false, Some(&root)))
+            .await;
+
+        assert_eq!(
+            std::fs::read(root.join(name)).ok(),
+            Some(original),
+            "{command}: {result:?}"
+        );
+    }
+}
+
+/// #7533, #7535: nothing is reported for a command that leaves a directory alone, a branch name
+/// or a descriptor.
+#[cfg(unix)]
+#[tokio::test]
+async fn harmless_commands_are_not_refused() {
+    for command in [
+        "ls ./sub >log",
+        "true || pushd ./sub",
+        "true || git -C sub log >log",
+        "true || grep -C 1 x f >log",
+        "true || find ./sub -name a >log",
+        "[ -d ./sub ] && rm f",
+        "mkdir -p ./sub && rm f",
+        "for d in ./sub; do echo x >f; done",
+        "true || git -c a=b log ./sub >log",
+        "F=2; echo x 2>&$F",
+        "echo x >&2",
+        "echo x >/dev/fd/$n",
+        "a=1; b=2; [[ \"$a\" > \"$b\" ]] && echo gt",
+        "[[ -n x && ( $a < $b ) ]]",
+        "x=1; (( x > $x )) || echo no",
+        "if (( $a > $b )); then echo y; fi",
+        "echo $((2 > $n))",
+        "for ((i=0; i>$n; i++)); do echo y; done",
+        "echo ${x:->$y} $[2>$n]",
+        "jq . f",
+        "echo ${x:-'$(rm -rf sub)'}",
+        "true || . ./env",
+        "true || git restore --source \"$REF\" f",
+        "true || git restore -s \"$REF\" f",
+        "true || touch -d \"$D\" f",
+        "true || truncate -s \"$N\" f",
+        "true || git checkout \"$B\"",
+        "true || git checkout -b \"x/$Y\" \"$BASE\"",
+    ] {
+        let (_dir, root, _) = rollback_gap_fixture();
+        let config = ShellConfig {
+            snapshot_required: true,
+            ..transactional_config(&root)
+        };
+
+        // The redirection makes every case a write command, so that each one is looked at. It
+        // comes first, where no case has moved the shell yet.
+        let command = format!("echo y >w; {command}; true");
+        let result = transact(&config, &command, &root).await;
+
+        let summary = result.unwrap_or_else(|reason| panic!("{command}: {reason}"));
+        assert!(!summary.contains("[warn]"), "{command}: {summary}");
+    }
+}
+
+/// #7534: a `~` path that is only mentioned is captured too.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_mentioned_tilde_path_is_restored() {
+    // Exit code 1 rolls nothing back, which shows that the command does rewrite the file.
+    // The input is not empty: uutils `sort` leaves the `-o` file alone on empty input.
+    for (exit, expected) in [(1, "changed\n"), (2, "original")] {
+        let (_dir, root, _) = rollback_gap_fixture();
+        let executor = ShellExecutor::new(&ShellConfig {
+            confirm_patterns: Vec::new(),
+            ..transactional_config(&root)
+        });
+        let command = format!("echo changed | sort -o ~/f >log; exit {exit}");
+        let call = ToolCall {
+            context: Some(
+                crate::ExecutionContext::new()
+                    .with_cwd(root.join("sub"))
+                    .with_env("HOME", root.to_str().unwrap()),
+            ),
+            ..run_call(&command, false, None)
+        };
+
+        let result = executor.execute_tool_call(&call).await;
+
+        assert_eq!(
+            std::fs::read_to_string(root.join("f")).unwrap(),
+            expected,
+            "exit {exit}: {result:?}"
+        );
+    }
+}
+
+/// #7529: a quote inside an expansion does not hide the write that follows.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_quote_in_an_expansion_does_not_hide_a_write() {
+    for command in [
+        r"echo ${x:-$'\''}; rm f; exit 2",
+        r"n=a; echo ${n//$'\''/_}; rm f; exit 2",
+        r"echo $[ $'\'' ]; rm f; exit 2",
+    ] {
+        let (_dir, root, _) = rollback_gap_fixture();
+        let executor = ShellExecutor::new(&ShellConfig {
+            snapshot_required: true,
+            ..transactional_config(&root)
+        });
+
+        let result = executor
+            .execute_tool_call(&run_call(command, false, Some(&root)))
+            .await;
+
+        assert_eq!(
+            std::fs::read_to_string(root.join("f")).unwrap(),
+            "original",
+            "{command}: {result:?}"
+        );
+    }
+}
