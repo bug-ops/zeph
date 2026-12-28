@@ -774,7 +774,7 @@ in the `X-Zeph-IBCT` header.
 > Traces to: [[BRD#A2A and ACP Protocols]], [[013-acp/spec]]
 
 **FR-ACP-001**: WHEN ACP is enabled, THE SYSTEM SHALL implement the
-`agent-client-protocol 0.10.3` transport with session management, fork/resume,
+`agent-client-protocol 5.10` transport with session management, fork/resume,
 and the `/agent.json` capability advertisement endpoint.
 
 - *Source*: [[BRD]], FR-071; [[013-acp/spec]]

@@ -25,13 +25,14 @@ cargo build
 # Run unit tests only (exclude integration tests)
 cargo nextest run --workspace --lib --bins
 
-# Run all tests including integration tests (requires Docker)
-cargo nextest run --workspace --profile ci
+# Run all tests including container-backed ones (requires Docker)
+cargo nextest run --config-file .github/nextest.toml --workspace --profile ci --run-ignored all --features full
 ```
 
-**Nextest profiles** (`.config/nextest.toml`):
-- `default`: Runs all tests (unit + integration)
-- `ci`: CI environment, runs all tests with JUnit XML output for reporting
+**Nextest profiles** (`.github/nextest.toml`, selected with `--config-file`):
+- `default`: local runs
+- `ci`: runs all test binaries with more test threads and retries for integration tests
+- `ci-partition`: used by the sharded CI test jobs
 
 ### Integration Tests
 
@@ -40,8 +41,8 @@ Integration tests use [testcontainers-rs](https://github.com/testcontainers/test
 **Prerequisites:** Docker must be running on your machine.
 
 ```bash
-# Run only integration tests
-cargo nextest run --workspace --test '*integration*'
+# Run only integration tests (container-backed ones are #[ignore]d)
+cargo nextest run --workspace --test '*integration*' --run-ignored all
 
 # Run unit tests only (skip integration tests)
 cargo nextest run --workspace --lib --bins
@@ -60,6 +61,12 @@ cargo clippy --all-targets
 ```
 
 CI also lints `--features full` (the required `lint-clippy-full` job) and builds on the MSRV, Rust 1.100. Run `cargo clippy --profile ci --workspace --all-targets --features full -- -D warnings` before pushing changes that touch feature-gated code.
+
+### Pinned tools and CI
+
+`mise.toml` pins the Rust toolchain and CI tools. After `mise trust` and `mise install`, the `mise run` tasks `fmt`, `clippy`, `test-unit`, `rustdoc`, `deny`, `ast-lint` and `hygiene` reproduce the CI checks.
+
+[CONTRIBUTING.md](https://github.com/bug-ops/zeph/blob/main/CONTRIBUTING.md) describes the CI gates, the `ci:full`, `automerge` and `review:ai` labels, the structural lint rules and the scheduled workflows.
 
 ### Benchmarks
 
@@ -151,6 +158,7 @@ The repository ships Rust development sub-agents in `.zeph/agents/` (architect, 
 
 - Follow workspace clippy lints (pedantic enabled)
 - Suppress a lint with `#[expect(lint, reason = "...")]`, never a bare `#[allow]`: `clippy::allow_attributes` and `clippy::allow_attributes_without_reason` are enabled workspace-wide, so a suppression needs a one-line reason and a stale one fails the build
+- Production code must not use `unwrap`, `expect` or panicking indexing: `clippy::unwrap_used`, `expect_used` and `indexing_slicing` are enabled workspace-wide and CI denies warnings. Test code is exempt (`clippy.toml`)
 - Model money with `zeph_common::money::Cents` (amounts) and `CentsPer1k` (per-1000-token rates) instead of raw `f64`; the daily spend cap is a `zeph_core::cost::DailyBudget` (`Unlimited` or `Limited(Cents)`)
 - Strip Markdown code fences from LLM output with `zeph_common::llm_response::strip_code_fence`; do not add a local copy
 - Use `cargo +nightly fmt` for formatting
@@ -159,4 +167,4 @@ The repository ships Rust development sub-agents in `.zeph/agents/` (architect, 
 
 ## License
 
-By contributing, you agree that your contributions will be licensed under the [MIT License](https://github.com/bug-ops/zeph/blob/main/LICENSE).
+By contributing, you agree that your contributions will be licensed under the [MIT](https://github.com/bug-ops/zeph/blob/main/LICENSE) OR [Apache-2.0](https://github.com/bug-ops/zeph/blob/main/LICENSE-APACHE) license.

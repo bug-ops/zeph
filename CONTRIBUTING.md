@@ -23,13 +23,14 @@ cargo build
 # Run unit tests only (exclude integration tests)
 cargo nextest run --workspace --lib --bins
 
-# Run all tests including integration tests (requires Docker)
-cargo nextest run --workspace --profile ci
+# Run all tests including container-backed ones (requires Docker)
+cargo nextest run --config-file .github/nextest.toml --workspace --profile ci --run-ignored all --features full
 ```
 
-**Nextest profiles** (`.config/nextest.toml`):
-- `default`: Runs all tests (unit + integration)
-- `ci`: CI environment, runs all tests with JUnit XML output for reporting
+**Nextest profiles** (`.github/nextest.toml`, selected with `--config-file`):
+- `default`: local runs
+- `ci`: runs all test binaries with more test threads and retries for integration tests
+- `ci-partition`: used by the sharded CI test jobs
 
 ### Integration Tests
 
@@ -38,8 +39,8 @@ Integration tests use [testcontainers-rs](https://github.com/testcontainers/test
 **Prerequisites:** Docker must be running on your machine.
 
 ```bash
-# Run only integration tests
-cargo nextest run --workspace --test '*integration*'
+# Run only integration tests (container-backed ones are #[ignore]d)
+cargo nextest run --workspace --test '*integration*' --run-ignored all
 
 # Run unit tests only (skip integration tests)
 cargo nextest run --workspace --lib --bins
@@ -77,6 +78,29 @@ mise run hygiene     # repo-hygiene guards
 The first time you use mise in a cloned repository, run `mise trust` once; otherwise the tool shims fail with "config not trusted".
 
 `mise run docs` builds the mdBook. The `repo-hygiene` CI job fails when the toolchain pins in the workflows drift from `mise.toml`.
+
+### Other CI checks
+
+The `repo-hygiene` job runs on every PR and fails on:
+
+- an added or modified file that looks like a runtime artifact or key file (`audit.jsonl`, `key.txt`, `*.db`, `*.sqlite`, `*.pem` and similar) or is larger than 1 MiB, unless `.github/blob-allowlist.txt` lists it
+- an unused entry in the root `[workspace.dependencies]`
+- a toolchain pin in a workflow that differs from `mise.toml`
+- a failing self-test of `ci_impact.py` or `scripts/fit_feedback_calibration.py` (`python3 -I -m unittest discover -s scripts/tests`)
+
+`mise run hygiene` runs the dependency check and the self-tests of the hygiene script and `ci_impact.py`. To check the files of your last commit, run `bash .github/scripts/check_repo_hygiene.sh`.
+
+These workflows do not gate pull requests:
+
+| Workflow | Runs | Purpose |
+|----------|------|---------|
+| `ci-non-linux.yml` | manually | Clippy with `--features full` and tests on macOS and Windows; run it for platform-specific changes |
+| `fuzz.yml` | weekly, manually | Fuzzes the parsers and protocol decoders, see [`fuzz/README.md`](fuzz/README.md) |
+| `claude-model-drift.yml` | weekly, manually | Fails when the Anthropic API lists a model without a `ClaudeModel` entry or price |
+| `stable-clippy.yml` | weekly, manually | Early warning for lints from a newer stable toolchain |
+| `security.yml` | weekly | `cargo deny` for the workspace and `fuzz/` |
+| `renovate.yml` | weekly, manually, on config changes | Dependency update PRs; a `0.x` minor bump is not automerged |
+| `issue-dedup.yml` | on new issues | Comments with likely duplicates; never closes or labels |
 
 ### Pull request labels
 
@@ -125,7 +149,7 @@ cargo llvm-cov --all-features --workspace
 
 ## Contributor License Agreement (CLA)
 
-All external contributors must sign the [CLA](CLA.md) before their pull request can be merged. The CLA bot will automatically comment on your PR with instructions. Signatures are stored in the protected `cla-signatures` branch.
+All external contributors must sign the [CLA](.github/CLA.md) before their pull request can be merged. The CLA bot will automatically comment on your PR with instructions. Signatures are stored in the protected `cla-signatures` branch.
 
 ## Development Sub-Agents
 
@@ -153,6 +177,7 @@ The repository ships Rust development sub-agents in `.zeph/agents/` (architect, 
 
 - Follow workspace clippy lints (pedantic enabled)
 - Suppress a lint with `#[expect(lint, reason = "...")]`, never a bare `#[allow]`: `clippy::allow_attributes` and `clippy::allow_attributes_without_reason` are enabled workspace-wide, so a suppression needs a one-line reason and a stale one fails the build
+- Production code must not use `unwrap`, `expect` or panicking indexing: `clippy::unwrap_used`, `expect_used` and `indexing_slicing` are enabled workspace-wide and CI denies warnings. Test code is exempt (`clippy.toml`)
 - Model money with `zeph_common::money::Cents` (amounts) and `CentsPer1k` (per-1000-token rates) instead of raw `f64`; the daily spend cap is a `zeph_core::cost::DailyBudget` (`Unlimited` or `Limited(Cents)`)
 - Strip Markdown code fences from LLM output with `zeph_common::llm_response::strip_code_fence`; do not add a local copy
 - Use `cargo +nightly fmt` for formatting
@@ -161,4 +186,4 @@ The repository ships Rust development sub-agents in `.zeph/agents/` (architect, 
 
 ## License
 
-By contributing, you agree that your contributions will be licensed under the [MIT](LICENSE) OR [Apache-2.0](LICENSE-APACHE) license, and you accept the terms of the [CLA](CLA.md).
+By contributing, you agree that your contributions will be licensed under the [MIT](LICENSE) OR [Apache-2.0](LICENSE-APACHE) license, and you accept the terms of the [CLA](.github/CLA.md).

@@ -97,6 +97,12 @@ Both paths build the command in this order: program, arguments and null standard
 - Linux: `bwrap` runs with `--new-session` and `--die-with-parent`. The command has no controlling terminal, and every process of the sandbox ends with `bwrap`. A sandboxed run that is stopped therefore gets no `SIGTERM` and no grace period
 - Linux: the launcher and `bwrap` run outside the sandbox with the command's environment, so `LinuxSandbox` refuses `LD_*`, `GLIBC_TUNABLES`, `GCONV_PATH`, `LOCPATH`, `SHELLOPTS` and `BASHOPTS`. Sandboxed commands do not receive them, whether they come from the process environment, a skill, an execution environment or the call context
 
+### Execution environments
+
+- `[execution]` environments apply in every entry point that builds a local shell, `daemon` and `serve` included; all build it through `new_shell_executor` (`src/agent_setup.rs`). ACP sessions have no local shell ([[013-acp/spec]])
+- Startup fails on a `default_env` that names no environment, and on an environment `cwd` that is missing or outside `[tools.shell] allowed_paths`
+- `env_blocklist` also filters the active skill's env: a trusted execution context skips the final re-filter, so a blocked key MUST NOT enter through the skill layer
+
 ## Structured Shell Output Envelope
 
 
@@ -295,6 +301,8 @@ Always available (no feature flag):
 | `load_skill` | Fetch full SKILL.md body on demand |
 | `scheduler` | Register periodic or deferred tasks (natural language) |
 | `compress_context` | Compress conversation via LLM, append to Knowledge block (feature-gated, see below) |
+
+The `scrape` tool returns an error for HTML nested deeper than 512 levels (#7404).
 
 ---
 

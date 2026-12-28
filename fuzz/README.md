@@ -39,7 +39,7 @@ The last four reach private decoders through a non-default `fuzzing` feature of 
 
 `PluginSource` (`manager/registry.rs:561`) is a separate, also-untrusted TOML parse point — an
 attacker-bundled `.plugin-source.toml` inside a plugin archive — intentionally left unfuzzed by
-`plugin_manifest`'s scope; a candidate for a future 6th target.
+`plugin_manifest`'s scope; a candidate for a future target.
 
 ## Running a target locally
 

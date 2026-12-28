@@ -19,8 +19,8 @@ related:
 
 > [!info]
 > ACP transports, session management, permissions, fork/resume,
-> capability advertisement, agent-client-protocol ~5.5.1 (schema 1.21.2, transitive) — see Addendum
-> (migration completed, bumped in `Cargo.toml`).
+> capability advertisement, agent-client-protocol ~5.10.0 (schema 1.26.1, transitive) — see
+> "Breaking Changes Resolution (SDK 5.6.1 → 5.10.0)".
 
 ## Spec Changelog
 
@@ -463,8 +463,8 @@ citation and full field-by-field mapping).
 
 #### Protocol Version
 
-Zeph uses `agent-client-protocol ~5.5.1` (schema 1.21.2, transitive; migrated from 2.0.0 / `=1.5.0` in #6905; see
-Addendum). The wire protocol version stays 1.
+Zeph uses `agent-client-protocol ~5.10.0` (schema 1.26.1, transitive; migrated from 2.0.0 / `=1.5.0` to 5.x in #6905,
+last bumped in #7581). The wire protocol version stays 1.
 `transport/discovery.rs` serves two **distinct** handlers, wired to two different routes
 (`transport/router.rs`) — they are not the same function and do not share a response shape:
 

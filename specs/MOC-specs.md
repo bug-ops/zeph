@@ -130,7 +130,7 @@ status: moc
 ## Protocol & Integration
 
 ### Agent Communication Protocols
-- [[013-acp/spec|ACP (Agent Control Protocol)]] — ACP transports, session management, permissions, fork/resume, session/close handler, capability advertisement, /agent.json endpoint, agent-client-protocol 0.10.3, current_model in SessionInfoUpdate
+- [[013-acp/spec|ACP (Agent Control Protocol)]] — ACP transports, session management, permissions, fork/resume, session/close handler, capability advertisement, /agent.json endpoint, agent-client-protocol 5.10, current_model in SessionInfoUpdate
 - [[014-a2a/spec|A2A Protocol & Agent Discovery]] — A2A protocol, agent discovery, JSON-RPC 2.0, IBCT (Invocation-Bound Capability Tokens), HMAC-SHA256 signatures, key_id rotation, X-Zeph-IBCT header
 
 ### Interprocess & Hooks

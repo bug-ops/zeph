@@ -250,7 +250,7 @@ Quality attributes covered and their relevance:
 | NFR-COM-001 | OpenAI API compatibility | Zeph's `compatible` provider passes the OpenAI chat completions API schema; tested against known OpenAI-compatible endpoints (LM Studio, vLLM) |
 | NFR-COM-002 | MCP protocol compliance | MCP client implements the Model Context Protocol as specified; `rmcp` crate is the wire implementation |
 | NFR-COM-003 | A2A protocol compliance | A2A client/server implements JSON-RPC 2.0 with IBCT token signing |
-| NFR-COM-004 | ACP protocol compliance | ACP transport implements `agent-client-protocol 0.10.3` |
+| NFR-COM-004 | ACP protocol compliance | ACP transport implements `agent-client-protocol 5.10` |
 | NFR-COM-005 | Prometheus / OpenMetrics | `/metrics` endpoint emits valid OpenMetrics 1.0.0 format; scrape-compatible with Prometheus 2.x |
 | NFR-COM-006 | OTLP trace export | Tier 2 traces exported in OTLP format compatible with Jaeger 1.x and OpenTelemetry Collector |
 
