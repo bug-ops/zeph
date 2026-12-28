@@ -15,10 +15,10 @@ Implements the [Agent Client Protocol](https://agentclientprotocol.org) server s
 
 ```toml
 [dependencies]
-zeph-acp = "0.25"
+zeph-acp = "0.26"
 
 # With HTTP+SSE transport
-zeph-acp = { version = "0.25", features = ["acp-http"] }
+zeph-acp = { version = "0.26", features = ["acp-http"] }
 ```
 
 **Important:**

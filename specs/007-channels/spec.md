@@ -238,6 +238,20 @@ Discord channel registers slash commands (`/reset`, `/skills`, `/agent`) at star
 
 ---
 
+## CLI Interrupt (#7404)
+
+- In the interactive CLI, `Ctrl+C` cancels the current turn; a second press within `INTERRUPT_EXIT_WINDOW` (2 s) requests shutdown (`handle_ctrl_c`, `src/agent_setup.rs`). The raw-mode prompt raises no `SIGINT`, so `CliChannel` reports the press through `with_interrupt_signal`
+- `Ctrl+C` inside `confirm`, `ask_user` or `elicit` declines that prompt and does not notify the agent
+- TUI key semantics are in [[011-tui/spec]]
+
+---
+
+## Telegram TLS Provider
+
+- `TelegramChannel::new` panics when no process-default rustls `CryptoProvider` is installed, because teloxide's HTTP client ships without one. The `zeph` binary installs one at startup; a library user of `zeph-channels` MUST install one first
+
+---
+
 ## TelegramApiClient — Raw HTTP Wrapper (Bot API 10.0)
 
 Issue #3728. `crates/zeph-channels/src/telegram_api_ext.rs`.

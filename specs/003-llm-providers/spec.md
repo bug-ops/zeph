@@ -147,6 +147,7 @@ The `prompt_cache_ttl` field defaults to `None` (interpreted as `ephemeral`). Sp
 - **Thompson Sampling router**: Beta-distribution exploration/exploitation for model selection
 - **EMA latency routing**: exponential moving average latency to prefer fastest provider
 - **Fallback chain**: if primary fails, try next in configured order
+- **Reputation** (`[llm.router.reputation]`): when enabled, it is attached to the router at bootstrap (`apply_reputation`, `src/bootstrap/provider.rs`) and read by the `ema` and `thompson` orderings only; other strategies ignore the section
 
 ## Config Format
 

@@ -219,7 +219,7 @@ SQLite-backed `SemanticMemory`; `MemoryMode::Off` is the default.
 
 ```toml
 [dependencies]
-zeph-bench = "0.25"
+zeph-bench = "0.26"
 ```
 
 This crate is part of the [Zeph](https://github.com/bug-ops/zeph) workspace. See the
