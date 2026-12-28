@@ -15,7 +15,7 @@ cargo-nextest = "0.9.152"
 cargo-deny = "0.22.3"
 "github:taiki-e/cargo-hack" = "0.6.48"
 "github:taiki-e/cargo-llvm-cov" = "0.9.4"
-mdbook = "0.5.2"
+mdbook = "0.5.4"
 lychee = "0.24.2"
 ast-grep = "0.42.1"
 
