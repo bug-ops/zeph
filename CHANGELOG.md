@@ -9,6 +9,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Changed
 
 - Update tokio to 1.55; box the MCP connect attempt future so debug builds stay within the recursion limit. (#7606)
+- Update testcontainers to 0.29 and testcontainers-modules to 0.16 (test dependencies). (#7609)
 
 ### Security
 
