@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Security
+
+- A byte order mark at the start of an SSE response no longer panics the OpenAI, Gemini and A2A stream readers (RUSTSEC-2026-0733). (#7615)
+
 ## [0.26.0] - 2026-12-28
 
 Before upgrading: run `zeph --migrate-config`, then `zeph vault migrate-pq` for an existing age vault.

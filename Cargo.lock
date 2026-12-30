@@ -11048,7 +11048,10 @@ version = "0.26.0"
 dependencies = [
  "axum",
  "blake3",
+ "bytes",
  "cpu-time",
+ "futures",
+ "futures-core",
  "http",
  "metrics",
  "metrics-util",
@@ -11331,6 +11334,7 @@ dependencies = [
  "futures-core",
  "hex",
  "hf-hub",
+ "http",
  "httpdate",
  "insta",
  "k256",

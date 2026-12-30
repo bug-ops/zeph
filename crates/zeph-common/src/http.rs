@@ -20,7 +20,57 @@
 //! assert!(BodyLimit::new(0).is_none());
 //! ```
 
+use std::future::ready;
 use std::num::NonZeroUsize;
+
+use bytes::Bytes;
+use futures::StreamExt as _;
+use futures_core::Stream;
+
+const UTF8_BOM: &[u8] = "\u{feff}".as_bytes();
+
+/// Removes every byte order mark at the start of a byte stream, even one split across chunks.
+///
+/// Must sit before `eventsource_stream`'s `.eventsource()`, which panics on a leading byte order
+/// mark (RUSTSEC-2026-0733). Errors pass through unchanged.
+///
+/// # Examples
+///
+/// ```
+/// use futures::StreamExt as _;
+/// use zeph_common::http::strip_leading_bom;
+///
+/// # futures::executor::block_on(async {
+/// let chunks = futures::stream::iter([Ok::<_, ()>(&b"\xEF\xBB"[..]), Ok(b"\xBFdata")]);
+/// let out: Vec<_> = strip_leading_bom(chunks).collect().await;
+/// assert_eq!(out, [Ok("data".into())]);
+/// # });
+/// ```
+pub fn strip_leading_bom<S, B, E>(stream: S) -> impl Stream<Item = Result<Bytes, E>>
+where
+    S: Stream<Item = Result<B, E>>,
+    B: AsRef<[u8]>,
+{
+    // `Some` holds the bytes of a possibly incomplete byte order mark; `None` once past the start.
+    stream
+        .scan(Some(Vec::new()), |head: &mut Option<Vec<u8>>, item| {
+            let out = item.map(|chunk| {
+                let Some(pending) = head else {
+                    return Some(Bytes::copy_from_slice(chunk.as_ref()));
+                };
+                pending.extend_from_slice(chunk.as_ref());
+                while pending.starts_with(UTF8_BOM) {
+                    pending.drain(..UTF8_BOM.len());
+                }
+                if UTF8_BOM.starts_with(pending) {
+                    return None;
+                }
+                head.take().map(Bytes::from)
+            });
+            ready(Some(out.transpose()))
+        })
+        .filter_map(ready)
+}
 
 /// Maximum number of bytes accepted for one response body.
 ///
@@ -295,6 +345,38 @@ impl EnvProxyOnly for reqwest::ClientBuilder {
 
 #[cfg(test)]
 mod tests {
+    async fn stripped(chunks: &[&[u8]]) -> Vec<u8> {
+        let stream = futures::stream::iter(chunks.iter().map(Ok::<_, ()>));
+        super::strip_leading_bom(stream)
+            .map(Result::unwrap)
+            .collect::<Vec<_>>()
+            .await
+            .concat()
+    }
+
+    #[tokio::test]
+    async fn strip_leading_bom_handles_any_chunk_split() {
+        let body = "\u{feff}\u{feff}data: \u{feff}\n\n".as_bytes();
+        let expected = "data: \u{feff}\n\n".as_bytes();
+        for split in 0..=body.len() {
+            let (a, b) = body.split_at(split);
+            assert_eq!(stripped(&[a, b]).await, expected, "split at {split}");
+        }
+    }
+
+    #[tokio::test]
+    async fn strip_leading_bom_keeps_other_bytes() {
+        assert_eq!(stripped(&[b"\xEF", b"\xBB\xBE"]).await, b"\xEF\xBB\xBE");
+        assert_eq!(stripped(&[b"", b"data"]).await, b"data");
+    }
+
+    #[tokio::test]
+    async fn strip_leading_bom_passes_errors_through() {
+        let stream = futures::stream::iter([Ok::<&[u8], u8>(b"\xEF"), Err(7)]);
+        let out: Vec<_> = super::strip_leading_bom(stream).collect().await;
+        assert_eq!(out, [Err(7)]);
+    }
+
     #[test]
     fn env_proxy_plan_debug_redacts_credentials() {
         let plan = super::EnvProxyPlan {
