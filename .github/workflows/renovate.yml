@@ -36,7 +36,7 @@ permissions:
 # custom regex manager in .github/renovate.json. ci.yml (validate-renovate, #7209)
 # reads this value, so PRs are validated there as a required check.
 env:
-  RENOVATE_VERSION: "44.264.1" # renovate: datasource=npm depName=renovate
+  RENOVATE_VERSION: "45.55.1" # renovate: datasource=npm depName=renovate
 
 jobs:
   validate-config:
