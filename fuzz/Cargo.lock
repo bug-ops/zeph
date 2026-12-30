@@ -6048,7 +6048,10 @@ version = "0.26.0"
 dependencies = [
  "axum",
  "blake3",
+ "bytes",
  "cpu-time",
+ "futures",
+ "futures-core",
  "http",
  "metrics",
  "parking_lot 0.13.0",

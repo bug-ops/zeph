@@ -11,7 +11,7 @@ use eventsource_stream::Eventsource;
 use futures_core::Stream;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio_stream::StreamExt;
-use zeph_common::http::{EnvProxyOnly as _, read_capped, read_prefix};
+use zeph_common::http::{EnvProxyOnly as _, read_capped, read_prefix, strip_leading_bom};
 use zeph_common::net::resolve_and_validate;
 use zeph_common::text::{ByteLimit, truncate_to_bytes};
 
@@ -53,7 +53,7 @@ where
     S: Stream<Item = Result<B, A2aError>>,
     B: AsRef<[u8]>,
 {
-    cap_event_size(bytes, SSE_EVENT)
+    strip_leading_bom(cap_event_size(bytes, SSE_EVENT))
         .eventsource()
         .filter_map(|event| match event {
             Ok(event) => {
@@ -570,6 +570,15 @@ mod tests {
         Artifact, Message, Part, Task, TaskArtifactUpdateEvent, TaskState, TaskStatus,
         TaskStatusUpdateEvent,
     };
+
+    #[tokio::test]
+    async fn task_events_accepts_a_leading_byte_order_mark() {
+        let body = "\u{feff}data: {\"jsonrpc\":\"2.0\",\"id\":\"1\",\"result\":{\"kind\":\"status-update\",\
+            \"taskId\":\"t-1\",\"status\":{\"state\":\"working\",\"timestamp\":\"ts\"},\"final\":false}}\n\n";
+        let chunks = tokio_stream::iter([Ok::<_, A2aError>(body.as_bytes())]);
+        let events: Vec<_> = task_events(chunks).collect().await;
+        assert_matches!(events.as_slice(), [Ok(TaskEvent::StatusUpdate(_))]);
+    }
 
     #[test]
     fn task_event_deserialize_status_update() {
