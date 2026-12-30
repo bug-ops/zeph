@@ -133,11 +133,11 @@ toml = "1.2.3"
 toml_edit = "0.25.22"
 tower = "0.5.3"
 tower-http = { version = "0.7.1", default-features = false }
-tracing = "0.1.44"
-tracing-appender = "0.2.5"
+tracing = "0.1.45"
+tracing-appender = "0.2.6"
 tracing-chrome = "0.7.2"
 tracing-opentelemetry = "0.34.0"
-tracing-subscriber = { version = "0.3.23", default-features = false }
+tracing-subscriber = { version = "0.3.24", default-features = false }
 tracing-test = "0.2.6"
 tree-sitter = "0.27.3"
 tree-sitter-bash = "0.25.1"
