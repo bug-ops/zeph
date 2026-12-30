@@ -66,8 +66,8 @@ insta = "1.49.0"
 k256 = { version = "0.14.0", default-features = false }
 landlock = "0.4.8"
 lru = "0.19.2"
-metrics = "0.24.6"
-metrics-util = "0.20.4"
+metrics = "0.25.1"
+metrics-util = "0.21.0"
 nix = { version = "0.32.0", default-features = false }
 notify = "9.0.1"
 notify-debouncer-mini = "0.8.0"
