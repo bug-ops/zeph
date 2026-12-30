@@ -15,7 +15,7 @@ all-features = false
 [advisories]
 db-path = "~/.cargo/advisory-db"
 db-urls = ["https://github.com/rustsec/advisory-db"]
-# eventsource-stream panics on a leading BOM (RUSTSEC-2026-0733, #7614); no fixed release, so every
+# eventsource-stream panics on a leading BOM (RUSTSEC-2026-0733, #7616); no fixed release, so every
 # caller goes through `zeph_common::http::strip_leading_bom`; remove once a fixed release exists
 # number_prefix unmaintained (via indicatif -> hf-hub, candle transitive dep)
 # proc-macro-error2 unmaintained (RUSTSEC-2026-0173, via aquamarine -> teloxide)
