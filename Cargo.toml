@@ -125,7 +125,7 @@ thiserror = "2.0.24"
 throbber-widgets-tui = "0.11.1"
 tiktoken-rs = "0.12.1"
 tokenizers = { version = "0.23.2", default-features = false }
-tokio = "1.54.1"
+tokio = "1.55.0"
 tokio-stream = "0.1.19"
 tokio-tungstenite = { version = "0.30.0", default-features = false }
 tokio-util = "0.7.20"
