@@ -157,7 +157,7 @@ unicode-width = "0.2.3"
 url = "2.5.9"
 uuid = "1.30.0"
 walkdir = "2.5.1"
-windows-sys = "0.61.2"
+windows-sys = "0.101.0"
 wiremock = "0.6.5"
 xattr = "1.7.0"
 zeph-a2a = { path = "crates/zeph-a2a", version = "0.26.0" }
