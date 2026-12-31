@@ -28,8 +28,6 @@ db-urls = ["https://github.com/rustsec/advisory-db"]
 # i18n-embed-fl drops it
 # pin-utils unmaintained (RUSTSEC-2026-0441) via nix 0.26 -> expectrl (dev-dependency of zeph-tui, tests only);
 # expectrl 0.9.0 is the latest release; remove once expectrl moves to a nix without pin-utils
-# astral-tokio-tar unmaintained (RUSTSEC-2026-0440) via testcontainers 0.27 (dev-dependency of zeph-mcp, tests only);
-# remove once testcontainers drops it
 # chrono unmaintained (RUSTSEC-2026-0543): used directly across scheduling, session, memory, and TUI crates;
 # migrate the shared date/time API to jiff or time separately from this lint rollout
 # humantime unmaintained (RUSTSEC-2026-0542): transitive through hf-hub -> hf-xet; remove once hf-hub no longer depends on it
@@ -39,7 +37,6 @@ ignore = [
     "RUSTSEC-2026-0173",
     "RUSTSEC-2026-0192",
     "RUSTSEC-2026-0374",
-    "RUSTSEC-2026-0440",
     "RUSTSEC-2026-0441",
     "RUSTSEC-2026-0542",
     "RUSTSEC-2026-0543",
