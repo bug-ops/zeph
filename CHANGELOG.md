@@ -6,6 +6,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Changed
+
+- Update tokio to 1.55; box the MCP connect attempt future so debug builds stay within the recursion limit. (#7606)
+- Update testcontainers to 0.29 and testcontainers-modules to 0.16 (test dependencies). (#7609)
+- Hold `tokenizers` below 1.0 in Renovate: 1.x has no token offsets, which PII detection needs. (#7611)
+
+### Security
+
+- A byte order mark at the start of an SSE response no longer panics the OpenAI, Gemini and A2A stream readers (RUSTSEC-2026-0733). (#7615)
+
 ## [0.26.0] - 2026-12-28
 
 Before upgrading: run `zeph --migrate-config`, then `zeph vault migrate-pq` for an existing age vault.

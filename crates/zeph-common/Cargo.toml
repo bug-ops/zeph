@@ -13,7 +13,7 @@ description = "Shared utility functions and security primitives for Zeph crates"
 readme = "README.md"
 
 [features]
-http = ["dep:http", "dep:reqwest"]
+http = ["dep:bytes", "dep:futures", "dep:futures-core", "dep:http", "dep:reqwest"]
 http-middleware = ["dep:axum", "dep:subtle"]
 jsonschema = ["dep:schemars"]
 treesitter = [
@@ -32,7 +32,10 @@ treesitter = [
 [dependencies]
 axum = { workspace = true, optional = true }
 blake3.workspace = true
+bytes = { workspace = true, optional = true }
 cpu-time.workspace = true
+futures = { workspace = true, optional = true }
+futures-core = { workspace = true, optional = true }
 http = { workspace = true, optional = true }
 metrics.workspace = true
 parking_lot.workspace = true

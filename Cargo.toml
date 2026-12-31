@@ -19,30 +19,30 @@ publish = true
 age = { version = "0.13.0", default-features = false }
 # unstable_* may break in 5.x minors; zeph-acp exposes them in the `acp` bundle, so stay on one minor.
 agent-client-protocol = "~5.10.0"
-anthropic = { version = "=0.4.0", default-features = false, features = ["rustls", "reqwest-0_13"] }
+anthropic = { version = "=0.5.0", default-features = false, features = ["rustls", "reqwest-0_13"] }
 anyhow = "1.0.105"
 arboard = "3.7.0"
 arc-swap = "1.9.5"
 async-stream = "0.3.6"
-async-trait = "0.1.92"
+async-trait = "0.1.95"
 audioadapter-buffers = "5.2.0"
 axum = "0.8.9"
 base64 = "0.23.1"
 bech32 = "0.12.0"
-blake3 = "1.8.7"
+blake3 = "1.8.9"
 bytes = "1.12.2"
 candle-core = { version = "0.11.1", default-features = false }
 candle-nn = { version = "0.11.1", default-features = false }
 candle-transformers = { version = "0.11.1", default-features = false }
 chacha20poly1305 = "0.11.0"
-chrono = { version = "0.4.45", default-features = false }
+chrono = { version = "0.4.46", default-features = false }
 clap = "4.6.10"
 cpu-time = "1.0"
 criterion = "0.8.2"
 cron = "0.17.0"
 crossterm = "0.29"
 dashmap = "6.2.1"
-dialoguer = "0.12"
+dialoguer = "0.12.1"
 dirs = "7.0.0"
 eventsource-stream = "0.2.3"
 expectrl = "0.9.0"
@@ -54,20 +54,20 @@ globset = "0.4.22"
 hex = "0.4.3"
 hf-hub = { version = "1.0.0", default-features = false }
 hmac = "0.13"
-http = "1.5.0"
+http = "1.6.0"
 http-body-util = "0.1.5"
-httpdate = "1.0.3"
+httpdate = "1.0.4"
 ignore = "0.4.35"
 image = { version = "0.25.10", default-features = false }
 include_dir = "0.7.4"
-indexmap = "2.14.2"
-indoc = "2.0.8"
+indexmap = "2.15.0"
+indoc = "2.0.9"
 insta = "1.49.0"
 k256 = { version = "0.14.0", default-features = false }
 landlock = "0.4.8"
 lru = "0.19.2"
-metrics = "0.24.6"
-metrics-util = "0.20.4"
+metrics = "0.25.1"
+metrics-util = "0.21.0"
 nix = { version = "0.32.0", default-features = false }
 notify = "9.0.1"
 notify-debouncer-mini = "0.8.0"
@@ -86,8 +86,8 @@ pprof = { version = "0.15.0", default-features = false }
 prometheus-client = "0.26.0"
 proptest = "1.12.0"
 pulldown-cmark = "0.13.6"
-qdrant-client = { version = "1.20.0", default-features = false }
-rand = "0.10.4"
+qdrant-client = { version = "1.21.0", default-features = false }
+rand = "0.10.5"
 rand_distr = "0.6"
 ratatui = "0.30.2"
 regex = "1.13.2"
@@ -96,53 +96,53 @@ reqwest = { version = "0.13.5", default-features = false, features = ["query"] }
 reqwest012 = { package = "reqwest", version = "0.12.28", default-features = false }
 ripemd = "0.2"
 rmcp = "3.17.0"
-rubato = "5.1.0"
+rubato = "5.1.1"
 rustls = { version = "0.23.49", default-features = false }
-rustix = { version = "1.1.6", default-features = false }
+rustix = { version = "1.1.7", default-features = false }
 schemars = "1.2.3"
 scrape-core = "0.3.0"
 seccompiler = "0.5.0"
 semver = "1.0.28"
 serde = "1.0.229"
-serde_json = "1.0.154"
+serde_json = "1.0.157"
 serde_json_canonicalizer = "0.4.1"
 serde_norway = "0.9.42"
 serial_test = "4.0.1"
 sha2 = "0.11.2"
 shell-words = "1.1.1"
 signal-hook = "0.4.6"
-similar = "3.2.1"
+similar = "3.3.0"
 sqlx = { version = "0.9.1", default-features = false }
 subtle = "2.6"
 symphonia = { version = "0.6.1", default-features = false }
-sysinfo = { version = "0.40.4", default-features = false }
+sysinfo = { version = "0.40.5", default-features = false }
 teloxide = { version = "0.17", default-features = false }
 tempfile = "3.27"
-testcontainers = { version = "0.27.3", default-features = false }
-tar = "0.4.46"
-testcontainers-modules = { version = "0.15", default-features = false }
-thiserror = "2.0.21"
+testcontainers = { version = "0.29.2", default-features = false }
+tar = "0.4.47"
+testcontainers-modules = { version = "0.16.0", default-features = false }
+thiserror = "2.0.24"
 throbber-widgets-tui = "0.11.1"
 tiktoken-rs = "0.12.1"
-tokenizers = { version = "1.0.0", default-features = false }
-tokio = "1.54.1"
+tokenizers = { version = "0.23.2", default-features = false }
+tokio = "1.55.0"
 tokio-stream = "0.1.19"
 tokio-tungstenite = { version = "0.30.0", default-features = false }
 tokio-util = "0.7.20"
 toml = "1.2.3"
-toml_edit = "0.25.21"
+toml_edit = "0.25.22"
 tower = "0.5.3"
 tower-http = { version = "0.7.1", default-features = false }
-tracing = "0.1.44"
-tracing-appender = "0.2.5"
+tracing = "0.1.45"
+tracing-appender = "0.2.6"
 tracing-chrome = "0.7.2"
 tracing-opentelemetry = "0.34.0"
-tracing-subscriber = { version = "0.3.23", default-features = false }
+tracing-subscriber = { version = "0.3.24", default-features = false }
 tracing-test = "0.2.6"
-tree-sitter = "0.27.2"
+tree-sitter = "0.27.3"
 tree-sitter-bash = "0.25.1"
 tree-sitter-go = "0.25"
-tree-sitter-highlight = "0.27.2"
+tree-sitter-highlight = "0.27.3"
 tree-sitter-javascript = "0.25"
 tree-sitter-json = "0.24.8"
 tree-sitter-md = "0.5.4"
@@ -155,9 +155,9 @@ tree-sitter-sequel = "0.3.13"
 unicode-normalization = "0.1.26"
 unicode-width = "0.2.3"
 url = "2.5.9"
-uuid = "1.29.3"
+uuid = "1.30.0"
 walkdir = "2.5.1"
-windows-sys = "0.61.2"
+windows-sys = "0.101.0"
 wiremock = "0.6.5"
 xattr = "1.7.0"
 zeph-a2a = { path = "crates/zeph-a2a", version = "0.26.0" }

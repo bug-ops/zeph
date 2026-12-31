@@ -13,6 +13,7 @@ use eventsource_stream::Eventsource;
 use serde::Deserialize;
 use tokio_stream::StreamExt;
 use zeph_common::ToolCallId;
+use zeph_common::http::strip_leading_bom;
 use zeph_config::{ServiceSpeed, StreamLimits};
 
 use crate::claude::StreamUsage;
@@ -332,7 +333,7 @@ pub(crate) fn gemini_sse_to_stream(
     response: reqwest::Response,
     usage: Arc<UsageTracker>,
 ) -> ChatStream {
-    let events = response.bytes_stream().eventsource();
+    let events = strip_leading_bom(response.bytes_stream()).eventsource();
     Box::pin(events.filter_map(move |event| match event {
         Ok(event) => parse_gemini_sse_event(&event.data, &usage),
         Err(e) => Some(Err(LlmError::SseParse(e.to_string()))),
@@ -354,7 +355,7 @@ pub(crate) fn openai_sse_to_stream(
     let mut state = OpenAiStreamState::new(provider);
     state.usage = usage;
     Box::pin(async_stream::stream! {
-        let mut events = std::pin::pin!(response.bytes_stream().eventsource());
+        let mut events = std::pin::pin!(strip_leading_bom(response.bytes_stream()).eventsource());
         while let Some(event) = events.next().await {
             match event {
                 Ok(event) => {
@@ -887,6 +888,16 @@ mod tests {
     use super::*;
     use std::assert_matches;
     use zeph_config::StreamLimits;
+
+    #[tokio::test]
+    async fn openai_stream_accepts_a_leading_byte_order_mark() {
+        let body = "\u{feff}data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n";
+        let response = reqwest::Response::from(http::Response::new(body));
+        let chunks: Vec<_> = openai_sse_to_stream(response, "openai", None)
+            .collect()
+            .await;
+        assert_matches!(chunks.as_slice(), [Ok(StreamChunk::Content(text))] if text == "hi");
+    }
 
     fn claude_event(data: &str, event_type: &str) -> BetaMessageStreamEvent {
         let mut value: serde_json::Value = serde_json::from_str(data).unwrap();

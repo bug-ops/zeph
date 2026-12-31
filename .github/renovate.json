@@ -181,6 +181,12 @@
       "allowedVersions": "<0.13"
     },
     {
+      "description": "tokenizers 1.x has no token offsets, which the NER PII classifier needs; lift once upstream restores them.",
+      "matchManagers": ["cargo"],
+      "matchPackageNames": ["tokenizers"],
+      "allowedVersions": "<1.0"
+    },
+    {
       "description": "ACP SDK: unstable_* APIs may break in 5.x minors - manual review.",
       "matchManagers": ["cargo"],
       "matchPackageNames": ["agent-client-protocol"],
