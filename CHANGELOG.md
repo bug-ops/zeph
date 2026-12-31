@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Changed
+
+- Update tokio to 1.55; box the MCP connect attempt future so debug builds stay within the recursion limit. (#7606)
+
 ### Security
 
 - A byte order mark at the start of an SSE response no longer panics the OpenAI, Gemini and A2A stream readers (RUSTSEC-2026-0733). (#7615)

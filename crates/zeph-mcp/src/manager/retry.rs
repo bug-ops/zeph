@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
 use dashmap::DashMap;
+use futures::FutureExt as _;
 use tokio::sync::mpsc;
 use zeph_common::types::McpServerId;
 
@@ -194,17 +195,16 @@ pub(super) async fn connect_with_retry(
         |_attempt| {
             let tx = tx.clone();
             let last_refresh = Arc::clone(&last_refresh);
-            async move {
-                connect_entry(
-                    entry,
-                    allowed_commands,
-                    suppress_stderr,
-                    tx,
-                    last_refresh,
-                    handler_cfg,
-                )
-                .await
-            }
+            // Boxed: tokio >= 1.55 debug spawn overflows the recursion limit proving `Send`.
+            connect_entry(
+                entry,
+                allowed_commands,
+                suppress_stderr,
+                tx,
+                last_refresh,
+                handler_cfg,
+            )
+            .boxed()
         },
     )
     .await
