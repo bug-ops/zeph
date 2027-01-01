@@ -108,7 +108,7 @@ async fn acp_model_switch_turn_is_priced_under_the_serving_model() {
         &json!([{"type":"text","text":"hi"}]),
         "end_turn",
     )]);
-    let slot = Arc::new(parking_lot::RwLock::new(Some(PendingModelSwitch {
+    let slot = Arc::new(parking_lot::RwLock::new(Some(PendingModelSwitch::Model {
         provider: server.provider(),
         provider_name: "claude".to_owned(),
         model: MODEL.to_owned(),

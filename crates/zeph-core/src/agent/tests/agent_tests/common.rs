@@ -632,7 +632,7 @@ pub(crate) fn create_test_registry() -> SkillRegistry {
 
 /// A model switch to `provider` under names no configured entry has.
 pub(crate) fn pending_switch(provider: AnyProvider) -> crate::PendingModelSwitch {
-    crate::PendingModelSwitch {
+    crate::PendingModelSwitch::Model {
         provider,
         provider_name: "switched".to_owned(),
         model: "switched-model".to_owned(),

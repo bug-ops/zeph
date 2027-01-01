@@ -870,13 +870,16 @@ impl<C: Channel> Agent<C> {
             .provider_override
             .as_ref()
             .and_then(|slot| slot.write().take());
-        let Some(state::PendingModelSwitch {
+        let Some(switch) = taken else {
+            return;
+        };
+        let state::PendingModelSwitch::Model {
             provider,
             provider_name,
             model,
-        }) = taken
+        } = switch
         else {
-            return;
+            todo!()
         };
         tracing::debug!(provider = %provider_name, %model, "ACP model override applied");
         let entry =

@@ -41,7 +41,10 @@ use zeph_tools::{
     registry::{InvocationHint, ToolDef},
 };
 
-use crate::{error::AcpError, permission::AcpPermissionGate};
+use crate::{
+    error::AcpError,
+    permission::{AcpPermissionGate, GatedCall},
+};
 
 const KILL_GRACE_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -293,8 +296,9 @@ impl AcpShellExecutor {
                 "data": params.data,
             }));
         let tool_call = acp::v1::schema::ToolCallUpdate::new(title, fields);
+        let call = GatedCall::TerminalInput { text: &params.data };
         let allowed = gate
-            .check_permission(self.session_id.clone(), tool_call)
+            .check_permission(self.session_id.clone(), call, tool_call)
             .await
             .map_err(|e| ToolError::InvalidParams {
                 message: e.to_string(),
@@ -471,7 +475,11 @@ impl zeph_tools::ToolExecutor for AcpShellExecutor {
                 .raw_input(serde_json::json!({ "command": params.command, "args": params.args }));
             let tool_call = acp::v1::schema::ToolCallUpdate::new(title, fields);
             let allowed = gate
-                .check_permission(self.session_id.clone(), tool_call)
+                .check_permission(
+                    self.session_id.clone(),
+                    GatedCall::Shell { text: &payload },
+                    tool_call,
+                )
                 .await
                 .map_err(|e| ToolError::InvalidParams {
                     message: e.to_string(),
@@ -1321,7 +1329,8 @@ mod tests {
             .run_until(async {
                 let conn = make_conn_capturing("allow_once", Arc::default()).await;
                 let (_tmp, perm_path) = temp_perm_path();
-                let (gate, gate_handler) = AcpPermissionGate::new(conn.clone(), Some(perm_path));
+                let (gate, gate_handler) =
+                    AcpPermissionGate::new(conn.clone(), Some(perm_path), Arc::default());
                 tokio::task::spawn_local(gate_handler);
 
                 let (executor, term_handler) = AcpShellExecutor::new(
@@ -1351,7 +1360,8 @@ mod tests {
                 let titles = Arc::new(Mutex::new(Vec::new()));
                 let conn = make_conn_capturing("reject_once", titles.clone()).await;
                 let (_tmp, perm_path) = temp_perm_path();
-                let (gate, gate_handler) = AcpPermissionGate::new(conn.clone(), Some(perm_path));
+                let (gate, gate_handler) =
+                    AcpPermissionGate::new(conn.clone(), Some(perm_path), Arc::default());
                 tokio::task::spawn_local(gate_handler);
 
                 let (executor, term_handler) = AcpShellExecutor::new(
@@ -1392,7 +1402,8 @@ mod tests {
                 let titles = Arc::new(Mutex::new(Vec::new()));
                 let conn = make_conn_capturing("reject_once", titles.clone()).await;
                 let (_tmp, perm_path) = temp_perm_path();
-                let (gate, gate_handler) = AcpPermissionGate::new(conn.clone(), Some(perm_path));
+                let (gate, gate_handler) =
+                    AcpPermissionGate::new(conn.clone(), Some(perm_path), Arc::default());
                 tokio::task::spawn_local(gate_handler);
 
                 let (executor, term_handler) = AcpShellExecutor::new(
@@ -1428,7 +1439,8 @@ mod tests {
                 let titles = Arc::new(Mutex::new(Vec::new()));
                 let conn = make_conn_capturing("reject_once", titles.clone()).await;
                 let (_tmp, perm_path) = temp_perm_path();
-                let (gate, gate_handler) = AcpPermissionGate::new(conn.clone(), Some(perm_path));
+                let (gate, gate_handler) =
+                    AcpPermissionGate::new(conn.clone(), Some(perm_path), Arc::default());
                 tokio::task::spawn_local(gate_handler);
 
                 let (executor, term_handler) = AcpShellExecutor::new(
@@ -1461,7 +1473,8 @@ mod tests {
                 let titles = Arc::new(Mutex::new(Vec::new()));
                 let conn = make_conn_capturing("reject_once", titles.clone()).await;
                 let (_tmp, perm_path) = temp_perm_path();
-                let (gate, gate_handler) = AcpPermissionGate::new(conn.clone(), Some(perm_path));
+                let (gate, gate_handler) =
+                    AcpPermissionGate::new(conn.clone(), Some(perm_path), Arc::default());
                 tokio::task::spawn_local(gate_handler);
 
                 let (executor, term_handler) = AcpShellExecutor::new(
@@ -1511,7 +1524,8 @@ mod tests {
                 let calls = Arc::new(Mutex::new(Vec::new()));
                 let conn = make_conn_capturing_full("reject_once", calls.clone()).await;
                 let (_tmp, perm_path) = temp_perm_path();
-                let (gate, gate_handler) = AcpPermissionGate::new(conn.clone(), Some(perm_path));
+                let (gate, gate_handler) =
+                    AcpPermissionGate::new(conn.clone(), Some(perm_path), Arc::default());
                 tokio::task::spawn_local(gate_handler);
 
                 let (executor, term_handler) = AcpShellExecutor::new(
@@ -1552,7 +1566,8 @@ mod tests {
                 let titles = Arc::new(Mutex::new(Vec::new()));
                 let conn = make_conn_capturing("reject_once", titles.clone()).await;
                 let (_tmp, perm_path) = temp_perm_path();
-                let (gate, gate_handler) = AcpPermissionGate::new(conn.clone(), Some(perm_path));
+                let (gate, gate_handler) =
+                    AcpPermissionGate::new(conn.clone(), Some(perm_path), Arc::default());
                 tokio::task::spawn_local(gate_handler);
 
                 let (executor, term_handler) = AcpShellExecutor::new(
@@ -1585,7 +1600,8 @@ mod tests {
                 let calls = Arc::new(Mutex::new(Vec::new()));
                 let conn = make_conn_capturing_full("allow_always", calls.clone()).await;
                 let (_tmp, perm_path) = temp_perm_path();
-                let (gate, gate_handler) = AcpPermissionGate::new(conn.clone(), Some(perm_path));
+                let (gate, gate_handler) =
+                    AcpPermissionGate::new(conn.clone(), Some(perm_path), Arc::default());
                 tokio::task::spawn_local(gate_handler);
                 let (executor, term_handler) = AcpShellExecutor::new(
                     conn,
@@ -1639,7 +1655,7 @@ mod tests {
                 let conn =
                     make_conn_capturing("allow_always", Arc::new(Mutex::new(Vec::new()))).await;
                 let (_tmp, perm_path) = temp_perm_path();
-                let (gate, handler) = AcpPermissionGate::new(conn, Some(perm_path));
+                let (gate, handler) = AcpPermissionGate::new(conn, Some(perm_path), Arc::default());
                 tokio::task::spawn_local(handler);
 
                 let sid = acp::v1::schema::SessionId::new("s1");
@@ -1648,7 +1664,11 @@ mod tests {
                 let title1 =
                     build_permission_title(binary1, cmd1, SHELL_INTERPRETERS.contains(&binary1));
                 let tc1 = make_command_tool_call("tc1", &title1, cmd1);
-                assert!(gate.check_permission(sid.clone(), tc1).await.unwrap());
+                assert!(
+                    gate.check_permission(sid.clone(), GatedCall::Shell { text: cmd1 }, tc1)
+                        .await
+                        .unwrap()
+                );
 
                 // A different, e.g. attacker-steered, script through the same interpreter,
                 // checked against a fresh gate (independent, tempdir-backed permission file)
@@ -1657,7 +1677,8 @@ mod tests {
                 let conn2 =
                     make_conn_capturing("reject_once", Arc::new(Mutex::new(Vec::new()))).await;
                 let (_tmp2, perm_path2) = temp_perm_path();
-                let (gate2, handler2) = AcpPermissionGate::new(conn2, Some(perm_path2));
+                let (gate2, handler2) =
+                    AcpPermissionGate::new(conn2, Some(perm_path2), Arc::default());
                 tokio::task::spawn_local(handler2);
 
                 let sid2 = acp::v1::schema::SessionId::new("s2");
@@ -1666,7 +1687,12 @@ mod tests {
                 let title2 =
                     build_permission_title(binary2, cmd2, SHELL_INTERPRETERS.contains(&binary2));
                 let tc2 = make_command_tool_call("tc2", &title2, cmd2);
-                assert!(!gate2.check_permission(sid2, tc2).await.unwrap());
+                assert!(
+                    !gate2
+                        .check_permission(sid2, GatedCall::Shell { text: cmd2 }, tc2)
+                        .await
+                        .unwrap()
+                );
             })
             .await;
     }
@@ -1695,7 +1721,7 @@ mod tests {
                 let conn =
                     make_conn_capturing("allow_always", Arc::new(Mutex::new(Vec::new()))).await;
                 let (_tmp, perm_path) = temp_perm_path();
-                let (gate, handler) = AcpPermissionGate::new(conn, Some(perm_path));
+                let (gate, handler) = AcpPermissionGate::new(conn, Some(perm_path), Arc::default());
                 tokio::task::spawn_local(handler);
 
                 let sid = acp::v1::schema::SessionId::new("s1");
@@ -1709,7 +1735,11 @@ mod tests {
                     SHELL_INTERPRETERS.contains(&binary1),
                 );
                 let tc1 = make_bash_args_tool_call("tc1", &title1, command1, &args1);
-                assert!(gate.check_permission(sid.clone(), tc1).await.unwrap());
+                assert!(
+                    gate.check_permission(sid.clone(), GatedCall::Shell { text: &payload1 }, tc1)
+                        .await
+                        .unwrap()
+                );
 
                 // A different args-form script through the same interpreter, checked
                 // against a fresh gate (independent, tempdir-backed permission file)
@@ -1719,7 +1749,8 @@ mod tests {
                 let conn2 =
                     make_conn_capturing("reject_once", Arc::new(Mutex::new(Vec::new()))).await;
                 let (_tmp2, perm_path2) = temp_perm_path();
-                let (gate2, handler2) = AcpPermissionGate::new(conn2, Some(perm_path2));
+                let (gate2, handler2) =
+                    AcpPermissionGate::new(conn2, Some(perm_path2), Arc::default());
                 tokio::task::spawn_local(handler2);
 
                 let sid2 = acp::v1::schema::SessionId::new("s2");
@@ -1736,7 +1767,12 @@ mod tests {
                     SHELL_INTERPRETERS.contains(&binary2),
                 );
                 let tc2 = make_bash_args_tool_call("tc2", &title2, command2, &args2);
-                assert!(!gate2.check_permission(sid2, tc2).await.unwrap());
+                assert!(
+                    !gate2
+                        .check_permission(sid2, GatedCall::Shell { text: &payload2 }, tc2)
+                        .await
+                        .unwrap()
+                );
             })
             .await;
     }
@@ -1749,7 +1785,7 @@ mod tests {
                 let titles = Arc::new(Mutex::new(Vec::new()));
                 let conn = make_conn_capturing("allow_always", titles.clone()).await;
                 let (_tmp, perm_path) = temp_perm_path();
-                let (gate, handler) = AcpPermissionGate::new(conn, Some(perm_path));
+                let (gate, handler) = AcpPermissionGate::new(conn, Some(perm_path), Arc::default());
                 tokio::task::spawn_local(handler);
 
                 let sid = acp::v1::schema::SessionId::new("s1");
@@ -1759,10 +1795,18 @@ mod tests {
                     build_permission_title(binary, cmd, SHELL_INTERPRETERS.contains(&binary));
 
                 let tc_first = make_command_tool_call("tc1", &title, cmd);
-                assert!(gate.check_permission(sid.clone(), tc_first).await.unwrap());
+                assert!(
+                    gate.check_permission(sid.clone(), GatedCall::Shell { text: cmd }, tc_first)
+                        .await
+                        .unwrap()
+                );
 
                 let tc_second = make_command_tool_call("tc2", &title, cmd);
-                assert!(gate.check_permission(sid, tc_second).await.unwrap());
+                assert!(
+                    gate.check_permission(sid, GatedCall::Shell { text: cmd }, tc_second)
+                        .await
+                        .unwrap()
+                );
 
                 // Only the first invocation should have reached the IDE — the second was
                 // served entirely from the AllowAlways cache.
@@ -1779,7 +1823,7 @@ mod tests {
                 let conn =
                     make_conn_capturing("allow_always", Arc::new(Mutex::new(Vec::new()))).await;
                 let (_tmp, perm_path) = temp_perm_path();
-                let (gate, handler) = AcpPermissionGate::new(conn, Some(perm_path));
+                let (gate, handler) = AcpPermissionGate::new(conn, Some(perm_path), Arc::default());
                 tokio::task::spawn_local(handler);
 
                 let sid = acp::v1::schema::SessionId::new("s1");
@@ -1789,7 +1833,15 @@ mod tests {
                     "bash_stdin".to_owned(),
                     acp::v1::schema::ToolCallUpdateFields::new().title(title1),
                 );
-                assert!(gate.check_permission(sid.clone(), tc1).await.unwrap());
+                assert!(
+                    gate.check_permission(
+                        sid.clone(),
+                        GatedCall::TerminalInput { text: data1 },
+                        tc1
+                    )
+                    .await
+                    .unwrap()
+                );
 
                 // A different stdin payload to a shell terminal, checked against a fresh gate
                 // (independent, tempdir-backed permission file) backed by reject_once — must
@@ -1797,7 +1849,8 @@ mod tests {
                 let conn2 =
                     make_conn_capturing("reject_once", Arc::new(Mutex::new(Vec::new()))).await;
                 let (_tmp2, perm_path2) = temp_perm_path();
-                let (gate2, handler2) = AcpPermissionGate::new(conn2, Some(perm_path2));
+                let (gate2, handler2) =
+                    AcpPermissionGate::new(conn2, Some(perm_path2), Arc::default());
                 tokio::task::spawn_local(handler2);
 
                 let sid2 = acp::v1::schema::SessionId::new("s2");
@@ -1807,7 +1860,12 @@ mod tests {
                     "bash_stdin".to_owned(),
                     acp::v1::schema::ToolCallUpdateFields::new().title(title2),
                 );
-                assert!(!gate2.check_permission(sid2, tc2).await.unwrap());
+                assert!(
+                    !gate2
+                        .check_permission(sid2, GatedCall::TerminalInput { text: data2 }, tc2)
+                        .await
+                        .unwrap()
+                );
             })
             .await;
     }
@@ -2193,7 +2251,8 @@ mod tests {
             .run_until(async {
                 let (conn, mut log) = make_terminal_conn().await;
                 let (_tmp, perm_path) = temp_perm_path();
-                let (gate, gate_handler) = AcpPermissionGate::new(conn.clone(), Some(perm_path));
+                let (gate, gate_handler) =
+                    AcpPermissionGate::new(conn.clone(), Some(perm_path), Arc::default());
                 tokio::task::spawn_local(gate_handler);
                 let (executor, handler) = AcpShellExecutor::new(
                     conn,
@@ -2247,7 +2306,8 @@ mod tests {
             .run_until(async {
                 let (conn, mut log) = make_terminal_conn().await;
                 let (_tmp, perm_path) = temp_perm_path();
-                let (gate, gate_handler) = AcpPermissionGate::new(conn.clone(), Some(perm_path));
+                let (gate, gate_handler) =
+                    AcpPermissionGate::new(conn.clone(), Some(perm_path), Arc::default());
                 tokio::task::spawn_local(gate_handler);
                 let (executor, handler) = AcpShellExecutor::new(
                     conn,
@@ -2296,7 +2356,8 @@ mod tests {
             .run_until(async {
                 let (conn, mut log) = make_terminal_conn().await;
                 let (_tmp, perm_path) = temp_perm_path();
-                let (gate, gate_handler) = AcpPermissionGate::new(conn.clone(), Some(perm_path));
+                let (gate, gate_handler) =
+                    AcpPermissionGate::new(conn.clone(), Some(perm_path), Arc::default());
                 tokio::task::spawn_local(gate_handler);
                 let (executor, handler) = AcpShellExecutor::new(
                     conn,

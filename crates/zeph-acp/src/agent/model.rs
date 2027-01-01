@@ -25,7 +25,7 @@ fn pending_switch(model_key: &str, provider: AnyProvider) -> PendingModelSwitch 
         || (provider.name().to_owned(), model_key.to_owned()),
         |(name, model)| (name.to_owned(), model.to_owned()),
     );
-    PendingModelSwitch {
+    PendingModelSwitch::Model {
         provider,
         provider_name,
         model,
@@ -175,10 +175,11 @@ mod tests {
             ("bare-model", unnamed.as_str(), "bare-model"),
         ] {
             let switch = pending_switch(key, provider());
-            assert_eq!(
-                (switch.provider_name.as_str(), switch.model.as_str()),
-                (name, model)
-            );
+            assert!(matches!(
+                &switch,
+                PendingModelSwitch::Model { provider_name, model: built, .. }
+                    if provider_name == name && built == model
+            ));
         }
     }
 }

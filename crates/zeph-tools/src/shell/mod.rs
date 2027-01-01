@@ -68,6 +68,9 @@ pub use safe_fix::SafeFixSuggestion;
 mod checkpoint;
 use checkpoint::{Checkpoint, CheckpointStack};
 
+mod command_names;
+pub use command_names::{CommandNames, command_names};
+
 mod transaction;
 use transaction::{
     AffectedPaths, Gap, TransactionSnapshot, affected_paths, build_scope_matchers,

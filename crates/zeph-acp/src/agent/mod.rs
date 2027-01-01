@@ -637,8 +637,11 @@ impl ZephAcpAgentState {
 
         let conn = Arc::new(cx.clone());
 
-        let (perm_gate, perm_handler) =
-            AcpPermissionGate::new(Arc::clone(&conn), self.permission_file.clone());
+        let (perm_gate, perm_handler) = AcpPermissionGate::new(
+            Arc::clone(&conn),
+            self.permission_file.clone(),
+            Arc::default(),
+        );
         // EXEMPT(#5144): per-session handler tied to connection lifetime; many concurrent
         // sessions → static name collision under TaskSupervisor::spawn. Self-terminating
         // when the connection or cancel_signal closes.

@@ -39,6 +39,7 @@ use agent_client_protocol as acp;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot};
 use tracing::warn;
+use zeph_config::AcpAutoApproveLevel;
 
 use crate::error::AcpError;
 
@@ -179,6 +180,24 @@ fn save_persisted(path: &Path, perms: &PersistedPermissions) {
     }
 }
 
+/// The operation a permission check is about, so the gate can apply the auto-approve level and
+/// the deny rules to it.
+#[derive(Debug, Clone, Copy)]
+pub enum GatedCall<'a> {
+    /// A file is written.
+    FileWrite,
+    /// A shell command runs.
+    Shell {
+        /// The command line, arguments included.
+        text: &'a str,
+    },
+    /// Data is written to a running terminal.
+    TerminalInput {
+        /// The data sent to the terminal.
+        text: &'a str,
+    },
+}
+
 /// Permission gate that routes tool-call permission requests to the IDE via ACP.
 ///
 /// Uses an in-memory cache to short-circuit `AllowAlways` / `RejectAlways` decisions
@@ -206,10 +225,12 @@ impl AcpPermissionGate {
 
     /// Create the gate and the `LocalSet`-side handler future.
     ///
-    /// Spawn the returned future inside a `LocalSet` that owns `conn`.
+    /// Spawn the returned future inside a `LocalSet` that owns `conn`. `level` is the session's
+    /// auto-approve cell.
     pub fn new(
         conn: std::sync::Arc<acp::v1::ConnectionTo<acp::Client>>,
         permission_file: Option<PathBuf>,
+        _level: Arc<RwLock<AcpAutoApproveLevel>>,
     ) -> (Self, impl std::future::Future<Output = ()> + Send + 'static) {
         let file = permission_file.unwrap_or_else(default_permission_file);
         let persisted = load_persisted(&file);
@@ -294,6 +315,7 @@ impl AcpPermissionGate {
     pub async fn check_permission(
         &self,
         session_id: acp::v1::schema::SessionId,
+        _call: GatedCall<'_>,
         tool_call: acp::v1::schema::ToolCallUpdate,
     ) -> Result<bool, AcpError> {
         // Key on session + tool title for AllowAlways/RejectAlways caching. When title is absent,
@@ -646,12 +668,15 @@ mod tests {
             .run_until(async {
                 let conn = make_conn_async("allow_once").await;
                 let (_tmp, perm_path) = temp_perm_path();
-                let (gate, handler) = AcpPermissionGate::new(conn, Some(perm_path));
+                let (gate, handler) = AcpPermissionGate::new(conn, Some(perm_path), Arc::default());
                 tokio::task::spawn_local(handler);
 
                 let sid = acp::v1::schema::SessionId::new("s1");
                 let tc = make_tool_call("tc1");
-                let result = gate.check_permission(sid, tc).await.unwrap();
+                let result = gate
+                    .check_permission(sid, GatedCall::FileWrite, tc)
+                    .await
+                    .unwrap();
                 assert!(result);
             })
             .await;
@@ -664,12 +689,15 @@ mod tests {
             .run_until(async {
                 let conn = make_conn_async("reject_once").await;
                 let (_tmp, perm_path) = temp_perm_path();
-                let (gate, handler) = AcpPermissionGate::new(conn, Some(perm_path));
+                let (gate, handler) = AcpPermissionGate::new(conn, Some(perm_path), Arc::default());
                 tokio::task::spawn_local(handler);
 
                 let sid = acp::v1::schema::SessionId::new("s1");
                 let tc = make_tool_call("tc2");
-                let result = gate.check_permission(sid, tc).await.unwrap();
+                let result = gate
+                    .check_permission(sid, GatedCall::FileWrite, tc)
+                    .await
+                    .unwrap();
                 assert!(!result);
             })
             .await;
@@ -682,17 +710,20 @@ mod tests {
             .run_until(async {
                 let conn = make_conn_async("allow_always").await;
                 let (_tmp, perm_path) = temp_perm_path();
-                let (gate, handler) = AcpPermissionGate::new(conn, Some(perm_path));
+                let (gate, handler) = AcpPermissionGate::new(conn, Some(perm_path), Arc::default());
                 tokio::task::spawn_local(handler);
 
                 let sid = acp::v1::schema::SessionId::new("s1");
                 let tc = make_tool_call("tc-aa");
                 let first = gate
-                    .check_permission(sid.clone(), tc.clone())
+                    .check_permission(sid.clone(), GatedCall::FileWrite, tc.clone())
                     .await
                     .unwrap();
                 assert!(first);
-                let second = gate.check_permission(sid, tc).await.unwrap();
+                let second = gate
+                    .check_permission(sid, GatedCall::FileWrite, tc)
+                    .await
+                    .unwrap();
                 assert!(second);
             })
             .await;
@@ -705,17 +736,20 @@ mod tests {
             .run_until(async {
                 let conn = make_conn_async("reject_always").await;
                 let (_tmp, perm_path) = temp_perm_path();
-                let (gate, handler) = AcpPermissionGate::new(conn, Some(perm_path));
+                let (gate, handler) = AcpPermissionGate::new(conn, Some(perm_path), Arc::default());
                 tokio::task::spawn_local(handler);
 
                 let sid = acp::v1::schema::SessionId::new("s1");
                 let tc = make_tool_call("tc-ra");
                 let first = gate
-                    .check_permission(sid.clone(), tc.clone())
+                    .check_permission(sid.clone(), GatedCall::FileWrite, tc.clone())
                     .await
                     .unwrap();
                 assert!(!first);
-                let second = gate.check_permission(sid, tc).await.unwrap();
+                let second = gate
+                    .check_permission(sid, GatedCall::FileWrite, tc)
+                    .await
+                    .unwrap();
                 assert!(!second);
             })
             .await;
@@ -728,12 +762,12 @@ mod tests {
             .run_until(async {
                 let conn = make_conn_cancelled().await;
                 let (_tmp, perm_path) = temp_perm_path();
-                let (gate, handler) = AcpPermissionGate::new(conn, Some(perm_path));
+                let (gate, handler) = AcpPermissionGate::new(conn, Some(perm_path), Arc::default());
                 tokio::task::spawn_local(handler);
 
                 let sid = acp::v1::schema::SessionId::new("s1");
                 let tc = make_tool_call("tc-cancel");
-                let result = gate.check_permission(sid, tc).await;
+                let result = gate.check_permission(sid, GatedCall::FileWrite, tc).await;
                 assert!(result.is_err());
                 assert!(result.unwrap_err().to_string().contains("cancelled"));
             })
@@ -817,18 +851,27 @@ mod tests {
         local
             .run_until(async {
                 let conn = make_conn_async("reject_once").await;
-                let (gate, handler) = AcpPermissionGate::new(conn, Some(file));
+                let (gate, handler) = AcpPermissionGate::new(conn, Some(file), Arc::default());
                 tokio::task::spawn_local(handler);
 
                 // shell_execute should be allowed from persisted "allow".
                 let sid = acp::v1::schema::SessionId::new("s1");
                 let tc = make_tool_call("shell_execute");
-                assert!(gate.check_permission(sid, tc).await.unwrap());
+                assert!(
+                    gate.check_permission(sid, GatedCall::FileWrite, tc)
+                        .await
+                        .unwrap()
+                );
 
                 // bad_tool should NOT be in cache — falls through to reject_once client.
                 let sid2 = acp::v1::schema::SessionId::new("s1");
                 let tc2 = make_tool_call("bad_tool");
-                assert!(!gate.check_permission(sid2, tc2).await.unwrap());
+                assert!(
+                    !gate
+                        .check_permission(sid2, GatedCall::FileWrite, tc2)
+                        .await
+                        .unwrap()
+                );
             })
             .await;
     }
@@ -840,26 +883,36 @@ mod tests {
             .run_until(async {
                 let conn = make_conn_async("allow_always").await;
                 let (_tmp, perm_path) = temp_perm_path();
-                let (gate, handler) = AcpPermissionGate::new(conn, Some(perm_path));
+                let (gate, handler) = AcpPermissionGate::new(conn, Some(perm_path), Arc::default());
                 tokio::task::spawn_local(handler);
 
                 // First call with tool_name "b" under session "a" — gets AllowAlways cached.
                 let sid = acp::v1::schema::SessionId::new("a");
                 let tc = make_tool_call("b");
-                assert!(gate.check_permission(sid, tc).await.unwrap());
+                assert!(
+                    gate.check_permission(sid, GatedCall::FileWrite, tc)
+                        .await
+                        .unwrap()
+                );
 
                 // A call with tool_name "a\0b" — after stripping \0 becomes "ab",
                 // which is a different cache key.
                 let conn2 = make_conn_async("reject_once").await;
                 let (_tmp2, perm_path2) = temp_perm_path();
-                let (gate2, handler2) = AcpPermissionGate::new(conn2, Some(perm_path2));
+                let (gate2, handler2) =
+                    AcpPermissionGate::new(conn2, Some(perm_path2), Arc::default());
                 tokio::task::spawn_local(handler2);
 
                 let sid2 = acp::v1::schema::SessionId::new("s2");
                 let mut tc2 = make_tool_call("tc-null");
                 tc2.fields.title = Some("a\0b".to_owned());
                 // AllowAlways was cached for "b", not "ab", so gate2 (reject) should reject.
-                assert!(!gate2.check_permission(sid2, tc2).await.unwrap());
+                assert!(
+                    !gate2
+                        .check_permission(sid2, GatedCall::FileWrite, tc2)
+                        .await
+                        .unwrap()
+                );
             })
             .await;
     }
@@ -881,12 +934,16 @@ mod tests {
             .run_until(async {
                 // Would reject if asked — but persisted "allow" must short-circuit.
                 let conn = make_conn_async("reject_once").await;
-                let (gate, handler) = AcpPermissionGate::new(conn, Some(file.clone()));
+                let (gate, handler) =
+                    AcpPermissionGate::new(conn, Some(file.clone()), Arc::default());
                 tokio::task::spawn_local(handler);
 
                 let sid = acp::v1::schema::SessionId::new("s-new");
                 let tc = make_tool_call("tc-persisted");
-                let result = gate.check_permission(sid, tc).await.unwrap();
+                let result = gate
+                    .check_permission(sid, GatedCall::FileWrite, tc)
+                    .await
+                    .unwrap();
                 assert!(result);
             })
             .await;
@@ -942,12 +999,16 @@ mod tests {
         local
             .run_until(async {
                 let conn = make_conn_async("reject_once").await;
-                let (gate, handler) = AcpPermissionGate::new(conn, Some(file));
+                let (gate, handler) = AcpPermissionGate::new(conn, Some(file), Arc::default());
                 tokio::task::spawn_local(handler);
 
                 let sid = acp::v1::schema::SessionId::new("s1");
                 let tc = make_tool_call_with_command("tc1", "git", "git status");
-                assert!(gate.check_permission(sid, tc).await.unwrap());
+                assert!(
+                    gate.check_permission(sid, GatedCall::Shell { text: "git status" }, tc)
+                        .await
+                        .unwrap()
+                );
             })
             .await;
     }
@@ -974,12 +1035,23 @@ mod tests {
             .run_until(async {
                 // allow_always client would allow — but pattern cache must short-circuit.
                 let conn = make_conn_async("allow_always").await;
-                let (gate, handler) = AcpPermissionGate::new(conn, Some(file));
+                let (gate, handler) = AcpPermissionGate::new(conn, Some(file), Arc::default());
                 tokio::task::spawn_local(handler);
 
                 let sid = acp::v1::schema::SessionId::new("s1");
                 let tc = make_tool_call_with_command("tc1", "rm", "rm -rf /tmp/test");
-                assert!(!gate.check_permission(sid, tc).await.unwrap());
+                assert!(
+                    !gate
+                        .check_permission(
+                            sid,
+                            GatedCall::Shell {
+                                text: "rm -rf /tmp/test"
+                            },
+                            tc
+                        )
+                        .await
+                        .unwrap()
+                );
             })
             .await;
     }
@@ -1001,22 +1073,42 @@ mod tests {
             .run_until(async {
                 let conn = make_conn_async("allow_always").await;
                 let (_tmp, perm_path) = temp_perm_path();
-                let (gate, handler) = AcpPermissionGate::new(conn, Some(perm_path));
+                let (gate, handler) = AcpPermissionGate::new(conn, Some(perm_path), Arc::default());
                 tokio::task::spawn_local(handler);
 
                 let sid = acp::v1::schema::SessionId::new("s1");
                 let tc_git = make_tool_call_with_command("tc1", "git", "git status");
-                assert!(gate.check_permission(sid.clone(), tc_git).await.unwrap());
+                assert!(
+                    gate.check_permission(
+                        sid.clone(),
+                        GatedCall::Shell { text: "git status" },
+                        tc_git
+                    )
+                    .await
+                    .unwrap()
+                );
 
                 // Different binary in a new gate backed by reject_once — must not inherit "git" cache.
                 let conn2 = make_conn_async("reject_once").await;
                 let (_tmp2, perm_path2) = temp_perm_path();
-                let (gate2, handler2) = AcpPermissionGate::new(conn2, Some(perm_path2));
+                let (gate2, handler2) =
+                    AcpPermissionGate::new(conn2, Some(perm_path2), Arc::default());
                 tokio::task::spawn_local(handler2);
 
                 let sid2 = acp::v1::schema::SessionId::new("s2");
                 let tc_rm = make_tool_call_with_command("tc2", "rm", "rm /tmp/test");
-                assert!(!gate2.check_permission(sid2, tc_rm).await.unwrap());
+                assert!(
+                    !gate2
+                        .check_permission(
+                            sid2,
+                            GatedCall::Shell {
+                                text: "rm /tmp/test"
+                            },
+                            tc_rm
+                        )
+                        .await
+                        .unwrap()
+                );
             })
             .await;
     }
@@ -1052,22 +1144,44 @@ mod tests {
                 let perm_file = dir.path().join("perms.toml");
 
                 let conn1 = make_conn_async("allow_always").await;
-                let (gate1, handler1) = AcpPermissionGate::new(conn1, Some(perm_file.clone()));
+                let (gate1, handler1) =
+                    AcpPermissionGate::new(conn1, Some(perm_file.clone()), Arc::default());
                 tokio::task::spawn_local(handler1);
 
                 let sid = acp::v1::schema::SessionId::new("s1");
                 let tc_git = make_tool_call_with_command("tc1", "git", "git status");
-                assert!(gate1.check_permission(sid.clone(), tc_git).await.unwrap());
+                assert!(
+                    gate1
+                        .check_permission(
+                            sid.clone(),
+                            GatedCall::Shell { text: "git status" },
+                            tc_git
+                        )
+                        .await
+                        .unwrap()
+                );
 
                 tokio::task::yield_now().await;
 
                 let conn2 = make_conn_async("reject_always").await;
-                let (gate2, handler2) = AcpPermissionGate::new(conn2, Some(perm_file));
+                let (gate2, handler2) =
+                    AcpPermissionGate::new(conn2, Some(perm_file), Arc::default());
                 tokio::task::spawn_local(handler2);
 
                 let sid2 = acp::v1::schema::SessionId::new("s2");
                 let tc_rm = make_tool_call_with_command("tc2", "rm", "rm /tmp/test");
-                assert!(!gate2.check_permission(sid2, tc_rm).await.unwrap());
+                assert!(
+                    !gate2
+                        .check_permission(
+                            sid2,
+                            GatedCall::Shell {
+                                text: "rm /tmp/test"
+                            },
+                            tc_rm
+                        )
+                        .await
+                        .unwrap()
+                );
             })
             .await;
     }

@@ -123,8 +123,11 @@ fn permission_gated_spawner(decision_tx: tokio::sync::mpsc::UnboundedSender<bool
                 "tc-perm-1".to_owned(),
                 acp::v1::schema::ToolCallUpdateFields::new().title("shell_execute".to_owned()),
             );
+            let call = zeph_acp::permission::GatedCall::Shell {
+                text: "shell_execute",
+            };
             let allowed = gate
-                .check_permission(session.session_id, tool_call)
+                .check_permission(session.session_id, call, tool_call)
                 .await
                 .unwrap_or(false);
             let _ = decision_tx.send(allowed);
@@ -3805,6 +3808,16 @@ fn assert_routed(options: Option<&Vec<acp::v1::schema::SessionConfigOption>>) {
     assert!(!advertised("temperature"));
 }
 
+/// The model of the switch waiting in `slot`.
+fn pending_model(
+    slot: &parking_lot::RwLock<Option<zeph_core::PendingModelSwitch>>,
+) -> Option<String> {
+    match slot.read().as_ref() {
+        Some(zeph_core::PendingModelSwitch::Model { model, .. }) => Some(model.clone()),
+        _ => None,
+    }
+}
+
 /// A selected model is current, tunable, sent to the agent and no longer reversible.
 fn assert_pinned(
     options: &Vec<acp::v1::schema::SessionConfigOption>,
@@ -3815,10 +3828,7 @@ fn assert_pinned(
     assert_eq!(value_of(Some(options), "model"), key);
     assert_eq!(value_of(Some(options), "temperature"), "creative");
     assert!(!offers(Some(options), "model", "auto"));
-    assert_eq!(
-        slot.read().as_ref().map(|switch| switch.model.clone()),
-        Some(model.to_owned())
-    );
+    assert_eq!(pending_model(slot), Some(model.to_owned()));
 }
 
 /// #7576: with a routing agent provider no session replaces it until a model is selected, and a
@@ -3919,7 +3929,7 @@ async fn routed_session_keeps_the_agent_provider_until_a_model_is_selected() {
                         .await?;
                         let slot = slots.recv().await.expect("spawner ran");
                         assert_eq!(
-                            slot.read().as_ref().map(|switch| switch.model.clone()),
+                            pending_model(&slot),
                             Some("two".to_owned()),
                             "the selected model is restored"
                         );

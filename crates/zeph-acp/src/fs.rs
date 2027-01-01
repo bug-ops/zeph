@@ -29,7 +29,7 @@ use zeph_tools::{
 };
 
 use crate::error::AcpError;
-use crate::permission::AcpPermissionGate;
+use crate::permission::{AcpPermissionGate, GatedCall};
 
 const MAX_WRITE_BYTES: usize = 10 * 1024 * 1024; // REQ-P31-5: 10 MiB
 
@@ -462,7 +462,7 @@ impl AcpFileExecutor {
                 .raw_input(serde_json::json!({ "path": params.path }));
             let tool_call = acp::v1::schema::ToolCallUpdate::new("write_file".to_owned(), fields);
             let allowed = gate
-                .check_permission(self.session_id.clone(), tool_call)
+                .check_permission(self.session_id.clone(), GatedCall::FileWrite, tool_call)
                 .await
                 .map_err(|e| ToolError::InvalidParams {
                     message: e.to_string(),

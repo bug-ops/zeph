@@ -691,21 +691,30 @@ pub struct ProviderConfigSnapshot {
 /// use zeph_llm::any::AnyProvider;
 /// use zeph_llm::mock::MockProvider;
 ///
-/// let switch = PendingModelSwitch {
+/// let switch = PendingModelSwitch::Model {
 ///     provider: AnyProvider::Mock(MockProvider::default()),
 ///     provider_name: "quality".to_owned(),
 ///     model: "gpt-5.4".to_owned(),
 /// };
-/// assert_eq!(switch.provider_name, "quality");
+/// assert!(matches!(switch, PendingModelSwitch::Model { .. }));
 /// ```
 #[derive(Debug, Clone)]
-pub struct PendingModelSwitch {
-    /// The provider that serves the following turns.
-    pub provider: AnyProvider,
-    /// Name of the `[[llm.providers]]` entry `provider` was built from.
-    pub provider_name: String,
-    /// Model `provider` was built with.
-    pub model: String,
+#[expect(
+    clippy::large_enum_variant,
+    reason = "a session holds one in its slot, so boxing the provider saves nothing"
+)]
+pub enum PendingModelSwitch {
+    /// Serve the following turns with a selected model.
+    Model {
+        /// The provider that serves the following turns.
+        provider: AnyProvider,
+        /// Name of the `[[llm.providers]]` entry `provider` was built from.
+        provider_name: String,
+        /// Model `provider` was built with.
+        model: String,
+    },
+    /// Return to the provider the agent had before its first swap of any kind.
+    Initial,
 }
 
 /// Groups provider-related state: alternate providers, runtime switching, and compaction flags.

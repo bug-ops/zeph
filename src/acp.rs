@@ -2722,6 +2722,7 @@ async fn serve_acp_stdio(
         timeouts: deps.acp_timeouts.clone(),
         model_config: deps.acp_model_config.clone(),
         ide_mcp: deps.acp_ide_mcp.clone(),
+        network_auto_approve: zeph_config::AcpAutoApproveLevel::Suggest,
     };
 
     let spawner: zeph_acp::AgentSpawner = Arc::new(move |channel, acp_ctx, session_ctx| {
@@ -2975,6 +2976,7 @@ async fn http_server_config(
         timeouts: std::sync::Arc::new(config.acp.timeouts.clone()),
         model_config: config.acp.model_config.clone(),
         ide_mcp: std::sync::Arc::new(config.acp.ide_mcp.clone()),
+        network_auto_approve: zeph_config::AcpAutoApproveLevel::Suggest,
     }
 }
 
@@ -3156,6 +3158,7 @@ pub(crate) fn acp_http_server_config(deps: &SharedAgentDeps) -> zeph_acp::AcpSer
         timeouts: deps.acp_timeouts.clone(),
         model_config: deps.acp_model_config.clone(),
         ide_mcp: deps.acp_ide_mcp.clone(),
+        network_auto_approve: zeph_config::AcpAutoApproveLevel::Suggest,
     }
 }
 
