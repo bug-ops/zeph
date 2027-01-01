@@ -1,7 +1,7 @@
 # Zeph
 
 <div align="center">
-  <img src="book/src/assets/zeph_v8_github.png" alt="Zeph" width="800">
+  <img src="book/src/assets/hero.svg" alt="Zeph: think further." width="800">
 
   **A memory-first AI agent for long-running work — local, cloud, or decentralized.**
 
@@ -63,8 +63,10 @@ That's it — install, configure, chat. Want the dashboard instead? `zeph --tui`
 | To work where you already are | CLI, [TUI](https://bug-ops.github.io/zeph/advanced/tui.html) dashboard, chat apps, [IDEs](https://bug-ops.github.io/zeph/advanced/acp.html), [MCP](https://bug-ops.github.io/zeph/guides/mcp.html) tools, an [HTTP gateway](https://bug-ops.github.io/zeph/advanced/gateway.html), and a [scheduler](https://bug-ops.github.io/zeph/concepts/scheduler.html). |
 
 <div align="center">
-  <img src="book/src/assets/zeph.gif" alt="Zeph TUI dashboard" width="800">
+  <img src="book/src/assets/tui-demo.svg" alt="Zeph TUI: after a restart, the agent recalls from memory why retries stop at five" width="800">
 </div>
+
+A recorded session with a local 9B model and no cloud keys. The wait of about a minute is cut; the output is unedited.
 
 ---
 
@@ -83,7 +85,11 @@ Most agents bolt recall on as an afterthought. In Zeph, memory is the core. It r
 | **Semantic** | Cross-session facts promoted once they recur across distinct sessions. |
 | **Graph** | Entities, decisions, and the *typed relationships* between them. |
 
-So you can ask **"Why did we choose Kafka?"** and Zeph follows causal edges from *Kafka* through the decision graph to surface the original rationale — instead of returning ten documents that happen to contain the word.
+So you can ask **"Why do we stop at five retries?"** and Zeph follows causal edges from the retry limit to the reason someone mentioned weeks ago: the bank forgets an idempotency key after 5 seconds, so a sixth retry would charge the customer twice. The code only says `5`.
+
+<div align="center">
+  <img src="book/src/assets/memory.svg" alt="Asked why retries stop at five, Zeph follows causal edges through its knowledge graph to the original reason" width="800">
+</div>
 
 <details>
 <summary><b>▸ The full memory stack (for the curious)</b></summary>
@@ -107,6 +113,10 @@ See [memory concepts](https://bug-ops.github.io/zeph/concepts/memory.html) and [
 
 Adding more skills and tools shouldn't inflate every prompt. Zeph keeps prompt size **O(K), not O(N)**: with 50 skills installed, only the ~5 relevant to your query are loaded — roughly **2,500 tokens of skill context instead of ~50,000**.
 
+<div align="center">
+  <img src="book/src/assets/skills.svg" alt="Five relevant skills out of fifty are loaded: about 2,500 tokens instead of about 50,000" width="800">
+</div>
+
 <details>
 <summary><b>▸ How the prompt stays small</b></summary>
 
@@ -123,6 +133,10 @@ See [Why Zeph?](https://bug-ops.github.io/zeph/why-zeph.html) and [token efficie
 ### Run it your way: local, cloud, or decentralized
 
 Declare every provider once in `[[llm.providers]]`, then let Zeph route each task to the cheapest option that can handle it — with automatic fallback if one fails.
+
+<div align="center">
+  <img src="book/src/assets/routing.svg" alt="Each request is classified once and sent to a local, decentralized, or cloud model by difficulty" width="800">
+</div>
 
 ```toml
 [[llm.providers]]
@@ -185,6 +199,10 @@ See [self-learning](https://bug-ops.github.io/zeph/guides/self-learning.html) an
 ### Security you can actually audit
 
 Secrets live in an [age-encrypted](https://github.com/FiloSottile/age) vault, never in `.env` files. Every tool call passes through trust gates, command filters, sandboxing, and an audit log. Content from untrusted sources (web pages, tool output, MCP servers) is sanitized before it ever reaches the model.
+
+<div align="center">
+  <img src="book/src/assets/security.svg" alt="Tool calls pass trust, confirmation, and sandbox gates; injected instructions from a web page are flagged and kept as untrusted data" width="800">
+</div>
 
 <details>
 <summary><b>▸ Defense in depth</b></summary>
