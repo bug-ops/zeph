@@ -70,17 +70,16 @@ self_test() {
     if check HEAD^1 2>/dev/null; then echo "FAIL (self-test): non-ASCII forbidden file accepted" >&2; exit 1; fi
     if check no-such-rev 2>/dev/null; then echo "FAIL (self-test): git diff error accepted" >&2; exit 1; fi
   )
-  # Real policy: the committed allowlist must let the known large files through and still
+  # Real policy: the committed allowlist must let the known large file through and still
   # reject an unlisted blob.
   (
     cd "$dir" && rm -rf ./* .git .github
     git init -q . && git config user.email t@example.invalid && git config user.name t
-    mkdir -p .github book/src/assets && cp "$real_allow" "$ALLOWLIST"
+    mkdir -p .github && cp "$real_allow" "$ALLOWLIST"
     echo base >README && git add . && git commit -qm base
     head -c $((MAX_BYTES + 1)) /dev/zero >CHANGELOG.md
-    head -c $((MAX_BYTES * 2)) /dev/zero >book/src/assets/zeph.gif
     git add . && git commit -qm listed
-    check HEAD^1 || { echo "FAIL (self-test): real allowlist rejects CHANGELOG.md or zeph.gif" >&2; exit 1; }
+    check HEAD^1 || { echo "FAIL (self-test): real allowlist rejects CHANGELOG.md" >&2; exit 1; }
     head -c $((MAX_BYTES * 2)) /dev/zero >unlisted.bin
     git add . && git commit -qm unlisted
     if check HEAD^1 2>/dev/null; then echo "FAIL (self-test): unlisted 2 MB blob accepted" >&2; exit 1; fi

@@ -4,6 +4,8 @@ You have an LLM. You want it to actually do things — run commands, search file
 
 Zeph is a lightweight AI agent written in Rust that connects to any LLM provider (local Ollama, Claude, OpenAI, Gemini, or HuggingFace models), equips it with tools and skills, and manages conversation memory — all while keeping prompt size minimal. Only the skills relevant to your current query are loaded, so adding more capabilities never inflates your token bill.
 
+![Zeph TUI: after a restart, the agent recalls from memory why retries stop at five](assets/tui-demo.svg)
+
 ## What You Can Do with Zeph
 
 **Development assistant.** Point Zeph at your project directory, and it reads files, runs shell commands, searches code, and answers questions with full context. Drop a `zeph.md` file in your repo to give it project-specific instructions.

@@ -54,25 +54,7 @@ Note: Enabling this increases network traffic between parent and sub-agents. Onl
 
 ## Layout
 
-```text
-+-------------------------------------------------------------+
-| Zeph v0.12.0 | Provider: orchestrator | Model: claude-son...|
-+----------------------------------------+--------------------+
-|                                        | Skills (3/15)      |
-|                                        | - setup-guide      |
-|                                        | - git-workflow     |
-|                                        |                    |
-| [user] Can you check my code?         +--------------------+
-|                                        | Memory             |
-| [zeph] Sure, let me look at            | SQLite: 142 msgs   |
-|        the code structure...           | Qdrant: connected  |
-|                                       ▲+--------------------+
-+----------------------------------------+--------------------+
-| You: write a rust function for fibon_                       |
-+-------------------------------------------------------------+
-| [Insert] | Skills: 3 | Tokens: 4.2k | Qdrant: OK | 2m 15s   |
-+-------------------------------------------------------------+
-```
+![Zeph TUI dashboard with the chat on the left and the skills, memory, context, resources, and agents panels on the right](../assets/tui-dashboard.svg)
 
 - **Chat panel** (left 70%): bottom-up message feed with full markdown rendering (bold, italic, code blocks, lists, headings), scrollbar with proportional thumb, and scroll indicators (▲/▼). Mouse wheel scrolling supported
 - **Side panels** (right 30%): skills, memory, resources, and security metrics — hidden on terminals < 80 cols. The security panel replaces the sub-agents panel when recent events exist (see [Security Indicators](#security-indicators))

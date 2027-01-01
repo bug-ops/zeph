@@ -10,6 +10,8 @@ Most agent frameworks inject all available tools and instructions into every pro
 - **Tool result caching** — deterministic tool results are cached within the session, eliminating redundant executions and their token overhead.
 - **Semantic response caching** — LLM responses are cached by embedding similarity, so semantically equivalent queries reuse previous answers without an API call.
 
+![Five relevant skills out of fifty are loaded: about 2,500 tokens instead of about 50,000](assets/skills.svg)
+
 Prompt size is O(K), not O(N) — and every layer actively works to keep it there.
 
 ## Intelligent Context Management
@@ -29,11 +31,15 @@ Beyond flat vector search, Zeph builds a structured knowledge graph from convers
 - **SYNAPSE spreading activation** — retrieval activates a seed entity and propagates through the graph with hop-by-hop decay and lateral inhibition, surfacing multi-hop connections that flat similarity search misses.
 - **Community detection** — label propagation identifies entity clusters, providing topic-level context for retrieval.
 
-Ask "why did we choose Kafka?" and Zeph follows causal edges from Kafka through the decision graph to surface the original rationale — not just documents that mention the word.
+![Asked why retries stop at five, Zeph follows causal edges through its knowledge graph to the original reason](assets/memory.svg)
+
+Ask "why do we stop at five retries?" and Zeph follows causal edges from the retry limit to the original reason, even if it was only mentioned in a conversation and never written down in the code.
 
 ## Hybrid Inference
 
 Mix local and cloud models in a single setup. Run embeddings through free local Ollama while routing chat to Claude or OpenAI. The orchestrator classifies tasks and routes them to the best provider with automatic fallback chains — if the primary provider fails, the next one takes over. Thompson Sampling exploration balances cost and quality across providers. Switch providers with a single config change. Any OpenAI-compatible endpoint works out of the box (Together AI, Groq, Fireworks, and others).
+
+![Each request is classified once and sent to a local, decentralized, or cloud model by difficulty](assets/routing.svg)
 
 ## Skills-First Architecture
 
@@ -51,6 +57,8 @@ For complex goals, Zeph decomposes work into a task DAG and executes it with par
 ## Privacy and Security
 
 Run fully local with Ollama — no API calls, no data leaves your machine. Store API keys in an age-encrypted vault instead of plaintext environment variables. Tools are sandboxed: configure allowed directories, block network access from shell commands, require confirmation for destructive operations like `rm` or `git push --force`. Imported skills start in quarantine with restricted tool access until explicitly trusted. Content from untrusted sources (web scraping, tool output, MCP servers) is sanitized through a multi-layer isolation pipeline before reaching the agent.
+
+![Tool calls pass trust, confirmation, and sandbox gates; injected instructions from a web page are flagged and kept as untrusted data](assets/security.svg)
 
 ## Multi-Channel
 
