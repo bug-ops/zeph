@@ -16,7 +16,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Update tokio to 1.55; box the MCP connect attempt future so debug builds stay within the recursion limit. (#7606)
 - Update testcontainers to 0.29 and testcontainers-modules to 0.16 (test dependencies). (#7609)
 - Hold `tokenizers` below 1.0 in Renovate: 1.x has no token offsets, which PII detection needs. (#7611)
-- Documentation: README and book show a current TUI recording and animated SVG diagrams for memory, skills, routing and security.
+- Documentation: README and book show a current TUI recording and animated SVG diagrams for memory, skills, routing and security. (#7640)
 
 ### Fixed
 
