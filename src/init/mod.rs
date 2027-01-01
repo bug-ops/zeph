@@ -47,6 +47,8 @@ pub(super) mod mcp;
 pub(super) mod memory;
 pub(super) mod security;
 pub(super) mod session;
+#[cfg(unix)]
+mod signals;
 pub(super) mod validate;
 pub(super) mod worktree;
 
@@ -706,6 +708,9 @@ pub(crate) enum ChannelChoice {
 
 pub fn run(output: Option<PathBuf>) -> anyhow::Result<()> {
     crate::exit::record_terminal_mode();
+    #[cfg(unix)]
+    let _stop_signals_blocked =
+        signals::mask_stop_signals(nix::sys::signal::SigmaskHow::SIG_BLOCK)?;
     println!("zeph init - configuration wizard\n");
 
     let mut state = WizardState {
@@ -946,14 +951,11 @@ fn step_vault(state: &mut WizardState) -> anyhow::Result<()> {
 enum HistoryKey {
     Generated,
     Present,
-    /// An unmigrated vault takes no new secrets (#7290); carries the refusal that says how to
-    /// migrate it.
-    ReadOnlyVault(zeph_core::vault::AgeVaultError),
 }
 
 /// Stores a new `ZEPH_HISTORY_KEY` in the age vault under `dir`, creating the vault if needed.
 fn provision_history_key(dir: &std::path::Path) -> anyhow::Result<HistoryKey> {
-    use zeph_core::vault::{AgeVaultError, AgeVaultProvider};
+    use zeph_core::vault::AgeVaultProvider;
 
     if !dir.join("vault-key.txt").exists() {
         AgeVaultProvider::init_vault(dir)?;
@@ -964,14 +966,9 @@ fn provision_history_key(dir: &std::path::Path) -> anyhow::Result<HistoryKey> {
         return Ok(HistoryKey::Present);
     }
     let key = zeph_core::history_integrity::generate_history_key_b64();
-    let stored = provider
-        .set_secret_mut("ZEPH_HISTORY_KEY".to_owned(), key, false)
-        .and_then(|()| provider.save());
-    match stored {
-        Ok(()) => Ok(HistoryKey::Generated),
-        Err(refusal @ AgeVaultError::ReadOnly) => Ok(HistoryKey::ReadOnlyVault(refusal)),
-        Err(e) => Err(e.into()),
-    }
+    provider.set_secret_mut("ZEPH_HISTORY_KEY".to_owned(), key, false)?;
+    provider.save()?;
+    Ok(HistoryKey::Generated)
 }
 
 /// Offer to generate and store `ZEPH_HISTORY_KEY` (issue #6449), the root secret that activates
@@ -1010,11 +1007,6 @@ fn step_integrity(state: &mut WizardState) -> anyhow::Result<()> {
             HistoryKey::Present => {
                 println!("ZEPH_HISTORY_KEY already present in the vault — left unchanged.\n");
             }
-            HistoryKey::ReadOnlyVault(refusal) => println!(
-                "ZEPH_HISTORY_KEY was not generated: {refusal}. History anchoring stays inactive; \
-                 after migrating, run \
-                 `head -c 32 /dev/urandom | base64 | zeph vault set ZEPH_HISTORY_KEY --stdin`.\n"
-            ),
         }
     } else {
         println!(
@@ -2772,21 +2764,17 @@ mod tests {
     use super::*;
     use std::assert_matches;
 
-    /// #7290: the wizard goes on when the vault it finds is read-only.
+    /// #7526: a classical vault stops the wizard with the migration hint.
     #[test]
-    fn history_key_is_not_stored_in_an_unmigrated_vault() {
+    fn history_key_is_not_stored_in_a_classical_vault() {
         let dir = tempfile::tempdir().unwrap();
-        let (key_path, vault_path) = crate::tests::classical_vault(dir.path(), "{}");
+        let (_, vault_path) = crate::tests::classical_vault(dir.path());
         let before = std::fs::read(&vault_path).unwrap();
 
-        let outcome = provision_history_key(dir.path()).unwrap();
+        let error = provision_history_key(dir.path()).unwrap_err();
 
-        let HistoryKey::ReadOnlyVault(refusal) = outcome else {
-            panic!("expected a refusal, got {outcome:?}");
-        };
-        assert!(refusal.to_string().contains("migrate-pq"));
+        assert!(error.to_string().contains("migrate-pq"), "{error}");
         assert_eq!(std::fs::read(&vault_path).unwrap(), before);
-        assert!(key_path.exists());
     }
 
     #[test]

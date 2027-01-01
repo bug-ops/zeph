@@ -132,7 +132,7 @@ For GonkaGate specifically: `ZEPH_COMPATIBLE_GONKAGATE_API_KEY`.
 1. New option: "Gonka.ai (via GonkaGate)"
 2. Prompt: "Enter your GonkaGate API key (starts with `gp-`):"
 3. Validate prefix (`gp-`) and non-empty
-4. Store in age vault: `zeph vault set ZEPH_COMPATIBLE_GONKAGATE_API_KEY <key>`
+4. Store in age vault: `zeph vault set ZEPH_COMPATIBLE_GONKAGATE_API_KEY --stdin < key-file`
 5. Optional self-test: POST to `https://api.gonkagate.com/v1/chat/completions`
 6. Write provider stanza to `config.toml`
 
@@ -177,7 +177,7 @@ api_key_env = "ZEPH_COMPATIBLE_GONKAGATE_API_KEY"
 
 | Scenario | Expected Behavior |
 |----------|-------------------|
-| Vault key absent at startup | Startup fails with actionable error: "ZEPH_COMPATIBLE_GONKAGATE_API_KEY not found in vault — run `zeph vault set ZEPH_COMPATIBLE_GONKAGATE_API_KEY <your-key>` or re-run `zeph --init`" |
+| Vault key absent at startup | Startup fails with actionable error: "ZEPH_COMPATIBLE_GONKAGATE_API_KEY not found in vault — run `zeph vault set ZEPH_COMPATIBLE_GONKAGATE_API_KEY --stdin < key-file` or re-run `zeph --init`" |
 | HTTP 401 from GonkaGate | Non-retryable `LlmError::AuthenticationFailed`; surface wizard hint in error message |
 | HTTP 429 rate limit | Respect `Retry-After` header if present; otherwise apply standard backoff (inherited from `CompatibleProvider`) |
 | Network timeout | `CompatibleProvider` timeout config applies; no GonkaGate-specific override required |

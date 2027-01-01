@@ -45,14 +45,14 @@ ZEPH_LLM_PROVIDER=gemini ZEPH_GEMINI_API_KEY=AIza... zeph
 **Gonka (native)**:
 
 ```bash
-zeph vault set ZEPH_GONKA_PRIVATE_KEY <secp256k1-hex-key>
+zeph vault set ZEPH_GONKA_PRIVATE_KEY --stdin < gonka-private-key.txt
 zeph init  # select "Gonka (native)" when prompted
 ```
 
 **Gonka (GonkaGate)**:
 
 ```bash
-zeph vault set ZEPH_COMPATIBLE_GONKAGATE_API_KEY gp-...
+zeph vault set ZEPH_COMPATIBLE_GONKAGATE_API_KEY --stdin < gonkagate-key.txt
 zeph init  # select "Gonka (GonkaGate)" when prompted
 ```
 
@@ -97,7 +97,7 @@ max_tokens = 8192
 Store the API key in the vault (recommended):
 
 ```bash
-zeph vault set ZEPH_GEMINI_API_KEY AIza...
+zeph vault set ZEPH_GEMINI_API_KEY --stdin < gemini-key.txt
 ```
 
 Or export it as an environment variable:
@@ -170,6 +170,7 @@ Zeph remembers the last provider you used per channel (CLI, TUI, Telegram). When
 
 - **CLI/TUI**: last provider is saved globally (both share the same `channel_id = ""`)
 - **Telegram**: last provider is saved per chat (when configured with per-chat wiring)
+- **ACP**: nothing is saved or restored, because a stored choice would not belong to any one client
 
 Enable persistence with:
 

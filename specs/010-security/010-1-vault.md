@@ -117,9 +117,9 @@ Secrets stored as JSON (not YAML) for forward compatibility:
 }
 ```
 
-## Post-Quantum Wrapping (#7266)
+## Post-Quantum Wrapping (#7266, #7526)
 
-New vaults use age `pq` (ML-KEM-768 + X25519). Un-migrated x25519 vaults are read-only, with a WARN: every write returns `AgeVaultError::ReadOnly`. `zeph vault migrate-pq` converts them and is never run implicitly. Contract: [[038-vault/spec]] §3.5.
+Vaults use age `pq` (ML-KEM-768 + X25519). A classical x25519 vault cannot be opened: load fails with `AgeVaultError::NotPostQuantum`, and `zeph vault migrate-pq` of Zeph 0.26 converts it. Contract: [[038-vault/spec]] §3.5.
 
 ## Env Backend
 

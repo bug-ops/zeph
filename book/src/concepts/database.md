@@ -41,7 +41,7 @@ database_url = "postgres://user:pass@localhost/zeph"
 Store the PostgreSQL connection string in the vault for production use:
 
 ```bash
-zeph vault set ZEPH_DATABASE_URL "postgres://user:pass@localhost/zeph"
+zeph vault set ZEPH_DATABASE_URL --stdin < database-url.txt
 ```
 
 ## Security Hardening

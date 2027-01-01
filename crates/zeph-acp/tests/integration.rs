@@ -3760,3 +3760,251 @@ async fn token_usage_is_sent_only_to_clients_that_advertise_it() {
         "only usage_update is expected, got {updates:?}"
     );
 }
+
+/// Spawner that hands out the model switch slot of every session it starts.
+#[expect(clippy::expect_used, reason = "test helper: a failure fails the test")]
+fn override_slot_spawner(
+    tx: tokio::sync::mpsc::UnboundedSender<
+        Arc<parking_lot::RwLock<Option<zeph_core::PendingModelSwitch>>>,
+    >,
+) -> AgentSpawner {
+    Arc::new(move |channel, ctx, _session| {
+        let tx = tx.clone();
+        Box::pin(async move {
+            let _ = tx.send(ctx.expect("ACP context").provider_override);
+            drop(channel);
+        })
+    })
+}
+
+fn offers(
+    options: Option<&Vec<acp::v1::schema::SessionConfigOption>>,
+    id: &str,
+    value: &str,
+) -> bool {
+    options
+        .into_iter()
+        .flatten()
+        .filter(|option| option.id.0.as_ref() == id)
+        .any(|option| match &option.kind {
+            acp::v1::schema::SessionConfigKind::Select(select) => match &select.options {
+                acp::v1::schema::SessionConfigSelectOptions::Ungrouped(values) => {
+                    values.iter().any(|v| v.value.0.as_ref() == value)
+                }
+                _ => false,
+            },
+            _ => false,
+        })
+}
+
+/// A routed session without a selected model shows the routed value and no temperature.
+fn assert_routed(options: Option<&Vec<acp::v1::schema::SessionConfigOption>>) {
+    assert_eq!(value_of(options, "model"), "auto");
+    assert!(offers(options, "model", "auto"));
+    let advertised = |id: &str| options.into_iter().flatten().any(|o| o.id.0.as_ref() == id);
+    assert!(!advertised("temperature"));
+}
+
+/// A selected model is current, tunable, sent to the agent and no longer reversible.
+fn assert_pinned(
+    options: &Vec<acp::v1::schema::SessionConfigOption>,
+    slot: &parking_lot::RwLock<Option<zeph_core::PendingModelSwitch>>,
+    key: &str,
+    model: &str,
+) {
+    assert_eq!(value_of(Some(options), "model"), key);
+    assert_eq!(value_of(Some(options), "temperature"), "creative");
+    assert!(!offers(Some(options), "model", "auto"));
+    assert_eq!(
+        slot.read().as_ref().map(|switch| switch.model.clone()),
+        Some(model.to_owned())
+    );
+}
+
+/// #7576: with a routing agent provider no session replaces it until a model is selected, and a
+/// restored session replaces it only when a model had been selected.
+#[tokio::test(flavor = "current_thread")]
+async fn routed_session_keeps_the_agent_provider_until_a_model_is_selected() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let workdir = temp_workdir();
+            let (sw, sr, cw, cr) = duplex_pair();
+            let (tx, mut slots) = tokio::sync::mpsc::unbounded_channel();
+
+            let mut config = test_config_with_models("test-agent", vec!["a:one", "b:two"]);
+            config.session_default_model = zeph_acp::SessionDefaultModel::AgentProvider;
+            config.sqlite_path = Some(":memory:".to_owned());
+
+            let server_fut = serve_connection(
+                override_slot_spawner(tx),
+                config,
+                sw,
+                sr,
+                "acp-local".to_owned(),
+            );
+            let client_fut =
+                acp::Client
+                    .v1()
+                    .connect_with(acp::ByteStreams::new(cw, cr), async |cx| {
+                        cx.send_request(acp::v1::schema::InitializeRequest::new(
+                            acp::schema::ProtocolVersion::LATEST,
+                        ))
+                        .block_task()
+                        .await?;
+
+                        let created = cx
+                            .send_request(acp::v1::schema::NewSessionRequest::new(workdir.path()))
+                            .block_task()
+                            .await?;
+                        assert_routed(created.config_options.as_ref());
+                        let id = created.session_id;
+                        let slot = slots.recv().await.expect("spawner ran");
+                        assert!(slot.read().is_none(), "session/new must not replace it");
+
+                        for (config_id, value) in [("temperature", "creative"), ("model", "auto")] {
+                            let response = cx
+                                .send_request(acp::v1::schema::SetSessionConfigOptionRequest::new(
+                                    id.clone(),
+                                    config_id,
+                                    value,
+                                ))
+                                .block_task()
+                                .await?;
+                            assert_routed(Some(&response.config_options));
+                            assert!(slot.read().is_none(), "{config_id} selects no model");
+                        }
+
+                        cx.send_request(acp::v1::schema::CloseSessionRequest::new(id.clone()))
+                            .block_task()
+                            .await?;
+                        cx.send_request(acp::v1::schema::LoadSessionRequest::new(
+                            id.clone(),
+                            workdir.path(),
+                        ))
+                        .block_task()
+                        .await?;
+                        let slot = slots.recv().await.expect("spawner ran");
+                        assert!(slot.read().is_none(), "nothing was selected to restore");
+
+                        // The first advertised model can be pinned like any other.
+                        for (key, model) in [("a:one", "one"), ("b:two", "two")] {
+                            let response = cx
+                                .send_request(acp::v1::schema::SetSessionConfigOptionRequest::new(
+                                    id.clone(),
+                                    "model",
+                                    key,
+                                ))
+                                .block_task()
+                                .await?;
+                            assert_pinned(&response.config_options, &slot, key, model);
+                        }
+                        cx.send_request(acp::v1::schema::SetSessionConfigOptionRequest::new(
+                            id.clone(),
+                            "model",
+                            "auto",
+                        ))
+                        .block_task()
+                        .await
+                        .expect_err("a selected model cannot return to routing");
+
+                        cx.send_request(acp::v1::schema::CloseSessionRequest::new(id.clone()))
+                            .block_task()
+                            .await?;
+                        cx.send_request(acp::v1::schema::ResumeSessionRequest::new(
+                            id,
+                            workdir.path(),
+                        ))
+                        .block_task()
+                        .await?;
+                        let slot = slots.recv().await.expect("spawner ran");
+                        assert_eq!(
+                            slot.read().as_ref().map(|switch| switch.model.clone()),
+                            Some("two".to_owned()),
+                            "the selected model is restored"
+                        );
+                        Ok(())
+                    });
+            tokio::select! {
+                res = server_fut => panic!("server exited before client: {res:?}"),
+                result = client_fut => result.expect("session flow"),
+            }
+        })
+        .await;
+}
+
+/// #7578: `session/load` restores the stored config snapshot, as `session/resume` does.
+#[tokio::test(flavor = "current_thread")]
+async fn load_session_restores_the_stored_config() {
+    const STORED: [(&str, &str); 4] = [
+        ("model", "b:two"),
+        ("thinking", "on"),
+        ("auto_approve", "auto-edit"),
+        ("temperature", "creative"),
+    ];
+
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let workdir = temp_workdir();
+            let (sw, sr, cw, cr) = duplex_pair();
+            let mut config = test_config_with_models("test-agent", vec!["a:one", "b:two"]);
+            config.sqlite_path = Some(":memory:".to_owned());
+
+            let server_fut =
+                serve_connection(noop_spawner(), config, sw, sr, "acp-local".to_owned());
+            let client_fut =
+                acp::Client
+                    .v1()
+                    .connect_with(acp::ByteStreams::new(cw, cr), async |cx| {
+                        cx.send_request(acp::v1::schema::InitializeRequest::new(
+                            acp::schema::ProtocolVersion::LATEST,
+                        ))
+                        .block_task()
+                        .await?;
+
+                        let id = cx
+                            .send_request(acp::v1::schema::NewSessionRequest::new(workdir.path()))
+                            .block_task()
+                            .await?
+                            .session_id;
+                        for (config_id, value) in STORED {
+                            cx.send_request(acp::v1::schema::SetSessionConfigOptionRequest::new(
+                                id.clone(),
+                                config_id,
+                                value,
+                            ))
+                            .block_task()
+                            .await?;
+                        }
+                        cx.send_request(acp::v1::schema::CloseSessionRequest::new(id.clone()))
+                            .block_task()
+                            .await?;
+
+                        let loaded = cx
+                            .send_request(acp::v1::schema::LoadSessionRequest::new(
+                                id,
+                                workdir.path(),
+                            ))
+                            .block_task()
+                            .await?;
+                        assert!(
+                            !offers(loaded.config_options.as_ref(), "model", "auto"),
+                            "without routing there is no routed value"
+                        );
+                        for (config_id, value) in STORED {
+                            assert_eq!(
+                                value_of(loaded.config_options.as_ref(), config_id),
+                                value,
+                                "{config_id}"
+                            );
+                        }
+                        Ok(())
+                    });
+            tokio::select! {
+                res = server_fut => panic!("server exited before client: {res:?}"),
+                result = client_fut => result.expect("session flow"),
+            }
+        })
+        .await;
+}

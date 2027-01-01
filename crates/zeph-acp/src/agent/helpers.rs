@@ -16,6 +16,8 @@ use zeph_config::AcpTemperaturePreset;
 use zeph_core::LoopbackEvent;
 use zeph_core::channel::StatusUpdate;
 
+use super::SessionDefaultModel;
+
 /// Returns `true` if `text` looks like a raw tool-use marker that should not be
 /// forwarded to the IDE (e.g. `[tool_use: bash (toolu_abc123)]`).
 pub(super) fn is_tool_use_marker(text: &str) -> bool {
@@ -140,16 +142,22 @@ pub(super) fn build_mode_state(current_mode_id: &SessionModeId) -> SessionModeSt
     SessionModeState::new(current_mode_id.clone(), available_session_modes())
 }
 
+/// Value of the `model` option while the agent's own provider serves a session.
+pub(super) const ROUTED_MODEL_VALUE: &str = "auto";
+
 /// Build all session config options: model selector, model parameters, thinking toggle, and
 /// auto-approve level.
 ///
-/// `current_model` is the currently selected model key; empty string means use the first.
+/// `current_model` is the selected model key. With none selected, `default_model` decides what is
+/// shown: the first model, or [`ROUTED_MODEL_VALUE`] for a routed session, which has no single
+/// model to tune and so no `temperature` option.
 /// `thinking_enabled`, `auto_approve`, and `temperature_preset` reflect the current per-session
 /// values. The `temperature` option (category `model_config`) is only advertised alongside the
 /// `model` selector since both require the provider factory / `available_models` machinery.
 pub(super) fn build_config_options(
     available_models: &[String],
-    current_model: &str,
+    current_model: Option<&str>,
+    default_model: SessionDefaultModel,
     thinking_enabled: bool,
     auto_approve: &str,
     temperature_preset: AcpTemperaturePreset,
@@ -157,32 +165,52 @@ pub(super) fn build_config_options(
     let mut opts = Vec::new();
 
     if let Some(first_model) = available_models.first() {
-        let current_value = if current_model.is_empty() {
-            first_model.clone()
+        let routed = current_model.is_none() && default_model == SessionDefaultModel::AgentProvider;
+        let current_value = if routed {
+            ROUTED_MODEL_VALUE
         } else {
-            current_model.to_owned()
-        };
-        let model_options: Vec<SessionConfigSelectOption> = available_models
-            .iter()
-            .map(|m| SessionConfigSelectOption::new(m.clone(), m.clone()))
+            current_model.unwrap_or(first_model)
+        }
+        .to_owned();
+        let model_options: Vec<SessionConfigSelectOption> = routed
+            .then(|| {
+                SessionConfigSelectOption::new(
+                    ROUTED_MODEL_VALUE.to_owned(),
+                    "Auto (routing)".to_owned(),
+                )
+            })
+            .into_iter()
+            .chain(
+                available_models
+                    .iter()
+                    .map(|m| SessionConfigSelectOption::new(m.clone(), m.clone())),
+            )
             .collect();
         opts.push(
             SessionConfigOption::select("model", "Model", current_value, model_options)
                 .category(SessionConfigOptionCategory::Model),
         );
-        opts.push(
-            SessionConfigOption::select(
-                "temperature",
-                "Temperature",
-                temperature_preset.as_str().to_owned(),
-                vec![
-                    SessionConfigSelectOption::new("precise".to_owned(), "Precise".to_owned()),
-                    SessionConfigSelectOption::new("balanced".to_owned(), "Balanced".to_owned()),
-                    SessionConfigSelectOption::new("creative".to_owned(), "Creative".to_owned()),
-                ],
-            )
-            .category(SessionConfigOptionCategory::ModelConfig),
-        );
+        if !routed {
+            opts.push(
+                SessionConfigOption::select(
+                    "temperature",
+                    "Temperature",
+                    temperature_preset.as_str().to_owned(),
+                    vec![
+                        SessionConfigSelectOption::new("precise".to_owned(), "Precise".to_owned()),
+                        SessionConfigSelectOption::new(
+                            "balanced".to_owned(),
+                            "Balanced".to_owned(),
+                        ),
+                        SessionConfigSelectOption::new(
+                            "creative".to_owned(),
+                            "Creative".to_owned(),
+                        ),
+                    ],
+                )
+                .category(SessionConfigOptionCategory::ModelConfig),
+            );
+        }
     }
 
     let thinking_value = if thinking_enabled { "on" } else { "off" };

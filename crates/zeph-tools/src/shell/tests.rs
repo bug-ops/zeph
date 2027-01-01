@@ -4681,6 +4681,31 @@ async fn timed_out_run_is_rolled_back_whatever_the_exit_codes() {
     }
 }
 
+/// A timed-out run has no output, so its error holds the rollback warning and keeps its category.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_timed_out_run_keeps_the_rollback_warning() {
+    use crate::error_taxonomy::ToolErrorCategory;
+
+    let (_dir, root, _) = rollback_gap_fixture();
+    let executor = ShellExecutor::new(&ShellConfig {
+        timeout: 1,
+        ..transactional_config(&root)
+    });
+    let call = run_call("x=1; echo y > out$x; sleep 5", false, Some(&root));
+
+    let result = executor.execute_tool_call(&call).await;
+
+    let Err(error) = result else {
+        panic!("no timeout: {result:?}");
+    };
+    assert_eq!(error.category(), ToolErrorCategory::Timeout);
+    let ToolError::Shell { message, .. } = &error else {
+        panic!("the warning is lost: {error:?}");
+    };
+    assert!(message.contains("not covered by rollback"), "{message}");
+}
+
 /// Closes both output streams and then keeps running, with a grandchild that leaves `marker`.
 #[cfg(unix)]
 fn closes_output_and_keeps_running(marker: &std::path::Path) -> String {
@@ -5688,6 +5713,8 @@ async fn written_targets_without_coverage_are_reported_and_refused() {
         "echo $((1<<4))\necho x >out/g",
         "bash -c \"$(cat <<'EOF'\ncd out && rm g\nEOF\n)\"",
         "eval \"$(cat <<'EOF'\ncd out && rm g\nEOF\n)\"",
+        "trap \"$(cat <<'EOF'\ncd out && rm g\nEOF\n)\" EXIT",
+        "cd out && trap 'rm g' EXIT",
         "bash <(cat <<'EOF'\ncd out && rm g\nEOF\n)",
         "source <(cat <<'EOF'\ncd out && rm g\nEOF\n)",
         "dd if=/dev/null of=out/g",
@@ -6328,4 +6355,376 @@ async fn a_quote_in_an_expansion_does_not_hide_a_write() {
             "{command}: {result:?}"
         );
     }
+}
+
+/// #7568: a command that may change a named directory counts as a write, without any keyword.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_command_that_may_change_a_directory_is_reported_and_refused() {
+    for command in [
+        "rsync -a --delete empty/ ./sub/; exit 2",
+        "find ./sub -delete; exit 2",
+        "find . -delete; exit 2",
+        "find sub -delete; exit 2",
+        "find -delete; exit 2",
+        "git clean -fdq; exit 2",
+        "git clean -fdq sub; exit 2",
+        "rsync -a --delete empty/ sub; exit 2",
+        "git clean -fdq ./sub; exit 2",
+        "tar -C sub -xf missing.tar; exit 2",
+        "make -C ./sub; exit 2",
+        "tar -Csub -xf missing.tar; exit 2",
+        "tar -xf missing.tar --directory=sub; exit 2",
+        "make -Csub; exit 2",
+        "make --directory=sub; exit 2",
+        "unzip missing.zip -dsub; exit 2",
+    ] {
+        let (_dir, root, _) = rollback_gap_fixture();
+        std::fs::create_dir(root.join("empty")).unwrap();
+        let executor = ShellExecutor::new(&ShellConfig {
+            snapshot_required: true,
+            ..transactional_config(&root)
+        });
+
+        let result = executor
+            .execute_tool_call(&run_call(command, false, Some(&root)))
+            .await;
+
+        assert!(
+            matches!(result, Err(ToolError::SnapshotFailed { .. })),
+            "{command}: {result:?}"
+        );
+        assert!(root.join("sub/a").exists(), "{command}");
+    }
+}
+
+/// #7568: a command known to delete is refused also when its text does not tell what it deletes.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_destructive_command_with_an_unresolved_target_is_refused() {
+    for command in [
+        "D=sub; find \"$D\" -delete",
+        "find \"$PWD\" -delete",
+        "find su* -delete",
+        "find ~+/sub -delete",
+        "D=sub; git clean -fdq \"$D\"",
+        "git clean -fdx :/",
+        "git clean -fdx ':(top)sub'",
+        "git clean -fdx '*'",
+        "git clean -fdx 'sub/*'",
+        "X=.; cd \"$X\"; find ./sub -delete",
+        "X=.; cd \"$X\" && rsync -a --delete empty/ ./sub/",
+        "X=.; cd \"$X\"; git clean -fdq sub",
+        "X=.; cd \"$X\"; git -C sub clean -fdq",
+        "pushd . >/dev/null; find sub -delete",
+        "D=sub; rsync -a --del empty/ \"$D\"",
+        "git clean -fd -e -n",
+    ] {
+        let (_dir, root, _) = rollback_gap_fixture();
+        let executor = ShellExecutor::new(&ShellConfig {
+            snapshot_required: true,
+            ..transactional_config(&root)
+        });
+        let command = format!("{command}; exit 2");
+
+        let result = executor
+            .execute_tool_call(&run_call(&command, false, Some(&root)))
+            .await;
+
+        assert!(
+            matches!(result, Err(ToolError::SnapshotFailed { .. })),
+            "{command}: {result:?}"
+        );
+        assert!(root.join("sub/a").exists(), "{command}");
+    }
+}
+
+/// #7568: without `snapshot_required` the directory is named in the warning.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_directory_that_a_command_deletes_is_named() {
+    let (_dir, root, _) = rollback_gap_fixture();
+    let executor = ShellExecutor::new(&transactional_config(&root));
+
+    let output = executor
+        .execute_tool_call(&run_call("find ./sub -delete", false, Some(&root)))
+        .await
+        .unwrap()
+        .unwrap();
+
+    assert!(
+        output.summary.contains("not covered by rollback: ./sub"),
+        "{}",
+        output.summary
+    );
+}
+
+/// #7567: a descriptor copy or a redirection to `/dev` does not make a command a write command.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_redirection_that_writes_no_file_refuses_nothing() {
+    for command in [
+        "uname ./sub",
+        "uname ./sub 2>&1",
+        "uname ./sub 2>/dev/null",
+        "cat ./a >&2",
+        "cat ./a &>/dev/null",
+    ] {
+        let (_dir, root, _) = rollback_gap_fixture();
+        let executor = ShellExecutor::new(&ShellConfig {
+            snapshot_required: true,
+            // A snapshot of `a` would exceed it.
+            max_snapshot_bytes: 1,
+            ..transactional_config(&root)
+        });
+
+        let result = executor
+            .execute_tool_call(&run_call(command, false, Some(&root)))
+            .await;
+
+        assert!(result.is_ok(), "{command}: {result:?}");
+    }
+}
+
+#[test]
+fn redirections_are_writes_only_when_they_reach_a_file() {
+    use super::transaction::is_write_command;
+    for command in [
+        "uname 2>&1",
+        "uname >&2",
+        "uname 2>&-",
+        "uname 2>/dev/null",
+        "uname &>/dev/null",
+        "uname >'/dev/stderr'",
+        "sh -c 'uname 2>/dev/null'",
+    ] {
+        assert!(!is_write_command(command), "{command}");
+    }
+    for command in [
+        "uname 2>err",
+        "uname &>log",
+        "uname >&log",
+        "uname >/dev/shm/x",
+        "uname >/dev/../tmp/x",
+        "uname >/dev/null >f",
+        "sh -c 'uname >f'",
+        "awk '{print > \"f\"}'",
+    ] {
+        assert!(is_write_command(command), "{command}");
+    }
+}
+
+/// #7566: a directory that the command made where nothing was is removed again.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_directory_made_at_a_captured_new_path_is_rolled_back() {
+    for command in [
+        "mkdir ./out2; exit 2",
+        "mkdir ./out2 && echo x >./out2/g; exit 2",
+    ] {
+        let (_dir, root, _) = rollback_gap_fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let log_path = dir.path().join("audit.log");
+        let audit = crate::audit::AuditLogger::from_config(
+            &crate::config::AuditConfig {
+                enabled: true,
+                destination: crate::config::AuditDestination::File(log_path.clone()),
+                ..Default::default()
+            },
+            false,
+        )
+        .await
+        .unwrap();
+        let executor =
+            ShellExecutor::new(&transactional_config(&root)).with_audit(std::sync::Arc::new(audit));
+
+        let _ = executor
+            .execute_tool_call(&run_call(command, false, Some(&root)))
+            .await;
+
+        let log = tokio::fs::read_to_string(&log_path).await.unwrap();
+        assert!(!root.join("out2").exists(), "{command}: {log}");
+        assert!(!log.contains("rollback_failed"), "{command}: {log}");
+    }
+}
+
+/// #7568: a file that `find` starts at is restored after an action deleted it.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_file_that_a_find_action_deletes_is_rolled_back() {
+    let (_dir, root, _) = rollback_gap_fixture();
+    let executor = ShellExecutor::new(&ShellConfig {
+        snapshot_required: true,
+        ..transactional_config(&root)
+    });
+
+    let result = executor
+        .execute_tool_call(&run_call(
+            "find sub/a -exec unlink {} +; exit 2",
+            false,
+            Some(&root),
+        ))
+        .await;
+
+    assert_eq!(
+        std::fs::read_to_string(root.join("sub/a")).ok().as_deref(),
+        Some("read"),
+        "{result:?}"
+    );
+}
+
+/// #7565: the script given to `trap` is read like the one given to `eval`.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_trap_script_is_rolled_back() {
+    for command in [
+        "trap 'rm f' EXIT; exit 2",
+        "trap -- \"rm f\" EXIT; exit 2",
+        "builtin trap 'rm f' EXIT; exit 2",
+    ] {
+        for snapshot_required in [false, true] {
+            let (_dir, root, _) = rollback_gap_fixture();
+            let executor = ShellExecutor::new(&ShellConfig {
+                snapshot_required,
+                ..transactional_config(&root)
+            });
+
+            let result = executor
+                .execute_tool_call(&run_call(command, false, Some(&root)))
+                .await;
+
+            assert_eq!(
+                std::fs::read_to_string(root.join("f")).unwrap(),
+                "original",
+                "{command}: {result:?}"
+            );
+        }
+    }
+}
+
+/// #7565: a trap runs wherever the shell is then, as a function does.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_trap_script_after_cd_has_an_unknown_directory() {
+    let (_dir, root, _) = rollback_gap_fixture();
+    let executor = ShellExecutor::new(&ShellConfig {
+        snapshot_required: true,
+        ..transactional_config(&root)
+    });
+
+    let result = executor
+        .execute_tool_call(&run_call(
+            "trap 'rm a' EXIT; cd sub; exit 2",
+            false,
+            Some(&root),
+        ))
+        .await;
+
+    assert!(
+        matches!(result, Err(ToolError::SnapshotFailed { .. })),
+        "{result:?}"
+    );
+    assert!(root.join("sub/a").exists());
+}
+
+/// #7565: a trap that stays where it is leaves the directory of the other commands known.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_trap_that_does_not_move_leaves_other_commands_covered() {
+    let (_dir, root, _) = rollback_gap_fixture();
+    let executor = ShellExecutor::new(&ShellConfig {
+        snapshot_required: true,
+        ..transactional_config(&root)
+    });
+
+    let result = executor
+        .execute_tool_call(&run_call(
+            "trap 'echo done' EXIT; cd sub && rm a; exit 2",
+            false,
+            Some(&root),
+        ))
+        .await;
+
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(
+        std::fs::read_to_string(root.join("sub/a")).ok().as_deref(),
+        Some("read"),
+        "{result:?}"
+    );
+}
+
+/// #7620: a file that `git` removes behind a global option is restored.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_file_git_removes_behind_a_global_option_is_restored() {
+    for (command, file) in [
+        ("git -c core.quotepath=off rm -qf f; exit 2", "f"),
+        ("git -C . rm -qf f; exit 2", "f"),
+        ("git -C sub rm -qf a; exit 2", "sub/a"),
+    ] {
+        let (_dir, root, _) = rollback_gap_fixture();
+        for arguments in [&["init", "-q"][..], &["add", "f", "sub/a"]] {
+            let git = std::process::Command::new("git")
+                .args(arguments)
+                .current_dir(&root)
+                .status()
+                .unwrap();
+            assert!(git.success(), "{arguments:?}");
+        }
+        let before = std::fs::read(root.join(file)).unwrap();
+        // Restored after the run, or refused before it.
+        for snapshot_required in [false, true] {
+            let executor = ShellExecutor::new(&ShellConfig {
+                snapshot_required,
+                ..transactional_config(&root)
+            });
+
+            let result = executor
+                .execute_tool_call(&run_call(command, false, Some(&root)))
+                .await;
+
+            assert_eq!(
+                std::fs::read(root.join(file)).ok().as_ref(),
+                Some(&before),
+                "{command}: {result:?}"
+            );
+        }
+    }
+}
+
+/// #7579: the error of a later block keeps what the earlier blocks printed.
+#[tokio::test]
+async fn a_failing_block_keeps_the_output_of_the_earlier_ones() {
+    let executor = ShellExecutor::new(&default_config());
+    let response = "```bash\necho first-block-output\n```\n```bash\nexit 126\n```";
+
+    let error = executor.execute(response).await.unwrap_err();
+
+    let ToolError::Shell {
+        exit_code, message, ..
+    } = &error
+    else {
+        unreachable!("exit 126 is a shell error: {error:?}");
+    };
+    assert_eq!(*exit_code, 126);
+    assert!(message.contains("first-block-output"), "{message}");
+}
+
+/// #7579: a later block refused for lack of a snapshot keeps the earlier output as well.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_refused_block_keeps_the_output_of_the_earlier_ones() {
+    let (_dir, root, _) = rollback_gap_fixture();
+    let executor = ShellExecutor::new(&ShellConfig {
+        snapshot_required: true,
+        ..transactional_config(&root)
+    });
+    let response = "```bash\necho first-block-output\n```\n```bash\nrm -rf $UNSET\n```";
+
+    let error = executor.execute(response).await.unwrap_err();
+
+    let ToolError::SnapshotFailed { reason } = &error else {
+        unreachable!("the expanded target is refused: {error:?}");
+    };
+    assert!(reason.contains("first-block-output"), "{reason}");
 }

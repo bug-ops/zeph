@@ -90,7 +90,7 @@ pub mod transport;
 
 pub use agent::{
     AcpContext, AgentSpawner, CONNECTION_CLOSE_TIMEOUT, ProviderFactory, SessionContext,
-    SessionStatusNotifier, run_agent, warm_model_caches,
+    SessionDefaultModel, SessionStatusNotifier, run_agent, warm_model_caches,
 };
 pub use client::{
     AcpClientError, RunOutcome, SubagentConfig, SubagentHandle, run_session, spawn_subagent,

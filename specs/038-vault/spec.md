@@ -121,7 +121,7 @@ The vault stores secrets as a JSON object encrypted with [age](https://age-encry
 1. User runs: `cargo run --features full -- --init`
 2. Zeph generates an age keypair: `age-keygen > ~/.config/zeph/vault-key.txt`
 3. File is created with Unix permission `0600` (owner RW only)
-4. User edits `vault-key.txt` to add secrets manually, or uses `cargo run -- vault set <KEY> <VALUE>`
+4. User edits `vault-key.txt` to add secrets manually, or uses `cargo run -- vault set <KEY> --stdin < secret-file`
 
 Alternatively:
 
@@ -130,7 +130,7 @@ Alternatively:
 age-keygen | tee ~/.config/zeph/vault-key.txt
 
 # Add secrets (via Zeph CLI)
-cargo run --features full -- vault set ZEPH_OPENAI_API_KEY sk-proj-...
+cargo run --features full -- vault set ZEPH_OPENAI_API_KEY --stdin < key-file
 ```
 
 ### 3.3 AgeVaultProvider Implementation
@@ -170,27 +170,24 @@ impl AgeVaultProvider {
 
 ### 3.4 Security Guarantees
 
-- **Encryption**: new vaults use age `pq` (hybrid ML-KEM-768 + X25519); un-migrated x25519 vaults are read-only (§3.5)
+- **Encryption**: vaults use age `pq` (hybrid ML-KEM-768 + X25519); any other recipient is refused (§3.5)
 - **At rest**: Secrets are encrypted; only the private key can decrypt them
 - **In memory**: All secret values are wrapped in `zeroize::Zeroizing<String>`, which overwrites memory on drop
 - **Key file permissions**: Created with `0600` (Unix) to prevent other users from reading the private key
 - **Atomic writes**: Updates via temp-file-then-rename (on the symlink target, §3.5) prevent corruption on crash
 - **No plaintext in logs**: Vault errors do not leak secret values
 
-### 3.5 Post-Quantum Key Wrapping (#7266)
+### 3.5 Post-Quantum Key Wrapping (#7266, #7526)
 
-- New vaults are created with an age `pq` identity. `AgeVaultProvider::key_wrap() -> KeyWrap { PostQuantum, ClassicalX25519 }` is derived from the header of the loaded file
-- `PostQuantum` only when the header has at least one recipient stanza (grease ignored) and every one is the `pq` hybrid tag; anything else reports `ClassicalX25519`, which therefore means "has a classical or unrecognized recipient"
-- Every non-comment line of the key file must be an age identity
-- Every vault write, `migrate_to_pq` included, writes through a symlinked key or vault file: the link target is replaced and the link stays; a dangling link is an error (`AgeVaultError::VaultWrite`), and `init_vault_at` checks the target before writing the key (#7303)
-- An un-migrated x25519 vault is read-only (#7290): it loads and reads, with a WARN at load and in `zeph doctor` that names what is not saved. `save`, `save_async`, `set_secret_mut` and `remove_secret_mut` (`-> Result<bool, AgeVaultError>`) return `AgeVaultError::ReadOnly`, which names `migrate-pq`, before memory or files change; `ensure_writable` lets a caller ask first. This reverses the earlier "stays writable" rule: no new classical ciphertext is produced
-- A caller whose write has a side effect checks writability before that effect: OAuth takes the refusal in `CredentialStore::acquire_refresh_guard` (no refresh request is sent, so the refresh token is not spent, and no login is started), `zeph durable rotate-key` and `seal-integrity` check before the config and the journal are touched, and the anchor sweep logs one WARN and does not run
-- Anchors on a read-only vault are not updated. No code path removes complete events from an anchored log, and an older anchor on a longer log stays valid
-- The key file may hold several identities: decryption tries all, encryption uses only the `pq` one
-- `zeph vault migrate-pq` (`migrate_to_pq -> Result<PqMigration, AgeVaultError>`, `PqMigration { Migrated, AlreadyPostQuantum }`): load with the old key; atomically write the key file with the `pq` identity first and the x25519 line kept; re-encrypt; verify by decrypting in memory; atomically write the vault. A crash at any point leaves a readable vault, a re-run reuses the `pq` identity, and a concurrent writer can lose its update, so agents are stopped first
-- Secrets are rotated after migration, because previously written ciphertext stays exposed
-- NEVER migrate implicitly on save: older binaries cannot read a `pq` key file
-- NEVER run tests or live checks of migration against the real vault files; use temporary directories
+- New vaults are created with an age `pq` identity
+- A vault loads only when its header has at least one recipient stanza (grease ignored) and every one is the `pq` hybrid tag. Anything else, a classical x25519 vault or an additional recipient, fails with `AgeVaultError::NotPostQuantum`, whose message names `zeph vault migrate-pq` of Zeph 0.26
+- The classical reader, `vault migrate-pq`, the read-only mode and the `legacy-decrypt` / `legacy` features of the `age` crate were removed after 0.26 (#7526)
+- Every non-comment line of the key file must be a `pq` age identity or a classical x25519 one. Classical lines are ignored: 0.26 `migrate-pq` kept the old identity in the key file. A key file with only classical identities fails with `NotPostQuantum`
+- The key file may hold several `pq` identities: decryption tries all, encryption uses the first
+- `zeph doctor` check `vault.key_wrap` fails on `NotPostQuantum`
+- Every vault write writes through a symlinked key or vault file: the link target is replaced and the link stays; a dangling link is an error (`AgeVaultError::VaultWrite`), and `init_vault_at` checks the target before writing the key (#7303)
+- NEVER re-add a classical decryption path
+- NEVER suggest `vault init` as the remedy for a `NotPostQuantum` vault: it would replace the secrets
 
 ---
 
@@ -383,9 +380,9 @@ The binary exposes CLI commands for vault management:
 # Retrieve a secret (prints to stdout)
 cargo run --features full -- vault get ZEPH_OPENAI_API_KEY
 
-# Set a secret (encrypts and writes); the value comes from stdin or from one argument
+# Set a secret (encrypts and writes); pass the value on stdin, an argument is visible
+# in the process listing and shell history
 cargo run --features full -- vault set ZEPH_OPENAI_API_KEY --stdin < key-file
-cargo run --features full -- vault set ZEPH_OPENAI_API_KEY sk-proj-...
 
 # List all keys (without values)
 cargo run --features full -- vault list

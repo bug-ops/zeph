@@ -59,6 +59,37 @@ use crate::transport::SharedAvailableModels;
 /// ```
 pub type ProviderFactory = Arc<dyn Fn(&str) -> Option<AnyProvider> + Send + Sync>;
 
+/// What serves a session for which neither the client nor the stored session selected a model.
+///
+/// An embedder whose spawner provider routes between several providers picks
+/// [`SessionDefaultModel::AgentProvider`], so that a session does not replace the router with
+/// one provider (#7576).
+///
+/// # Examples
+///
+/// ```
+/// use zeph_acp::{AcpServerConfig, SessionDefaultModel};
+///
+/// let config = AcpServerConfig {
+///     session_default_model: SessionDefaultModel::AgentProvider,
+///     ..AcpServerConfig::default()
+/// };
+/// assert_eq!(
+///     AcpServerConfig::default().session_default_model,
+///     SessionDefaultModel::FirstAdvertised
+/// );
+/// # let _ = config;
+/// ```
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SessionDefaultModel {
+    /// The first advertised model, primed at session setup with the default temperature preset.
+    #[default]
+    FirstAdvertised,
+    /// The provider the spawner gave the agent. Until a model is selected the `model` config
+    /// option has the extra value `auto` as current; a selected model cannot be undone.
+    AgentProvider,
+}
+
 /// Per-session context passed to the agent spawner.
 ///
 /// Provides the session identity and persistence handles needed to bootstrap
@@ -295,8 +326,8 @@ impl SessionStatusNotifier {
 
 /// Per-session config fields seeded into a fresh `SessionEntry` (#5373).
 ///
-/// Callers pass either configured defaults (new/loaded session) or values inherited from a
-/// source session (fork/resume of an existing session) — see `inherited_session_config`.
+/// Callers pass either configured defaults (new session) or values inherited from a source or
+/// stored session (fork/load/resume) — see `inherited_session_config`.
 pub(crate) struct SessionConfigSeed {
     thinking_enabled: bool,
     auto_approve_level: String,
@@ -342,8 +373,8 @@ pub(crate) struct SessionEntry {
     pub(crate) notify_rx: Mutex<Option<NotifyReceiver>>,
     /// Shared provider override slot; written by `set_session_config_option`, read by agent loop.
     provider_override: Arc<RwLock<Option<PendingModelSwitch>>>,
-    /// Currently selected model identifier (display / tracking only).
-    current_model: Mutex<String>,
+    /// Model key the session is on; `None` while the spawner's provider serves it.
+    current_model: Mutex<Option<String>>,
     /// Current session mode (ask / architect / code).
     current_mode: Mutex<acp::v1::schema::SessionModeId>,
     /// Set after the first successful prompt so title generation fires only once.
@@ -496,6 +527,8 @@ pub struct ZephAcpAgentState {
     pub(crate) provider_factory: Option<ProviderFactory>,
     /// Available model identifiers advertised in `new_session` `config_options`.
     available_models: SharedAvailableModels,
+    /// What serves a session without a selected model.
+    session_default_model: SessionDefaultModel,
     /// Shared MCP manager for `ext_method` add/remove/list.
     pub(crate) mcp_manager: Option<Arc<McpManager>>,
     /// Whether this connection may add and remove the servers of `mcp_manager`.
@@ -1439,7 +1472,7 @@ mod notify_timeout_tests {
         let (notify_tx, notify_rx) = mpsc::channel(256);
         let entry = ZephAcpAgent::make_session_entry(
             io,
-            "test-model".to_owned(),
+            Some("test-model".to_owned()),
             std::path::PathBuf::from("."),
             provider_override,
             SessionConfigSeed {

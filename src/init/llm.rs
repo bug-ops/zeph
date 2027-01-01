@@ -603,6 +603,8 @@ fn configure_gonka_nodes() -> anyhow::Result<Vec<GonkaNode>> {
 }
 
 fn get_inferenced_keys() -> anyhow::Result<Vec<String>> {
+    #[cfg(unix)]
+    let _unblocked = super::signals::mask_stop_signals(nix::sys::signal::SigmaskHow::SIG_UNBLOCK)?;
     let output = std::process::Command::new("inferenced")
         .args(["keys", "list"])
         .output()?;
@@ -616,6 +618,8 @@ fn get_inferenced_keys() -> anyhow::Result<Vec<String>> {
 }
 
 fn create_inferenced_key(name: &str) -> anyhow::Result<()> {
+    #[cfg(unix)]
+    let _unblocked = super::signals::mask_stop_signals(nix::sys::signal::SigmaskHow::SIG_UNBLOCK)?;
     let status = std::process::Command::new("inferenced")
         .args(["keys", "add", name])
         .status()?;
@@ -626,6 +630,8 @@ fn create_inferenced_key(name: &str) -> anyhow::Result<()> {
 }
 
 fn export_inferenced_key_hex(name: &str) -> anyhow::Result<String> {
+    #[cfg(unix)]
+    let _unblocked = super::signals::mask_stop_signals(nix::sys::signal::SigmaskHow::SIG_UNBLOCK)?;
     let output = std::process::Command::new("inferenced")
         .args(["keys", "export", name, "--unarmored-hex", "--unsafe"])
         .output()?;

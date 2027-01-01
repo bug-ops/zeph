@@ -41,7 +41,7 @@ model = "llama2-7b"                 # Available model on sidecar
 Or store the base URL in the vault for security:
 
 ```bash
-zeph vault set ZEPH_COCOON_CLIENT_URL "http://localhost:8765"
+echo http://localhost:8765 | zeph vault set ZEPH_COCOON_CLIENT_URL --stdin
 ```
 
 Then reference it in config:
@@ -219,7 +219,7 @@ If `zeph cocoon doctor` reports vault key errors:
 
 ```bash
 # Set the URL in the vault
-zeph vault set ZEPH_COCOON_CLIENT_URL "http://localhost:8765"
+echo http://localhost:8765 | zeph vault set ZEPH_COCOON_CLIENT_URL --stdin
 
 # Verify it resolves
 zeph vault get ZEPH_COCOON_CLIENT_URL

@@ -24,7 +24,7 @@ use crate::lsp::DiagnosticsCache;
 use crate::transport::SharedAvailableModels;
 
 use super::mcp_ext::McpServerChanges;
-use super::{AgentSpawner, ProviderFactory, ZephAcpAgentState};
+use super::{AgentSpawner, ProviderFactory, SessionDefaultModel, ZephAcpAgentState};
 
 impl ZephAcpAgentState {
     pub fn new(
@@ -54,6 +54,7 @@ impl ZephAcpAgentState {
             client_caps: RwLock::new(acp::v1::schema::ClientCapabilities::default()),
             provider_factory: None,
             available_models: Arc::new(RwLock::new(Vec::new())),
+            session_default_model: SessionDefaultModel::default(),
             mcp_manager: None,
             mcp_server_changes: McpServerChanges::Refused,
             ide_mcp: Arc::new(super::ide_mcp::IdeMcpRegistry::new()),
@@ -176,15 +177,28 @@ impl ZephAcpAgentState {
         self
     }
 
+    /// Set what serves a session without a selected model.
+    #[must_use]
+    pub fn with_session_default_model(mut self, default_model: SessionDefaultModel) -> Self {
+        self.session_default_model = default_model;
+        self
+    }
+
     pub(crate) fn available_models_snapshot(&self) -> Vec<String> {
         self.available_models.read().clone()
     }
 
-    pub(crate) fn initial_model(&self) -> String {
-        self.available_models_snapshot()
-            .into_iter()
-            .next()
-            .unwrap_or_default()
+    pub(crate) fn first_model(&self) -> Option<String> {
+        self.available_models.read().first().cloned()
+    }
+
+    /// The model a session without a selection is primed with; `None` leaves the spawner's
+    /// provider in place.
+    pub(crate) fn default_model(&self) -> Option<String> {
+        match self.session_default_model {
+            SessionDefaultModel::FirstAdvertised => self.first_model(),
+            SessionDefaultModel::AgentProvider => None,
+        }
     }
 
     #[must_use]

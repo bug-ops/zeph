@@ -4,128 +4,12 @@
 use super::*;
 use tokio_util::sync::CancellationToken;
 use zeph_common::anchor::AnchorSubsystem;
-use zeph_common::task_supervisor::TaskStatus;
-use zeph_session::event::SessionEvent;
-use zeph_session::log::SessionEventLog;
 
 fn test_vault(dir: &Path) -> Arc<StdRwLock<AgeVaultProvider>> {
     AgeVaultProvider::init_vault(dir).unwrap();
     let provider =
         AgeVaultProvider::load(&dir.join("vault-key.txt"), &dir.join("secrets.age")).unwrap();
     Arc::new(StdRwLock::new(provider))
-}
-
-/// Replaces the vault in `dir` by a pre-migration x25519 one holding `secrets`.
-#[expect(deprecated, reason = "the fixture builds a pre-migration x25519 vault")]
-fn classical_vault(
-    dir: &Path,
-    secrets: &std::collections::BTreeMap<String, String>,
-) -> Arc<StdRwLock<AgeVaultProvider>> {
-    use age::secrecy::ExposeSecret as _;
-    use std::io::Write as _;
-
-    let identity = age::x25519::Identity::generate();
-    let recipient = identity.to_public();
-    let encryptor =
-        age::Encryptor::with_recipients(std::iter::once(&recipient as &dyn age::Recipient))
-            .unwrap();
-    let mut ciphertext = Vec::new();
-    let mut writer = encryptor.wrap_output(&mut ciphertext).unwrap();
-    writer
-        .write_all(&serde_json::to_vec(secrets).unwrap())
-        .unwrap();
-    writer.finish().unwrap();
-
-    let (key_path, vault_path) = (dir.join("vault-key.txt"), dir.join("secrets.age"));
-    let key = identity.to_string();
-    std::fs::write(&key_path, format!("{}\n", key.expose_secret())).unwrap();
-    std::fs::write(&vault_path, ciphertext).unwrap();
-    let provider = AgeVaultProvider::load(&key_path, &vault_path).unwrap();
-    Arc::new(StdRwLock::new(provider))
-}
-
-/// #7290: the anchor of a shorter log stays valid when the vault can no longer be updated.
-#[tokio::test]
-#[serial_test::serial(session_history_integrity)]
-async fn log_anchored_before_the_vault_became_read_only_reopens() {
-    let vault_dir = tempfile::tempdir().unwrap();
-    let session_dir = tempfile::tempdir().unwrap();
-    let supervisor = TaskSupervisor::new(CancellationToken::new());
-    let anchor_with = |vault: &Arc<StdRwLock<AgeVaultProvider>>| {
-        install_anchor_store(Some(Arc::new(AgeVaultAnchorStore::new(
-            Arc::clone(vault),
-            supervisor.clone(),
-        ))));
-    };
-    let event = || SessionEvent::SessionEnded {
-        reason: "x".to_owned(),
-    };
-    zeph_session::log::configure_history_integrity(Some(Arc::new(
-        zeph_common::hash_chain::ChainKeyRing::new(
-            0,
-            zeph_common::hash_chain::ChainKey::new([7u8; 32]),
-        ),
-    )));
-
-    let writable = test_vault(vault_dir.path());
-    anchor_with(&writable);
-    let log = SessionEventLog::open(session_dir.path()).await.unwrap();
-    log.append(None, None, event()).await.unwrap();
-    log.finalize().await.unwrap();
-    drop(log);
-
-    let secrets: std::collections::BTreeMap<String, String> = {
-        let guard = writable.read().unwrap();
-        guard
-            .list_keys()
-            .into_iter()
-            .map(|key| (key.to_owned(), guard.get(key).unwrap().to_owned()))
-            .collect()
-    };
-    assert!(
-        secrets
-            .keys()
-            .any(|key| key.starts_with(zeph_common::anchor::ANCHOR_KEY_PREFIX))
-    );
-    anchor_with(&classical_vault(vault_dir.path(), &secrets));
-
-    let log = SessionEventLog::open(session_dir.path()).await.unwrap();
-    log.append(None, None, event()).await.unwrap();
-    let refused = log.finalize().await.unwrap_err();
-    assert!(refused.to_string().contains("migrate-pq"), "{refused}");
-    drop(log);
-
-    let log = SessionEventLog::open(session_dir.path()).await.unwrap();
-    assert_eq!(log.read_all().await.unwrap().len(), 2);
-
-    install_anchor_store(None);
-    zeph_session::log::configure_history_integrity(None);
-}
-
-#[tokio::test]
-async fn anchor_sweep_ends_at_once_on_a_read_only_vault() {
-    let dir = tempfile::tempdir().unwrap();
-    let vault = classical_vault(dir.path(), &std::collections::BTreeMap::new());
-    let supervisor = TaskSupervisor::new(CancellationToken::new());
-
-    spawn_anchor_sweep(
-        &supervisor,
-        vault,
-        dir.path().join("transcripts"),
-        dir.path().join("sessions"),
-        8,
-    );
-
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while supervisor.snapshot().iter().any(|task| {
-            task.name.as_ref() == "anchor-reconcile-sweep"
-                && matches!(task.status, TaskStatus::Running)
-        }) {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("the sweep task must end instead of ticking");
 }
 
 #[tokio::test]

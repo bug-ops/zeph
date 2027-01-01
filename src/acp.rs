@@ -446,12 +446,6 @@ pub(crate) struct SharedAgentDeps {
     shutdown_summary_max_messages: usize,
     shutdown_summary_timeout_secs: u64,
     shutdown_summary_provider: String,
-    /// `config.session.provider_persistence`/`persist_provider_overrides`, wired into
-    /// `Agent::with_channel_identity("acp", ...)` per session — mirrors `src/runner.rs`'s
-    /// active-channel wiring (#5959: previously never wired for ACP, so ACP sessions never
-    /// persisted/restored the last-used provider).
-    channel_provider_persistence: bool,
-    channel_persist_provider_overrides: bool,
     /// `config.index`, wired into `agent_setup::apply_code_retrieval`/`apply_code_rag_retriever`
     /// per session — mirrors `src/runner.rs` (#6022: previously never wired for ACP, so ACP
     /// sessions got no static repo-map injection, `IndexMcpServer` registration, or automatic
@@ -591,6 +585,9 @@ pub(crate) struct SharedAgentDeps {
     /// Pre-built provider factory for ACP model switching.
     #[cfg(feature = "acp")]
     acp_provider_factory: Option<zeph_acp::ProviderFactory>,
+    /// What serves a session without a selected model, see [`acp_session_default_model`].
+    #[cfg(feature = "acp")]
+    acp_session_default_model: zeph_acp::SessionDefaultModel,
     /// Provider name + protocol pairs advertised via `providers/list` (#5448).
     acp_provider_names: Vec<(String, zeph_acp::LlmProtocol)>,
     /// Project rule file paths to advertise in session `_meta`.
@@ -1145,8 +1142,6 @@ async fn build_acp_deps(
         shutdown_summary_max_messages: config.memory.shutdown_summary_max_messages,
         shutdown_summary_timeout_secs: config.memory.shutdown_summary_timeout_secs,
         shutdown_summary_provider: config.memory.shutdown_summary_provider.as_str().to_owned(),
-        channel_provider_persistence: config.session.provider_persistence,
-        channel_persist_provider_overrides: config.session.persist_provider_overrides,
         index_config: config.index.clone(),
         display_cost_providers: config
             .cost
@@ -1247,6 +1242,7 @@ async fn build_acp_deps(
         },
         sqlite_path: crate::db_url::resolve_db_url(config).to_owned(),
         acp_provider_factory: Some(build_acp_provider_factory(config, app.secret_registry())),
+        acp_session_default_model: acp_session_default_model(config),
         acp_provider_names: acp_provider_names(config),
         acp_project_rules,
         acp_additional_directories: config.acp.additional_directories.clone(),
@@ -1480,8 +1476,6 @@ where
     shutdown_summary_max_messages: usize,
     shutdown_summary_timeout_secs: u64,
     shutdown_summary_provider: String,
-    channel_provider_persistence: bool,
-    channel_persist_provider_overrides: bool,
     safe_mode: bool,
     cwd_allowed_paths: Vec<PathBuf>,
     tools_enabled: bool,
@@ -1569,11 +1563,6 @@ where
         deps.shutdown_summary_timeout_secs,
     )
     .with_shutdown_summary_provider(deps.shutdown_summary_provider)
-    .with_channel_identity(
-        "acp",
-        deps.channel_provider_persistence,
-        deps.channel_persist_provider_overrides,
-    )
     .with_safe_mode(deps.safe_mode)
     .with_clock(deps.clock)
     .with_allowed_paths(deps.cwd_allowed_paths)
@@ -1681,8 +1670,6 @@ async fn spawn_acp_agent(
     let shutdown_summary_max_messages = d.shutdown_summary_max_messages;
     let shutdown_summary_timeout_secs = d.shutdown_summary_timeout_secs;
     let shutdown_summary_provider = d.shutdown_summary_provider.clone();
-    let channel_provider_persistence = d.channel_provider_persistence;
-    let channel_persist_provider_overrides = d.channel_persist_provider_overrides;
     let index_config = d.index_config.clone();
     let code_index_provider = d.code_index_provider.clone();
     let code_qdrant_ops = d.code_qdrant_ops.clone();
@@ -2195,8 +2182,6 @@ async fn spawn_acp_agent(
         shutdown_summary_max_messages,
         shutdown_summary_timeout_secs,
         shutdown_summary_provider,
-        channel_provider_persistence,
-        channel_persist_provider_overrides,
         safe_mode,
         cwd_allowed_paths,
         tools_enabled,
@@ -2520,6 +2505,20 @@ fn build_acp_provider_factory(
     })
 }
 
+/// What serves an ACP session without a selected model: a routing strategy keeps the shared
+/// router, which a primed single provider would replace (#7576).
+#[cfg(feature = "acp")]
+fn acp_session_default_model(config: &zeph_core::config::Config) -> zeph_acp::SessionDefaultModel {
+    if matches!(
+        config.llm.routing,
+        zeph_core::config::LlmRoutingStrategy::None
+    ) {
+        zeph_acp::SessionDefaultModel::FirstAdvertised
+    } else {
+        zeph_acp::SessionDefaultModel::AgentProvider
+    }
+}
+
 /// Build the `(name, protocol)` list advertised via ACP `providers/list` (#5448).
 ///
 /// Reuses the same `config.llm.providers` source of truth as [`build_acp_provider_factory`]
@@ -2696,6 +2695,7 @@ async fn serve_acp_stdio(
         session_idle_timeout_secs: deps.acp_session_idle_timeout_secs,
         permission_file: deps.acp_permission_file.clone(),
         provider_factory: deps.acp_provider_factory.clone(),
+        session_default_model: deps.acp_session_default_model,
         available_models: std::sync::Arc::clone(&deps.acp_available_models),
         provider_names: deps.acp_provider_names.clone(),
         mcp_manager: Some(Arc::clone(&deps.mcp_manager)),
@@ -2952,6 +2952,7 @@ async fn http_server_config(
         session_idle_timeout_secs: config.acp.session_idle_timeout_secs,
         permission_file: config.acp.permission_file.clone(),
         provider_factory: Some(build_acp_provider_factory(config, app.secret_registry())),
+        session_default_model: acp_session_default_model(config),
         available_models: std::sync::Arc::new(parking_lot::RwLock::new(available_models)),
         provider_names: acp_provider_names(config),
         mcp_manager: Some(mcp_manager),
@@ -3132,6 +3133,7 @@ pub(crate) fn acp_http_server_config(deps: &SharedAgentDeps) -> zeph_acp::AcpSer
         session_idle_timeout_secs: deps.acp_session_idle_timeout_secs,
         permission_file: deps.acp_permission_file.clone(),
         provider_factory: deps.acp_provider_factory.clone(),
+        session_default_model: deps.acp_session_default_model,
         available_models: std::sync::Arc::clone(&deps.acp_available_models),
         provider_names: deps.acp_provider_names.clone(),
         mcp_manager: Some(std::sync::Arc::clone(&deps.mcp_manager)),
@@ -4933,6 +4935,32 @@ mod tests {
         assert_eq!(discovered[0], "preferred:model-b", "{discovered:?}");
     }
 
+    /// #7576: a routing strategy must keep the shared router in ACP sessions.
+    #[test]
+    fn routing_strategy_keeps_the_agent_provider_by_default() {
+        use zeph_core::config::LlmRoutingStrategy as Routing;
+
+        let mut config = zeph_core::config::Config::default();
+        for (routing, expected) in [
+            (
+                Routing::None,
+                zeph_acp::SessionDefaultModel::FirstAdvertised,
+            ),
+            (Routing::Ema, zeph_acp::SessionDefaultModel::AgentProvider),
+            (
+                Routing::Cascade,
+                zeph_acp::SessionDefaultModel::AgentProvider,
+            ),
+            (
+                Routing::Triage,
+                zeph_acp::SessionDefaultModel::AgentProvider,
+            ),
+        ] {
+            config.llm.routing = routing;
+            assert_eq!(acp_session_default_model(&config), expected, "{routing:?}");
+        }
+    }
+
     /// #5437: factory output is consumed both via the `provider_override` slot (already guarded
     /// by `Agent::set_provider`) and directly by the ACP session-title generation background
     /// task, which never touches that slot. Wrapping in the factory covers both.
@@ -5542,21 +5570,7 @@ mod tests {
     #[cfg(feature = "acp")]
     #[test]
     fn spawn_acp_agent_saves_adaptorch_state_and_keeps_the_shared_mcp_manager() {
-        // Building a full `Agent` overflows the default test thread stack (#6699).
-        let result = std::thread::Builder::new()
-            .stack_size(32 * 1024 * 1024)
-            .spawn(|| {
-                tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .expect("failed to build test runtime")
-                    .block_on(Box::pin(spawn_acp_agent_teardown_body()));
-            })
-            .expect("failed to spawn test thread")
-            .join();
-        if let Err(e) = result {
-            std::panic::resume_unwind(e);
-        }
+        run_on_large_stack(spawn_acp_agent_teardown_body);
     }
 
     #[cfg(feature = "acp")]
@@ -5622,21 +5636,7 @@ mod tests {
     #[cfg(feature = "acp")]
     #[test]
     fn session_cancel_and_close_interrupt_a_running_turn() {
-        // Building a full `Agent` overflows the default test thread stack (#6699).
-        let result = std::thread::Builder::new()
-            .stack_size(32 * 1024 * 1024)
-            .spawn(|| {
-                tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .expect("failed to build test runtime")
-                    .block_on(Box::pin(session_cancel_and_close_body()));
-            })
-            .expect("failed to spawn test thread")
-            .join();
-        if let Err(e) = result {
-            std::panic::resume_unwind(e);
-        }
+        run_on_large_stack(session_cancel_and_close_body);
     }
 
     #[cfg(feature = "acp")]
@@ -5756,6 +5756,150 @@ mod tests {
         }
     }
 
+    /// Run `body` on a thread with a large stack: building a full `Agent` overflows the default
+    /// test thread stack (#6699).
+    #[cfg(feature = "acp")]
+    fn run_on_large_stack<F: Future<Output = ()> + 'static>(body: fn() -> F) {
+        let result = std::thread::Builder::new()
+            .stack_size(32 * 1024 * 1024)
+            .spawn(move || {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("failed to build test runtime")
+                    .block_on(Box::pin(body()));
+            })
+            .expect("failed to spawn test thread")
+            .join();
+        if let Err(e) = result {
+            std::panic::resume_unwind(e);
+        }
+    }
+
+    /// One prompt per entry over a fresh connection of `owner`, then `session/close`.
+    #[cfg(feature = "acp")]
+    async fn run_acp_client(
+        shared: &std::sync::Arc<SharedAgentDeps>,
+        server_config: zeph_acp::AcpServerConfig,
+        owner: &str,
+        cwd: &std::path::Path,
+        prompts: &[&str],
+    ) {
+        use agent_client_protocol as acp;
+        use tokio_util::compat::{TokioAsyncReadCompatExt as _, TokioAsyncWriteCompatExt as _};
+
+        let shared = std::sync::Arc::clone(shared);
+        let spawner: zeph_acp::AgentSpawner =
+            std::sync::Arc::new(move |channel, acp_ctx, session_ctx| {
+                let shared = std::sync::Arc::clone(&shared);
+                Box::pin(spawn_acp_agent(shared, channel, acp_ctx, session_ctx))
+            });
+        let (server, client) = tokio::io::duplex(64 * 1024);
+        let (server_read, server_write) = tokio::io::split(server);
+        let (client_read, client_write) = tokio::io::split(client);
+        let server_fut = zeph_acp::serve_connection(
+            spawner,
+            server_config,
+            server_write.compat_write(),
+            server_read.compat(),
+            owner.to_owned(),
+        );
+        let client_fut = acp::Client.v1().connect_with(
+            acp::ByteStreams::new(client_write.compat_write(), client_read.compat()),
+            async |cx| {
+                cx.send_request(acp::v1::schema::InitializeRequest::new(
+                    acp::schema::ProtocolVersion::LATEST,
+                ))
+                .block_task()
+                .await?;
+                let id = cx
+                    .send_request(acp::v1::schema::NewSessionRequest::new(cwd))
+                    .block_task()
+                    .await?
+                    .session_id;
+                for text in prompts {
+                    cx.send_request(acp::v1::schema::PromptRequest::new(
+                        id.clone(),
+                        vec![acp::v1::schema::ContentBlock::from(*text)],
+                    ))
+                    .block_task()
+                    .await?;
+                }
+                cx.send_request(acp::v1::schema::CloseSessionRequest::new(id))
+                    .block_task()
+                    .await?;
+                Ok(())
+            },
+        );
+        tokio::select! {
+            res = server_fut => panic!("server exited before the client: {res:?}"),
+            result = client_fut => result.expect("client"),
+        }
+    }
+
+    /// #7576: a `/provider` choice of one ACP client, stored or live, must not move another
+    /// client's session off the shared provider.
+    #[cfg(feature = "acp")]
+    #[test]
+    fn provider_choice_of_one_acp_owner_does_not_reach_another() {
+        run_on_large_stack(provider_choice_isolation_body);
+    }
+
+    #[cfg(feature = "acp")]
+    async fn provider_choice_isolation_body() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("zeph.db").to_string_lossy().into_owned();
+        let mut config = mock_acp_config();
+        config.memory.sqlite_path.clone_from(&db);
+        let entry = config.llm.providers[0].clone();
+        config.llm.providers = ["alpha", "beta"]
+            .map(|name| zeph_core::config::ProviderEntry {
+                name: Some(name.into()),
+                ..entry.clone()
+            })
+            .to_vec();
+        let (mut deps, _keepalive) = Box::pin(mock_acp_deps(config)).await;
+        // Stands for the shared router: only it records the calls.
+        let (provider, calls) = zeph_llm::mock::MockProvider::default().with_recording();
+        deps.provider = zeph_llm::any::AnyProvider::Mock(provider);
+        // A row already in the store: `/provider` itself is refused on the untrusted ACP channel.
+        deps.memory
+            .sqlite()
+            .upsert_channel_preference("acp", "", "provider", "beta")
+            .await
+            .unwrap();
+        let shared = std::sync::Arc::new(deps);
+        let server_config = zeph_acp::AcpServerConfig {
+            permission_file: Some(dir.path().join("permissions.toml")),
+            sqlite_path: Some(db),
+            ..zeph_acp::AcpServerConfig::default()
+        };
+
+        run_acp_client(
+            &shared,
+            server_config.clone(),
+            "client-a",
+            dir.path(),
+            &["/provider beta"],
+        )
+        .await;
+        run_acp_client(
+            &shared,
+            server_config,
+            "client-b",
+            dir.path(),
+            &["question of client b"],
+        )
+        .await;
+
+        let served = calls.lock().unwrap().iter().any(|messages| {
+            messages
+                .iter()
+                .any(|message| message.content.contains("question of client b"))
+        });
+        assert!(served, "client b must be served by the shared provider");
+    }
+
     #[cfg(feature = "acp")]
     fn mock_acp_config() -> zeph_core::config::Config {
         let mut config =
@@ -5842,14 +5986,12 @@ mod tests {
     }
 
     /// #5959/#6022 regression: before this PR, `SharedAgentDeps` had no
-    /// `shutdown_summary*`/`channel_provider_persistence`/`channel_persist_provider_overrides`/
-    /// `index_config` fields at all, so `spawn_acp_agent` had no way to call
+    /// `shutdown_summary*`/`index_config` fields at all, so `spawn_acp_agent` had no way to call
     /// `Agent::with_shutdown_summary_config`/`with_shutdown_summary_provider`/
-    /// `with_channel_identity("acp", ...)`/`agent_setup::apply_code_retrieval`/
-    /// `apply_code_rag_retriever` for ACP sessions — every ACP agent silently ran on builder
-    /// defaults (no shutdown summary, no provider-override persistence, no code-RAG retrieval)
+    /// `agent_setup::apply_code_retrieval`/`apply_code_rag_retriever` for ACP sessions — every ACP agent silently ran on builder
+    /// defaults (no shutdown summary, no code-RAG retrieval)
     /// regardless of what the operator configured in `config.memory.shutdown_summary*`,
-    /// `config.session.*`, and `config.index`. Drives the real `build_acp_deps` against a
+    /// and `config.index`. Drives the real `build_acp_deps` against a
     /// mock-provider `AppBuilder::for_test` (same pattern as
     /// `build_combined_deps_wires_skill_matching_config_from_config`) rather than hand-
     /// constructing a `SharedAgentDeps` literal, so a regression in the config-to-deps mapping
@@ -5857,7 +5999,7 @@ mod tests {
     /// `spawn_acp_agent`'s internal `Agent`-level wiring has no test seam yet (#5887).
     #[cfg(feature = "acp")]
     #[tokio::test]
-    async fn build_acp_deps_wires_shutdown_summary_channel_identity_and_index_config_from_config() {
+    async fn build_acp_deps_wires_shutdown_summary_and_index_config_from_config() {
         let mut config =
             zeph_core::config::Config::load(std::path::Path::new("/nonexistent")).unwrap();
         config.llm.providers = vec![zeph_core::config::ProviderEntry {
@@ -5872,8 +6014,6 @@ mod tests {
         config.memory.shutdown_summary_max_messages = 42;
         config.memory.shutdown_summary_timeout_secs = 9;
         config.memory.shutdown_summary_provider = zeph_common::ProviderName::new("summary-test");
-        config.session.provider_persistence = true;
-        config.session.persist_provider_overrides = true;
         config.index.enabled = true;
         config.index.mcp_enabled = true;
         config.tools.ask_user.enabled = true;
@@ -5910,14 +6050,6 @@ mod tests {
         assert_eq!(
             deps.shutdown_summary_provider, "summary-test",
             "config.memory.shutdown_summary_provider must flow into SharedAgentDeps"
-        );
-        assert!(
-            deps.channel_provider_persistence,
-            "config.session.provider_persistence must flow into SharedAgentDeps"
-        );
-        assert!(
-            deps.channel_persist_provider_overrides,
-            "config.session.persist_provider_overrides must flow into SharedAgentDeps"
         );
         assert!(
             deps.index_config.enabled,
@@ -6205,8 +6337,6 @@ mod tests {
             shutdown_summary_max_messages: 0,
             shutdown_summary_timeout_secs: 0,
             shutdown_summary_provider: String::new(),
-            channel_provider_persistence: false,
-            channel_persist_provider_overrides: false,
             safe_mode: false,
             cwd_allowed_paths: Vec::new(),
             tools_enabled: true,

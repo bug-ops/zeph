@@ -23,8 +23,8 @@
 //! - Secrets are stored as a JSON object encrypted with [age](https://age-encryption.org) to the
 //!   post-quantum hybrid recipient (ML-KEM-768 + X25519). Only the holder of the private key
 //!   file can decrypt the vault.
-//! - Vaults from earlier releases are wrapped with classical X25519. They stay readable, log a
-//!   warning, and are read-only until converted with [`AgeVaultProvider::migrate_to_pq`].
+//! - Any other recipient, such as the classical X25519 one of releases before 0.26, is refused
+//!   with [`AgeVaultError::NotPostQuantum`].
 //! - In-memory secret values are kept in [`zeroize::Zeroizing`] buffers, which overwrite the
 //!   memory on drop.
 //! - The key file is created with Unix permission `0600` (owner-read/write only). On non-Unix
@@ -76,7 +76,7 @@ use std::pin::Pin;
 // can reference them without creating a circular dependency.
 pub use zeph_common::secret::{Secret, VaultError};
 
-pub use age::{AgeVaultError, AgeVaultProvider, KeyWrap, PqMigration};
+pub use age::{AgeVaultError, AgeVaultProvider};
 pub use arc::ArcAgeVaultProvider;
 pub use env::EnvVaultProvider;
 #[cfg(any(test, feature = "mock"))]
@@ -529,8 +529,8 @@ mod age_tests {
         let (_dir, key_path, vault_path) = write_temp_files(&identity, &encrypted);
 
         let mut vault = AgeVaultProvider::load(&key_path, &vault_path).unwrap();
-        assert!(vault.remove_secret_mut("X").unwrap());
-        assert!(!vault.remove_secret_mut("NONEXISTENT").unwrap());
+        assert!(vault.remove_secret_mut("X"));
+        assert!(!vault.remove_secret_mut("NONEXISTENT"));
         assert_eq!(vault.list_keys(), vec!["Y"]);
     }
 

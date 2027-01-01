@@ -436,6 +436,10 @@ history as `session/update` events:
 - Otherwise, verifies existence in SQLite and hydrates a new `SessionEntry`, making the session available for new turns with lower latency than the default `load_session` replay path.
 - Requires a configured `SqliteStore`; returns an error if no store is present.
 
+### Model selection
+
+A session for which neither the client nor the stored session selected a model is served according to `AcpServerConfig::session_default_model`: `FirstAdvertised` (default) primes the first entry of `available_models`, `AgentProvider` keeps the provider the spawner gave the agent, such as a router; until a model is selected the `model` option then shows `auto` and no `temperature` option is advertised, and a selected model cannot be undone within the session. `session/load`, `resume` and `fork` restore the stored model, temperature preset, thinking and auto-approve values.
+
 ### `unstable-session-usage`
 
 Enables two `session/update` notifications after each model call:

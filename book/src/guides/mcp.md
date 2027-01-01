@@ -132,7 +132,7 @@ By default Zeph registers itself with the authorization server (dynamic client r
 **A client you registered yourself.** Register `http://127.0.0.1:18766/callback` as the redirect URI, store the secret in the vault, and name its key in the config:
 
 ```bash
-zeph vault set ZEPH_MCP_CLIENT_SECRET_REMOTE_API <secret>
+zeph vault set ZEPH_MCP_CLIENT_SECRET_REMOTE_API --stdin < client-secret.txt
 ```
 
 ```toml

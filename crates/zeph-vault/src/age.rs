@@ -6,8 +6,8 @@
 //! This module provides [`AgeVaultProvider`], the primary secret storage backend, and the
 //! associated [`AgeVaultError`] type. Secrets are stored as a JSON object encrypted in the
 //! [age](https://age-encryption.org) format with the post-quantum hybrid recipient
-//! (ML-KEM-768 + X25519). Vaults created by earlier releases use classical X25519; they are
-//! read-only until converted with [`AgeVaultProvider::migrate_to_pq`].
+//! (ML-KEM-768 + X25519). A vault with any other recipient, such as the classical X25519 one
+//! of earlier releases, is refused with [`AgeVaultError::NotPostQuantum`].
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -77,12 +77,14 @@ pub enum AgeVaultError {
     /// set.
     #[error("vault already exists at {0} (pass force=true / --force to overwrite it)")]
     VaultAlreadyExists(PathBuf),
-    /// A change was refused because the vault has a recipient that is not post-quantum.
+    /// The vault has a recipient that is not post-quantum, or the key file holds only classical
+    /// X25519 identities. Such a vault cannot be opened; an earlier release converts it.
     #[error(
-        "the age vault has a non-post-quantum recipient and is read-only; stop running agents \
-         and run `zeph vault migrate-pq`"
+        "the age vault is not post-quantum (classical X25519 or an additional recipient) and \
+         cannot be opened: stop running agents, run `zeph vault migrate-pq` with Zeph 0.26, \
+         rotate your secrets, then upgrade again"
     )]
-    ReadOnly,
+    NotPostQuantum,
 }
 
 // ---------------------------------------------------------------------------
@@ -93,127 +95,60 @@ pub enum AgeVaultError {
 const PQ_STANZA_TAG: &[u8] = b"mlkem768x25519";
 /// Tag suffix of the random stanza that age adds to headers and that no identity unwraps.
 const GREASE_TAG_SUFFIX: &[u8] = b"-grease";
+/// Prefix of a classical X25519 identity line; the 0.26 migration kept one in the key file.
+const CLASSICAL_IDENTITY_PREFIX: &str = "AGE-SECRET-KEY-1";
 
-/// How the file key of a vault is wrapped, read from the age header.
-///
-/// A classically wrapped vault can be recorded today and decrypted by a future quantum
-/// computer, so it is read-only, and callers use this to warn the user and to offer
-/// [`AgeVaultProvider::migrate_to_pq`].
-///
-/// # Examples
-///
-/// ```no_run
-/// use std::path::Path;
-/// use zeph_vault::{AgeVaultProvider, KeyWrap};
-///
-/// let vault = AgeVaultProvider::load(Path::new("vault-key.txt"), Path::new("secrets.age"))?;
-/// if vault.key_wrap() == KeyWrap::ClassicalX25519 {
-///     println!("run `zeph vault migrate-pq`");
-/// }
-/// # Ok::<_, zeph_vault::AgeVaultError>(())
-/// ```
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum KeyWrap {
-    /// Wrapped only to the hybrid ML-KEM-768 + X25519 recipient.
-    PostQuantum,
-    /// At least one recipient is not the hybrid one, so the vault is treated as having no
-    /// post-quantum protection. Usually a classical X25519 vault; also a hybrid vault that
-    /// another tool additionally wrapped to, for example, an SSH key.
-    ClassicalX25519,
-}
-
-/// Outcome of [`AgeVaultProvider::migrate_to_pq`].
-///
-/// # Examples
-///
-/// ```no_run
-/// use std::path::Path;
-/// use zeph_vault::{AgeVaultProvider, PqMigration};
-///
-/// match AgeVaultProvider::migrate_to_pq(Path::new("vault-key.txt"), Path::new("secrets.age"))? {
-///     PqMigration::Migrated => println!("rotate your secrets now"),
-///     PqMigration::AlreadyPostQuantum => println!("nothing to do"),
-/// }
-/// # Ok::<_, zeph_vault::AgeVaultError>(())
-/// ```
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PqMigration {
-    /// The vault was re-encrypted to a post-quantum recipient.
-    Migrated,
-    /// The vault was already post-quantum; no file was changed.
-    AlreadyPostQuantum,
-}
-
-/// One identity line of the key file.
-enum VaultIdentity {
-    PostQuantum(age::pq::Identity),
-    ClassicalX25519(age::x25519::Identity),
-}
-
-impl VaultIdentity {
-    fn parse(line: &str) -> Option<Self> {
-        line.parse::<age::pq::Identity>()
-            .map(Self::PostQuantum)
-            .or_else(|_| line.parse().map(Self::ClassicalX25519))
-            .ok()
-    }
-
-    fn as_identity(&self) -> &dyn age::Identity {
-        match self {
-            Self::PostQuantum(identity) => identity,
-            Self::ClassicalX25519(identity) => identity,
-        }
-    }
-}
-
-/// The identities of a key file; never empty.
+/// The post-quantum identities of a key file; never empty.
 struct KeyRing {
-    first: VaultIdentity,
-    rest: Vec<VaultIdentity>,
+    first: age::pq::Identity,
+    rest: Vec<age::pq::Identity>,
 }
 
 impl KeyRing {
+    /// Classical X25519 lines are skipped: they stay in the key file of a migrated vault so that
+    /// old backups remain readable by the release that wrote them.
     fn parse(key_str: &str) -> Result<Self, AgeVaultError> {
-        let mut identities = key_str
-            .lines()
-            .enumerate()
-            .map(|(index, line)| (index + 1, line.trim()))
-            .filter(|(_, line)| !line.is_empty() && !line.starts_with('#'))
-            // ASSUMPTION: a line that is not an identity is an error, so a mistyped PQ line cannot
-            // silently downgrade encryption. The error omits the line, which may hold key material.
-            .map(|(number, line)| {
-                VaultIdentity::parse(line).ok_or_else(|| {
-                    AgeVaultError::KeyParse(format!("line {number} is not an age identity"))
-                })
-            });
-        let first = identities
-            .next()
-            .ok_or_else(|| AgeVaultError::KeyParse("no identity line found".into()))??;
-        let rest = identities.collect::<Result<_, _>>()?;
-        Ok(Self { first, rest })
+        let mut classical = false;
+        let mut identities = Vec::new();
+        for (index, line) in key_str.lines().enumerate() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            if line.starts_with(CLASSICAL_IDENTITY_PREFIX) {
+                classical = true;
+                continue;
+            }
+            // The error omits the line, which may hold key material.
+            let identity = line.parse::<age::pq::Identity>().map_err(|_| {
+                AgeVaultError::KeyParse(format!("line {} is not an age identity", index + 1))
+            })?;
+            identities.push(identity);
+        }
+        let mut identities = identities.into_iter();
+        match identities.next() {
+            Some(first) => Ok(Self {
+                first,
+                rest: identities.collect(),
+            }),
+            None if classical => Err(AgeVaultError::NotPostQuantum),
+            None => Err(AgeVaultError::KeyParse("no identity line found".into())),
+        }
     }
 
     fn read(key_path: &Path) -> Result<Self, AgeVaultError> {
         Self::parse(&read_key_file(key_path)?)
     }
 
-    fn identities(&self) -> impl Iterator<Item = &VaultIdentity> {
-        std::iter::once(&self.first).chain(&self.rest)
+    fn identities(&self) -> impl Iterator<Item = &dyn age::Identity> {
+        std::iter::once(&self.first)
+            .chain(&self.rest)
+            .map(|identity| identity as &dyn age::Identity)
     }
 
-    fn post_quantum(&self) -> Option<&age::pq::Identity> {
-        self.identities().find_map(|identity| match identity {
-            VaultIdentity::PostQuantum(identity) => Some(identity),
-            VaultIdentity::ClassicalX25519(_) => None,
-        })
-    }
-
-    /// Encrypts to the post-quantum identity; a key ring without one cannot write.
+    /// Encrypts to the first identity.
     fn encrypt(&self, secrets: &Secrets) -> Result<Vec<u8>, AgeVaultError> {
-        let identity = self.post_quantum().ok_or_else(|| {
-            AgeVaultError::Encrypt("the key file has no post-quantum identity".into())
-        })?;
-        encrypt_secrets(identity, secrets)
+        encrypt_secrets(&self.first, secrets)
     }
 }
 
@@ -224,13 +159,12 @@ impl KeyRing {
 /// Age-encrypted vault backend.
 ///
 /// Secrets are stored as a JSON object (`{"KEY": "value", ...}`) in the
-/// [age](https://age-encryption.org) format, wrapped as reported by
-/// [`key_wrap`][AgeVaultProvider::key_wrap]. The in-memory secret values are held in
-/// [`zeroize::Zeroizing`] buffers.
+/// [age](https://age-encryption.org) format, wrapped to the post-quantum hybrid recipient.
+/// The in-memory secret values are held in [`zeroize::Zeroizing`] buffers.
 ///
-/// The key file may hold several identities: decryption tries all of them, and encryption
-/// uses only the post-quantum one. A vault with a classical recipient is read-only: every
-/// change is refused with [`AgeVaultError::ReadOnly`] before memory or disk is touched.
+/// The key file may hold several post-quantum identities: decryption tries all of them, and
+/// encryption uses the first. A vault with any other recipient fails to load with
+/// [`AgeVaultError::NotPostQuantum`].
 ///
 /// # File layout
 ///
@@ -262,7 +196,6 @@ pub struct AgeVaultProvider {
     pub(crate) secrets: Secrets,
     pub(crate) key_path: PathBuf,
     pub(crate) vault_path: PathBuf,
-    key_wrap: KeyWrap,
 }
 
 impl fmt::Debug for AgeVaultProvider {
@@ -271,7 +204,6 @@ impl fmt::Debug for AgeVaultProvider {
             .field("secrets", &format_args!("[{} secrets]", self.secrets.len()))
             .field("key_path", &self.key_path)
             .field("vault_path", &self.vault_path)
-            .field("key_wrap", &self.key_wrap)
             .finish()
     }
 }
@@ -283,13 +215,14 @@ impl AgeVaultProvider {
     ///
     /// # Arguments
     ///
-    /// - `key_path` — path to the age identity (private key) file. Lines starting with `#`
-    ///   and blank lines are ignored; every other line must be an age identity.
+    /// - `key_path` — path to the age identity (private key) file. Lines starting with `#`,
+    ///   blank lines and classical X25519 identities are ignored; every other line must be a
+    ///   post-quantum age identity.
     /// - `vault_path` — path to the age-encrypted JSON file.
     ///
     /// # Errors
     ///
-    /// Returns [`AgeVaultError`] on key/vault read failure, parse error, or decryption failure.
+    /// Same as [`load`][Self::load].
     ///
     /// # Examples
     ///
@@ -312,14 +245,15 @@ impl AgeVaultProvider {
     ///
     /// Reads and decrypts the vault, then retains both paths so that
     /// [`save`][Self::save] can re-encrypt and persist changes without requiring callers to
-    /// pass paths again. A classically wrapped vault loads read-only and logs a warning.
+    /// pass paths again.
     ///
     /// This method performs blocking I/O on the calling thread. Use [`load_async`][Self::load_async]
     /// when calling from an async context to avoid stalling the tokio executor.
     ///
     /// # Errors
     ///
-    /// Returns [`AgeVaultError`] on key/vault read failure, parse error, or decryption failure.
+    /// Returns [`AgeVaultError::NotPostQuantum`] for a vault that is not post-quantum, or
+    /// [`AgeVaultError`] on key/vault read failure, parse error, or decryption failure.
     ///
     /// # Examples
     ///
@@ -337,116 +271,12 @@ impl AgeVaultProvider {
     pub fn load(key_path: &Path, vault_path: &Path) -> Result<Self, AgeVaultError> {
         let keys = KeyRing::read(key_path)?;
         let ciphertext = std::fs::read(vault_path).map_err(AgeVaultError::VaultRead)?;
-        let (secrets, key_wrap) = decrypt_secrets(&keys, &ciphertext)?;
-        if key_wrap == KeyWrap::ClassicalX25519 {
-            tracing::warn!(
-                "the age vault has a classical recipient, so it has no post-quantum protection \
-                 and is read-only: secret changes, OAuth token refresh, durable keys and history \
-                 anchors are not saved; stop running agents and run `zeph vault migrate-pq`"
-            );
-        }
+        let secrets = decrypt_secrets(&keys, &ciphertext)?;
         Ok(Self {
             secrets,
             key_path: key_path.to_owned(),
             vault_path: vault_path.to_owned(),
-            key_wrap,
         })
-    }
-
-    /// Returns how the vault file was wrapped when it was loaded.
-    ///
-    /// # Examples
-    ///
-    /// ```no_run
-    /// use std::path::Path;
-    /// use zeph_vault::AgeVaultProvider;
-    ///
-    /// let vault = AgeVaultProvider::load(Path::new("vault-key.txt"), Path::new("secrets.age"))?;
-    /// println!("{:?}", vault.key_wrap());
-    /// # Ok::<_, zeph_vault::AgeVaultError>(())
-    /// ```
-    #[must_use]
-    pub fn key_wrap(&self) -> KeyWrap {
-        self.key_wrap
-    }
-
-    /// Checks that the vault accepts changes.
-    ///
-    /// Every mutating method makes this check itself. Call it first when work done before the
-    /// write cannot be taken back, such as spending an OAuth refresh token.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`AgeVaultError::ReadOnly`] if the vault was loaded as
-    /// [`KeyWrap::ClassicalX25519`]; it stays read-only until it is migrated and loaded again.
-    ///
-    /// # Examples
-    ///
-    /// ```no_run
-    /// use std::path::Path;
-    /// use zeph_vault::AgeVaultProvider;
-    ///
-    /// let vault = AgeVaultProvider::load(Path::new("vault-key.txt"), Path::new("secrets.age"))?;
-    /// vault.ensure_writable()?;
-    /// # Ok::<_, zeph_vault::AgeVaultError>(())
-    /// ```
-    pub fn ensure_writable(&self) -> Result<(), AgeVaultError> {
-        match self.key_wrap {
-            KeyWrap::PostQuantum => Ok(()),
-            KeyWrap::ClassicalX25519 => Err(AgeVaultError::ReadOnly),
-        }
-    }
-
-    /// Re-encrypts a classically wrapped vault to a post-quantum recipient.
-    ///
-    /// The key file is rewritten first, with the new post-quantum identity ahead of the
-    /// existing lines, and the vault second. An interruption at any point leaves a readable
-    /// vault, and a second run reuses the identity already written. The old identity stays in
-    /// the key file so that backups remain readable. Recipients added by other tools are
-    /// dropped. Symlinked paths are followed, so the files they point to are rewritten.
-    ///
-    /// [`save`][Self::save] refuses a classical vault and never migrates it, because releases
-    /// without post-quantum support cannot read the rewritten key file. No other process may
-    /// write the vault during the migration: a concurrent update can be lost. Secrets should be
-    /// rotated afterwards, since copies of the old ciphertext stay exposed.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`AgeVaultError`] if either file cannot be read, decrypted, verified or written.
-    /// The vault stays readable in every case.
-    ///
-    /// # Examples
-    ///
-    /// ```no_run
-    /// use std::path::Path;
-    /// use zeph_vault::AgeVaultProvider;
-    ///
-    /// AgeVaultProvider::migrate_to_pq(Path::new("vault-key.txt"), Path::new("secrets.age"))?;
-    /// # Ok::<_, zeph_vault::AgeVaultError>(())
-    /// ```
-    #[tracing::instrument(name = "vault.age.migrate_to_pq", skip_all, err)]
-    pub fn migrate_to_pq(key_path: &Path, vault_path: &Path) -> Result<PqMigration, AgeVaultError> {
-        let key_str = read_key_file(key_path)?;
-        let mut keys = KeyRing::parse(&key_str)?;
-        // A rename over a symlink would leave the classical ciphertext at its target.
-        let vault_path = std::fs::canonicalize(vault_path).map_err(AgeVaultError::VaultRead)?;
-        let ciphertext = std::fs::read(&vault_path).map_err(AgeVaultError::VaultRead)?;
-        let (secrets, key_wrap) = decrypt_secrets(&keys, &ciphertext)?;
-        if key_wrap == KeyWrap::PostQuantum {
-            return Ok(PqMigration::AlreadyPostQuantum);
-        }
-
-        if keys.post_quantum().is_none() {
-            keys = prepend_pq_identity(key_path, &key_str)?;
-        }
-        let rewrapped = keys.encrypt(&secrets)?;
-        if decrypt_secrets(&keys, &rewrapped)? != (secrets, KeyWrap::PostQuantum) {
-            return Err(AgeVaultError::Encrypt(
-                "the re-encrypted vault failed verification".into(),
-            ));
-        }
-        atomic_write(&vault_path, &rewrapped)?;
-        Ok(PqMigration::Migrated)
     }
 
     /// Async variant of [`load`][Self::load] — offloads blocking I/O to a `spawn_blocking` thread.
@@ -455,8 +285,8 @@ impl AgeVaultProvider {
     ///
     /// # Errors
     ///
-    /// Returns [`AgeVaultError`] on key/vault read failure, parse error, decryption failure, or
-    /// if the blocking task panics.
+    /// Returns the errors of [`load`][Self::load], or [`AgeVaultError::Io`] if the blocking task
+    /// panics.
     ///
     /// # Examples
     ///
@@ -498,8 +328,7 @@ impl AgeVaultProvider {
     ///
     /// # Errors
     ///
-    /// Returns [`AgeVaultError::ReadOnly`] for a classical vault, leaving both files unchanged,
-    /// or [`AgeVaultError`] on encryption or write failure.
+    /// Returns [`AgeVaultError`] on key read, encryption or write failure.
     ///
     /// # Examples
     ///
@@ -517,7 +346,6 @@ impl AgeVaultProvider {
     /// ```
     #[tracing::instrument(name = "vault.age.save", skip_all, err)]
     pub fn save(&self) -> Result<(), AgeVaultError> {
-        self.ensure_writable()?;
         write_vault(&self.key_path, &self.vault_path, &self.secrets)
     }
 
@@ -527,8 +355,8 @@ impl AgeVaultProvider {
     ///
     /// # Errors
     ///
-    /// Returns [`AgeVaultError::ReadOnly`] for a classical vault, or [`AgeVaultError`] on
-    /// encryption or write failure, or if the blocking task panics.
+    /// Returns [`AgeVaultError`] on key read, encryption or write failure, or if the blocking
+    /// task panics.
     ///
     /// # Examples
     ///
@@ -548,7 +376,6 @@ impl AgeVaultProvider {
     /// ```
     #[tracing::instrument(name = "vault.age.save_async", skip_all, err)]
     pub async fn save_async(&self) -> Result<(), AgeVaultError> {
-        self.ensure_writable()?;
         let key_path = self.key_path.clone();
         let vault_path = self.vault_path.clone();
         let secrets = self.secrets.clone();
@@ -573,9 +400,8 @@ impl AgeVaultProvider {
     ///
     /// # Errors
     ///
-    /// Returns [`AgeVaultError::ReadOnly`] for a classical vault, or
-    /// [`AgeVaultError::AlreadyExists`] if `key` is already present and `overwrite` is `false`.
-    /// The in-memory map is left untouched in both cases.
+    /// Returns [`AgeVaultError::AlreadyExists`] if `key` is already present and `overwrite` is
+    /// `false`, leaving the in-memory map untouched.
     ///
     /// # Examples
     ///
@@ -597,7 +423,6 @@ impl AgeVaultProvider {
         value: String,
         overwrite: bool,
     ) -> Result<(), AgeVaultError> {
-        self.ensure_writable()?;
         if !overwrite && self.secrets.contains_key(&key) {
             return Err(AgeVaultError::AlreadyExists(key));
         }
@@ -610,11 +435,6 @@ impl AgeVaultProvider {
     /// Returns `true` if the key existed and was removed, `false` if it was not present.
     /// Call [`save`][Self::save] afterwards to persist the removal to disk.
     ///
-    /// # Errors
-    ///
-    /// Returns [`AgeVaultError::ReadOnly`] for a classical vault, leaving the in-memory map
-    /// untouched.
-    ///
     /// # Examples
     ///
     /// ```no_run
@@ -625,14 +445,13 @@ impl AgeVaultProvider {
     ///     Path::new("/etc/zeph/vault-key.txt"),
     ///     Path::new("/etc/zeph/secrets.age"),
     /// )?;
-    /// if vault.remove_secret_mut("OLD_KEY")? {
+    /// if vault.remove_secret_mut("OLD_KEY") {
     ///     vault.save()?;
     /// }
     /// # Ok::<_, zeph_vault::AgeVaultError>(())
     /// ```
-    pub fn remove_secret_mut(&mut self, key: &str) -> Result<bool, AgeVaultError> {
-        self.ensure_writable()?;
-        Ok(self.secrets.remove(key).is_some())
+    pub fn remove_secret_mut(&mut self, key: &str) -> bool {
+        self.secrets.remove(key).is_some()
     }
 
     /// Return sorted list of secret keys (no values exposed).
@@ -841,28 +660,16 @@ fn key_file_entry(identity: &age::pq::Identity) -> Zeroizing<String> {
     ))
 }
 
-/// Atomically rewrites the key file with a new post-quantum identity ahead of `existing`.
-fn prepend_pq_identity(key_path: &Path, existing: &str) -> Result<KeyRing, AgeVaultError> {
-    let entry = key_file_entry(&age::pq::Identity::generate());
-    let content = Zeroizing::new([entry.as_str(), existing].concat());
-    let keys = KeyRing::parse(&content)?;
-    // A rename over a symlink would move the private keys out of the directory it points to.
-    let target = std::fs::canonicalize(key_path).map_err(AgeVaultError::KeyWrite)?;
-    zeph_common::fs_secure::atomic_write_private(&target, content.as_bytes())
-        .map_err(AgeVaultError::KeyWrite)?;
-    Ok(keys)
-}
-
 fn write_vault(key_path: &Path, vault_path: &Path, secrets: &Secrets) -> Result<(), AgeVaultError> {
     let keys = KeyRing::read(key_path)?;
     atomic_write(vault_path, &keys.encrypt(secrets)?)
 }
 
-/// Reads the key wrap from a header that age has already parsed.
+/// Whether every recipient of a header that age has already parsed is the post-quantum hybrid.
 ///
 /// age can only look a stanza up by tag, so the tags are read here: each `-> ` line before the
 /// `---` MAC line opens a stanza, and stanza bodies are base64, which never starts with `->`.
-fn header_key_wrap(ciphertext: &[u8]) -> KeyWrap {
+fn has_only_pq_recipients(ciphertext: &[u8]) -> bool {
     let mut tags = ciphertext
         .split(|&byte| byte == b'\n')
         .take_while(|line| !line.starts_with(b"---"))
@@ -870,18 +677,18 @@ fn header_key_wrap(ciphertext: &[u8]) -> KeyWrap {
         .filter_map(|stanza| stanza.split(|&byte| byte == b' ').next())
         .filter(|tag| !tag.ends_with(GREASE_TAG_SUFFIX))
         .peekable();
-    if tags.peek().is_some() && tags.all(|tag| tag == PQ_STANZA_TAG) {
-        KeyWrap::PostQuantum
-    } else {
-        KeyWrap::ClassicalX25519
-    }
+    tags.peek().is_some() && tags.all(|tag| tag == PQ_STANZA_TAG)
 }
 
-fn decrypt_secrets(keys: &KeyRing, ciphertext: &[u8]) -> Result<(Secrets, KeyWrap), AgeVaultError> {
+fn decrypt_secrets(keys: &KeyRing, ciphertext: &[u8]) -> Result<Secrets, AgeVaultError> {
     let decryptor = age::Decryptor::new(ciphertext).map_err(AgeVaultError::Decrypt)?;
-    let key_wrap = header_key_wrap(ciphertext);
+    // ASSUMPTION: an extra classical recipient next to the post-quantum one is refused too, since
+    // the ciphertext is then as exposed as a classical vault.
+    if !has_only_pq_recipients(ciphertext) {
+        return Err(AgeVaultError::NotPostQuantum);
+    }
     let mut reader = decryptor
-        .decrypt(keys.identities().map(VaultIdentity::as_identity))
+        .decrypt(keys.identities())
         .map_err(AgeVaultError::Decrypt)?;
     let mut plaintext = Zeroizing::new(Vec::with_capacity(ciphertext.len()));
     reader
@@ -889,11 +696,10 @@ fn decrypt_secrets(keys: &KeyRing, ciphertext: &[u8]) -> Result<(Secrets, KeyWra
         .map_err(AgeVaultError::Io)?;
     let raw: BTreeMap<String, String> =
         serde_json::from_slice(&plaintext).map_err(AgeVaultError::Json)?;
-    let secrets = raw
+    Ok(raw
         .into_iter()
         .map(|(k, v)| (k, Zeroizing::new(v)))
-        .collect();
-    Ok((secrets, key_wrap))
+        .collect())
 }
 
 fn encrypt_secrets(
@@ -969,25 +775,80 @@ mod tests {
         bytes
     }
 
+    /// A key line in the classical format; only its prefix matters, it is never parsed.
+    const CLASSICAL_LINE: &str = "AGE-SECRET-KEY-1QQQQQQQQQQQQQQQQQQQQQQQQQQQQQ";
+
     #[test]
-    fn key_wrap_is_post_quantum_only_without_any_other_recipient() {
-        assert_eq!(
-            header_key_wrap(&header_with(&["mlkem768x25519", "a1-grease"])),
-            KeyWrap::PostQuantum
-        );
+    fn only_post_quantum_recipients_are_accepted() {
+        assert!(has_only_pq_recipients(&header_with(&[
+            "mlkem768x25519",
+            "a1-grease"
+        ])));
         for extra in ["X25519", "ssh-ed25519", "ssh-rsa", "p256tagv2", "piv-p256"] {
             let header = header_with(&["mlkem768x25519", extra, "a1-grease"]);
             assert!(age::Decryptor::new(header.as_slice()).is_ok(), "{extra}");
-            assert_eq!(
-                header_key_wrap(&header),
-                KeyWrap::ClassicalX25519,
-                "{extra}"
-            );
+            assert!(!has_only_pq_recipients(&header), "{extra}");
         }
-        assert_eq!(
-            header_key_wrap(&header_with(&["a1-grease"])),
-            KeyWrap::ClassicalX25519
+        assert!(!has_only_pq_recipients(&header_with(&["a1-grease"])));
+    }
+
+    #[test]
+    fn a_classical_vault_is_refused_with_a_migration_hint() {
+        let dir = tempdir().unwrap();
+        let (key_path, vault_path) = init_temp_vault(dir.path());
+        std::fs::write(&vault_path, header_with(&["X25519", "a1-grease"])).unwrap();
+
+        let err = AgeVaultProvider::load(&key_path, &vault_path).unwrap_err();
+
+        assert_matches!(err, AgeVaultError::NotPostQuantum);
+        assert!(err.to_string().contains("migrate-pq"), "{err}");
+    }
+
+    #[test]
+    fn a_classical_key_file_is_refused_with_a_migration_hint() {
+        let dir = tempdir().unwrap();
+        let (key_path, vault_path) = init_temp_vault(dir.path());
+        std::fs::write(&key_path, format!("# old\n{CLASSICAL_LINE}\n")).unwrap();
+
+        assert_matches!(
+            AgeVaultProvider::load(&key_path, &vault_path),
+            Err(AgeVaultError::NotPostQuantum)
         );
+    }
+
+    /// Regression for #7526: the key file that `vault migrate-pq` of 0.26 left behind, the new
+    /// post-quantum entry ahead of the untouched classical file, must keep working.
+    #[test]
+    fn a_key_file_left_by_migrate_pq_loads_and_saves() {
+        let dir = tempdir().unwrap();
+        let (key_path, vault_path) = init_temp_vault(dir.path());
+        let pq_entry = std::fs::read_to_string(&key_path).unwrap();
+        let migrated = format!("{pq_entry}# public key: age1qqqqqqqq\n{CLASSICAL_LINE}\n");
+        std::fs::write(&key_path, &migrated).unwrap();
+
+        let mut vault = AgeVaultProvider::load(&key_path, &vault_path).unwrap();
+        vault
+            .set_secret_mut("KEY".into(), "val".into(), false)
+            .unwrap();
+        vault.save().unwrap();
+
+        let loaded = AgeVaultProvider::load(&key_path, &vault_path).unwrap();
+        assert_eq!(loaded.get("KEY"), Some("val"));
+        assert_eq!(std::fs::read_to_string(&key_path).unwrap(), migrated);
+    }
+
+    #[test]
+    fn a_garbage_key_line_is_named_without_being_echoed() {
+        let dir = tempdir().unwrap();
+        let (key_path, vault_path) = init_temp_vault(dir.path());
+        std::fs::write(&key_path, "# c\nnot-an-identity\n").unwrap();
+
+        let err = AgeVaultProvider::load(&key_path, &vault_path).unwrap_err();
+
+        assert_matches!(err, AgeVaultError::KeyParse(_));
+        let message = err.to_string();
+        assert!(message.contains("line 2"), "{message}");
+        assert!(!message.contains("not-an-identity"), "{message}");
     }
 
     #[test]
@@ -1015,8 +876,8 @@ mod tests {
             .set_secret_mut("KEY".into(), "val".into(), false)
             .unwrap();
 
-        assert!(vault.remove_secret_mut("KEY").unwrap());
-        assert!(!vault.remove_secret_mut("KEY").unwrap());
+        assert!(vault.remove_secret_mut("KEY"));
+        assert!(!vault.remove_secret_mut("KEY"));
         assert_eq!(vault.get("KEY"), None);
     }
 

@@ -62,7 +62,7 @@ See [LLM Providers](../concepts/providers.md) for other Ollama-compatible models
 
 <details>
 <summary>Best response quality. Uses Anthropic's API for chat and context compaction.<br>
-<strong>Prerequisites:</strong> Age vault configured (<code>zeph vault init</code>) with <code>ZEPH_CLAUDE_API_KEY</code> stored (<code>zeph vault set ZEPH_CLAUDE_API_KEY sk-ant-...</code>).</summary>
+<strong>Prerequisites:</strong> Age vault configured (<code>zeph vault init</code>) with <code>ZEPH_CLAUDE_API_KEY</code> stored (<code>zeph vault set ZEPH_CLAUDE_API_KEY --stdin &lt; claude-key.txt</code>).</summary>
 
 ```toml
 [llm]
@@ -94,7 +94,7 @@ See [Use a Cloud Provider](cloud-provider.md) and [Model Orchestrator](../advanc
 
 <details>
 <summary>Uses OpenAI for both chat and embeddings — no Ollama required.<br>
-<strong>Prerequisites:</strong> Age vault configured (<code>zeph vault init</code>) with <code>ZEPH_OPENAI_API_KEY</code> stored (<code>zeph vault set ZEPH_OPENAI_API_KEY sk-...</code>).</summary>
+<strong>Prerequisites:</strong> Age vault configured (<code>zeph vault init</code>) with <code>ZEPH_OPENAI_API_KEY</code> stored (<code>zeph vault set ZEPH_OPENAI_API_KEY --stdin &lt; openai-key.txt</code>).</summary>
 
 ```toml
 [llm]
@@ -123,7 +123,7 @@ history_limit = 50
 
 <details>
 <summary>Any OpenAI-compatible API: Groq, Together, Mistral, Fireworks, local vLLM, etc.<br>
-<strong>Prerequisites:</strong> Provider API key stored in the age vault (<code>zeph vault init</code> then <code>zeph vault set ZEPH_COMPATIBLE_&lt;NAME&gt;_API_KEY ...</code>).</summary>
+<strong>Prerequisites:</strong> Provider API key stored in the age vault (<code>zeph vault init</code> then <code>zeph vault set ZEPH_COMPATIBLE_&lt;NAME&gt;_API_KEY --stdin &lt; api-key.txt</code>).</summary>
 
 ```toml
 [llm]
@@ -133,7 +133,7 @@ type = "compatible"
 base_url = "https://api.groq.com/openai/v1"
 model = "llama-3.3-70b-versatile"
 max_tokens = 4096
-# API key: zeph vault set ZEPH_COMPATIBLE_GROQ_API_KEY <your-key>
+# API key: zeph vault set ZEPH_COMPATIBLE_GROQ_API_KEY --stdin < groq-key.txt
 
 [vault]
 backend = "age"  # default, recommended
@@ -297,7 +297,7 @@ max_tokens = 4096
 backend = "age"  # reads ZEPH_CLAUDE_API_KEY and ZEPH_TELEGRAM_BOT_TOKEN from the age vault
 
 [telegram]
-# token = "your-bot-token"  # or store via `zeph vault set ZEPH_TELEGRAM_BOT_TOKEN ...`
+# token = "your-bot-token"  # or store via `zeph vault set ZEPH_TELEGRAM_BOT_TOKEN --stdin < token-file`
 allowed_user_ids = [123456789]  # numeric Telegram user ids — do not leave empty on a public server
 
 [memory]

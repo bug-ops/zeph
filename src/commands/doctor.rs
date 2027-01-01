@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use zeph_core::redact::scrub_content;
-use zeph_core::vault::{AgeVaultProvider, KeyWrap, VaultProvider};
+use zeph_core::vault::{AgeVaultError, AgeVaultProvider, VaultProvider};
 
 /// Individual check outcome.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -326,6 +326,11 @@ fn check_integrity_anchor(
         ),
         zeph_config::AnchorMode::Vault => {
             if key_path.exists() && vault_path.exists() {
+                if let Err(e @ AgeVaultError::NotPostQuantum) =
+                    AgeVaultProvider::load(key_path, vault_path)
+                {
+                    return CheckResult::fail("integrity.anchor", e.to_string(), elapsed_ms(start));
+                }
                 CheckResult::ok(
                     "integrity.anchor",
                     format!(
@@ -365,12 +370,18 @@ fn check_durable_integrity_seal(
             elapsed_ms(start),
         );
     }
-    let Ok(provider) = AgeVaultProvider::load(key_path, vault_path) else {
-        return CheckResult::warn(
-            "durable.integrity_seal",
-            "durable enabled but no age vault found — cannot resolve seal status",
-            elapsed_ms(start),
-        );
+    let provider = match AgeVaultProvider::load(key_path, vault_path) {
+        Ok(provider) => provider,
+        Err(e @ AgeVaultError::NotPostQuantum) => {
+            return CheckResult::fail("durable.integrity_seal", e.to_string(), elapsed_ms(start));
+        }
+        Err(_) => {
+            return CheckResult::warn(
+                "durable.integrity_seal",
+                "durable enabled but no age vault found — cannot resolve seal status",
+                elapsed_ms(start),
+            );
+        }
     };
     let (sealed, grandfather) = zeph_core::anchor_store::load_durable_integrity_seal(&provider);
     if sealed {
@@ -390,23 +401,19 @@ fn check_durable_integrity_seal(
     }
 }
 
-/// Warns when the vault's file key is wrapped without post-quantum protection (#7266).
+/// Fails when the vault cannot be opened because it is not post-quantum (#7526).
 fn check_vault_key_wrap(key_path: &Path, vault_path: &Path) -> CheckResult {
     const NAME: &str = "vault.key_wrap";
     let start = Instant::now();
-    match AgeVaultProvider::load(key_path, vault_path).map(|vault| vault.key_wrap()) {
-        Ok(KeyWrap::PostQuantum) => CheckResult::ok(
+    match AgeVaultProvider::load(key_path, vault_path) {
+        Ok(_) => CheckResult::ok(
             NAME,
             "post-quantum (ML-KEM-768 + X25519)",
             elapsed_ms(start),
         ),
-        Ok(KeyWrap::ClassicalX25519) => CheckResult::warn(
-            NAME,
-            "a classical recipient, no post-quantum protection and read-only: secret changes, \
-             OAuth token refresh, durable keys and history anchors are not saved — stop running \
-             agents, run `zeph vault migrate-pq`, then rotate your secrets",
-            elapsed_ms(start),
-        ),
+        Err(e @ AgeVaultError::NotPostQuantum) => {
+            CheckResult::fail(NAME, e.to_string(), elapsed_ms(start))
+        }
         Err(e) => CheckResult::warn(
             NAME,
             format!("could not load the vault: {e}"),
@@ -449,14 +456,20 @@ async fn check_gateway_auth(
             elapsed_ms(start),
         );
     }
-    let Ok(provider) = AgeVaultProvider::load(key_path, vault_path) else {
-        return CheckResult::fail(
-            "gateway.auth",
-            "gateway enabled but no auth_token and no age vault found to resolve \
-             ZEPH_GATEWAY_TOKEN from — the gateway will refuse to start; run `zeph vault set \
-             ZEPH_GATEWAY_TOKEN --stdin < secret-file`",
-            elapsed_ms(start),
-        );
+    let provider = match AgeVaultProvider::load(key_path, vault_path) {
+        Ok(provider) => provider,
+        Err(e @ AgeVaultError::NotPostQuantum) => {
+            return CheckResult::fail("gateway.auth", e.to_string(), elapsed_ms(start));
+        }
+        Err(_) => {
+            return CheckResult::fail(
+                "gateway.auth",
+                "gateway enabled but no auth_token and no age vault found to resolve \
+                 ZEPH_GATEWAY_TOKEN from — the gateway will refuse to start; run `zeph vault set \
+                 ZEPH_GATEWAY_TOKEN --stdin < secret-file`",
+                elapsed_ms(start),
+            );
+        }
     };
     match provider.get_secret("ZEPH_GATEWAY_TOKEN").await {
         Ok(Some(val)) if !val.trim().is_empty() => CheckResult::ok(
@@ -1709,21 +1722,34 @@ mod tests {
     }
 
     #[test]
-    fn check_vault_key_wrap_names_what_a_classical_vault_does_not_save() {
+    fn check_vault_key_wrap_fails_on_a_classical_vault_and_names_the_migration() {
         let dir = tempfile::tempdir().unwrap();
-        let (key_path, vault_path) = crate::tests::classical_vault(dir.path(), "{}");
+        let (key_path, vault_path) = crate::tests::classical_vault(dir.path());
 
         let result = check_vault_key_wrap(&key_path, &vault_path);
 
-        assert_eq!(result.status, CheckStatus::Warn);
-        for named in [
-            "read-only",
-            "OAuth",
-            "durable keys",
-            "history anchors",
-            "migrate-pq",
+        assert_eq!(result.status, CheckStatus::Fail);
+        assert!(result.detail.contains("migrate-pq"), "{}", result.detail);
+    }
+
+    /// #7526: a classical vault is neither missing nor working.
+    #[tokio::test]
+    async fn vault_checks_report_a_classical_vault_with_the_migration() {
+        let dir = tempfile::tempdir().unwrap();
+        let (key_path, vault_path) = crate::tests::classical_vault(dir.path());
+        let mut config = zeph_core::config::Config::default();
+        config.durable.enabled = true;
+        config.gateway.enabled = true;
+        config.integrity.anchor = zeph_config::AnchorMode::Vault;
+
+        for result in [
+            check_integrity_anchor(&config, &key_path, &vault_path),
+            check_durable_integrity_seal(&config, &key_path, &vault_path),
+            check_gateway_auth(&config, &key_path, &vault_path).await,
         ] {
-            assert!(result.detail.contains(named), "{}", result.detail);
+            assert_eq!(result.status, CheckStatus::Fail, "{}", result.name);
+            assert!(result.detail.contains("migrate-pq"), "{}", result.detail);
+            assert!(!result.detail.contains("vault set"), "{}", result.detail);
         }
     }
 

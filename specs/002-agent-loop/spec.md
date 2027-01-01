@@ -214,6 +214,7 @@ Provider preference per channel is persisted to SQLite (#3308, #3385):
 - Last-used provider (set via `/provider <name>`) saved after each successful switch
 - Restored automatically on next session start
 - Identity keyed by `(channel_type, channel_id)`; CLI/TUI use `channel_id = ""`
+- ACP sessions get no channel identity, so nothing is stored or restored for them: a preference has no owner and would move other clients' sessions ([[013-acp/spec]])
 - Controlled by `[session] provider_persistence = true` (default enabled)
 - Migrations: SQLite `080_channel_preferences.sql`, Postgres `075_channel_preferences.sql`
 

@@ -19,27 +19,12 @@ fn install_crypto_provider() {
     });
 }
 
-/// Writes a pre-migration x25519 vault holding `secrets` (a JSON object) into `dir`, under the
-/// default vault file names, and returns the key and vault paths.
-#[expect(deprecated, reason = "the fixture builds a pre-migration x25519 vault")]
-pub(crate) fn classical_vault(dir: &Path, secrets: &str) -> (PathBuf, PathBuf) {
-    use age::secrecy::ExposeSecret as _;
-    use std::io::Write as _;
-
-    let identity = age::x25519::Identity::generate();
-    let recipient = identity.to_public();
-    let encryptor =
-        age::Encryptor::with_recipients(std::iter::once(&recipient as &dyn age::Recipient))
-            .unwrap();
-    let mut ciphertext = Vec::new();
-    let mut writer = encryptor.wrap_output(&mut ciphertext).unwrap();
-    writer.write_all(secrets.as_bytes()).unwrap();
-    writer.finish().unwrap();
-
+/// Writes a vault this release refuses into `dir`, under the default vault file names: its key
+/// file holds only a classical X25519 identity line. Returns the key and vault paths.
+pub(crate) fn classical_vault(dir: &Path) -> (PathBuf, PathBuf) {
+    zeph_core::vault::AgeVaultProvider::init_vault(dir).unwrap();
     let (key_path, vault_path) = (dir.join("vault-key.txt"), dir.join("secrets.age"));
-    let key = identity.to_string();
-    std::fs::write(&key_path, format!("{}\n", key.expose_secret())).unwrap();
-    std::fs::write(&vault_path, ciphertext).unwrap();
+    std::fs::write(&key_path, "AGE-SECRET-KEY-1QQQQQQQQ\n").unwrap();
     (key_path, vault_path)
 }
 
@@ -981,17 +966,6 @@ fn cli_parse_vault_rm() {
         }) => assert_eq!(key, "MY_KEY"),
         _ => panic!("expected VaultCommand::Rm"),
     }
-}
-
-#[test]
-fn cli_parse_vault_migrate_pq() {
-    let cli = Cli::try_parse_from(["zeph", "vault", "migrate-pq"]).unwrap();
-    assert!(matches!(
-        cli.command,
-        Some(Command::Vault {
-            command: VaultCommand::MigratePq
-        })
-    ));
 }
 
 // DurableCommand::RotateKey CLI parsing (#6447)

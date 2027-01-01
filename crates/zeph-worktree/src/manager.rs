@@ -1179,7 +1179,7 @@ mod tests {
     /// match `reconcile()`'s `worktree_root`-scoped filter (#6257) — `TempDir::path()` is
     /// not canonical on macOS (`/var` is a symlink to `/private/var`).
     fn canon_repo(dir: &tempfile::TempDir) -> PathBuf {
-        dir.path().canonicalize().unwrap()
+        dunce::canonicalize(dir.path()).unwrap()
     }
 
     async fn make_manager(

@@ -283,7 +283,7 @@ async fn check_vault_key(
                 Err(e) => {
                     results.push(CheckResult::fail(
                         "cocoon.vault",
-                        format!("vault open failed: {e}; run `zeph vault init`"),
+                        crate::commands::vault::open_failure(&e),
                         elapsed_ms(start),
                     ));
                     return;

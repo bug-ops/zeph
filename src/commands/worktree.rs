@@ -157,7 +157,8 @@ mod tests {
     #[serial]
     async fn clean_handles_mixed_prunable_and_in_use_stale_list() {
         let repo = init_repo();
-        let repo_root = repo.path().canonicalize().expect("canonicalize repo root");
+        // Not canonicalized: on Windows that yields a `\\?\` path, which git does not take.
+        let repo_root = repo.path().to_path_buf();
         let config_path = write_worktree_config(repo.path());
 
         let creator = zeph_worktree::DefaultWorktreeManager::new(
@@ -195,13 +196,18 @@ mod tests {
 
         let list = git(&["worktree", "list", "--porcelain"], &repo_root);
         let list_str = String::from_utf8_lossy(&list.stdout);
+        // Compared as paths: git prints `/` separators on Windows too.
+        let registered: Vec<std::path::PathBuf> = list_str
+            .lines()
+            .filter_map(|line| line.strip_prefix("worktree ").map(Into::into))
+            .collect();
 
         assert!(
-            !list_str.contains(&*prunable_1.path.to_string_lossy()),
+            !registered.contains(&prunable_1.path),
             "prunable-1 must be removed from the git registry: {list_str}"
         );
         assert!(
-            !list_str.contains(&*prunable_2.path.to_string_lossy()),
+            !registered.contains(&prunable_2.path),
             "prunable-2 must be removed from the git registry: {list_str}"
         );
         assert!(
@@ -213,11 +219,11 @@ mod tests {
             "in-use-2 must survive a non-force clean"
         );
         assert!(
-            list_str.contains(&*in_use_1.path.to_string_lossy()),
+            registered.contains(&in_use_1.path),
             "in-use-1 must remain in the git registry: {list_str}"
         );
         assert!(
-            list_str.contains(&*in_use_2.path.to_string_lossy()),
+            registered.contains(&in_use_2.path),
             "in-use-2 must remain in the git registry: {list_str}"
         );
     }

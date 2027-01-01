@@ -248,11 +248,10 @@ impl AnchorStore for AgeVaultAnchorStore {
                     let mut guard = vault
                         .write()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    // An absent anchor is a no-op even on a read-only vault.
-                    if guard.get(&key).is_none() {
+                    // An absent anchor needs no vault write.
+                    if !guard.remove_secret_mut(&key) {
                         return Ok(());
                     }
-                    guard.remove_secret_mut(&key).map_err(|e| e.to_string())?;
                     guard.save().map_err(|e| e.to_string())
                 });
                 handle
@@ -495,12 +494,12 @@ pub fn run_anchor_sweep(
             }
         }
         for key in &plan.orphans_to_reap {
-            if matches!(guard.remove_secret_mut(key), Ok(true)) {
+            if guard.remove_secret_mut(key) {
                 report.orphans_reaped += 1;
             }
         }
         for key in &plan.evictions {
-            if matches!(guard.remove_secret_mut(key), Ok(true)) {
+            if guard.remove_secret_mut(key) {
                 report.evicted_for_cap += 1;
             }
         }
@@ -537,15 +536,6 @@ pub fn spawn_anchor_sweep(
             let sessions_data_dir = sessions_data_dir.clone();
             let blocking = sweep_supervisor.clone();
             async move {
-                let writable = vault
-                    .read()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .ensure_writable();
-                if let Err(e) = writable {
-                    // The loaded key wrap cannot change in this process: warn once, never tick.
-                    tracing::warn!(error = %e, "anchor reconcile-and-cap sweep disabled");
-                    return;
-                }
                 let tick = move |vault: Arc<StdRwLock<AgeVaultProvider>>,
                                  transcript_dir: PathBuf,
                                  sessions_data_dir: PathBuf,

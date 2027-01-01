@@ -98,7 +98,7 @@ The `ShellExecutor` enforces two layers of protection:
 Disabled by default. Requires a Brave Search API key stored in the age vault, then enabled via `[tools.search]`:
 
 ```bash
-zeph vault set ZEPH_WEB_SEARCH_API_KEY <your-api-key>
+zeph vault set ZEPH_WEB_SEARCH_API_KEY --stdin < search-api-key.txt
 ```
 
 ```toml

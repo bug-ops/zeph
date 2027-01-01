@@ -166,7 +166,7 @@ weight = 1
 Store the key in the vault:
 
 ```bash
-zeph vault set ZEPH_GONKA_API_KEY <your-key>
+zeph vault set ZEPH_GONKA_API_KEY --stdin < gonka-key.txt
 ```
 
 Configure via the `--init` wizard by selecting the **GonkaGate / Gonka Native** option.
@@ -259,7 +259,7 @@ max_tokens = 8192
 # base_url = "https://generativelanguage.googleapis.com"
 ```
 
-Store the API key in the vault: `zeph vault set ZEPH_GEMINI_API_KEY AIza...`
+Store the API key in the vault: `zeph vault set ZEPH_GEMINI_API_KEY --stdin < gemini-key.txt`
 
 > [!NOTE]
 > Gemini does not expose an embeddings endpoint. For semantic memory and skill matching, pair Gemini with an Ollama embedding model via `[llm.orchestrator]`.

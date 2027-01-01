@@ -137,7 +137,7 @@ Skills can declare secrets they need via `x-requires-secrets`. Zeph resolves eac
 
 ```bash
 # Store a secret in the vault (age backend)
-zeph vault set ZEPH_SECRET_GITHUB_TOKEN ghp_...
+zeph vault set ZEPH_SECRET_GITHUB_TOKEN --stdin < github-token.txt
 
 # Or via environment variable (env backend)
 export ZEPH_SECRET_GITHUB_TOKEN=ghp_...

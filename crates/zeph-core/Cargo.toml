@@ -89,7 +89,7 @@ name = "context_building"
 harness = false
 
 [dev-dependencies]
-age = { workspace = true, features = ["legacy"] }
+age.workspace = true
 criterion.workspace = true
 indoc.workspace = true
 insta.workspace = true

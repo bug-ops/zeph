@@ -42,7 +42,8 @@ impl ZephAcpAgentState {
     ) -> Vec<acp::v1::schema::SessionConfigOption> {
         build_config_options(
             &self.available_models_snapshot(),
-            &entry.current_model.lock(),
+            entry.current_model.lock().as_deref(),
+            self.session_default_model,
             entry.thinking_enabled.load(Ordering::Relaxed),
             &entry.auto_approve_level.lock(),
             *entry.temperature_preset.lock(),
@@ -84,7 +85,7 @@ impl ZephAcpAgentState {
     /// Answer `session/options` without creating, resuming or changing a session.
     ///
     /// Without a `sessionId` the response holds the defaults of a new session. With one it holds
-    /// the values of the live session, or those `session/resume` would restore.
+    /// the values of the live session, or those `session/load` and `session/resume` would restore.
     ///
     /// # Errors
     ///
@@ -98,9 +99,7 @@ impl ZephAcpAgentState {
         self.ensure_open()?;
         self.validate_additional_directories(&args.additional_directories)
             .await?;
-        // ASSUMPTION: for a stored session this mirrors `session/resume`; `session/load` still
-        // seeds configured defaults.
-        let (model, thinking_enabled, auto_approve, temperature_preset) = match &args.session_id {
+        let (model, seed) = match &args.session_id {
             Some(session_id) => {
                 self.ensure_session_known(session_id).await?;
                 self.inherited_session_config(session_id).await
@@ -119,10 +118,11 @@ impl ZephAcpAgentState {
             .unwrap_or_else(|| acp::v1::schema::SessionModeId::new(DEFAULT_MODE_ID));
         let config_options = build_config_options(
             &self.available_models_snapshot(),
-            &model,
-            thinking_enabled,
-            &auto_approve,
-            temperature_preset,
+            model.as_deref(),
+            self.session_default_model,
+            seed.thinking_enabled,
+            &seed.auto_approve_level,
+            seed.temperature_preset,
         );
         Ok(acp::v1::schema::SessionOptionsResponse::new()
             .modes(build_mode_state(&mode_id))

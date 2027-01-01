@@ -1768,7 +1768,8 @@ mod tests {
         for unattended in [Decline, Approve] {
             let dir = tempfile::tempdir().unwrap();
             let marker = dir.path().join("marker");
-            let command = format!("touch {}", marker.display());
+            // Quoted: `bash` would eat the backslashes of a Windows path.
+            let command = format!("touch '{}'", marker.display());
             let mut config = Config::default();
             config.security.unattended_confirmation = unattended;
             let shell_config = zeph_tools::ShellConfig {
@@ -2218,6 +2219,10 @@ mod tests {
         }
     }
 
+    /// Names `/etc/passwd`, which makes it a sensitive read, and also succeeds where the file
+    /// does not exist, as on Windows.
+    const SENSITIVE_READ: &str = "cat /etc/passwd || true";
+
     /// E2E test for #6561/#6588 (companion to `diagnostics_tool_call_dispatches_through_
     /// daemon_composite_chain`): constructs the daemon's REAL production `ShellExecutor` +
     /// `RiskChainAccumulator` wiring (mirrors `run_daemon`'s construction exactly — a single
@@ -2259,7 +2264,7 @@ mod tests {
         let base_executor = zeph_tools::TrustGateExecutor::new(base_executor, policy);
 
         let first = base_executor
-            .execute_tool_call(&bash_call("cat /etc/passwd"))
+            .execute_tool_call(&bash_call(SENSITIVE_READ))
             .await;
         assert!(
             first.is_ok(),
@@ -2325,7 +2330,7 @@ mod tests {
 
         // Turn N: sensitive read alone.
         let first = base_executor
-            .execute_tool_call(&bash_call("cat /etc/passwd"))
+            .execute_tool_call(&bash_call(SENSITIVE_READ))
             .await;
         assert!(
             first.is_ok(),

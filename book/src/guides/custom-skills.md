@@ -62,8 +62,8 @@ Secret names use lowercase with hyphens. They map to vault keys with the `ZEPH_S
 Store secrets with the vault CLI:
 
 ```bash
-zeph vault set ZEPH_SECRET_GITHUB_TOKEN ghp_yourtokenhere
-zeph vault set ZEPH_SECRET_GITHUB_ORG my-org
+zeph vault set ZEPH_SECRET_GITHUB_TOKEN --stdin < github-token.txt
+echo my-org | zeph vault set ZEPH_SECRET_GITHUB_ORG --stdin
 ```
 
 See [Vault — Custom Secrets](../reference/security.md#custom-secrets) for full details.

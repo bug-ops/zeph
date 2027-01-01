@@ -64,28 +64,31 @@ impl ZephAcpAgentState {
         let preset = *entry.temperature_preset.lock();
         let switch = self.model_switch(model_key, preset)?;
         *entry.provider_override.write() = Some(switch);
-        model_key.clone_into(&mut *entry.current_model.lock());
+        *entry.current_model.lock() = Some(model_key.to_owned());
         Ok(())
     }
 
-    /// Prime a freshly created session's `provider_override` with `temperature_preset`, so
+    /// Prime a freshly created session's `provider_override` with `model` and
+    /// `temperature_preset`, so
     /// that preset is the *effective* sampling temperature from the session's very first
     /// prompt — not just the value advertised in the IDE dropdown until an explicit
     /// `session/set_config_option` call. Callers pass the configured
-    /// `[acp.model_config].default_temperature_preset` for new/loaded sessions, or a preset
-    /// inherited from a source session for fork/resume (#5373).
+    /// `[acp.model_config].default_temperature_preset` for new sessions, or a preset
+    /// inherited from a source session for fork/load/resume (#5373).
     ///
     /// No-op (leaves `provider_override` as `None`, falling back to the spawner's own
-    /// provider) when model switching isn't configured (`provider_factory` unset) or
-    /// `initial_model` doesn't resolve to a known provider — mirrors
+    /// provider) when `model` is `None`, model switching isn't configured (`provider_factory`
+    /// unset) or `model` doesn't resolve to a known provider — mirrors
     /// `model_switch`'s error cases, which are expected outside model-switching setups.
     pub(crate) fn prime_provider_override(
         &self,
         provider_override: &Arc<RwLock<Option<PendingModelSwitch>>>,
-        initial_model: &str,
+        model: Option<&str>,
         temperature_preset: zeph_config::AcpTemperaturePreset,
     ) {
-        if let Ok(switch) = self.model_switch(initial_model, temperature_preset) {
+        if let Some(model) = model
+            && let Ok(switch) = self.model_switch(model, temperature_preset)
+        {
             *provider_override.write() = Some(switch);
         }
     }
@@ -146,6 +149,9 @@ impl ZephAcpAgentState {
             };
             entry.current_model.lock().clone()
         };
+        let current_model = current_model
+            .or_else(|| self.first_model())
+            .unwrap_or_default();
         let Some(provider) = factory(&current_model) else {
             return format!("unknown model: {current_model}");
         };

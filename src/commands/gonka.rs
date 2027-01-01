@@ -87,7 +87,7 @@ async fn resolve_vault_secrets(
                     let start = Instant::now();
                     let r = CheckResult::fail(
                         "gonka.vault.private_key",
-                        format!("vault open failed: {e}; run `zeph vault init`"),
+                        crate::commands::vault::open_failure(&e),
                         elapsed_ms(start),
                     );
                     let addr_r =

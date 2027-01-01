@@ -189,7 +189,7 @@ Secrets live in an [age-encrypted](https://github.com/FiloSottile/age) vault, ne
 <details>
 <summary><b>▸ Defense in depth</b></summary>
 
-- **Vault** — x25519 / ChaCha20-Poly1305, private key stored `0600`, zeroized in memory on drop, atomic writes.
+- **Vault** — age with a post-quantum ML-KEM-768 + X25519 key wrap and ChaCha20-Poly1305 payload, private key stored `0600`, zeroized in memory on drop, atomic writes.
 - **Sandboxing** — OS-level isolation (Linux Landlock, macOS Seatbelt, feature-gated) plus per-path allow/deny globs; relative `..` escapes rejected before canonicalization.
 - **Prompt-injection detection** — 17 compiled patterns flag "ignore previous instructions"-style attacks; untrusted content is wrapped in spotlighting tags that tell the model not to obey it.
 - **SSRF defense (5 layers)** — HTTPS-only, pre-DNS blocklist, post-DNS IP validation, pinned-address client (blocks DNS-rebinding), and redirect-chain re-validation (max 3 hops).
