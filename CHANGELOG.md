@@ -8,9 +8,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- **Breaking (vault):** the classical x25519 reader, `zeph vault migrate-pq`, `KeyWrap`, `PqMigration`, `migrate_to_pq`, `ensure_writable` and `AgeVaultError::ReadOnly` are removed, and `remove_secret_mut` returns `bool`; a non-post-quantum vault fails with `AgeVaultError::NotPostQuantum`, so convert it with Zeph 0.26 before upgrading; this includes a hybrid vault with an extra classical or SSH recipient. (#7638)
+- **Breaking (shell rollback):** commands that may change a named directory are reported, and refused under `snapshot_required`, including unknown read-only commands naming one; `find`, `git clean` and `rsync --delete` are also refused when a variable, glob, pathspec or unknown `cd` hides what they delete. (#7638)
+- **Breaking (ACP):** `AcpServerConfig` has a new `session_default_model` field. (#7638)
+- Documentation: `vault set` examples read from stdin, the threat model reflects redirect re-validation, and security fixes go to the latest minor line only. (#7638)
+- CI: nextest terminates hung tests and `cargo deny` reports transitive unmaintained crates. (#7638)
 - Update tokio to 1.55; box the MCP connect attempt future so debug builds stay within the recursion limit. (#7606)
 - Update testcontainers to 0.29 and testcontainers-modules to 0.16 (test dependencies). (#7609)
 - Hold `tokenizers` below 1.0 in Renovate: 1.x has no token offsets, which PII detection needs. (#7611)
+
+### Fixed
+
+- Shell rollback: `2>&1` and `>/dev/null` are not writes, created directories are removed, `trap` actions and `git checkout --ours/--theirs` paths are covered, and a failing fenced block keeps earlier output. (#7638)
+- Shell rollback covers `git rm`, `checkout`, `restore` and `mv` behind global options such as `-c` and `-C`. (#7638)
+- ACP sessions keep the configured `[llm] routing` until a model is selected, showing `Auto (routing)` as the current model, `session/load` restores stored settings, and ACP sessions no longer restore or store the channel `/provider` preference. (#7638)
+- A failed background sub-agent replayed from the durable journal is reported as failed. (#7638)
+- `zeph init` killed while suspended at a prompt ends instead of stopping on `SIGTTOU`; on Windows, `migrate-config --in-place` and git worktrees under the default root work. (#7638)
 
 ### Security
 

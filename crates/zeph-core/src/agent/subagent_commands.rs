@@ -280,7 +280,7 @@ impl<C: Channel> Agent<C> {
                 self.services.security.secret_registry.as_deref(),
                 &self.services.security.pii_filter,
             );
-            let notice = completion_notice(&task_id, state, &result);
+            let notice = completion_notice(&task_id, state, &result, NoticeOrigin::Live);
             let success = state == zeph_subagent::SubAgentState::Completed;
             if let Err(e) = self.channel.send(&notice).await {
                 tracing::warn!(error = %e, "failed to send sub-agent completion notice");
@@ -882,24 +882,12 @@ impl<C: Channel> Agent<C> {
                 durable_run = Some(run);
             }
             DurableSpawnGate::Replayed(result) => {
-                let short = zeph_common::text::truncate_to_bytes_ref(
+                return Some(completion_notice(
                     &result.task_id,
-                    zeph_common::text::ByteLimit::new(8),
-                );
-                return Some(if result.output.is_empty() {
-                    format!(
-                        "[sub-agent {short}] completed (no output, replayed from durable journal)"
-                    )
-                } else {
-                    format!(
-                        "[sub-agent {short}] completed (replayed from durable journal):\n{}",
-                        scrub_subagent_text(
-                            &result.output,
-                            self.services.security.secret_registry.as_deref(),
-                            &self.services.security.pii_filter
-                        )
-                    )
-                });
+                    result.state,
+                    &self.replayed_result_text(&result),
+                    NoticeOrigin::Journal,
+                ));
             }
             DurableSpawnGate::None => {}
         }
@@ -954,6 +942,20 @@ impl<C: Channel> Agent<C> {
             claim_durable_delivery(&run).await;
         }
     }
+    /// The scrubbed text of a journaled result: its output on success, otherwise its error.
+    fn replayed_result_text(&self, result: &zeph_subagent::SubagentResult) -> String {
+        let raw = if result.state == zeph_subagent::SubAgentState::Completed {
+            &result.output
+        } else {
+            result.error.as_deref().unwrap_or("unknown error")
+        };
+        scrub_subagent_text(
+            raw,
+            self.services.security.secret_registry.as_deref(),
+            &self.services.security.pii_filter,
+        )
+    }
+
     /// Deliver a [`DurableSpawnGate::Replayed`] result for a foreground spawn: the user notice,
     /// the TUI completion event, and the journaled output or error text.
     async fn notify_replayed_foreground_subagent(
@@ -962,17 +964,7 @@ impl<C: Channel> Agent<C> {
         result: zeph_subagent::SubagentResult,
     ) -> String {
         let success = result.state == zeph_subagent::SubAgentState::Completed;
-        let task_id = result.task_id.clone();
-
-        let text = scrub_subagent_text(
-            &if success {
-                result.output
-            } else {
-                result.error.unwrap_or_else(|| "unknown error".to_owned())
-            },
-            self.services.security.secret_registry.as_deref(),
-            &self.services.security.pii_filter,
-        );
+        let text = self.replayed_result_text(&result);
 
         let _ = self
             .channel
@@ -983,7 +975,7 @@ impl<C: Channel> Agent<C> {
             .await;
         let _ = self
             .channel
-            .notify_foreground_subagent_completed(&task_id, name, success)
+            .notify_foreground_subagent_completed(&result.task_id, name, success)
             .await;
         text
     }
@@ -1852,20 +1844,41 @@ async fn claim_durable_delivery(run: &DurableSubagentRun) {
     }
 }
 
+/// Where the result behind a [`completion_notice`] comes from.
+#[derive(Clone, Copy)]
+enum NoticeOrigin {
+    /// A run of this process.
+    Live,
+    /// A result journaled before a restart (spec-064 §P4).
+    Journal,
+}
+
 /// The notice for a background sub-agent that reached `state`; a cancelled or failed run is
-/// never reported as completed (#7380).
-fn completion_notice(task_id: &str, state: zeph_subagent::SubAgentState, result: &str) -> String {
+/// never reported as completed (#7380, #7572).
+fn completion_notice(
+    task_id: &str,
+    state: zeph_subagent::SubAgentState,
+    result: &str,
+    origin: NoticeOrigin,
+) -> String {
     let id =
         zeph_common::text::truncate_to_bytes_ref(task_id, zeph_common::text::ByteLimit::new(8));
+    let (source, no_output) = match origin {
+        NoticeOrigin::Live => ("", "no output"),
+        NoticeOrigin::Journal => (
+            " (replayed from durable journal)",
+            "no output, replayed from durable journal",
+        ),
+    };
     match state {
-        zeph_subagent::SubAgentState::Canceled => format!("[sub-agent {id}] canceled"),
+        zeph_subagent::SubAgentState::Canceled => format!("[sub-agent {id}] canceled{source}"),
         zeph_subagent::SubAgentState::Completed if result.is_empty() => {
-            format!("[sub-agent {id}] completed (no output)")
+            format!("[sub-agent {id}] completed ({no_output})")
         }
         zeph_subagent::SubAgentState::Completed => {
-            format!("[sub-agent {id}] completed:\n{result}")
+            format!("[sub-agent {id}] completed{source}:\n{result}")
         }
-        _ => format!("[sub-agent {id}] failed:\n{result}"),
+        _ => format!("[sub-agent {id}] failed{source}:\n{result}"),
     }
 }
 
@@ -2362,11 +2375,23 @@ mod tests {
         seat
     }
 
-    /// Resolve a `helper` / `do work` child and flush the journal.
+    /// Resolve a successful `helper` / `do work` child and flush the journal.
     async fn finish_child(agent: &Agent<MockChannel>, output: &str, task: &str) {
+        resolve_child(agent, &Ok(output.to_owned()), task).await;
+    }
+
+    /// Resolve a `helper` / `do work` child and flush the journal.
+    async fn resolve_child(
+        agent: &Agent<MockChannel>,
+        loop_result: &Result<String, zeph_subagent::SubAgentError>,
+        task: &str,
+    ) {
         let seat = open_child_promise(agent).await;
-        let loop_result: Result<String, zeph_subagent::SubAgentError> = Ok(output.to_owned());
-        zeph_subagent::resolve_durable_promise(seat, task, &loop_result).await;
+        zeph_subagent::resolve_durable_promise(seat, task, loop_result).await;
+        flush_journal(agent).await;
+    }
+
+    async fn flush_journal(agent: &Agent<MockChannel>) {
         agent
             .services
             .session
@@ -3731,6 +3756,65 @@ mod tests {
             .unwrap();
         assert!(resp.contains("replayed from durable journal"), "{resp}");
         assert!(!resp.contains(AWS_KEY), "{resp}");
+    }
+
+    /// #7572: a journaled failure must not be reported as a completion without output.
+    #[tokio::test]
+    async fn background_durable_replay_reports_failed_child() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_url = dir.path().join("durable.db").to_string_lossy().into_owned();
+        let agent1 = Box::pin(agent_with_durable_and_manager(&db_url, 1200)).await;
+        let failure = Err(zeph_subagent::SubAgentError::Spawn(format!(
+            "boom {AWS_KEY}"
+        )));
+        resolve_child(&agent1, &failure, "task-7572").await;
+        drop(agent1);
+        let mut agent = Box::pin(agent_with_durable_and_manager(&db_url, 1200)).await;
+
+        let resp = agent
+            .handle_agent_background("helper", "do work", &SpawnOverrides::default())
+            .await
+            .unwrap();
+
+        assert!(
+            resp.starts_with("[sub-agent task-757] failed (replayed from durable journal):\n"),
+            "{resp}"
+        );
+        assert!(resp.contains("spawn failed: boom [REDACTED]"), "{resp}");
+        assert!(!resp.contains(AWS_KEY), "{resp}");
+    }
+
+    /// A cancelled run never resolves its promise (spec-064 §P4), so the journaled `Canceled`
+    /// result is written by hand: it must still not be reported as completed.
+    #[tokio::test]
+    async fn background_durable_replay_reports_canceled_child() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_url = dir.path().join("durable.db").to_string_lossy().into_owned();
+        let agent1 = Box::pin(agent_with_durable_and_manager(&db_url, 1300)).await;
+        let seat = open_child_promise(&agent1).await;
+        let canceled = zeph_subagent::SubagentResult {
+            task_id: "task-cancel".to_owned(),
+            output: "partial output".to_owned(),
+            error: None,
+            state: zeph_subagent::SubAgentState::Canceled,
+        };
+        seat.handle
+            .resolve(seat.promise_id, &seat.token, canceled)
+            .await
+            .unwrap();
+        flush_journal(&agent1).await;
+        drop(agent1);
+        let mut agent = Box::pin(agent_with_durable_and_manager(&db_url, 1300)).await;
+
+        let resp = agent
+            .handle_agent_background("helper", "do work", &SpawnOverrides::default())
+            .await
+            .unwrap();
+
+        assert_eq!(
+            resp,
+            "[sub-agent task-can] canceled (replayed from durable journal)"
+        );
     }
 
     #[tokio::test]

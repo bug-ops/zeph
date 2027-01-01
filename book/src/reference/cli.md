@@ -352,7 +352,8 @@ Manage age-encrypted secrets without manual `age` CLI invocations.
 | `vault get <KEY>` | Decrypt and print a secret value |
 | `vault list` | List stored secret keys (values are not printed) |
 | `vault rm <KEY>` | Remove a secret from the vault |
-| `vault migrate-pq` | Re-encrypt a classical vault with a post-quantum key. Stop agents first; see [Upgrading a Classical Vault](security.md#upgrading-a-classical-vault) |
+
+A classical X25519 vault from a release before 0.26 cannot be opened; see [Upgrading a Classical Vault](security.md#upgrading-a-classical-vault).
 
 Default paths (created by `vault init`):
 
@@ -363,8 +364,8 @@ Override with `--vault-key` and `--vault-path` global flags.
 
 ```bash
 zeph vault init
-zeph vault set ZEPH_CLAUDE_API_KEY sk-ant-...
-zeph vault set ZEPH_TELEGRAM_TOKEN 123:ABC
+zeph vault set ZEPH_CLAUDE_API_KEY --stdin < claude-key.txt
+zeph vault set ZEPH_TELEGRAM_TOKEN --stdin < telegram-token.txt
 zeph vault list
 zeph vault get ZEPH_CLAUDE_API_KEY
 zeph vault rm ZEPH_TELEGRAM_TOKEN
@@ -859,7 +860,7 @@ zeph --vault age --vault-key key.txt --vault-path secrets.age
 
 # Initialize vault and store a secret
 zeph vault init
-zeph vault set ZEPH_CLAUDE_API_KEY sk-ant-...
+zeph vault set ZEPH_CLAUDE_API_KEY --stdin < claude-key.txt
 
 # Generate a new config interactively
 zeph init

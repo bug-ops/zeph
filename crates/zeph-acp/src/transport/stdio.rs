@@ -93,6 +93,7 @@ pub(crate) async fn build_agent_state(
     .with_agent_info(server_config.agent_name, server_config.agent_version)
     .with_title_max_chars(server_config.title_max_chars)
     .with_max_history(server_config.max_history)
+    .with_session_default_model(server_config.session_default_model)
     .with_owner_key(owner_key)
     .with_mcp_server_changes(mcp_server_changes);
 

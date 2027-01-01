@@ -8,7 +8,7 @@ tags:
   - protocol
   - acp
 created: 2026-04-08
-updated: 2026-12-25
+updated: 2027-01-01
 status: approved
 related:
   - "[[MOC-specs]]"
@@ -545,8 +545,9 @@ implementation; this entry corrects the spec to match `discovery.rs`, not vice v
 
 #### Current Model in SessionInfoUpdate
 
-`SessionInfoUpdate` messages include the `current_model` field so clients can display which
-LLM model is active for the session. Also exposed in `session/list` response. The provider
+`SessionInfoUpdate` messages include the `current_model` field when the session has a selected
+model, so clients can display which LLM model is active for the session; a routed session without
+a selection omits it (#7576). Also exposed in `session/list` response. The provider
 field in relevant messages is now optional (stabilized in SDK 0.12.1 schema 0.12.1).
 
 #### Key Invariants
@@ -565,7 +566,7 @@ field in relevant messages is now optional (stabilized in SDK 0.12.1 schema 0.12
 **Status: implemented** (ACP schema 1.26)
 
 - `initialize` advertises `sessionCapabilities.options`
-- `session/options` returns the `modes` and `configOptions` of a new session, or with a `sessionId` those of the live session, or those `session/resume` would restore from the stored snapshot
+- `session/options` returns the `modes` and `configOptions` of a new session, or with a `sessionId` those of the live session, or those `session/load` and `session/resume` would restore from the stored snapshot
 - `session/new`, `load`, `resume` and `fork` apply initial `configOptions` in order, through the same code as `session/set_config_option`, and always return the resulting `configOptions`
 - A repeated `configId` is rejected with `-32602`; an unknown `configId`, a non-select value or a value not accepted is ignored
 - An unknown `sessionId` returns `-32002`; another owner's session is unknown
@@ -636,7 +637,7 @@ Model switching is FULLY preserved via two stable paths:
 ### Model Keys and Default Provider (#7308, #7309)
 
 - Model keys, `[acp] available_models` included, are `{[[llm.providers]] name}:{model}`; the factory resolves the entry by name, so every provider kind is selectable
-- Discovery lists the primary provider (`default = true`, else the first non-embedding entry) first with its configured model first, so new sessions start on it. A model cache refresh (startup, `/model refresh`) replaces only that provider's block in place
+- Discovery lists the primary provider (`default = true`, else the first non-embedding entry) first with its configured model first, so new sessions start on it unless `[llm] routing` is set (see Default Model and Routing). A model cache refresh (startup, `/model refresh`) replaces only that provider's block in place
 - A key that names no entry (or has no `:`) logs a WARN with the `zeph --migrate-config --in-place` hint; a session primed with it runs on the main provider
 - Migration step 123 rewrites `{type}:{model}` keys to the first entry of that type and drops rewritten duplicates
 - LLM calls made for a session outside its agent (title, resume condensation, shadow probe) go into `SessionContext::usage_queue`, which the spawner attaches with `Agent::with_session_usage_queue` ([[082-per-message-usage-cost-tracking/spec]])
@@ -646,6 +647,22 @@ concept, NOT a replacement for model switching. Mode and model are independent.
 
 > **NEVER** describe the removal of `session/set_model` as a capability loss. Model switching
 > survives unconditionally via `session/set_config_option`.
+
+### Default Model and Routing (#7576)
+
+`AcpServerConfig::session_default_model` (`SessionDefaultModel`) says what serves a session for
+which neither the client nor the stored session selected a model. The `zeph` binary sets
+`AgentProvider` when `[llm] routing` is not `none`, and `FirstAdvertised` (the library default)
+otherwise.
+
+- `FirstAdvertised`: the first advertised model is primed at session setup with the session's temperature preset
+- `AgentProvider`: no provider override is primed and no temperature preset is applied, so the spawner's router serves the session. The `zeph` binary gives ACP sessions no channel identity, so a channel `/provider` preference (`[session] provider_persistence`) is neither stored nor restored: it has no owner and would move other clients' sessions
+- A routed session keeps routing until a client selects a model (`config_id="model"` or `/model`)
+- Until then the `model` option offers the extra value `auto` ("Auto (routing)") as current, and no `temperature` option is advertised. A `temperature` change sent anyway is stored, not applied, and selects no model; the next selected model takes the stored preset
+- Selecting `auto` while routed is accepted and changes nothing. A selected model cannot be undone: `auto` is no longer advertised and is rejected, because the agent does not keep the provider the model replaced
+- The stored snapshot keeps "no model" as an empty string. Snapshots written before #7576 hold the first advertised model, so such a session stays on it after `session/load` or `session/resume`
+
+**NEVER** replace the router with a single provider in a routed session unless the client selects a model.
 
 ### Model Parameters (`model_config` category)
 
@@ -667,34 +684,35 @@ to IDE clients alongside the `model` option (only when `available_models` is non
 both require the provider-factory machinery); changeable per-session via `set_config_option`.
 Applied to the session's *effective* provider (not just the advertised dropdown value) from the
 session's very first prompt, via the same `provider_with_temperature` rebuild mechanism used for
-explicit switches. Claude providers ignore the temperature with one warning, because API version
+explicit switches; a routed session without a selected model is the exception (see Default Model
+and Routing). Claude providers ignore the temperature with one warning, because API version
 `2026-10-21` accepts no sampling parameters ([[003-llm-providers/spec]]).
 
-`session/fork` and `session/resume` inherit `model`, `temperature_preset`, `thinking_enabled`,
-and `auto_approve_level` from the source session rather than resetting to configured defaults
-(#5373) — see "Fork/Resume Config Inheritance" below for the resolution order and edge cases.
+`session/fork`, `session/load` and `session/resume` inherit `model`, `temperature_preset`,
+`thinking_enabled`, and `auto_approve_level` from the source or stored session rather than
+resetting to configured defaults (#5373, #7578) — see "Fork/Load/Resume Config Inheritance" below for the resolution order and edge cases.
 
 ---
 
-## Fork/Resume Config Inheritance (#5373)
+## Fork/Load/Resume Config Inheritance (#5373, #7578)
 
 **Status: implemented**
 
-`session/fork` and `session/resume` inherit the source session's current `model`,
-`temperature_preset`, `thinking_enabled`, and `auto_approve_level` rather than resetting to
-`[acp.model_config].default_temperature_preset` / the built-in `thinking_enabled=false` /
-`auto_approve_level="suggest"` defaults. `session/new` and `session/load` are unaffected — they
-have no "source" session to inherit from and continue to seed configured defaults.
+`session/fork`, `session/load` and `session/resume` inherit the source (for load and resume: the
+stored) session's `model`, `temperature_preset`, `thinking_enabled`, and `auto_approve_level`
+rather than resetting to `[acp.model_config].default_temperature_preset` / the built-in
+`thinking_enabled=false` / `auto_approve_level="suggest"` defaults. Only `session/new` seeds the
+configured defaults.
 
 Resolution order (`ZephAcpAgent::inherited_session_config`), in `crates/zeph-acp/src/agent/mod.rs`:
 
 1. **Live in-memory state** — if the source session is still resident in the `AcpSessionManager`
-   LRU cache (the common case for `session/fork`, and for `session/resume` when the source was
-   never evicted), its current `SessionEntry` fields are read directly.
+   LRU cache (the common case for `session/fork`, and for `session/load` and `session/resume` when
+   the source was never evicted), its current `SessionEntry` fields are read directly.
 2. **Persisted close-time snapshot** — if not in memory, the session's `acp_sessions` row is
    checked for a config snapshot (`current_model`, `temperature_preset`, `thinking_enabled`,
    `auto_approve_level` columns, migration `105_acp_session_config`). The snapshot is written by
-   the session drain, so a session closed or evicted and later resumed inherits its last-known
+   the session drain, so a session closed or evicted and later loaded or resumed inherits its last-known
    config even across process restarts.
 3. **Configured defaults** — if neither is available (the drain has not finished, or the session
    predates the snapshot migration),
@@ -702,7 +720,8 @@ Resolution order (`ZephAcpAgent::inherited_session_config`), in `crates/zeph-acp
 
 Additionally, an inherited `model` that is no longer present in the current
 `available_models_snapshot()` (e.g. removed from `[[llm.providers]]` since the source session was
-created) falls back to `initial_model()` rather than handing the spawner a dangling model key.
+created) falls back to the default model (`default_model()`: the first advertised one, or none
+under routing) rather than handing the spawner a dangling model key.
 
 ### Key Invariants
 

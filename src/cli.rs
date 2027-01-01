@@ -1395,12 +1395,6 @@ pub(crate) enum VaultCommand {
         #[arg()]
         key: String,
     },
-    /// Re-encrypt a classical x25519 vault with a post-quantum (ML-KEM-768 + X25519) key.
-    ///
-    /// Stop running agents first. The old key stays in the key file so backups remain
-    /// readable, and releases without post-quantum support cannot read the new key file.
-    /// Rotate your secrets afterwards: copies of the old ciphertext stay exposed.
-    MigratePq,
 }
 
 #[cfg(test)]

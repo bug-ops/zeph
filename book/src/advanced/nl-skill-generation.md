@@ -39,7 +39,7 @@ zeph skill mine --query "topic:cli-tool language:rust stars:>100" --output ./min
 | `--output DIR` | Output directory. Overrides `skills.mining.output_dir` |
 | `--dry-run` | Generates and reports without writing files |
 
-The command reads `[skills.mining]` from `config.toml`; the flags override it. The GitHub token is the key `ZEPH_GITHUB_TOKEN`, read through the selected vault backend: the encrypted vault for `age` (store it with `zeph vault set ZEPH_GITHUB_TOKEN <token>`), or the process environment for `env`. The keyring backend is not implemented. The global `--vault`, `--vault-key` and `--vault-path` options select the vault, as for other commands. This command replaces the removed `zeph-skills-miner` binary.
+The command reads `[skills.mining]` from `config.toml`; the flags override it. The GitHub token is the key `ZEPH_GITHUB_TOKEN`, read through the selected vault backend: the encrypted vault for `age` (store it with `zeph vault set ZEPH_GITHUB_TOKEN --stdin < github-token.txt`), or the process environment for `env`. The keyring backend is not implemented. The global `--vault`, `--vault-key` and `--vault-path` options select the vault, as for other commands. This command replaces the removed `zeph-skills-miner` binary.
 
 The mining process:
 

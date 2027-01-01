@@ -84,7 +84,7 @@ controlled by `require_auth` (`true` by default) and `auth_token_vault_key`: the
 never written to `config.toml` — only the *name* of the vault key it's resolved from at startup.
 
 ```bash
-zeph vault set ZEPH_SERVE_AUTH_TOKEN "$(openssl rand -hex 32)"
+openssl rand -hex 32 | zeph vault set ZEPH_SERVE_AUTH_TOKEN --stdin
 ```
 
 If `require_auth = true` but no token can be resolved from the configured vault key, `zeph

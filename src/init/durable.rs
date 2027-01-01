@@ -168,13 +168,10 @@ fn settle_key_slot(state: &mut WizardState, dir: &Path) -> anyhow::Result<Option
         (false, false) => Err(no_age.to_owned()),
         (true, true) => match AgeVaultProvider::load(&key_path, &vault_path) {
             Ok(provider) => {
-                let writable = provider.ensure_writable();
                 if provider.list_keys().contains(&"ZEPH_DURABLE_KEY") {
-                    Ok(KeySlot::Present {
-                        replaceable: age && writable.is_ok(),
-                    })
+                    Ok(KeySlot::Present { replaceable: age })
                 } else if age {
-                    writable.map(|()| KeySlot::Empty).map_err(|e| e.to_string())
+                    Ok(KeySlot::Empty)
                 } else {
                     Err(no_age.to_owned())
                 }
@@ -234,10 +231,6 @@ pub(super) fn store_durable_key(state: &WizardState) -> anyhow::Result<()> {
     }
     let mut provider = AgeVaultProvider::load(&key_path, &vault_path)
         .map_err(|e| anyhow::anyhow!("failed to load age vault: {e}"))?;
-    if let Err(e) = provider.ensure_writable() {
-        println!("ZEPH_DURABLE_KEY was not stored: {e}. Then run `zeph --init` again.");
-        return Ok(());
-    }
     // `overwrite: true` here is about the ZEPH_DURABLE_KEY *secret*, not the vault file guard
     // above: reaching this point implies the caller's own rotation gate already approved
     // replacing the secret (no pre-existing key, or the user typed the "rotate" confirmation
@@ -258,8 +251,6 @@ pub(super) fn store_durable_key(state: &WizardState) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use serial_test::serial;
-
-    use std::assert_matches;
 
     use super::{KeySlot, WizardState, settle_key_slot, store_durable_key, wants_rotation};
 
@@ -320,15 +311,15 @@ mod tests {
 
     #[test]
     #[serial]
-    fn store_durable_key_leaves_a_read_only_vault_unchanged() {
+    fn store_durable_key_leaves_a_classical_vault_unchanged() {
         let _guard = VaultDirGuard::new();
         let vault_root = zeph_core::vault::default_vault_dir();
         std::fs::create_dir_all(&vault_root).expect("vault dir");
-        let (_, vault_path) = crate::tests::classical_vault(&vault_root, "{}");
+        let (_, vault_path) = crate::tests::classical_vault(&vault_root);
         let before = std::fs::read(&vault_path).expect("read vault");
 
-        store_durable_key(&durable_state(Some("new-key".to_owned())))
-            .expect("the wizard prints a hint and continues");
+        let error = store_durable_key(&durable_state(Some("new-key".to_owned()))).unwrap_err();
+        assert!(error.to_string().contains("migrate-pq"), "{error}");
 
         assert_eq!(std::fs::read(&vault_path).expect("read vault"), before);
     }
@@ -494,13 +485,12 @@ mod tests {
     #[test]
     fn durable_is_disabled_when_the_key_cannot_be_stored() {
         let classical = tempfile::tempdir().expect("tempdir");
-        crate::tests::classical_vault(classical.path(), "{}");
+        crate::tests::classical_vault(classical.path());
         let partial = tempfile::tempdir().expect("tempdir");
         std::fs::write(partial.path().join("vault-key.txt"), "").expect("write");
         let empty = tempfile::tempdir().expect("tempdir");
 
         for (backend, dir) in [
-            ("age", classical.path()),
             ("age", partial.path()),
             ("env", empty.path()),
             ("env", classical.path()),
@@ -511,18 +501,5 @@ mod tests {
             assert_eq!(settle_key_slot(&mut state, dir).expect("no error"), None);
             assert!(!state.durable.enabled, "{backend} {}", dir.display());
         }
-    }
-
-    #[test]
-    fn a_key_in_a_read_only_vault_is_kept() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        crate::tests::classical_vault(dir.path(), r#"{"ZEPH_DURABLE_KEY":"k"}"#);
-        let mut state = durable_state(None);
-
-        assert_matches!(
-            settle_key_slot(&mut state, dir.path()),
-            Ok(Some(KeySlot::Present { replaceable: false }))
-        );
-        assert!(state.durable.enabled);
     }
 }

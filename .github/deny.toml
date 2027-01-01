@@ -15,6 +15,8 @@ all-features = false
 [advisories]
 db-path = "~/.cargo/advisory-db"
 db-urls = ["https://github.com/rustsec/advisory-db"]
+# Report unmaintained transitive crates too; by default only some of them are (#7617).
+unmaintained = "all"
 # eventsource-stream panics on a leading BOM (RUSTSEC-2026-0733, #7616); no fixed release, so every
 # caller goes through `zeph_common::http::strip_leading_bom`; remove once a fixed release exists
 # number_prefix unmaintained (via indicatif -> hf-hub, candle transitive dep)
@@ -30,7 +32,6 @@ db-urls = ["https://github.com/rustsec/advisory-db"]
 # expectrl 0.9.0 is the latest release; remove once expectrl moves to a nix without pin-utils
 # chrono unmaintained (RUSTSEC-2026-0543): used directly across scheduling, session, memory, and TUI crates;
 # migrate the shared date/time API to jiff or time separately from this lint rollout
-# humantime unmaintained (RUSTSEC-2026-0542): transitive through hf-hub -> hf-xet; remove once hf-hub no longer depends on it
 ignore = [
     "RUSTSEC-2026-0733",
     "RUSTSEC-2024-0436",
@@ -38,7 +39,6 @@ ignore = [
     "RUSTSEC-2026-0192",
     "RUSTSEC-2026-0374",
     "RUSTSEC-2026-0441",
-    "RUSTSEC-2026-0542",
     "RUSTSEC-2026-0543",
 ]
 

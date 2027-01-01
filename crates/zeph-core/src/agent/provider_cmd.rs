@@ -58,7 +58,8 @@ impl<C: Channel> Agent<C> {
     /// override would silently overwrite that explicit, session-specific choice the next time
     /// [`Agent::apply_provider_override`] runs (it would find the slot already cleared by this
     /// function's own call to [`Agent::provider_switch_as_string`]). An explicit prior override
-    /// always wins over channel-level "last used" stickiness.
+    /// always wins over channel-level "last used" stickiness. The `zeph` binary gives ACP sessions no
+    /// channel identity at all, because the preference has no owner.
     #[tracing::instrument(name = "core.agent.restore_provider", skip_all)]
     pub(super) async fn restore_channel_provider(&mut self) {
         if !self.runtime.config.provider_persistence_enabled {

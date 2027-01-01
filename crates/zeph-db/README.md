@@ -34,7 +34,7 @@ database_url = "postgres://user:pass@localhost/zeph"
 Because the URL usually embeds credentials, it is also resolvable from the age vault, which takes precedence over the config file:
 
 ```bash
-zeph vault set ZEPH_DATABASE_URL "postgres://user:pass@localhost:5432/zeph"
+zeph vault set ZEPH_DATABASE_URL --stdin < database-url.txt
 ```
 
 **Important:**

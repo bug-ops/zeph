@@ -17,7 +17,7 @@ GonkaGate is a hosted gateway to the Gonka network with USD-denominated billing 
 1. Sign up at <https://gonkagate.com/en/register> and create a `gp-...` API key.
 2. Store the key in the Zeph vault:
    ```bash
-   zeph vault set ZEPH_COMPATIBLE_GONKAGATE_API_KEY gp-...
+   zeph vault set ZEPH_COMPATIBLE_GONKAGATE_API_KEY --stdin < gonkagate-key.txt
    ```
 3. Run `zeph init` and select **"Gonka (decentralized — via GonkaGate)"** when prompted for a provider.
 
@@ -50,8 +50,8 @@ The native path connects directly to Gonka inference nodes over a signed transpo
    ```
 2. Store the signing key in the Zeph vault:
    ```bash
-   zeph vault set ZEPH_GONKA_PRIVATE_KEY <your-hex-encoded-secp256k1-key>
-   zeph vault set ZEPH_GONKA_ADDRESS <your-bech32-address>  # optional, for validation
+   zeph vault set ZEPH_GONKA_PRIVATE_KEY --stdin < gonka-private-key.txt
+   zeph vault set ZEPH_GONKA_ADDRESS --stdin < gonka-address.txt  # optional, for validation
    ```
 3. Run `zeph init` and select **"Gonka (native — requires GNK staking)"**.
 
@@ -182,7 +182,7 @@ The doctor prints `[OK]`, `[WARN]`, or `[FAIL]` for each check: vault key resolu
 |---------|-------|-----|
 | 401 / signature error | Invalid key format or address mismatch | Verify `ZEPH_GONKA_PRIVATE_KEY` is hex-encoded secp256k1; confirm address matches key |
 | 401 with "clock skew" | System time out of sync | Sync your clock via NTP |
-| "ZEPH_GONKA_PRIVATE_KEY not found in vault" | Key not stored | Run `zeph vault set ZEPH_GONKA_PRIVATE_KEY <key>` |
+| "ZEPH_GONKA_PRIVATE_KEY not found in vault" | Key not stored | Run `zeph vault set ZEPH_GONKA_PRIVATE_KEY --stdin < gonka-private-key.txt` |
 | "ZEPH_GONKA_ADDRESS does not match address derived from private key" | Address/key mismatch | Either unset `ZEPH_GONKA_ADDRESS` or correct it to match the key |
 | `inferenced` not found | CLI not installed | Download from <https://github.com/gonka-ai/gonka/releases> |
 

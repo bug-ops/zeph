@@ -8,6 +8,7 @@
 //! that not be told at all.
 
 use std::iter::Peekable;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::str::Chars;
@@ -79,7 +80,7 @@ impl Directory {
         }
     }
 
-    fn union(&self, other: &Self) -> Self {
+    pub(super) fn union(&self, other: &Self) -> Self {
         match (self, other) {
             (Self::Known(a), Self::Known(b)) if a == b => self.clone(),
             (Self::Known(a), Self::Known(b)) => Self::known(a.iter().chain(b.iter()).cloned()),
@@ -88,7 +89,7 @@ impl Directory {
     }
 
     /// Where a `cd` to `target` leads from here; `None` is a target that cannot be told.
-    fn after_cd(&self, target: Option<&Path>) -> Self {
+    pub(super) fn after_cd(&self, target: Option<&Path>) -> Self {
         match (target, self) {
             (Some(target), _) if target.is_absolute() => {
                 Self::known([normalize_path(target).into()])
@@ -143,6 +144,8 @@ pub(super) struct SimpleCommand {
     /// `directory` is unknown for that reason, and only worth capturing.
     pub guess: Option<Directory>,
     pub origin: Origin,
+    /// Read from an array literal: data unless the array is run later.
+    pub array_literal: bool,
 }
 
 impl SimpleCommand {
@@ -160,8 +163,32 @@ pub(super) struct Walked {
     pub skipped_script: bool,
 }
 
+/// The path that a directory operand stands for, when its text tells it.
+pub(super) fn literal_path(
+    text: &str,
+    expands: bool,
+    tilde: bool,
+    home: Option<&Path>,
+) -> Option<PathBuf> {
+    if expands {
+        None
+    } else if tilde {
+        expand_tilde(text, home)
+    } else {
+        Some(PathBuf::from(text))
+    }
+}
+
 fn names_a_shell(word: &Word) -> bool {
     SHELLS.contains(&super::cmd_basename(&word.text)) || word.text == "/dev/stdin"
+}
+
+/// Index of the word that names the command, as far as the running shell itself may run it.
+fn shell_command_at(words: &[Word]) -> Option<usize> {
+    words.iter().position(|word| {
+        let text = word.text.as_str();
+        !(IN_SHELL_PREFIXES.contains(&text) || text.starts_with('-') || text.contains('='))
+    })
 }
 
 /// Whether the command of `words` may run what it is given as a script.
@@ -170,7 +197,7 @@ fn runs_its_arguments(words: &[Word]) -> bool {
     command.is_some_and(|word| matches!(word.text.as_str(), "source" | "."))
         || words
             .iter()
-            .any(|word| word.text == "eval" || names_a_shell(word))
+            .any(|word| matches!(word.text.as_str(), "eval" | "trap") || names_a_shell(word))
 }
 
 /// Simple commands of `command` when it is run in `cwd`, scripts and substitutions included.
@@ -188,17 +215,30 @@ pub(super) fn simple_commands(command: &str, cwd: &Path, home: Option<&Path>) ->
         lost: None,
         arithmetic_bytes_left: MAX_ARITHMETIC_BYTES,
         moves: Moves::default(),
+        in_array_literal: false,
     };
     walker.script(
         &command.replace("\\\n", ""),
         Directory::Known(Rc::from([Rc::from(cwd)])),
     );
     // A function runs wherever the shell is when it is called, and may move it from there.
-    if walker.moves.defines_function && walker.moves.changes_directory {
-        walker
-            .commands
-            .iter_mut()
-            .for_each(SimpleCommand::forget_directory);
+    // A `trap` action runs wherever the shell is when the signal arrives.
+    let moves = &walker.moves;
+    if moves.changes_directory {
+        if moves.defines_function {
+            walker
+                .commands
+                .iter_mut()
+                .for_each(SimpleCommand::forget_directory);
+        } else {
+            for range in &moves.trapped {
+                let trapped = walker.commands.get_mut(range.clone());
+                trapped
+                    .into_iter()
+                    .flatten()
+                    .for_each(SimpleCommand::forget_directory);
+            }
+        }
     }
     Walked {
         commands: walker.commands,
@@ -539,6 +579,8 @@ impl Pending {
 struct Moves {
     defines_function: bool,
     changes_directory: bool,
+    /// The commands read from `trap` actions.
+    trapped: Vec<Range<usize>>,
 }
 
 struct Walker<'a> {
@@ -558,6 +600,7 @@ struct Walker<'a> {
     /// How much may still be read ahead to tell `((` apart from two subshells.
     arithmetic_bytes_left: usize,
     moves: Moves,
+    in_array_literal: bool,
 }
 
 impl Walker<'_> {
@@ -636,6 +679,10 @@ impl Walker<'_> {
                 }
                 '(' => {
                     chars.next();
+                    if pending.words.last().is_some_and(|w| w.text.ends_with('=')) {
+                        self.array_literal(&mut chars, &level.current);
+                        continue;
+                    }
                     if self.arithmetic_command(&mut chars, &level.current) {
                         pending.subshell = true;
                         continue;
@@ -675,6 +722,16 @@ impl Walker<'_> {
         self.depth -= 1;
         self.loops = outer_loops;
         end
+    }
+
+    /// Read the `( )` of an array assignment, whose first `(` was just read.
+    ///
+    /// Its words are walked as commands, since the array may be run later, and marked as data.
+    fn array_literal(&mut self, chars: &mut Peekable<Chars<'_>>, directory: &Directory) {
+        let body = read_parenthesized(chars, &mut self.search_bytes_left);
+        let outer = std::mem::replace(&mut self.in_array_literal, true);
+        self.script(&body, directory.clone());
+        self.in_array_literal = outer;
     }
 
     /// Read the word that starts here into the command that is pending.
@@ -1048,7 +1105,10 @@ impl Walker<'_> {
             let body = &mut body.chars().peekable();
             self.expression(body, directory, None, true, &mut Word::default());
         } else if !self.substitutions_read {
+            // A substitution runs, also inside an array literal.
+            let outer = std::mem::replace(&mut self.in_array_literal, false);
             self.script(&body, directory.clone());
+            self.in_array_literal = outer;
         }
         true
     }
@@ -1085,6 +1145,7 @@ impl Walker<'_> {
             directory,
             guess,
             origin: self.origin,
+            array_literal: self.in_array_literal,
         });
         pending.from = self.commands.len();
         outcome
@@ -1137,6 +1198,7 @@ impl Walker<'_> {
             return outcome;
         }
         let unchanged = || (current.clone(), current.clone());
+        self.trap_action(words, current);
         let Some(at) = words.iter().position(|w| !is_command_prefix(&w.text)) else {
             return unchanged();
         };
@@ -1164,12 +1226,39 @@ impl Walker<'_> {
         unchanged()
     }
 
+    /// Read the action of a `trap` as a script, which the shell runs later.
+    fn trap_action(&mut self, words: &mut [Word], current: &Directory) {
+        let Some((command, arguments)) = shell_command_at(words)
+            .and_then(|at| words.get_mut(at..))
+            .and_then(<[Word]>::split_first_mut)
+        else {
+            return;
+        };
+        if command.text != "trap" {
+            return;
+        }
+        let first = usize::from(arguments.first().is_some_and(|a| a.text == "--"));
+        // An action stands before at least one signal; `-`, `-l` and `-p` run nothing.
+        let Some([action, _, ..]) = arguments.get_mut(first..) else {
+            return;
+        };
+        if action.text.is_empty() || action.text.starts_with('-') {
+            return;
+        }
+        let script = std::mem::take(action).text;
+        let from = self.commands.len();
+        let moved_before = std::mem::take(&mut self.moves.changes_directory);
+        self.script(&script, current.clone());
+        // An action that moves the shell does so when a function would: at a time the text
+        // does not tell.
+        self.moves.defines_function |= self.moves.changes_directory;
+        self.moves.changes_directory |= moved_before;
+        self.moves.trapped.push(from..self.commands.len());
+    }
+
     /// The outcome of `words` when they change the directory of the shell that runs them.
     fn change_directory(&mut self, words: &mut Vec<Word>, current: &Directory) -> Option<Outcome> {
-        let at = words.iter().position(|word| {
-            let text = word.text.as_str();
-            !(IN_SHELL_PREFIXES.contains(&text) || text.starts_with('-') || text.contains('='))
-        })?;
+        let at = shell_command_at(words)?;
         // `command -v cd` only tells what `cd` is.
         let mut before = words.iter().take(at);
         if before.any(|word| word.text == "command")
@@ -1204,14 +1293,10 @@ impl Walker<'_> {
         let Some(operand) = operands.next() else {
             return self.home.map(Path::to_path_buf);
         };
-        if operands.next().is_some() || operand.expands || operand.text.starts_with('-') {
+        if operands.next().is_some() || operand.text.starts_with('-') {
             return None;
         }
-        if operand.tilde {
-            expand_tilde(&operand.text, self.home)
-        } else {
-            Some(PathBuf::from(&operand.text))
-        }
+        literal_path(&operand.text, operand.expands, operand.tilde, self.home)
     }
 }
 
@@ -1423,6 +1508,29 @@ mod tests {
             "cat <<'EOF' >x.py\nmain()\nEOF\ncd sub && rm f",
         ] {
             assert_ne!(rm_directories(command), [Directory::Unknown], "{command:?}");
+        }
+    }
+
+    /// #7565: a trap action runs wherever the shell is then; what is outside it loses its
+    /// directory only when the action moves the shell.
+    #[test]
+    fn a_trap_action_takes_the_directory_of_the_rest_only_when_it_moves_the_shell() {
+        for command in [
+            "trap 'echo done' EXIT; cd sub && rm f",
+            "cd sub && trap 'echo done' EXIT && rm f",
+        ] {
+            assert_eq!(rm_directories(command), [known(&["/w/sub"])], "{command:?}");
+        }
+        assert_eq!(
+            rm_directories("trap 'rm t' EXIT; cd sub && rm f"),
+            [Directory::Unknown, known(&["/w/sub"])]
+        );
+        for command in [
+            "trap 'cd sub' DEBUG; rm f",
+            "trap 'cd sub' DEBUG; trap 'echo' EXIT; rm f",
+            "trap 'rm f' EXIT; cd sub",
+        ] {
+            assert_eq!(rm_directories(command), [Directory::Unknown], "{command:?}");
         }
     }
 

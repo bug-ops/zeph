@@ -15,7 +15,7 @@ Deploy Zeph as a Telegram bot with streaming responses, MarkdownV2 formatting, u
    Or store in the age vault:
 
    ```bash
-   zeph vault set ZEPH_TELEGRAM_TOKEN "123456:ABC..."
+   zeph vault set ZEPH_TELEGRAM_TOKEN --stdin < telegram-token.txt
    zeph --vault age
    ```
 

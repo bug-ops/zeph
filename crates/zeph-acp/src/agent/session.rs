@@ -31,6 +31,7 @@ use zeph_memory::ConversationId;
 
 #[cfg(feature = "unstable-elicitation")]
 use super::elicitation;
+use super::helpers::ROUTED_MODEL_VALUE;
 use super::output::{SessionForwarder, SessionOutput};
 use super::session_options::InitialOptions;
 
@@ -47,6 +48,7 @@ fn reject_prompt_for_live_session(
     Ok(())
 }
 
+use super::SessionDefaultModel;
 #[cfg(test)]
 use super::{AgentSpawner, ZephAcpAgent};
 use super::{
@@ -267,7 +269,7 @@ async fn drain_session(
     };
     let entry = &closing.entry;
     let snapshot = zeph_memory::store::AcpSessionConfigSnapshot {
-        current_model: entry.current_model.lock().clone(),
+        current_model: entry.current_model.lock().clone().unwrap_or_default(),
         temperature_preset: (*entry.temperature_preset.lock()).as_str().to_owned(),
         thinking_enabled: entry.thinking_enabled.load(Ordering::Relaxed),
         auto_approve_level: entry.auto_approve_level.lock().clone(),
@@ -632,22 +634,18 @@ impl ZephAcpAgentState {
             )
             .await;
         acp_ctx.client_system_prompt = client_system_prompt;
-        let initial_model = self.initial_model();
+        let (model, seed) = self.default_session_config();
         self.prime_provider_override(
             &provider_override,
-            &initial_model,
-            self.model_config.default_temperature_preset,
+            model.as_deref(),
+            seed.temperature_preset,
         );
         let mut entry = Self::make_session_entry(
             io,
-            initial_model,
+            model,
             session_cwd.clone(),
             provider_override,
-            SessionConfigSeed {
-                thinking_enabled: false,
-                auto_approve_level: "suggest".to_owned(),
-                temperature_preset: self.model_config.default_temperature_preset,
-            },
+            seed,
             notify_tx,
             notify_rx,
         );
@@ -834,6 +832,10 @@ impl ZephAcpAgentState {
         if !claimed {
             return Err(acp::Error::internal_error().data("session not found"));
         }
+
+        // The same stored snapshot `session/resume` and `session/options` use (#7578).
+        let (model, seed) = self.inherited_session_config(&args.session_id).await;
+
         self.evict_oldest_idle_session_if_full()?;
 
         // spec-068 §12.3 / D-2: the legacy `acp_session_events` table is emptied by the write-path
@@ -867,22 +869,17 @@ impl ZephAcpAgentState {
             )
             .await;
         acp_ctx.client_system_prompt = client_system_prompt;
-        let initial_model = self.initial_model();
         self.prime_provider_override(
             &provider_override,
-            &initial_model,
-            self.model_config.default_temperature_preset,
+            model.as_deref(),
+            seed.temperature_preset,
         );
         let mut entry = Self::make_session_entry(
             io,
-            initial_model,
+            model,
             session_cwd.clone(),
             provider_override,
-            SessionConfigSeed {
-                thinking_enabled: false,
-                auto_approve_level: "suggest".to_owned(),
-                temperature_preset: self.model_config.default_temperature_preset,
-            },
+            seed,
             notify_tx,
             notify_rx,
         );
@@ -951,11 +948,12 @@ impl ZephAcpAgentState {
                     {
                         return None;
                     }
-                    let meta = model_meta(&entry.current_model.lock());
                     let mut info =
                         acp::v1::schema::SessionInfo::new(session_id.clone(), working_dir)
-                            .updated_at(entry.created_at.to_rfc3339())
-                            .meta(meta);
+                            .updated_at(entry.created_at.to_rfc3339());
+                    if let Some(ref model) = *entry.current_model.lock() {
+                        info = info.meta(model_meta(model));
+                    }
                     if let Some(ref t) = *entry.title.lock() {
                         info = info.title(t.clone());
                     }
@@ -998,21 +996,23 @@ impl ZephAcpAgentState {
     ///
     /// Order of precedence: the source session's live in-memory state (source still resident
     /// in the LRU cache — the common case for `session/fork`), then the snapshot written by the
-    /// session drain (source was closed or evicted — the common case for `session/resume`), then
-    /// configured defaults (no snapshot: the drain has not finished, or the source predates the
-    /// config-snapshot migration).
+    /// session drain (source was closed or evicted — the common case for `session/load` and
+    /// `session/resume`), then configured defaults (no snapshot: the drain has not finished, or
+    /// the source predates the config-snapshot migration).
     ///
-    /// Returns `(model, thinking_enabled, auto_approve_level, temperature_preset)`.
+    /// Returns the model key, if any, and the other config fields.
     pub(super) async fn inherited_session_config(
         &self,
         source_id: &acp::v1::schema::SessionId,
-    ) -> (String, bool, String, zeph_config::AcpTemperaturePreset) {
+    ) -> (Option<String>, SessionConfigSeed) {
         let inherited = if let Some(entry) = self.sessions.lock().get(source_id) {
             Some((
                 entry.current_model.lock().clone(),
-                entry.thinking_enabled.load(Ordering::Relaxed),
-                entry.auto_approve_level.lock().clone(),
-                *entry.temperature_preset.lock(),
+                SessionConfigSeed {
+                    thinking_enabled: entry.thinking_enabled.load(Ordering::Relaxed),
+                    auto_approve_level: entry.auto_approve_level.lock().clone(),
+                    temperature_preset: *entry.temperature_preset.lock(),
+                },
             ))
         } else if let Some(ref store) = self.store {
             store
@@ -1021,51 +1021,48 @@ impl ZephAcpAgentState {
                 .ok()
                 .flatten()
                 .map(|snapshot| {
-                    let preset = snapshot
+                    let temperature_preset = snapshot
                         .temperature_preset
                         .parse()
                         .unwrap_or(self.model_config.default_temperature_preset);
                     (
-                        snapshot.current_model,
-                        snapshot.thinking_enabled,
-                        snapshot.auto_approve_level,
-                        preset,
+                        // The snapshot stores "no model" as an empty string.
+                        Some(snapshot.current_model).filter(|model| !model.is_empty()),
+                        SessionConfigSeed {
+                            thinking_enabled: snapshot.thinking_enabled,
+                            auto_approve_level: snapshot.auto_approve_level,
+                            temperature_preset,
+                        },
                     )
                 })
         } else {
             None
         };
 
-        let (model, thinking_enabled, auto_approve_level, temperature_preset) =
-            inherited.unwrap_or_else(|| self.default_session_config());
+        let Some((model, seed)) = inherited else {
+            return self.default_session_config();
+        };
 
         // The inherited model may no longer be configured (removed from the provider list
         // since the source session was created) — fall back to the current default rather
         // than handing the spawner a dangling model key.
         let available_models = self.available_models_snapshot();
-        let model = if model.is_empty() || available_models.iter().any(|m| m == &model) {
-            model
-        } else {
-            self.initial_model()
-        };
+        let model = model
+            .filter(|model| available_models.contains(model))
+            .or_else(|| self.default_model());
 
-        (
-            model,
-            thinking_enabled,
-            auto_approve_level,
-            temperature_preset,
-        )
+        (model, seed)
     }
 
-    /// The config of a new session: `(model, thinking_enabled, auto_approve_level, preset)`.
-    pub(super) fn default_session_config(
-        &self,
-    ) -> (String, bool, String, zeph_config::AcpTemperaturePreset) {
+    /// The config of a new session.
+    pub(super) fn default_session_config(&self) -> (Option<String>, SessionConfigSeed) {
         (
-            self.initial_model(),
-            false,
-            "suggest".to_owned(),
-            self.model_config.default_temperature_preset,
+            self.default_model(),
+            SessionConfigSeed {
+                thinking_enabled: false,
+                auto_approve_level: "suggest".to_owned(),
+                temperature_preset: self.model_config.default_temperature_preset,
+            },
         )
     }
 
@@ -1109,8 +1106,7 @@ impl ZephAcpAgentState {
         }
 
         // Captured before the LRU eviction below, which may take the fork source.
-        let (inherited_model, inherited_thinking, inherited_auto_approve, inherited_preset) =
-            self.inherited_session_config(&args.session_id).await;
+        let (model, seed) = self.inherited_session_config(&args.session_id).await;
 
         self.evict_oldest_idle_session_if_full()?;
 
@@ -1140,17 +1136,17 @@ impl ZephAcpAgentState {
             )
             .await;
         acp_ctx.client_system_prompt = client_system_prompt;
-        self.prime_provider_override(&provider_override, &inherited_model, inherited_preset);
+        self.prime_provider_override(
+            &provider_override,
+            model.as_deref(),
+            seed.temperature_preset,
+        );
         let mut entry = Self::make_session_entry(
             io,
-            inherited_model,
+            model,
             args.cwd.clone(),
             provider_override,
-            SessionConfigSeed {
-                thinking_enabled: inherited_thinking,
-                auto_approve_level: inherited_auto_approve,
-                temperature_preset: inherited_preset,
-            },
+            seed,
             notify_tx,
             notify_rx,
         );
@@ -1239,8 +1235,7 @@ impl ZephAcpAgentState {
         // session is not in memory here (the early return above handles that case), so this
         // always reads through to the store, falling back to config defaults if no snapshot
         // was ever saved for this session.
-        let (inherited_model, inherited_thinking, inherited_auto_approve, inherited_preset) =
-            self.inherited_session_config(&args.session_id).await;
+        let (model, seed) = self.inherited_session_config(&args.session_id).await;
 
         self.evict_oldest_idle_session_if_full()?;
 
@@ -1267,18 +1262,17 @@ impl ZephAcpAgentState {
             )
             .await;
         acp_ctx.client_system_prompt = client_system_prompt;
-        let initial_model = inherited_model;
-        self.prime_provider_override(&provider_override, &initial_model, inherited_preset);
+        self.prime_provider_override(
+            &provider_override,
+            model.as_deref(),
+            seed.temperature_preset,
+        );
         let mut entry = Self::make_session_entry(
             io,
-            initial_model,
+            model,
             args.cwd.clone(),
             provider_override,
-            SessionConfigSeed {
-                thinking_enabled: inherited_thinking,
-                auto_approve_level: inherited_auto_approve,
-                temperature_preset: inherited_preset,
-            },
+            seed,
             notify_tx,
             notify_rx,
         );
@@ -1363,9 +1357,11 @@ impl ZephAcpAgentState {
                 acp::v1::schema::SessionNotification::new(args.session_id.clone(), update),
             );
 
-            if config_id.as_ref() == "model" {
+            if config_id.as_ref() == "model"
+                && let Some(ref model) = current_model
+            {
                 let info_update = acp::v1::schema::SessionUpdate::SessionInfoUpdate(
-                    acp::v1::schema::SessionInfoUpdate::new().meta(model_meta(&current_model)),
+                    acp::v1::schema::SessionInfoUpdate::new().meta(model_meta(model)),
                 );
                 self.send_notification_nowait(
                     &args.session_id,
@@ -1459,6 +1455,16 @@ impl ZephAcpAgentState {
         session_id: &acp::v1::schema::SessionId,
     ) -> acp::Result<()> {
         match config_id {
+            "model"
+                if value == ROUTED_MODEL_VALUE
+                    && self.session_default_model == SessionDefaultModel::AgentProvider =>
+            {
+                // The agent does not keep the provider a selected model replaced.
+                if entry.current_model.lock().is_some() {
+                    return Err(acp::Error::invalid_request()
+                        .data("cannot return to routing; start a new session"));
+                }
+            }
             "model" => {
                 let available_models = self.available_models_snapshot();
                 if !available_models.iter().any(|m| m == value) {
@@ -1472,19 +1478,15 @@ impl ZephAcpAgentState {
                     acp::Error::invalid_request()
                         .data("temperature must be precise, balanced, or creative")
                 })?;
-                let model_key = {
-                    let current = entry.current_model.lock().clone();
-                    if current.is_empty() {
-                        self.initial_model()
-                    } else {
-                        current
-                    }
-                };
-                if model_key.is_empty() {
+                let model_key = entry.current_model.lock().clone();
+                if let Some(model_key) = model_key.or_else(|| self.default_model()) {
+                    let switch = self.model_switch(&model_key, preset)?;
+                    *entry.provider_override.write() = Some(switch);
+                } else if self.first_model().is_none() {
                     return Err(acp::Error::internal_error().data("model switching not configured"));
                 }
-                let switch = self.model_switch(&model_key, preset)?;
-                *entry.provider_override.write() = Some(switch);
+                // ASSUMPTION: with no model selected the preset is only stored: switching would
+                // replace the spawner's router, which takes no sampling overrides anyway.
                 *entry.temperature_preset.lock() = preset;
                 tracing::debug!(session_id = %session_id, temperature = %preset.as_str(), "ACP temperature preset changed");
             }
@@ -1638,8 +1640,8 @@ impl ZephAcpAgentState {
             (model, tx, entry.usage_queue.clone())
         };
         if let Some(ref factory) = self.provider_factory
-            && !current_model.is_empty()
-            && let Some(provider) = factory(&current_model)
+            && let Some(model) = current_model.or_else(|| self.first_model())
+            && let Some(provider) = factory(&model)
         {
             let provider = usage_queue.meter(provider, zeph_memory::UsageSource::Background);
             let user_text = user_text.to_owned();
@@ -1708,7 +1710,7 @@ impl ZephAcpAgentState {
     /// exists — both must share the same channel.
     pub(crate) fn make_session_entry(
         io: SessionIo,
-        initial_model: String,
+        model: Option<String>,
         cwd: PathBuf,
         provider_override: Arc<RwLock<Option<PendingModelSwitch>>>,
         config: SessionConfigSeed,
@@ -1729,7 +1731,7 @@ impl ZephAcpAgentState {
             notify_tx,
             notify_rx: Mutex::new(Some(notify_rx)),
             provider_override,
-            current_model: Mutex::new(initial_model),
+            current_model: Mutex::new(model),
             current_mode: Mutex::new(acp::v1::schema::SessionModeId::new(DEFAULT_MODE_ID)),
             first_prompt_done: AtomicBool::new(false),
             usage_queue: zeph_core::UsageQueue::default(),
@@ -1829,6 +1831,7 @@ mod inherited_session_config_tests {
     use parking_lot::RwLock;
 
     use super::*;
+    use crate::agent::SessionDefaultModel;
 
     #[test]
     fn session_channel_delivers_between_turns() {
@@ -1849,12 +1852,12 @@ mod inherited_session_config_tests {
         assert!(channel.confirm("run it?").await.unwrap());
     }
 
-    /// The inherited model must fall back to `initial_model()` when it is absent from
+    /// The inherited model must fall back to the default model when it is absent from
     /// `available_models_snapshot()` (e.g. removed from `[[llm.providers]]`/`available_models`
     /// since the source session was created), rather than handing the spawner a dangling model
     /// key (#5373).
     #[tokio::test]
-    async fn falls_back_to_initial_model_when_inherited_model_not_available() {
+    async fn falls_back_to_default_model_when_inherited_model_not_available() {
         let spawner: AgentSpawner = Arc::new(|_ch, _ctx, _sc| Box::pin(async {}));
         let agent = ZephAcpAgent::new(spawner, 4, 1800, None).with_provider_factory(
             Arc::new(|_key: &str| None),
@@ -1867,7 +1870,7 @@ mod inherited_session_config_tests {
         let (notify_tx, notify_rx) = mpsc::channel(256);
         let entry = ZephAcpAgent::make_session_entry(
             io,
-            "claude:opus".to_owned(),
+            Some("claude:opus".to_owned()),
             std::path::PathBuf::from("."),
             provider_override,
             SessionConfigSeed {
@@ -1880,22 +1883,25 @@ mod inherited_session_config_tests {
         );
         agent.sessions.lock().insert(session_id.clone(), entry);
 
-        let (model, thinking_enabled, auto_approve_level, temperature_preset) =
-            agent.inherited_session_config(&session_id).await;
+        let (model, seed) = agent.inherited_session_config(&session_id).await;
 
         assert_eq!(
-            model,
-            agent.initial_model(),
-            "model no longer in available_models must fall back to initial_model()"
+            model.as_deref(),
+            Some("claude:sonnet"),
+            "model no longer in available_models must fall back to the default model"
         );
         // Non-model fields are unaffected by the model-availability check — they still carry
         // through from the source session.
-        assert!(thinking_enabled);
-        assert_eq!(auto_approve_level, "auto-edit");
+        assert!(seed.thinking_enabled);
+        assert_eq!(seed.auto_approve_level, "auto-edit");
         assert_eq!(
-            temperature_preset,
+            seed.temperature_preset,
             zeph_config::AcpTemperaturePreset::Creative
         );
+
+        let routed = agent.with_session_default_model(SessionDefaultModel::AgentProvider);
+        let (model, _) = routed.inherited_session_config(&session_id).await;
+        assert_eq!(model, None, "a routed agent has no model to fall back to");
     }
 
     /// A restored (load/fork/resume) session stores its bridge handle in the entry, and closing
@@ -1910,7 +1916,7 @@ mod inherited_session_config_tests {
         let (notify_tx, notify_rx) = mpsc::channel(256);
         let mut entry = ZephAcpAgent::make_session_entry(
             io,
-            "claude:opus".to_owned(),
+            Some("claude:opus".to_owned()),
             std::path::PathBuf::from("."),
             Arc::new(RwLock::new(None::<PendingModelSwitch>)),
             SessionConfigSeed {
@@ -1976,7 +1982,7 @@ mod close_teardown_tests {
         let (notify_tx, notify_rx) = mpsc::channel(256);
         let entry = ZephAcpAgentState::make_session_entry(
             io,
-            "mock:model".to_owned(),
+            Some("mock:model".to_owned()),
             PathBuf::from("."),
             Arc::new(parking_lot::RwLock::new(None)),
             SessionConfigSeed {

@@ -37,10 +37,9 @@ mod tests {
 
     #[test]
     fn nonexistent_path_returns_canonicalize_failed() {
-        let result = validate_deep_link_cwd(
-            Path::new("/this/path/definitely/does/not/exist/zeph_test"),
-            &[],
-        );
+        // Under the temp dir, as a `/...` literal is not absolute on Windows.
+        let dir = tempfile::tempdir().expect("temp dir");
+        let result = validate_deep_link_cwd(&dir.path().join("does_not_exist"), &[]);
         assert_matches!(
             result,
             Err(CwdValidationError::CanonicalizeFailed(_)),

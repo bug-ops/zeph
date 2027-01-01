@@ -44,6 +44,7 @@ crossterm = "0.29"
 dashmap = "6.2.1"
 dialoguer = "0.12.1"
 dirs = "7.0.0"
+dunce = "1.0.5"
 eventsource-stream = "0.2.3"
 expectrl = "0.9.0"
 flate2 = "1.1.11"
@@ -427,11 +428,11 @@ zeroize.workspace = true
 # (`src/exit.rs::StopSignal::end_process`) is `#[cfg(unix)]`-gated, same scoping as
 # zeph-tools' `nix` dependency.
 [target.'cfg(unix)'.dependencies]
+nix = { workspace = true, features = ["signal"] }
 rustix = { workspace = true, features = ["process", "std", "termios"] }
 signal-hook.workspace = true
 
 [dev-dependencies]
-age = { workspace = true, features = ["legacy"] }
 agent-client-protocol.workspace = true
 bytes.workspace = true
 http-body-util.workspace = true

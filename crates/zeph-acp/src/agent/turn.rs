@@ -668,7 +668,7 @@ mod prompt_turn_tests {
         let (notify_tx, notify_rx) = mpsc::channel(256);
         let entry = ZephAcpAgent::make_session_entry(
             io,
-            "claude:opus".to_owned(),
+            Some("claude:opus".to_owned()),
             std::path::PathBuf::from("."),
             provider_override,
             SessionConfigSeed {

@@ -196,7 +196,7 @@ mod slash_command_wiring_tests {
         let (notify_tx, notify_rx) = mpsc::channel(4);
         let entry = ZephAcpAgent::make_session_entry(
             io,
-            "test-model".to_owned(),
+            Some("test-model".to_owned()),
             std::path::PathBuf::from("."),
             provider_override,
             SessionConfigSeed {
@@ -427,7 +427,7 @@ mod owner_key_threading_tests {
         let (notify_tx, notify_rx) = mpsc::channel(4);
         let entry = ZephAcpAgent::make_session_entry(
             io,
-            "test-model".to_owned(),
+            Some("test-model".to_owned()),
             std::path::PathBuf::from("."),
             provider_override,
             SessionConfigSeed {

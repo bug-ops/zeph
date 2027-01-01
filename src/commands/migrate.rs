@@ -160,6 +160,9 @@ fn print_diff(old: &str, new: &str) {
 /// Write `content` to `path` atomically using a temporary file in the same directory,
 /// preserving the original file's permissions before renaming into place.
 ///
+/// Replaces `path` also while another handle has it open, as an editor or a scanner may on
+/// Windows.
+///
 /// Shared with `zeph durable rotate-key`, which performs a surgical `toml_edit` field mutation
 /// rather than a full-document rewrite but needs the same atomic-write safety.
 pub(crate) fn atomic_write(path: &Path, content: &str) -> anyhow::Result<()> {
@@ -177,11 +180,17 @@ pub(crate) fn atomic_write(path: &Path, content: &str) -> anyhow::Result<()> {
     tmp.flush()?;
     tmp.as_file().sync_all()?;
 
-    if let Some(perms) = original_perms {
-        std::fs::set_permissions(tmp.path(), perms)?;
-    }
-
-    tmp.persist(path)?;
+    // Not `NamedTempFile::persist`: on Windows it cannot replace an open destination, which
+    // `std::fs::rename` can (#7586).
+    let staged = tmp.into_temp_path().keep()?;
+    original_perms
+        .map_or(Ok(()), |perms| std::fs::set_permissions(&staged, perms))
+        .and_then(|()| std::fs::rename(&staged, path))
+        .inspect_err(|_| {
+            if let Err(e) = std::fs::remove_file(&staged) {
+                tracing::debug!(error = %e, "staged config file not removed");
+            }
+        })?;
 
     Ok(())
 }
@@ -259,6 +268,44 @@ mod tests {
             !migrated.is_empty(),
             "migration should add content to an empty config"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn atomic_write_keeps_the_permissions_of_the_replaced_file() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "old").expect("write config");
+        // Not the 0600 a new temporary file gets.
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640))
+            .expect("set permissions");
+
+        atomic_write(&path, "new").expect("replace the config");
+
+        assert_eq!(std::fs::read_to_string(&path).expect("read config"), "new");
+        let mode = std::fs::metadata(&path)
+            .expect("metadata")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o640);
+    }
+
+    #[test]
+    fn atomic_write_removes_the_staged_file_when_the_rename_fails() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        // A file cannot be renamed over a directory that has an entry.
+        let path = dir.path().join("config.toml");
+        std::fs::create_dir_all(path.join("occupied")).expect("create the directory");
+
+        atomic_write(&path, "new").expect_err("the destination is a directory");
+
+        let left: Vec<_> = std::fs::read_dir(dir.path())
+            .expect("list the directory")
+            .map(|entry| entry.expect("entry").path())
+            .collect();
+        assert_eq!(left, [path]);
     }
 
     #[test]

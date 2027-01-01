@@ -2,9 +2,12 @@
 
 ## Supported Versions
 
+Only the latest minor release line receives security fixes. Upgrade to it before you report an issue that an older release shows.
+
 | Version | Supported |
 |---------|-----------|
-| 0.1.x | Yes |
+| Latest minor release line | Yes |
+| Older releases | No |
 
 ## Reporting a Vulnerability
 

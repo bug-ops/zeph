@@ -6625,6 +6625,7 @@ dependencies = [
 name = "zeph-worktree"
 version = "0.26.0"
 dependencies = [
+ "dunce",
  "parking_lot 0.13.0",
  "thiserror 2.0.28",
  "tokio",

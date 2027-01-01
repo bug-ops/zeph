@@ -1612,9 +1612,7 @@ mod tests {
         }
 
         async fn acquire_refresh_guard(&self) -> Result<Option<CredentialRefreshGuard>, AuthError> {
-            Err(AuthError::CredentialStoreError(
-                "run `zeph vault migrate-pq`".into(),
-            ))
+            Err(AuthError::CredentialStoreError("read-only".into()))
         }
     }
 
@@ -1653,7 +1651,7 @@ mod tests {
 
         let error = connect_read_only(&server, Arc::default()).await;
 
-        assert!(error.chain_message().contains("migrate-pq"), "{error:?}");
+        assert!(error.chain_message().contains("read-only"), "{error:?}");
         assert_eq!(token_requests(&server).await, 0);
     }
 
@@ -1683,7 +1681,7 @@ mod tests {
             ),
             "{error:?}"
         );
-        assert!(error.chain_message().contains("migrate-pq"), "{error:?}");
+        assert!(error.chain_message().contains("read-only"), "{error:?}");
         assert_eq!(token_requests(&server).await, 0);
     }
 

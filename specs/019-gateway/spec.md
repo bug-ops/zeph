@@ -118,7 +118,7 @@ POST /webhook
 
 - `--init`'s Prometheus step, which auto-enables `[gateway]` as a side effect, now discloses that
   this also opens the `POST /webhook` endpoint and prints `zeph vault set ZEPH_GATEWAY_TOKEN
-  <token>` instructions — the wizard never prompts for the raw token itself; it is resolved from
+  --stdin < secret-file` instructions — the wizard never prompts for the raw token itself; it is resolved from
   the age vault at startup like other vault-only secrets (#6487).
 - `zeph doctor` has a `gateway.auth` check that flags `[gateway] enabled = true` with no
   resolvable `auth_token` before a real launch attempt (#6487).

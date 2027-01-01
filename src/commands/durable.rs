@@ -15,7 +15,7 @@ use anyhow::Context as _;
 use crate::bootstrap::load_config_or_default;
 use zeph_core::config::{Config, DurableConfig};
 use zeph_core::durable::XChaCha20Poly1305Cipher;
-use zeph_core::vault::AgeVaultProvider;
+use zeph_core::vault::{AgeVaultError, AgeVaultProvider};
 use zeph_durable::{CancelOutcome, ExecutionId, Journal, LocalBackend};
 
 use crate::cli::DurableCommand;
@@ -306,14 +306,15 @@ pub(crate) struct HwmKeys {
 ///
 /// # Errors
 ///
-/// Returns an error when `ZEPH_DURABLE_KEY` resolves but fails to decode, or a rotation window is
-/// declared but `ZEPH_DURABLE_KEY_PREVIOUS` cannot be resolved or decoded.
+/// Returns an error when the vault is not post-quantum, `ZEPH_DURABLE_KEY` resolves but fails to
+/// decode, or a rotation window is declared but `ZEPH_DURABLE_KEY_PREVIOUS` cannot be resolved or
+/// decoded.
 pub(crate) fn load_write_hwm_key(
     config: &Config,
     key_path: &Path,
     vault_path: &Path,
 ) -> anyhow::Result<HwmKeys> {
-    let Ok(provider) = AgeVaultProvider::load(key_path, vault_path) else {
+    let Some(provider) = load_vault_if_usable(key_path, vault_path)? else {
         return Ok(HwmKeys::default());
     };
     let Some(key) = provider.get(CURRENT_KEY_VAULT_NAME) else {
@@ -353,20 +354,43 @@ pub(crate) fn load_write_hwm_key(
     Ok(HwmKeys { current, previous })
 }
 
+/// The vault at these paths, or `None` when it cannot be loaded.
+///
+/// # Errors
+///
+/// Returns [`AgeVaultError::NotPostQuantum`] instead of `None`: such a vault exists and holds
+/// keys, so reading it as absent would drop them unnoticed (#7526).
+fn load_vault_if_usable(
+    key_path: &Path,
+    vault_path: &Path,
+) -> Result<Option<AgeVaultProvider>, AgeVaultError> {
+    match AgeVaultProvider::load(key_path, vault_path) {
+        Ok(provider) => Ok(Some(provider)),
+        Err(e @ AgeVaultError::NotPostQuantum) => Err(e),
+        Err(_) => Ok(None),
+    }
+}
+
 /// Resolve the vault-sealed durable integrity marker + grandfather set (issue #6449) to attach
 /// on a durable *write* path, mirroring [`load_write_hwm_key`]'s vault-load shape.
 ///
 /// Returns `(false, {})` when the vault is unreachable: an unsealed backend is the safe default
 /// (migration posture unchanged), never a hard-fail of bootstrap.
+///
+/// # Errors
+///
+/// Returns an error when the vault is not post-quantum.
 pub(crate) fn load_integrity_seal(
     _config: &Config,
     key_path: &Path,
     vault_path: &Path,
-) -> (bool, std::collections::HashSet<zeph_durable::ExecutionId>) {
-    let Ok(provider) = AgeVaultProvider::load(key_path, vault_path) else {
-        return (false, std::collections::HashSet::new());
+) -> anyhow::Result<(bool, std::collections::HashSet<zeph_durable::ExecutionId>)> {
+    let Some(provider) = load_vault_if_usable(key_path, vault_path)? else {
+        return Ok((false, std::collections::HashSet::new()));
     };
-    zeph_core::anchor_store::load_durable_integrity_seal(&provider)
+    Ok(zeph_core::anchor_store::load_durable_integrity_seal(
+        &provider,
+    ))
 }
 
 /// Resolve the AEAD payload cipher to attach on a durable *write* path when
@@ -767,13 +791,6 @@ async fn handle_seal_integrity(
     key_path: &Path,
     vault_path: &Path,
 ) -> anyhow::Result<()> {
-    if !dry_run && key_path.exists() && vault_path.exists() {
-        // A read-only vault cannot record the seal, so fail before the journal is opened.
-        AgeVaultProvider::load(key_path, vault_path)
-            .map_err(|e| anyhow::anyhow!("failed to load vault: {e}"))?
-            .ensure_writable()?;
-    }
-
     let Some(backend) = open_backend(config, false, key_path, vault_path).await? else {
         anyhow::bail!("no durable journal found; nothing to seal");
     };
@@ -920,10 +937,6 @@ async fn handle_rotate_key(
     }
     let mut provider = AgeVaultProvider::load(key_path, vault_path)
         .map_err(|e| anyhow::anyhow!("failed to load vault: {e}"))?;
-    if !opts.dry_run {
-        // Both paths write the config before the vault, so a read-only vault must fail here.
-        provider.ensure_writable()?;
-    }
 
     // Partial-state (XOR) detector — MANDATORY, before any write. See the doc comment above.
     let window_declared = config.durable.previous_key_id.is_some();
@@ -1221,9 +1234,7 @@ async fn handle_drop_previous(
 
     write_durable_config_fields(config_file, config.durable.key_id, None)?;
 
-    provider
-        .remove_secret_mut(PREVIOUS_KEY_VAULT_NAME)
-        .map_err(|e| anyhow::anyhow!("failed to remove previous key from vault: {e}"))?;
+    provider.remove_secret_mut(PREVIOUS_KEY_VAULT_NAME);
     provider
         .save()
         .map_err(|e| anyhow::anyhow!("failed to save vault: {e}"))?;
@@ -1583,7 +1594,7 @@ mod tests {
         let url = resolve_durable_db_url(&config);
         std::fs::write(&url, []).unwrap();
 
-        let vault_dir = zeph_core::vault::default_vault_dir();
+        let vault_dir = dir.path();
         let backend = open_backend(
             &config,
             true,
@@ -1956,15 +1967,11 @@ mod tests {
         path
     }
 
-    /// #7290: a read-only vault is refused before the config or the journal is touched.
+    /// #7526: a classical vault is refused before the config or the vault is rewritten.
     #[tokio::test]
-    async fn key_commands_on_a_read_only_vault_change_nothing() {
+    async fn key_commands_on_a_classical_vault_change_nothing() {
         let dir = tempfile::tempdir().unwrap();
-        let secrets = format!(
-            r#"{{"{CURRENT_KEY_VAULT_NAME}":"{}"}}"#,
-            zeph_core::durable::generate_durable_key_b64()
-        );
-        let (key_path, vault_path) = crate::tests::classical_vault(dir.path(), &secrets);
+        let (key_path, vault_path) = crate::tests::classical_vault(dir.path());
         let config_path = write_config_toml(dir.path());
         let read =
             || [&config_path, &key_path, &vault_path].map(|path| std::fs::read(path).unwrap());
@@ -2011,7 +2018,7 @@ mod tests {
 
         let exec = ExecutionId::new();
         {
-            let vault_dir = zeph_core::vault::default_vault_dir();
+            let vault_dir = dir.path();
             let backend = open_backend(
                 &config,
                 false,
@@ -2033,8 +2040,8 @@ mod tests {
             },
             Some(&config_path),
             None,
-            None,
-            None,
+            Some(&dir.path().join("vault-key.txt")),
+            Some(&dir.path().join("secrets.age")),
         )
         .await;
         assert!(
@@ -2042,7 +2049,7 @@ mod tests {
             "canceling a running execution must succeed: {result:?}"
         );
 
-        let vault_dir = zeph_core::vault::default_vault_dir();
+        let vault_dir = dir.path();
         let backend = open_backend(
             &config,
             false,
@@ -2068,8 +2075,8 @@ mod tests {
             },
             Some(&config_path),
             None,
-            None,
-            None,
+            Some(&dir.path().join("vault-key.txt")),
+            Some(&dir.path().join("secrets.age")),
         )
         .await;
         assert!(
@@ -2089,7 +2096,7 @@ mod tests {
 
         let exec = ExecutionId::new();
         {
-            let vault_dir = zeph_core::vault::default_vault_dir();
+            let vault_dir = dir.path();
             let backend = open_backend(
                 &config,
                 false,
@@ -2113,8 +2120,8 @@ mod tests {
             },
             Some(&config_path),
             None,
-            None,
-            None,
+            Some(&dir.path().join("vault-key.txt")),
+            Some(&dir.path().join("secrets.age")),
         )
         .await;
         assert!(
@@ -2342,6 +2349,22 @@ mod tests {
         );
     }
 
+    /// #7526: a classical vault holds keys, so ignoring it would drop them unnoticed.
+    #[test]
+    fn write_path_loaders_refuse_a_classical_vault() {
+        let dir = tempfile::tempdir().unwrap();
+        let (key_path, vault_path) = crate::tests::classical_vault(dir.path());
+
+        let config = Config::default();
+        for error in [
+            load_write_hwm_key(&config, &key_path, &vault_path).err(),
+            load_integrity_seal(&config, &key_path, &vault_path).err(),
+        ] {
+            let error = error.expect("a classical vault must not read as an absent one");
+            assert!(error.to_string().contains("migrate-pq"), "{error}");
+        }
+    }
+
     #[expect(
         unsafe_code,
         reason = "load_integrity_seal_respects_explicit_override_path_not_default_vault_dir the test uses Edition 2024 environment mutation inside a controlled test fixture"
@@ -2373,7 +2396,7 @@ mod tests {
 
         let config = Config::default();
 
-        let (sealed, _grandfather) = load_integrity_seal(
+        let seal = load_integrity_seal(
             &config,
             &override_dir.path().join("vault-key.txt"),
             &override_dir.path().join("secrets.age"),
@@ -2387,7 +2410,7 @@ mod tests {
         }
 
         assert!(
-            sealed,
+            seal.is_ok_and(|(sealed, _)| sealed),
             "load_integrity_seal must resolve the seal marker from the explicit override path, \
              not default_vault_dir() (#6548)"
         );

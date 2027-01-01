@@ -9,6 +9,8 @@
 # Blanket bump from nextest's 100ms default to tolerate process-teardown
 # latency under concurrent load (see #5617).
 leak-timeout = "500ms"
+# Fail a hung test after 5 minutes instead of waiting for it forever (#7571).
+slow-timeout = { period = "60s", terminate-after = 5 }
 
 [[profile.default.overrides]]
 # tokio::task::spawn_blocking worker-thread teardown can outlast the default
@@ -24,6 +26,8 @@ default-filter = "all()"
 # Integration tests are largely I/O-bound (testcontainers, network).
 # Running more threads than vCPUs improves throughput while waiting on containers.
 test-threads = 8
+# Longer than the default: a cold container image pull counts against the test.
+slow-timeout = { period = "60s", terminate-after = 10 }
 
 [[profile.ci.overrides]]
 # Integration tests pull container images and hit transient network issues
@@ -71,11 +75,8 @@ test-threads = 8
 # Blanket bump from nextest's 100ms default to tolerate process-teardown
 # latency under concurrent load (see #5617).
 leak-timeout = "500ms"
-
-[[profile.ci-partition.overrides]]
-# Warn (but don't fail) if any test exceeds 30s — surfaces slow tests early.
-filter = "all()"
-slow-timeout = { period = "30s" }
+# Warn at 30s to surface slow tests early; terminate a hung one after 3 minutes (#7571).
+slow-timeout = { period = "30s", terminate-after = 6 }
 
 [[profile.ci-partition.overrides]]
 # tokio::task::spawn_blocking worker-thread teardown can outlast the default

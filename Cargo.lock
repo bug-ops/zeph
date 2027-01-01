@@ -10883,7 +10883,6 @@ dependencies = [
 name = "zeph"
 version = "0.26.0"
 dependencies = [
- "age",
  "agent-client-protocol",
  "anyhow",
  "async-trait",
@@ -10900,6 +10899,7 @@ dependencies = [
  "http-body-util",
  "insta",
  "metrics",
+ "nix 0.32.0",
  "opentelemetry",
  "opentelemetry-otlp",
  "opentelemetry_sdk",
@@ -11884,6 +11884,7 @@ dependencies = [
 name = "zeph-worktree"
 version = "0.26.0"
 dependencies = [
+ "dunce",
  "parking_lot 0.13.0",
  "tempfile",
  "thiserror 2.0.28",

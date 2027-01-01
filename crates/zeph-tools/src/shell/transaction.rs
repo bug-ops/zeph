@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Andrei G <bug-ops>
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+use std::cmp::Reverse;
 use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader, Read, Seek};
 use std::iter::Peekable;
@@ -11,7 +12,7 @@ use globset::GlobMatcher;
 
 use super::walk::{
     Directory, Origin, SimpleCommand, Word, expand_tilde, is_command_prefix, is_redirection_file,
-    is_word_break, read_ansi_c, read_quoted, simple_commands,
+    is_word_break, literal_path, read_ansi_c, read_quoted, simple_commands,
 };
 use crate::file::{join_normalized, normalize_path};
 
@@ -331,11 +332,16 @@ impl SnapshotEntry {
 
     /// Delete what the command created at `original`, if anything.
     fn remove(&self) -> std::io::Result<()> {
-        if self.original.symlink_metadata().is_err() {
+        let Ok(found) = self.original.symlink_metadata() else {
             return Ok(());
-        }
+        };
         self.ensure_same_parent()?;
-        std::fs::remove_file(&self.original)
+        if found.is_dir() {
+            // Never recursive: what the snapshot did not capture is not its to delete.
+            std::fs::remove_dir(&self.original)
+        } else {
+            std::fs::remove_file(&self.original)
+        }
     }
 }
 
@@ -512,7 +518,10 @@ impl TransactionSnapshot {
         let mut failed_count = 0usize;
         let mut first_error: Option<std::io::Error> = None;
 
-        for entry in &self.entries {
+        // Deepest first, so that a directory the command made is empty when its turn comes.
+        let mut entries: Vec<&SnapshotEntry> = self.entries.iter().collect();
+        entries.sort_by_key(|entry| Reverse(entry.original.components().count()));
+        for entry in entries {
             let result =
                 match &entry.kind {
                     EntryKind::Existing {
@@ -570,8 +579,6 @@ fn file_name(path: &Path) -> String {
 // it may write to the filesystem and a snapshot should be taken.
 // A false positive costs more than a copy: a rollback writes every captured file back.
 const WRITE_INDICATORS: &[&str] = &[
-    ">",
-    ">>",
     "tee ",
     "mv ",
     "cp ",
@@ -588,11 +595,21 @@ const WRITE_INDICATORS: &[&str] = &[
 
 /// Returns true if `command` likely performs a write operation.
 ///
-/// A command named by [`collect_written_words`] counts whether or not a keyword matches it, so
-/// that the snapshot is never skipped for a file the parser would have captured.
+/// A redirection counts when its target may be a file: a descriptor copy and a target under
+/// `/dev` write none. A command named by [`collect_written_words`] counts whether or not a
+/// keyword matches it, so that the snapshot is never skipped for a file the parser would have
+/// captured.
 pub(crate) fn is_write_command(command: &str) -> bool {
     let lower = command.to_lowercase();
     if WRITE_INDICATORS.iter().any(|ind| lower.contains(ind)) {
+        return true;
+    }
+    let reaches_a_file =
+        |target: &String| !super::is_device_path(&normalize_path(Path::new(target)));
+    if extract_redirection_targets(command)
+        .iter()
+        .any(reaches_a_file)
+    {
         return true;
     }
     let mut written = Vec::new();
@@ -768,6 +785,9 @@ fn checkout_files(args: &[Word]) -> Vec<&Word> {
     if let Some(at) = args.iter().position(|a| a.text == "--") {
         return args.iter().skip(at + 1).collect();
     }
+    // A side of a conflict is checked out of paths only, so no operand is a ref then.
+    let sides = ["--ours", "--theirs", "-2", "-3"];
+    let paths_only = args.iter().any(|a| sides.contains(&a.text.as_str()));
     // Without `--` only the first operand, or what `-b` creates from, names a branch as likely
     // as a file.
     let creates = args
@@ -777,9 +797,80 @@ fn checkout_files(args: &[Word]) -> Vec<&Word> {
         .filter(|a| !a.text.starts_with('-'))
         .skip(1)
         .enumerate()
-        .filter(|(at, w)| !((creates || *at == 0) && w.expands && w.text.contains('$')))
+        .filter(|(at, w)| {
+            paths_only || !((creates || *at == 0) && w.expands && w.text.contains('$'))
+        })
         .map(|(_, w)| w)
         .collect()
+}
+
+/// What `git` with `arguments` writes, as the operands after its subcommand name it.
+fn git_written_words(arguments: &[Word]) -> Vec<&Word> {
+    let Some((subcommand, rest)) = git_subcommand(arguments) else {
+        return Vec::new();
+    };
+    // From the subcommand on.
+    let from = arguments.get(arguments.len().saturating_sub(rest.len() + 1)..);
+    let from = from.unwrap_or_default();
+    match subcommand {
+        "checkout" => checkout_files(from),
+        "restore" => operands_without_values(from, &["-s", "--source"])
+            .skip(1)
+            .collect(),
+        "rm" | "mv" => rest.iter().filter(|a| !a.text.starts_with('-')).collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Where the operands that `words` write are resolved when they run in `directory`.
+///
+/// `git` reads them from where `-C` leads and, with `--work-tree`, from there or from the work
+/// tree, depending on whether the former lies in the latter.
+fn operand_directory(words: &[Word], directory: &Directory, home: Option<&Path>) -> Directory {
+    let mut found = directory.clone();
+    let Some((command, arguments)) = command_and_arguments(words) else {
+        return found;
+    };
+    if super::cmd_basename(&command.text) != "git" {
+        return found;
+    }
+    let Some((_, rest)) = git_subcommand(arguments) else {
+        return found;
+    };
+    let after = |from: &Directory, to: Operand<'_>| {
+        from.after_cd(literal_path(to.name, to.expands, to.tilde, home).as_deref())
+    };
+    let mut work_tree = None;
+    let mut global = arguments
+        .iter()
+        .take(arguments.len().saturating_sub(rest.len() + 1));
+    while let Some(option) = global.next() {
+        match option.text.as_str() {
+            "-C" => {
+                let value = global.next().filter(|value| !value.text.is_empty());
+                if let Some(value) = value {
+                    found = after(&found, Operand::from(value));
+                }
+            }
+            "--work-tree" => work_tree = global.next().map(Operand::from),
+            text if GIT_VALUE_OPTIONS.contains(&text) => {
+                global.next();
+            }
+            text => {
+                if let Some(name) = text.strip_prefix("--work-tree=") {
+                    work_tree = Some(Operand {
+                        name,
+                        expands: option.expands,
+                        tilde: false,
+                    });
+                }
+            }
+        }
+    }
+    match work_tree {
+        Some(tree) => found.union(&after(&found, tree)),
+        None => found,
+    }
 }
 
 /// The files that the command `name` writes, as its arguments name them; none when it only
@@ -800,14 +891,7 @@ fn written_operands<'a>(name: &str, args: &'a [Word]) -> Vec<Operand<'a>> {
             operands.next_back().into_iter().collect()
         }
         "sed" | "perl" if edits_in_place(name, args) => edited_files(name, args),
-        "git" => match operands.next().map(|w| w.text.as_str()) {
-            Some("checkout") => checkout_files(args),
-            Some("restore") => operands_without_values(args, &["-s", "--source"])
-                .skip(1)
-                .collect(),
-            Some("rm" | "mv") => operands.collect(),
-            _ => Vec::new(),
-        },
+        "git" => git_written_words(args),
         // `dd` names its files as `key=value` operands, and `if=` is only read.
         "dd" => {
             return operands
@@ -860,11 +944,18 @@ const READERS: &[&str] = &[
     "yq",
     "[",
     "[[",
+    "ack",
+    "ag",
+    "alias",
     "basename",
+    "break",
     "case",
     "cat",
     "cd",
+    "cksum",
+    "cloc",
     "cmp",
+    "continue",
     "cut",
     "declare",
     "df",
@@ -873,67 +964,197 @@ const READERS: &[&str] = &[
     "du",
     "echo",
     "egrep",
+    "exa",
+    "exit",
     "export",
+    "eza",
     "false",
     "fgrep",
     "file",
     "for",
+    "getopts",
     "grep",
     "head",
+    "kill",
     "less",
+    "let",
     "local",
     "ls",
+    "lsd",
+    "lsof",
+    "mapfile",
+    "md5",
     "md5sum",
     "mkdir",
     "more",
+    "nl",
+    "od",
     "popd",
     "printf",
     "pushd",
+    "read",
+    "readarray",
     "readlink",
     "readonly",
     "realpath",
+    "return",
     "rg",
     "sed",
     "select",
+    "set",
+    "sha1sum",
     "sha256sum",
+    "sha512sum",
     "shasum",
+    "shift",
+    "sleep",
     "sort",
     "stat",
+    "tac",
     "tail",
     "test",
+    "tokei",
     "tree",
     "true",
     "type",
+    "uname",
     "uniq",
+    "unset",
+    "wait",
     "wc",
     "which",
 ];
 
-/// [`accounts_for_directories`] for the arguments of `git`.
-fn git_accounts_for_directories(arguments: &[Word]) -> bool {
-    let mut rest = arguments.iter().map(|a| a.text.as_str());
-    let subcommand = loop {
-        match rest.next() {
-            // These take a value, which is not the subcommand.
-            Some("-c" | "-C") => {
+/// The global options of `git` that take the next argument as their value.
+const GIT_VALUE_OPTIONS: &[&str] = &[
+    "-C",
+    "-c",
+    "--attr-source",
+    "--config-env",
+    "--git-dir",
+    "--namespace",
+    "--work-tree",
+];
+
+/// The subcommand of `git` with `arguments`, and the arguments that follow it.
+fn git_subcommand(arguments: &[Word]) -> Option<(&str, &[Word])> {
+    let mut rest = arguments.iter().enumerate();
+    while let Some((at, argument)) = rest.next() {
+        match argument.text.as_str() {
+            option if GIT_VALUE_OPTIONS.contains(&option) => {
                 rest.next();
             }
-            Some(option) if option.starts_with('-') => {}
-            other => break other,
+            option if option.starts_with('-') => {}
+            subcommand => return Some((subcommand, arguments.get(at + 1..)?)),
         }
+    }
+    None
+}
+
+/// What follows `git clean`.
+struct CleanArguments<'a> {
+    /// It only lists what it would delete.
+    dry_run: bool,
+    pathspecs: Vec<&'a Word>,
+}
+
+/// Read `arguments` as the option parser of git does: the value of `-e` is no option, `--`
+/// ends them, and the last of two opposite ones wins.
+fn clean_arguments(arguments: &[Word]) -> CleanArguments<'_> {
+    let mut found = CleanArguments {
+        dry_run: false,
+        pathspecs: Vec::new(),
     };
+    let mut rest = arguments.iter();
+    while let Some(argument) = rest.next() {
+        match argument.text.as_str() {
+            "--" => found.pathspecs.extend(rest.by_ref()),
+            "--dry-run" => found.dry_run = true,
+            long if long.starts_with("--no-d") => found.dry_run = false,
+            long if long.len() > 2 && "--exclude".starts_with(long) => {
+                rest.next();
+            }
+            long if long.starts_with("--") => {}
+            option if option.len() > 1 && option.starts_with('-') => {
+                let mut flags = option.chars().skip(1);
+                while let Some(flag) = flags.next() {
+                    match flag {
+                        'n' => found.dry_run = true,
+                        // The rest of the cluster is the pattern, or else the next argument is.
+                        'e' => {
+                            if flags.next().is_none() {
+                                rest.next();
+                            }
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => found.pathspecs.push(argument),
+        }
+    }
+    found
+}
+
+/// [`accounts_for_directories`] for the arguments of `git`.
+fn git_accounts_for_directories(arguments: &[Word]) -> bool {
+    let found = git_subcommand(arguments);
+    let subcommand = found.map(|(subcommand, _)| subcommand);
+    if let Some(("clean", rest)) = found {
+        return clean_arguments(rest).dry_run;
+    }
     match subcommand {
         Some(
-            "add" | "blame" | "branch" | "commit" | "describe" | "diff" | "fetch" | "grep" | "log"
-            | "ls-files" | "push" | "rev-list" | "rev-parse" | "show" | "status",
+            "add" | "blame" | "branch" | "check-ignore" | "commit" | "describe" | "diff" | "fetch"
+            | "grep" | "log" | "ls-files" | "ls-tree" | "push" | "rev-list" | "rev-parse"
+            | "shortlog" | "show" | "status",
         ) => true,
-        // What these write is read only when no option value stands before the subcommand.
+        // A directory that a global option names stays reported, as not all that these do in
+        // it is named by their operands.
         Some("checkout" | "restore" | "rm" | "mv") => {
             let seen = arguments.iter().find(|a| !a.text.starts_with('-'));
             seen.map(|a| a.text.as_str()) == subcommand
         }
         _ => false,
     }
+}
+
+/// Commands that `find` may run on what it finds without changing it.
+const INERT_ACTIONS: &[&str] = &[
+    "cat",
+    "cksum",
+    "egrep",
+    "fgrep",
+    "grep",
+    "head",
+    "ls",
+    "md5",
+    "md5sum",
+    "od",
+    "sha1sum",
+    "sha256sum",
+    "sha512sum",
+    "shasum",
+    "stat",
+    "tail",
+    "wc",
+];
+
+/// Whether an action of `find` with `arguments` may change a file.
+fn find_may_change(arguments: &[Word]) -> bool {
+    arguments.iter().enumerate().any(|(at, argument)| {
+        let action = argument.text.as_str();
+        if action.starts_with("-exec") || action.starts_with("-ok") {
+            !arguments
+                .get(at + 1)
+                .is_some_and(|command| INERT_ACTIONS.contains(&super::cmd_basename(&command.text)))
+        } else {
+            ["-delete", "-fprint", "-fls"]
+                .iter()
+                .any(|writes| action.starts_with(writes))
+        }
+    })
 }
 
 /// Whether a directory named by `words` is left as it is, or is reported by what the command is
@@ -946,13 +1167,179 @@ fn accounts_for_directories(words: &[Word]) -> bool {
         name if WRITES_DESTINATION.contains(&name) => !arguments.iter().any(names_target_directory),
         name if READERS.contains(&name) || WRITES_OPERANDS.contains(&name) => true,
         "dd" => true,
-        "find" => !arguments.iter().any(|a| {
-            ["-delete", "-exec", "-ok", "-fprint", "-fls"]
-                .iter()
-                .any(|action| a.text.starts_with(action))
-        }),
+        "find" => !find_may_change(arguments),
         "git" => git_accounts_for_directories(arguments),
         _ => false,
+    }
+}
+
+/// Tools whose operands are targets and goals rather than paths.
+const TARGET_RUNNERS: &[&str] = &["gmake", "gradle", "gradlew", "just", "make", "mvn", "ninja"];
+
+/// Tools whose first operand names a subcommand, not a file.
+const SUBCOMMAND_TOOLS: &[&str] = &[
+    "bazel",
+    "brew",
+    "bun",
+    "cargo",
+    "deno",
+    "docker",
+    "dotnet",
+    "flutter",
+    "gh",
+    "go",
+    "hatch",
+    "helm",
+    "kubectl",
+    "mix",
+    "npm",
+    "pip",
+    "pip3",
+    "pnpm",
+    "podman",
+    "poetry",
+    "rustup",
+    "swift",
+    "terraform",
+    "uv",
+    "yarn",
+    "zig",
+];
+
+fn is_operand(word: &Word) -> bool {
+    !word.text.starts_with(['-', '+'])
+}
+
+/// The directories that `find` with `arguments` starts at, as it names them.
+fn find_start_points(arguments: &[Word]) -> impl Iterator<Item = &Word> {
+    arguments
+        .iter()
+        .skip_while(|a| matches!(a.text.as_str(), "-H" | "-L" | "-P") || a.text.starts_with("-O"))
+        .take_while(|a| !a.text.starts_with(['-', '!', '(']))
+}
+
+/// The arguments of `words` that name a directory by a bare word, if one of that name exists.
+fn bare_directory_operands(words: &[Word]) -> Vec<&Word> {
+    let Some((command, arguments)) = command_and_arguments(words) else {
+        return Vec::new();
+    };
+    match super::cmd_basename(&command.text) {
+        name if TARGET_RUNNERS.contains(&name) => Vec::new(),
+        "git" => git_subcommand(arguments).map_or_else(Vec::new, |(_, rest)| {
+            rest.iter().filter(|a| is_operand(a)).collect()
+        }),
+        name if SUBCOMMAND_TOOLS.contains(&name) => {
+            let mut operands = arguments.iter().filter(|a| is_operand(a));
+            // What `run` is followed by names a script or an image.
+            if operands.next().is_some_and(|sub| sub.text == "run") {
+                operands.next();
+            }
+            operands.collect()
+        }
+        _ => arguments.iter().filter(|a| is_operand(a)).collect(),
+    }
+}
+
+/// The directory that `word` of `command` names joined to its option, such as `-Csub` of `tar`
+/// and `make`, `-dsub` of `unzip`, and `--directory=sub` of any command.
+fn joined_directory<'a>(command: &str, word: &'a str) -> Option<&'a str> {
+    if let Some((option, value)) = word.split_once('=') {
+        // Long options may be abbreviated.
+        let named = option.starts_with("--dir") && "--directory".starts_with(option);
+        return named.then_some(value);
+    }
+    let flag = match command {
+        "bsdtar" | "gmake" | "gtar" | "make" | "tar" => 'C',
+        "unzip" => 'd',
+        _ => return None,
+    };
+    let cluster = word
+        .strip_prefix('-')
+        .filter(|rest| !rest.starts_with('-'))?;
+    let (_, value) = cluster.split_once(flag)?;
+    (!value.is_empty()).then_some(value)
+}
+
+/// How a command known to delete reads one of its targets.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Target {
+    Path,
+    /// Git matches it as a pattern, so it may name more than the path it looks like.
+    Pathspec,
+}
+
+/// What a command that is known to delete is given to delete.
+struct Destruction<'a> {
+    targets: Vec<(Operand<'a>, Target)>,
+    /// It deletes in the run directory without naming it.
+    unnamed: bool,
+    /// A file that a target names may be deleted or rewritten, not only read.
+    changes_files: bool,
+}
+
+/// What `find` with an action, `git clean` and `rsync --delete` may delete; `None` for any other
+/// command.
+fn destruction(words: &[Word]) -> Option<Destruction<'_>> {
+    let (command, arguments) = command_and_arguments(words)?;
+    let path = |operand| (operand, Target::Path);
+    match super::cmd_basename(&command.text) {
+        "find" if !accounts_for_directories(words) => {
+            let targets: Vec<_> = find_start_points(arguments)
+                .map(Operand::from)
+                .map(path)
+                .collect();
+            Some(Destruction {
+                unnamed: targets.is_empty(),
+                changes_files: true,
+                targets,
+            })
+        }
+        "git" => {
+            let ("clean", rest) = git_subcommand(arguments)? else {
+                return None;
+            };
+            let clean = clean_arguments(rest);
+            if clean.dry_run {
+                return None;
+            }
+            // `-C` and `--work-tree` name a directory that is cleaned.
+            let global = arguments.len().saturating_sub(rest.len() + 1);
+            let mut targets: Vec<_> = arguments
+                .iter()
+                .take(global)
+                .zip(arguments.iter().skip(1))
+                .filter(|(option, _)| matches!(option.text.as_str(), "-C" | "--work-tree"))
+                .map(|(_, value)| path(Operand::from(value)))
+                .collect();
+            let joined = arguments.iter().take(global).filter_map(|option| {
+                let name = option.text.strip_prefix("--work-tree=")?;
+                Some(path(Operand {
+                    name,
+                    expands: option.expands,
+                    tilde: false,
+                }))
+            });
+            targets.extend(joined);
+            let unnamed = targets.is_empty() && clean.pathspecs.is_empty();
+            let pathspecs = clean.pathspecs.iter().copied().map(Operand::from);
+            targets.extend(pathspecs.map(|operand| (operand, Target::Pathspec)));
+            Some(Destruction {
+                targets,
+                unnamed,
+                changes_files: true,
+            })
+        }
+        "rsync" if arguments.iter().any(|a| a.text.starts_with("--del")) => Some(Destruction {
+            targets: arguments
+                .iter()
+                .filter(|a| is_operand(a))
+                .map(Operand::from)
+                .map(path)
+                .collect(),
+            unnamed: false,
+            changes_files: false,
+        }),
+        _ => None,
     }
 }
 
@@ -979,6 +1366,8 @@ pub(crate) enum Gap {
     UnresolvedParent,
     /// A link is captured neither as itself nor as the file it leads to.
     SymbolicLink,
+    /// A `git clean` pathspec that names no file or directory as written.
+    Pathspec,
 }
 
 impl std::fmt::Display for Gap {
@@ -991,6 +1380,7 @@ impl std::fmt::Display for Gap {
             Self::Expanded => "the shell expands it",
             Self::UnresolvedParent => "`..` does not follow a plain directory",
             Self::SymbolicLink => "it is a symbolic link",
+            Self::Pathspec => "it is a pathspec that may match other files",
         })
     }
 }
@@ -1010,6 +1400,9 @@ pub(crate) struct AffectedPaths {
     pub uncovered: Vec<(String, Gap)>,
     /// A part of the command was not read.
     pub skipped_script: bool,
+    /// The command may change a directory, or delete something its text does not tell, which
+    /// makes it a write command even when no keyword and no written operand says so.
+    pub directory_at_risk: bool,
 }
 
 /// Bytes of resolved paths that the relative names of one command may stand for, in all.
@@ -1114,6 +1507,7 @@ struct Found {
     bare: BTreeSet<PathBuf>,
     written: BTreeSet<PathBuf>,
     uncovered: BTreeSet<(String, Gap)>,
+    directory_at_risk: bool,
 }
 
 impl Found {
@@ -1144,8 +1538,9 @@ impl Found {
                 }
             }
         }
+        let directory = operand_directory(&command.words, &command.directory, targets.home);
         for operand in written_words(&command.words) {
-            match targets.written(operand, &command.directory) {
+            match targets.written(operand, &directory) {
                 Ok(paths) => {
                     // A link to a directory is left to the link check.
                     let is_directory =
@@ -1166,6 +1561,77 @@ impl Found {
         }
     }
 
+    /// Something a rollback cannot put back, which alone makes the command a write command.
+    fn report_at_risk(&mut self, name: &str, gap: Gap) {
+        self.uncovered.insert((name.to_owned(), gap));
+        self.directory_at_risk = true;
+    }
+
+    /// The directories that a command which may change them names by a bare word.
+    ///
+    /// Only directories: a bare word that names a file is never captured here.
+    fn add_directories_at_risk(
+        &mut self,
+        words: &[Word],
+        directory: &Directory,
+        targets: &mut Targets<'_>,
+    ) {
+        for word in bare_directory_operands(words) {
+            let paths = targets.mentioned(&word.text, directory);
+            if paths.iter().any(|path| path.is_dir()) {
+                self.report_at_risk(&word.text, Gap::Directory);
+            }
+        }
+    }
+
+    /// What a command known to delete is given: its files are captured, and all else that it
+    /// may delete is reported, also when the text does not tell what that is.
+    fn add_destroyed(
+        &mut self,
+        destruction: &Destruction<'_>,
+        directory: &Directory,
+        targets: &mut Targets<'_>,
+    ) {
+        let here = Operand {
+            name: ".",
+            expands: false,
+            tilde: false,
+        };
+        let unnamed = destruction.unnamed.then_some((here, Target::Path));
+        for (operand, target) in destruction.targets.iter().copied().chain(unnamed) {
+            let pathspec = target == Target::Pathspec;
+            // Git reads these itself, however the shell quoted them.
+            let pattern = pathspec
+                && !operand.expands
+                && (operand.name.starts_with(':') || operand.name.contains(['*', '?', '[']));
+            let found = if pattern {
+                Err(Gap::Pathspec)
+            } else {
+                targets.written(operand, directory)
+            };
+            let paths = match found {
+                Ok(paths) => paths,
+                Err(gap) => {
+                    self.report_at_risk(operand.name, gap);
+                    continue;
+                }
+            };
+            if paths.iter().any(|path| path.is_dir()) {
+                self.report_at_risk(operand.name, Gap::Directory);
+                continue;
+            }
+            let is_file = |path: &PathBuf| path.symlink_metadata().is_ok_and(|meta| meta.is_file());
+            let files: Vec<_> = paths.iter().filter(|path| is_file(path)).cloned().collect();
+            if destruction.changes_files && !files.is_empty() {
+                self.add_bare(&files);
+                self.written.extend(files);
+                self.directory_at_risk = true;
+            } else if pathspec && !paths.is_empty() {
+                self.report_at_risk(operand.name, Gap::Pathspec);
+            }
+        }
+    }
+
     /// Path-like words, the redirections inside quoted text, and what a here-document that is
     /// only data or a command in a guessed directory seems to write: captured when they can be.
     ///
@@ -1177,26 +1643,49 @@ impl Found {
                 let paths = targets.mentioned(&redirection.target.text, directory);
                 self.add_redirected(&paths);
             }
+            let written = operand_directory(&command.words, directory, targets.home);
             for operand in written_words(&command.words) {
-                let paths = targets.mentioned(operand.name, directory);
+                let paths = targets.mentioned(operand.name, &written);
                 self.add_bare(&paths);
             }
         }
-        let accounted = command.origin == Origin::Data || accounts_for_directories(&command.words);
+        let data = command.origin == Origin::Data;
+        let destruction = (!data).then(|| destruction(&command.words)).flatten();
+        if let Some(destruction) = &destruction {
+            // Not the guessed directory: what cannot be told is reported.
+            self.add_destroyed(destruction, &command.directory, targets);
+        }
+        // The words of an array are data, unless they are a command known to delete.
+        let accounted = data
+            || (command.array_literal && destruction.is_none())
+            || accounts_for_directories(&command.words);
+        if !accounted && destruction.is_none() {
+            self.add_directories_at_risk(&command.words, directory, targets);
+        }
         let redirected = command.redirections.iter().map(|r| &r.target);
         let mut previous = "";
+        let name = command_and_arguments(&command.words)
+            .map_or("", |(name, _)| super::cmd_basename(&name.text));
         let words = command.words.iter().map(|word| {
-            // `tar -C dir` and `find .` name a directory without making it look like a path.
-            let bare_directory =
-                !accounted && (matches!(previous, "-C" | "--directory") || word.text == ".");
+            // `tar -C dir`, `tar -Cdir` and `find .` name a directory without making it look
+            // like a path.
+            let joined = (!accounted)
+                .then(|| joined_directory(name, &word.text))
+                .flatten();
+            let bare_directory = !accounted
+                && (joined.is_some()
+                    || matches!(previous, "-C" | "--directory")
+                    || word.text == ".");
             previous = &word.text;
-            (word, accounted, bare_directory)
+            let text = joined.unwrap_or(&word.text);
+            (word, text, accounted, bare_directory)
         });
         // A redirection cannot write to a directory.
-        for (word, accounted, bare_directory) in
-            words.chain(redirected.clone().map(|word| (word, true, false)))
-        {
-            let token = word.text.trim_end_matches([';', '&', '|']);
+        let redirections = redirected
+            .clone()
+            .map(|word| (word, word.text.as_str(), true, false));
+        for (word, text, accounted, bare_directory) in words.chain(redirections) {
+            let token = text.trim_end_matches([';', '&', '|']);
             let home = targets.home.filter(|_| word.tilde);
             let under_home = expand_tilde(token, home);
             if under_home.is_some() || bare_directory || super::is_path_like(token) {
@@ -1207,7 +1696,7 @@ impl Found {
                 let (directories, files): (Vec<_>, Vec<_>) =
                     paths.into_iter().partition(|path| path.is_dir());
                 if !accounted && !directories.is_empty() {
-                    self.uncovered.insert((token.to_owned(), Gap::Directory));
+                    self.report_at_risk(token, Gap::Directory);
                 }
                 self.named.extend(files);
             }
@@ -1261,6 +1750,7 @@ pub(crate) fn affected_paths(
         written: found.written.into_iter().collect(),
         uncovered: found.uncovered.into_iter().collect(),
         skipped_script: walked.skipped_script,
+        directory_at_risk: found.directory_at_risk,
     }
 }
 
@@ -1552,6 +2042,277 @@ mod tests {
 
             assert_eq!(std::fs::read_to_string(&file).unwrap(), "changed");
         }
+    }
+
+    /// #7620: a global option before the subcommand does not hide what `git` writes, and `-C`
+    /// or `--work-tree` says where it writes.
+    #[test]
+    fn git_writes_are_read_behind_global_options() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir(root.join("sub")).unwrap();
+        std::fs::write(root.join("f"), b"x").unwrap();
+        std::fs::write(root.join("sub/f"), b"x").unwrap();
+
+        for (command, file) in [
+            ("git -c core.quotepath=off rm -qf f", "f"),
+            ("git -c k=v checkout -- f", "f"),
+            ("git -C . rm -qf f", "f"),
+            ("git -C . checkout --theirs f", "f"),
+            ("git -C sub rm -qf f", "sub/f"),
+            ("git -C sub restore f", "sub/f"),
+            ("git -C . -C sub mv f g", "sub/f"),
+            ("git --no-pager -c a=b -C sub checkout -- f", "sub/f"),
+            ("git --work-tree=sub checkout -- f", "sub/f"),
+            ("git --work-tree sub checkout -- f", "sub/f"),
+        ] {
+            let affected = affected_paths(command, &root, None, &[]);
+
+            let captured: Vec<_> = affected.bare.iter().chain(&affected.written).collect();
+            assert!(
+                captured.contains(&&root.join(file)),
+                "{command}: {captured:?}"
+            );
+            assert!(is_write_command(command), "{command}");
+        }
+        for command in ["git -C \"$D\" rm f", "git --work-tree=\"$D\" rm f"] {
+            let affected = affected_paths(command, &root, None, &[]);
+
+            assert!(
+                affected
+                    .uncovered
+                    .contains(&("f".to_owned(), Gap::UnknownDirectory)),
+                "{command}: {:?}",
+                affected.uncovered
+            );
+        }
+    }
+
+    /// #7568: a command known to only read does not put the directory it names at risk.
+    #[test]
+    fn readers_do_not_put_a_named_directory_at_risk() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir(root.join("sub")).unwrap();
+        let at_risk = |command: &str| affected_paths(command, &root, None, &[]).directory_at_risk;
+
+        for command in [
+            "uname ./sub",
+            "ls ./sub",
+            "eza ./sub",
+            "tokei ./sub",
+            "ag pattern ./sub",
+            "lsof +D ./sub",
+            "git --git-dir ./sub log",
+            "git --work-tree ./sub status",
+            "git ls-tree HEAD ./sub",
+            "git check-ignore ./sub",
+            "git shortlog -- ./sub",
+        ] {
+            assert!(!at_risk(command), "{command}");
+        }
+        for command in [
+            "pytest ./sub",
+            "git --work-tree ./sub checkout .",
+            "git --git-dir ./sub clean -fd ./sub",
+        ] {
+            assert!(at_risk(command), "{command}");
+        }
+    }
+
+    /// #7568: a bare word that names a directory counts, and so does an implicit run directory.
+    #[test]
+    fn bare_and_implicit_directories_are_at_risk() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        for name in ["sub", "test", "build", "docs"] {
+            std::fs::create_dir(root.join(name)).unwrap();
+        }
+        std::fs::write(root.join("f"), b"x").unwrap();
+        let at_risk = |command: &str| affected_paths(command, &root, None, &[]).directory_at_risk;
+
+        for command in [
+            "find sub -delete",
+            "find -delete",
+            "find -L sub -exec rm {} +",
+            "find f -exec unlink {} +",
+            "find sub -exec sed -i s/a/b/ {} +",
+            "find sub -exec cat {} + -delete",
+            "find sub -exec grep x {} + -exec rm {} +",
+            "find sub -exec \"$C\" {} +",
+            "find sub -execdir sh -c x ';'",
+            "git --attr-source HEAD clean -fd",
+            "git --config-env a.b=HOME clean -fd",
+            "git clean -fdq",
+            "git clean -fdq sub",
+            "git clean -fdx -e target",
+            "git clean -fde target --",
+            "git clean -fd -enode_modules",
+            "git clean -fdenode",
+            "git clean -fd -ebin",
+            "git clean -fd -e -n",
+            "git clean -fd --exclude -n",
+            "git clean -fd --excl -n",
+            "tar -Csub -xf a.tar",
+            "tar -xCsub -f a.tar",
+            "tar --dir=sub -xf a.tar",
+            "gmake -sCsub",
+            "git clean -fd -- -n",
+            "git clean -n --no-dry-run -fd",
+            "files=($(mytool sub))",
+            "cmd=(find sub -delete); \"${cmd[@]}\"",
+            "cd \"$X\" && git clean -fd",
+            "cd \"$X\" && find . -delete",
+            "rsync -a --delete empty/ sub",
+            "unzip -o a.zip -d sub",
+            "rmdir sub",
+            "sudo mytool sub",
+            "docker cp box:/x sub",
+            "npm exec clean sub",
+        ] {
+            assert!(at_risk(command), "{command}");
+        }
+        for command in [
+            "cargo test",
+            "cargo +nightly build",
+            "npm run build",
+            "yarn build",
+            "make docs",
+            "gradle build",
+            "swift build",
+            "deno test",
+            "git clean -n",
+            "git clean -ndx sub",
+            "git clean --dry-run",
+            "git switch main",
+            "find . -name sub",
+            "find sub -type f",
+            "tar -Cmissing -xf a.tar",
+            "make -j4 --jobs=sub",
+            "grep --directory=sub x",
+            "find . -exec grep -l x {} +",
+            "find sub -exec cat {} ';'",
+            "find . -type f -exec wc -l {} + -execdir head {} +",
+            "while read -r sub; do :; done",
+            "unset build; shift; return",
+            "echo sub test",
+            "mytool --name=sub",
+            "mytool \"$X\"",
+            "cd \"$X\" && mytool sub",
+            "find \"$D\" -type f",
+            "git clean -n \"$D\"",
+            "git clean -nfd :/",
+            "rsync -a \"$S\" elsewhere",
+            "dirs=(sub test); echo ok",
+            "arr=(docs build); ls",
+            "x+=(sub ./sub)",
+            "declare -a d=(\n  sub # docs\n  test\n)",
+        ] {
+            assert!(!at_risk(command), "{command}");
+        }
+        let scope = build_scope_matchers(&["other/**".to_owned()]);
+        let excluded = affected_paths("git clean -fd", &root, None, &scope);
+        assert!(!excluded.directory_at_risk);
+    }
+
+    /// #7568: `git clean` deletes the bare file it names, so the file is captured.
+    #[test]
+    fn a_file_that_git_clean_names_is_captured() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::write(root.join("f"), b"x").unwrap();
+
+        let affected = affected_paths("git clean -f f", &root, None, &[]);
+
+        assert!(affected.directory_at_risk);
+        assert_eq!(affected.bare, [root.join("f")]);
+        assert_eq!(affected.uncovered, []);
+    }
+
+    /// #7568: an action of `find` may delete or rewrite the bare file it starts at, so the
+    /// file is captured.
+    #[test]
+    fn a_file_that_a_find_action_starts_at_is_captured() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::write(root.join("f"), b"x").unwrap();
+
+        for command in [
+            "find f -delete",
+            "find f -exec unlink {} +",
+            "find f -execdir rm {} ';'",
+            "find f -ok rm {} ';'",
+        ] {
+            let affected = affected_paths(command, &root, None, &[]);
+
+            assert!(affected.directory_at_risk, "{command}");
+            assert_eq!(affected.bare, [root.join("f")], "{command}");
+            assert_eq!(affected.uncovered, [], "{command}");
+        }
+    }
+
+    /// #7568: the value of `--work-tree=` is a directory that `git clean` cleans.
+    #[test]
+    fn git_clean_reports_the_work_tree_given_with_an_equals_sign() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir(root.join("sub")).unwrap();
+        std::fs::write(root.join("f"), b"x").unwrap();
+
+        for (command, name, gap) in [
+            ("git --work-tree=sub clean -fd f", "sub", Gap::Directory),
+            ("git --work-tree=\"$W\" clean -fd f", "$W", Gap::Expanded),
+        ] {
+            let affected = affected_paths(command, &root, None, &[]);
+
+            assert_eq!(affected.uncovered, [(name.to_owned(), gap)], "{command}");
+        }
+    }
+
+    /// #7564: with a side of a conflict chosen, every operand of `git checkout` is a path.
+    #[test]
+    fn checkout_of_one_side_takes_every_operand_for_a_path() {
+        for flag in ["--theirs", "--ours", "-2", "-3"] {
+            let command = format!("git checkout {flag} \"$F\"");
+
+            let affected = affected_paths(&command, Path::new("/w"), None, &[]);
+
+            assert!(
+                matches!(affected.uncovered[..], [(_, Gap::Expanded)]),
+                "{command}: {:?}",
+                affected.uncovered
+            );
+        }
+    }
+
+    /// #7566: a directory made at a new path is removed after what was captured in it.
+    #[test]
+    fn rollback_removes_directories_made_at_new_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("out");
+        let inner = out.join("f");
+        let snapshot = TransactionSnapshot::capture(&[out.clone(), inner.clone()], 0).unwrap();
+        std::fs::create_dir(&out).unwrap();
+        std::fs::write(&inner, b"made").unwrap();
+
+        let report = snapshot.rollback().unwrap();
+
+        assert_eq!(report.deleted_count, 2);
+        assert!(!out.exists());
+    }
+
+    #[test]
+    fn rollback_keeps_a_new_directory_that_holds_uncaptured_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("out");
+        let snapshot = TransactionSnapshot::capture(std::slice::from_ref(&out), 0).unwrap();
+        std::fs::create_dir(&out).unwrap();
+        std::fs::write(out.join("f"), b"made").unwrap();
+
+        let error = snapshot.rollback().unwrap_err();
+
+        assert_eq!(error.failed_count, 1);
+        assert!(out.join("f").exists());
     }
 
     /// #7529: a `$'...'` string is read with its escapes, in quoted text and in a target.

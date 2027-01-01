@@ -56,7 +56,7 @@ To set the token:
 
 **Option 1: Store in age vault** (recommended):
 ```bash
-zeph vault set ZEPH_GATEWAY_TOKEN "your-secret-token"
+zeph vault set ZEPH_GATEWAY_TOKEN --stdin < gateway-token.txt
 ```
 
 **Option 2: Environment variable** (dev only):

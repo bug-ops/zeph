@@ -465,7 +465,7 @@ mod tests {
         let cancel = tokio_util::sync::CancellationToken::new();
         let sched_supervisor = zeph_common::TaskSupervisor::new(cancel);
 
-        let vault_dir = zeph_core::vault::default_vault_dir();
+        let vault_dir = dir.path();
         let adapter = build_durable_adapter(
             &config,
             &sched_supervisor,

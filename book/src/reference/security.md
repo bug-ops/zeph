@@ -12,11 +12,17 @@ New vaults use the post-quantum hybrid age recipient (ML-KEM-768 + X25519), so a
 
 ```bash
 zeph vault init                        # generate keypair + empty vault
-zeph vault set ZEPH_CLAUDE_API_KEY sk-ant-...
-zeph vault set ZEPH_TELEGRAM_TOKEN 123456:ABC...
+zeph vault set ZEPH_CLAUDE_API_KEY --stdin < claude-key.txt
+zeph vault set ZEPH_TELEGRAM_TOKEN --stdin < telegram-token.txt
 zeph vault list                        # show stored keys
 zeph vault get ZEPH_CLAUDE_API_KEY     # retrieve a value
 zeph vault rm ZEPH_CLAUDE_API_KEY      # remove a key
+```
+
+`vault set KEY --stdin` reads the secret from a file or a pipe, so it does not land in the shell history or the process list. Restrict the permissions of a secret file and delete it after the import. To type a secret without a file:
+
+```bash
+read -rs SECRET && printf '%s' "$SECRET" | zeph vault set ZEPH_CLAUDE_API_KEY --stdin; unset SECRET
 ```
 
 Enable the vault backend in config:
@@ -32,30 +38,31 @@ Every non-empty line of the key file that is not a `#` comment must be an age id
 
 ### Upgrading a Classical Vault
 
-A vault created by an earlier release uses classical X25519. It can still be read, but it is read-only: changing a secret fails, and so do the OAuth login and token refresh of MCP servers, with an error naming `zeph vault migrate-pq`. Zeph logs a warning when it loads such a vault, and `zeph doctor` reports it in the `vault.key_wrap` check. To upgrade it:
+A vault created before release 0.26 uses classical X25519, and this release cannot open it: commands that need the vault fail with an error naming `zeph vault migrate-pq`, and `zeph doctor` reports it as failed in the `vault.key_wrap` check. The same applies to a vault that another tool additionally encrypted to a classical or SSH recipient. Convert it with a 0.26 release, which still has the command:
 
 1. Stop every running agent. A secret written during the migration can be lost.
 2. Back up the key file and the vault.
-3. Run the migration:
+3. With Zeph 0.26, run the migration:
 
    ```bash
    zeph vault migrate-pq
    ```
 
-4. Rotate your secrets. Old copies of the vault stay readable with the classical key.
+4. Upgrade Zeph.
+5. Rotate your secrets. Old copies of the vault stay readable with the classical key.
 
-The command adds a new post-quantum identity to the key file and keeps the old one, so earlier backups stay readable. It drops recipients that other tools added to the vault, and it prints `Vault is already post-quantum.` when there is nothing to do.
+The migration keeps the old X25519 identity in the key file, so that 0.26 can still read earlier backups. This release ignores that line and cannot open those backups.
 
 > [!WARNING]
-> Releases without post-quantum support cannot read a new or migrated vault. Upgrade every host that shares the vault before you migrate. Zeph never migrates a vault on its own.
+> Releases before 0.26 cannot read a post-quantum vault. Upgrade every host that shares the vault before you migrate.
 
 ### Custom Secrets
 
 Beyond built-in provider keys, you can store arbitrary secrets for skill authentication using the `ZEPH_SECRET_` prefix:
 
 ```bash
-zeph vault set ZEPH_SECRET_GITHUB_TOKEN ghp_yourtokenhere
-zeph vault set ZEPH_SECRET_STRIPE_KEY sk_live_...
+zeph vault set ZEPH_SECRET_GITHUB_TOKEN --stdin < github-token.txt
+zeph vault set ZEPH_SECRET_STRIPE_KEY --stdin < stripe-key.txt
 ```
 
 Skills declare which secrets they require via `x-requires-secrets` in their frontmatter. Skills with unsatisfied secrets are excluded from the prompt automatically — they will not be matched or executed until the secret is available.

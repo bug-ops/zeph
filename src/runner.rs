@@ -784,12 +784,19 @@ async fn resume_session_sink_fallback(
 /// than aborting startup, since the primary command dispatch (which may not even touch
 /// transcripts/sessions, e.g. `zeph vault`) must not be blocked by it.
 fn configure_history_integrity(key_path: &std::path::Path, vault_path: &std::path::Path) {
-    let Ok(provider) = zeph_core::vault::AgeVaultProvider::load(key_path, vault_path) else {
-        tracing::debug!(
-            "history-chain integrity: vault not yet initialized; transcript/session log \
-             chaining disabled for this run"
-        );
-        return;
+    let provider = match zeph_core::vault::AgeVaultProvider::load(key_path, vault_path) {
+        Ok(provider) => provider,
+        Err(e @ zeph_core::vault::AgeVaultError::NotPostQuantum) => {
+            tracing::warn!(error = %e, "history-chain integrity disabled for this run");
+            return;
+        }
+        Err(_) => {
+            tracing::debug!(
+                "history-chain integrity: vault not yet initialized; transcript/session log \
+                 chaining disabled for this run"
+            );
+            return;
+        }
     };
 
     match zeph_core::history_integrity::resolve_key_ring_sync(
@@ -3474,7 +3481,7 @@ async fn run_session(
                 config,
                 &vault_key_path,
                 &vault_secrets_path,
-            );
+            )?;
             agent.with_durable_orchestration(
                 config.durable.clone(),
                 durable_url,
@@ -3514,7 +3521,7 @@ async fn run_session(
                 config,
                 &vault_key_path,
                 &vault_secrets_path,
-            );
+            )?;
             agent.with_durable_agent_turns(
                 config.durable.clone(),
                 durable_url,

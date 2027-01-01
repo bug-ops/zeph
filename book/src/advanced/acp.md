@@ -268,9 +268,9 @@ Zeph advertises `sessionCapabilities.options`, so a client can list and preselec
 { "method": "session/options", "params": { "cwd": "/path/to/project" } }
 ```
 
-The response holds the `modes` and `configOptions` a session would start with. The query creates no session and connects to no MCP server. An unknown `sessionId` returns `-32002` (resource not found).
+The response holds the `modes` and `configOptions` a session would start with, or, for an existing `sessionId`, those it has or would get back from `session/load` and `session/resume`. The query creates no session and connects to no MCP server. An unknown `sessionId` returns `-32002` (resource not found).
 
-`session/new`, `session/load`, `session/resume` and `session/fork` accept initial values in `configOptions`, applied in order. An entry with an unknown `configId` or a value the option does not accept is ignored; two entries with the same `configId` reject the request with `-32602`. The response always reports the values the session has.
+`session/load`, `session/resume` and `session/fork` restore the model, temperature, thinking and auto-approve settings of the stored or source session; `session/new` starts from the configured defaults. All four accept initial values in `configOptions`, applied in order. An entry with an unknown `configId` or a value the option does not accept is ignored; two entries with the same `configId` reject the request with `-32602`. The response always reports the values the session has.
 
 ### Session Deletion
 
@@ -693,7 +693,7 @@ default_temperature_preset = "balanced"  # "precise", "balanced", or "creative" 
 - `balanced` (0.7): Default/medium variance — good for general-purpose reasoning.
 - `creative` (1.0): Maximum variance — for brainstorming and exploratory tasks.
 
-The preset is applied to the session's effective LLM provider at session creation and can be changed mid-session via `set_session_config_option`.
+The preset is applied to the session's effective LLM provider at session creation and can be changed mid-session via `set_session_config_option`. A session served by [routing](#routing-and-model-selection) takes it only once a model is selected.
 
 ## Extension notifications
 
@@ -752,7 +752,13 @@ available_models = [
 
 The part before the first `:` is the `name` of a `[[llm.providers]]` entry. The rest is the model that entry runs. Any provider kind that `/provider` can switch to works here.
 
-The IDE presents these as selectable options, and a new session starts on the first one. With an empty list, Zeph builds one key per provider entry, the default entry (`default = true`) first, with its configured model; cached model lists add further keys (refresh them with `/model refresh`). Embedding entries (`embed = true`) are left out, except when that entry is also the default one.
+The IDE presents these as selectable options. With `[llm] routing` unset or `none`, a new session starts on the first one. With an empty list, Zeph builds one key per provider entry, the default entry (`default = true`) first, with its configured model; cached model lists add further keys (refresh them with `/model refresh`). Embedding entries (`embed = true`) are left out, except when that entry is also the default one.
+
+### Routing and model selection
+
+With `[llm] routing` set to anything but `none`, a new session is served by the router, and stays so until you select a model in the IDE or with `/model`. While no model is selected, the `model` option shows `Auto (routing)` (value `auto`) as current and no `temperature` option is offered. Select any listed model, the first one included, to pin it.
+
+Once a model is selected, `auto` is no longer offered and there is no way back to routing in that session; start a new session instead. `session/load` and `session/resume` restore the selected model. A session saved by an earlier release has the first advertised model stored, so it stays on that model.
 
 Keys from older releases used the provider type (`claude:...`). `zeph migrate-config --in-place` rewrites them to the name of the first entry of that type.
 

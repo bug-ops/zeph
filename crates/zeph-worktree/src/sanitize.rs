@@ -68,6 +68,10 @@ pub fn validate_branch_component(s: &str) -> Result<(), WorktreeError> {
 /// that the final `canonicalize` does not fail on a not-yet-existing
 /// worktree root.
 ///
+/// The returned path is canonical but, on Windows, not in the `\\?\` form wherever the plain
+/// form names the same directory: `git` takes no `\\?\` path and never prints one, so its
+/// worktree list could not be matched against such a root.
+///
 /// # Errors
 ///
 /// - [`WorktreeError::RootOutsideRepo`] if the path escapes the repository.
@@ -113,7 +117,7 @@ pub fn canonicalize_root(root: &Path, repo_root: &Path) -> Result<PathBuf, Workt
         return Err(WorktreeError::RootOutsideRepo(canonical_root));
     }
 
-    Ok(canonical_root)
+    Ok(dunce::simplified(&canonical_root).to_path_buf())
 }
 
 /// Walks up from `path` until an existing directory or file is found.
@@ -188,7 +192,7 @@ mod tests {
     fn root_inside_repo_is_ok() {
         let dir = tempfile::tempdir().unwrap();
         let repo = dir.path();
-        let canonical_repo = std::fs::canonicalize(repo).unwrap();
+        let canonical_repo = dunce::canonicalize(repo).unwrap();
         let result = canonicalize_root(std::path::Path::new("worktrees"), repo);
         assert!(result.is_ok(), "expected Ok, got: {result:?}");
         assert!(result.unwrap().starts_with(&canonical_repo));

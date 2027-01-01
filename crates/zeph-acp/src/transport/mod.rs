@@ -127,6 +127,8 @@ pub struct AcpServerConfig {
     pub provider_factory: Option<crate::agent::ProviderFactory>,
     /// Available model identifiers to advertise in `new_session` `config_options`.
     pub available_models: SharedAvailableModels,
+    /// What serves a session without a selected model (#7576).
+    pub session_default_model: crate::agent::SessionDefaultModel,
     /// Provider name + protocol pairs from `[[llm.providers]]`, advertised via `providers/list`.
     ///
     /// Vault-resolved API keys are never passed here — only the public routing identity.
@@ -197,6 +199,7 @@ impl Clone for AcpServerConfig {
             permission_file: self.permission_file.clone(),
             provider_factory: self.provider_factory.clone(),
             available_models: self.available_models.clone(),
+            session_default_model: self.session_default_model,
             #[cfg(feature = "unstable-llm-providers")]
             provider_names: self.provider_names.clone(),
             mcp_manager: self.mcp_manager.clone(),
@@ -230,6 +233,7 @@ impl Default for AcpServerConfig {
             permission_file: None,
             provider_factory: None,
             available_models: std::sync::Arc::new(parking_lot::RwLock::new(Vec::new())),
+            session_default_model: crate::agent::SessionDefaultModel::default(),
             #[cfg(feature = "unstable-llm-providers")]
             provider_names: Vec::new(),
             mcp_manager: None,

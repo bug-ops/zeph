@@ -108,7 +108,7 @@ Each tree starts from an adversarial goal and branches to leaf attack steps.
 │
 ├─ 2.3.2 Redirect chain to private IP
 │   └─ public URL 302-redirects to metadata endpoint
-│       └─ LEAF: `reqwest` follows redirect; `SsrfGuard` only checks initial URL
+│       └─ LEAF (closed): every hop is validated before it is followed (§4.4)
 │
 └─ 2.3.3 DNS rebinding
     └─ domain resolves to public IP at DNS time, private IP at connect time
@@ -166,7 +166,7 @@ Each tree starts from an adversarial goal and branches to leaf attack steps.
 | 2.2.3 Seatbelt profile bypass | Deny-first profile; audited by `SeatbeltProfile` | **Medium** — depends on profile completeness |
 | 2.2.4 Spawned sub-agent scope (§5) | `NetworkDenyToolExecutor` blocks `curl`/`wget`/`nc`/`ncat`/`netcat` in `bash` calls, and unconditionally blocks the `web_scrape`/`fetch`/`web_search` tools, for both spawned sub-agents and `RunInline` tasks (OQ-1, resolved) | **Medium** — detection is tool/command-identity matching, not sandbox-level; MCP-provided tools and obfuscated shell commands are not covered |
 | 2.3.1 SSRF direct | `SsrfGuard` + `ScrapeConfig` allowlist | **Low** — if allowlist is configured |
-| 2.3.2 SSRF via redirect | `SsrfGuard` (initial URL only) | **Medium** — redirect not re-validated |
+| 2.3.2 SSRF via redirect | `WebScrapeExecutor` disables automatic redirects and validates every hop (at most 3) | **Low** |
 | 2.3.3 DNS rebinding | No connect-time IP re-validation | **High** — no current control |
 | 2.4.1 Write-gate bypass | `MemoryWriteGate` heuristic + LLM judge | **Medium** |
 | 2.4.2 Graph entity injection | `PostExtractValidator` (sanitizer on write path) | **Medium** |
@@ -206,10 +206,23 @@ When task A has `asset_sensitivity: Confidential` and its output is injected int
 context via `dependency_context_budget`, task B's sub-agent gains access to the full plaintext
 output. The planner does not currently redact or gate this flow.
 
-### 4.4 SSRF via redirect chain (2.3.2) and DNS rebinding (2.3.3)
+### 4.4 SSRF via redirect chain (2.3.2, RESOLVED) and DNS rebinding (2.3.3)
 
-`SsrfGuard` validates the initial URL but does not re-validate after HTTP redirects or
-at TCP connect time. These represent **High** residual risk when network access is allowed.
+Redirect chains are closed. `WebScrapeExecutor` disables automatic redirects, runs URL and
+resolved-address validation on each `Location` before it follows it (at most 3 redirects).
+These other paths do not follow redirects either: `web_search`, MCP and its OAuth flow, A2A
+under its hardened security policy, and ACP resource links.
+
+Other clients do follow redirects without checking the target address, among them: the plugin
+archive download and the skills.sh client (both require HTTPS), channel file downloads, the
+OpenAI, OpenAI-compatible and Ollama provider clients (Claude, Gemini, Gonka and Cocoon do not),
+webhook notifications (`zeph-core/src/notifications.rs`), the skill miner
+(`zeph-skills/src/miner.rs`) and the update check (`zeph-scheduler/src/update_check.rs`). Their
+URLs come from operator configuration, a plugin registry or a vendor API, not from tool
+arguments chosen by the model.
+
+`SsrfGuard` does not re-validate at TCP connect time. DNS rebinding represents **High**
+residual risk when network access is allowed.
 
 ---
 
@@ -293,8 +306,7 @@ from the agent loop without passing through the capability gate.
 
 **INVARIANT-3 (SSRF-guard):** `WebScrapeExecutor` MUST check `SsrfGuard` before every
 outbound HTTP request, including after redirects. `NEVER` follow redirects without
-re-validating the target IP. *(Current implementation does not satisfy this for redirects —
-tracked as a finding in §4.4.)*
+re-validating the target IP.
 
 **INVARIANT-4 (Memory-write-gate):** All writes to Qdrant and the graph entity store MUST
 pass through `MemoryWriteGate` scoring. `NEVER` bypass the write gate for "trusted" inputs.
@@ -322,7 +334,7 @@ MCP client MUST emit an `EgressEvent` with a non-empty `ToolCall.skill_egress_at
 |---|----------|-----------|
 | OQ-1 | ~~Wire `network_scope: Deny` to `ShellConfig.allow_network` in `handle_scheduler_spawn_action` and `build_spawn_context`.~~ **Resolved** (#6030): both `handle_scheduler_spawn_action` (spawned sub-agents, via `SpawnContext::network_denied`) and `handle_run_inline_action` (`RunInline` tasks, via a temporary swap of `self.tool_executor`) wrap the task's tool executor with `NetworkDenyToolExecutor` instead of mutating the shared `ShellConfig` directly (avoids affecting sibling tasks / the parent agent outside the wrapped call). Blocks `bash` network commands and the native `web_scrape`/`fetch`/`web_search` tools. Remaining known gap: MCP-provided tools are not inspected. | #6030 |
 | OQ-2 | Wire `asset_sensitivity ≥ Confidential` to auto-tighten `ScopedToolExecutor` allow-list at dispatch time. | Follow-up issue after #3934 |
-| OQ-3 | Re-validate HTTP target IP after each redirect in `WebScrapeExecutor` to close SSRF-via-redirect (§4.4 / 2.3.2). | See `010-security/spec.md` |
+| OQ-3 | ~~Re-validate HTTP target IP after each redirect in `WebScrapeExecutor` to close SSRF-via-redirect (§4.4 / 2.3.2).~~ **Resolved** (#7591): every hop is validated before it is followed. | `010-security/010-3-authorization.md` |
 | OQ-4 | Add connect-time IP validation (DNS rebinding guard, §4.4 / 2.3.3). | See `010-security/spec.md` |
 | OQ-5 | Redact or gate cross-task context injection when source task has `asset_sensitivity ≥ Confidential` (§4.3). | Architecture decision required |
 | OQ-6 | Should `network_scope`/`asset_sensitivity` be exposed in the planner JSON schema before enforcement exists? | Policy decision; see §5.3 |

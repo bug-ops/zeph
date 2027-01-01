@@ -13,6 +13,7 @@ description = "Git worktree lifecycle management for Zeph subagents"
 readme = "README.md"
 
 [dependencies]
+dunce.workspace = true
 parking_lot.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["fs", "process", "sync"] }

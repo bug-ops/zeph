@@ -605,7 +605,7 @@ mod tests {
                     let (notify_tx, notify_rx) = tokio::sync::mpsc::channel(4);
                     let mut session = ZephAcpAgentState::make_session_entry(
                         io,
-                        "claude:opus".to_owned(),
+                        Some("claude:opus".to_owned()),
                         std::path::PathBuf::from("."),
                         Arc::default(),
                         crate::agent::SessionConfigSeed {

@@ -14,6 +14,17 @@ import os, pty, signal, sys, termios, time
 binary, home = sys.argv[1], sys.argv[2]
 signal.alarm(90)
 
+# Which thread takes SIGTERM is up to the kernel, so a prompt thread that takes it fails only
+# sometimes (#7587). Its mask says whether it can.
+def stop_signals_blocked(pid):
+    for tid in os.listdir("/proc/%d/task" % pid):
+        with open("/proc/%d/task/%s/status" % (pid, tid)) as status:
+            fields = dict(line.split(":", 1) for line in status)
+        if fields["Name"].strip() == "zeph-main":
+            mask = int(fields["SigBlk"], 16)
+            return all(mask & 1 << (s - 1) for s in (signal.SIGTERM, signal.SIGHUP))
+    return False
+
 def shell():
     child = os.fork()
     if child == 0:
@@ -34,6 +45,9 @@ def shell():
     else:
         os.kill(child, signal.SIGKILL)
         return "no prompt"
+    if sys.platform == "linux" and not stop_signals_blocked(child):
+        os.kill(child, signal.SIGKILL)
+        return "the prompt thread takes stop signals"
     os.kill(child, signal.SIGTSTP)
     os.waitpid(child, os.WUNTRACED)
     os.tcsetpgrp(0, os.getpgrp())

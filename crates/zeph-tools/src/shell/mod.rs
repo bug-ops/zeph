@@ -919,7 +919,14 @@ impl ShellExecutor {
                 filter_stats: per_block_stats,
                 envelope,
                 status: block_status,
-            } = self.execute_block(block, skip_confirm, &resolved).await?;
+            } = match self.execute_block(block, skip_confirm, &resolved).await {
+                Ok(result) => result,
+                // The earlier blocks have had their effects. A timeout ends with exit code 1.
+                Err(e) => {
+                    let earlier = (!outputs.is_empty()).then(|| outputs.join("\n\n"));
+                    return Err(warned(e, 1, earlier));
+                }
+            };
             // The envelope and the status come from the same block: the first failing one,
             // else the latest.
             let first_failure =
@@ -1158,7 +1165,7 @@ impl ShellExecutor {
         block: &str,
         resolved: &ResolvedContext,
     ) -> Result<(Option<TransactionSnapshot>, Option<String>), ToolError> {
-        if !(self.transactional || self.checkpoints_enabled) || !is_write_command(block) {
+        if !(self.transactional || self.checkpoints_enabled) {
             return Ok((None, None));
         }
         let cwd = &resolved.cwd;
@@ -1168,6 +1175,9 @@ impl ShellExecutor {
             resolved.env.get("HOME").map(std::path::Path::new),
             &self.transaction_scope_matchers,
         );
+        if !is_write_command(block) && !affected.directory_at_risk {
+            return Ok((None, None));
+        }
         let mut uncovered = self.rollback_gaps(&affected, cwd);
         if !uncovered.is_empty() {
             tracing::warn!(
@@ -2963,9 +2973,10 @@ fn not_covered_warning(entries: &[String]) -> Option<String> {
     (!entries.is_empty()).then(|| format!("[warn] not covered by rollback: {}", entries.join("; ")))
 }
 
-/// `error` carrying the snapshot warning, as a failed run has no output to hold it.
+/// `error` carrying `warning`, as a failed run has no output to hold it: the snapshot warning,
+/// or what earlier blocks printed.
 ///
-/// A cancelled run returns nothing to show.
+/// A cancelled run and a refusal that holds no free text are returned as they are.
 fn warned(error: ToolError, exit_code: i32, warning: Option<String>) -> ToolError {
     let Some(warning) = warning else {
         return error;
@@ -2985,6 +2996,9 @@ fn warned(error: ToolError, exit_code: i32, warning: Option<String>) -> ToolErro
             exit_code,
             category: error.category(),
             message: format!("{warning}\n{error}"),
+        },
+        ToolError::SnapshotFailed { reason } => ToolError::SnapshotFailed {
+            reason: format!("{warning}\n{reason}"),
         },
         other => other,
     }
@@ -3029,10 +3043,15 @@ fn has_traversal(path: &str) -> bool {
     path.split(['/', '\\']).any(|seg| seg == "..")
 }
 
+/// Whether `path` is under `/dev`, where a rollback has nothing to restore.
+fn is_device_path(path: &std::path::Path) -> bool {
+    // Shared memory under `/dev` holds real files.
+    path.starts_with("/dev") && !path.starts_with("/dev/shm")
+}
+
 /// Whether writing to `path` leaves nothing to restore: a device, a pipe or a socket.
 fn holds_nothing(path: &std::path::Path) -> bool {
-    // Shared memory under `/dev` holds real files.
-    if path.starts_with("/dev") && !path.starts_with("/dev/shm") {
+    if is_device_path(path) {
         return true;
     }
     path.symlink_metadata().is_ok_and(|meta| {
