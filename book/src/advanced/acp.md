@@ -1409,11 +1409,12 @@ The first matching row applies:
 
 | Case | `suggest`, `auto-edit` | `full-auto` |
 |------|------------------------|-------------|
+| The `command` of a `bash` call, or the `-c` script of a shell, is on the default command blocklist (`sudo`, `curl` and so on) | refused | refused |
 | The text may run a denied program | refused | refused |
 | `bash_stdin = "deny"` and the call writes to a terminal | refused | refused |
 | `[tools.bash]` has `default = "deny"`, and a program has no `allow` of its own or the text cannot be analysed | refused | refused |
 | Some program is denied and the text cannot be analysed (for example `eval "$X"`) | the client is asked | refused |
-| The call is on the default command blocklist (`sudo`, `curl` and so on) | stored decision or prompt | refused |
+| A blocklisted program is run in another way (named in `args` of `nice`, say), or terminal input is on the blocklist | stored decision or prompt | refused |
 | Terminal input is not one complete line of plain text, or the text is longer than 64 KiB, and nothing is denied | stored decision or prompt | the client is asked |
 
 With `default = "deny"`, wrappers and shells need an `allow` of their own too, and so does every word of terminal input that reads as a command.

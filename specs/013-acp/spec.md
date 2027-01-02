@@ -212,15 +212,16 @@ First match wins:
 
 | Case | `suggest` / `auto-edit` | `full-auto` |
 |---|---|---|
+| The `command` of a `bash` call, or the `-c` script of a shell, is on the default blocklist (checked before the gate) | refuse | refuse |
 | A program of the call is denied | refuse | refuse |
 | `bash_stdin = "deny"` and the call is terminal input | refuse | refuse |
 | `bash` is denied by default, and a program lacks its own `allow` or the text is incomplete | refuse | refuse |
 | A denied program exists and the text is incomplete | prompt | refuse |
-| The call is on the default blocklist | stored decision or prompt | refuse |
+| The gate finds a blocklisted program the earlier check missed, or terminal input is on the blocklist | stored decision or prompt | refuse |
 | The text is incomplete (terminal input that is not one plain line, or over 64 KiB) and no deny rule exists | stored decision or prompt | prompt |
 | None of these | stored decision or prompt | stored decision or run |
 
-- In the fourth row the text cannot be analysed, so the client is asked: a stored approval is not applied, except one bound to the exact content: a title with a content digest, or an "Allow always" given in this session for the same text of a shell interpreter call (`zeph_tools::SHELL_INTERPRETERS`) or of terminal input. A stored rejection still refuses
+- In the fifth row the text cannot be analysed, so the client is asked: a stored approval is not applied, except one bound to the exact content: a title with a content digest, or an "Allow always" given in this session for the same text of a shell interpreter call (`zeph_tools::SHELL_INTERPRETERS`) or of terminal input. A stored rejection still refuses
 - `write_file = "deny"` refuses by the stored-decision lookup, which precedes the level
 - MCP and local tools do not consult the gate, so neither levels nor deny rules govern them
 - **Permission file.** Values are `allow`, `deny` (or `reject`) and `ask` (no decision). A file that cannot be read, is over 1 MiB, does not parse, or holds an unknown key or value holds the session at `suggest` and is not written; the entries that can be read still apply
