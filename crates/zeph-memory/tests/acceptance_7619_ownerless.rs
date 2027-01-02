@@ -1,11 +1,10 @@
 // SPDX-FileCopyrightText: 2026 Andrei G <bug-ops>
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+#![cfg(all(feature = "sqlite", not(feature = "postgres")))]
 #![expect(clippy::expect_used, reason = "a failed fixture step fails the test")]
 
 //! Acceptance tests for #7619: a session without an owner never hands out a stored level.
-
-#![cfg(all(feature = "sqlite", not(feature = "postgres")))]
 
 use zeph_memory::store::{AcpSessionConfigSnapshot, SqliteStore};
 
