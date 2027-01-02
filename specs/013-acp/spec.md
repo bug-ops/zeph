@@ -51,6 +51,7 @@ related:
 | 1.22 | 2026-12-25 | developer | `both` serves one set of agent dependencies, so each MCP server starts once (#7382); the HTTP transport calibrates MCP trust (#7502); the HTTP listener outlasts the connection drain (#7504); sessions have no local shell (#7501); `bash_stdin` needs a client capability (#7505); between-turn messages are delivered (#7487); the session limit default is 4 (#7481); `_agent/mcp/add` and `_agent/mcp/remove` are served on stdio only; other connections start granted IDE MCP servers only. |
 | 1.23 | 2026-12-25 | developer | ACP sessions carry goal accounting: turns count against the active goal, which is re-read every turn, and the goal auto-check runs (#7523). |
 | 1.24 | 2026-12-27 | developer | SDK `~5.10.0` / schema 1.26.1: `session/options`, `sessionCapabilities.options` and initial `configOptions` (#7362); `PromptResponse.usage` removed upstream, per-call usage moved to the `token_usage` update. |
+| 1.25 | 2027-01-02 | developer | Auto-approve levels and deny rules are enforced in the permission gate, with a ceiling for network connections and a one-time reset of stored levels (#7619); title calls use the temperature preset (#7628); `auto` returns a session to routing (#7629); model changes send the full config option list (#7630). |
 
 > [!note] 2026-07 stale-body audit — resolved in v1.10
 > A 2026-07 audit found the top summary (line 22) and changelog table were updated for the 1.8
@@ -180,6 +181,55 @@ AcpPermissionGate (TOML-backed, SQLite-persisted)
 - Async request queue: async lookup with oneshot reply channels — agent blocked until user answers
 - Tool call lifecycle: `proposed → approved/denied → persisted → executed → result`
 
+### Auto-Approve Levels (#7619)
+
+The `auto_approve` config option of a session says which gated calls run without a prompt. The gate
+covers `write_file`, `bash` and `bash_stdin`; MCP tools and local tools do not ask it.
+
+| Level | Runs without a prompt |
+|---|---|
+| `suggest` (default) | nothing |
+| `auto-edit` | `write_file` |
+| `full-auto` | every gated call |
+
+- Order in `AcpPermissionGate::check_permission`: deny rules and the `full-auto` blocklist, then a stored "Allow always"/"Reject always" decision, then the level, then the IDE prompt
+- The gate shares the session's level, so a change applies to the next call
+- An approval given by the level is never cached or persisted
+- **Ceiling.** Sessions of `serve_stdio` may use every level. Sessions of `serve_connection` (HTTP and WebSocket) may use levels up to `[acp] network_auto_approve`: a higher level is not advertised, `session/set_config_option` refuses it, an initial option naming it is ignored, and an inherited one is lowered to the ceiling
+- `session/new` starts at `suggest`; sub-agents share the parent's executor and therefore its level; session modes do not change the level
+- Migration 121 resets every stored level to `suggest` once. A stored session without an owner reports `suggest`, and claiming it resets the stored value
+
+### Deny Rules (#7619)
+
+The gate applies the deny rules to `bash` and `bash_stdin` before the cache, at every level. `GatedCall` carries the text: the command followed by each argument shell-quoted, or the terminal input.
+
+- **Denied programs**: `deny` patterns under `bash`, `deny` patterns stored under the program's own name, and plain `deny` entries other than those naming a tool of the agent (`bash`, `read_file`, `web_scrape` and the like)
+- **Terminal input** is read with CR as a line end. Input that is not one complete line of printable text (no line end, a second line, a control character, a trailing continuation backslash, an unclosed quote) counts as incomplete text, and so does any text longer than 64 KiB, which is not read
+- **Blocklist at `full-auto`**: `DEFAULT_BLOCKED_COMMANDS` is matched against every command the text may run, with its words, so no prompt is needed for it to hold
+- **Programs of a call**: `zeph_tools::command_names` ([[006-tools/spec]]) plus the program the gate extracts
+
+First match wins:
+
+| Case | `suggest` / `auto-edit` | `full-auto` |
+|---|---|---|
+| A program of the call is denied | refuse | refuse |
+| `bash_stdin = "deny"` and the call is terminal input | refuse | refuse |
+| `bash` is denied by default, and a program lacks its own `allow` or the text is incomplete | refuse | refuse |
+| A denied program exists and the text is incomplete | prompt | refuse |
+| The call is on the default blocklist | stored decision or prompt | refuse |
+| The text is incomplete (terminal input that is not one plain line, or over 64 KiB) and no deny rule exists | stored decision or prompt | prompt |
+| None of these | stored decision or prompt | stored decision or run |
+
+- In the fourth row the text cannot be analysed, so the client is asked: a stored approval is not applied, except one bound to the exact content: a title with a content digest, or an "Allow always" given in this session for the same text of a shell interpreter call (`zeph_tools::SHELL_INTERPRETERS`) or of terminal input. A stored rejection still refuses
+- `write_file = "deny"` refuses by the stored-decision lookup, which precedes the level
+- MCP and local tools do not consult the gate, so neither levels nor deny rules govern them
+- **Permission file.** Values are `allow`, `deny` (or `reject`) and `ask` (no decision). A file that cannot be read, is over 1 MiB, does not parse, or holds an unknown key or value holds the session at `suggest` and is not written; the entries that can be read still apply
+- Saving keeps a tool's plain decision as `default` beside its patterns
+- **Best effort.** Reading a shell text cannot tell everything it runs. The deny rules and the blocklist are a guard rail, not a sandbox or a guarantee
+- Limits: what a script file, an alias, a startup-file function, another interpreter or an unknown wrapper runs is not seen. Extra names may refuse a harmless command (`command -v rm` with `rm` denied)
+
+**NEVER** let an auto-approve level run a call that a deny rule refuses.
+
 ### Shell Interpreter Permission Cache Identity (#6511, #6485)
 
 For ordinary binaries, the "Allow always"/"Reject always" cache key is the extracted
@@ -235,6 +285,7 @@ are available in PR4+:
 | `transport` | String | `"stdio"` | Transport: `stdio`, `http`, `ws`, `both` |
 | `additional_directories` | `Vec<String>` | `[]` | **Request-side allowlist.** Paths a client may pass in `sessionInit.additionalDirectories`. Paths not in this list are rejected at session start. This is NOT a protocol advertisement — it is a server-side gate. Field is unconditional (degated in the 0.14.0 bump; unaffected by the 1.0.1 schema-path migration). |
 | `auth_methods` | `Vec<String>` | `["agent"]` | Accepted authentication methods. MVP: only `"agent"` is valid. Unknown values are rejected at deserialization. |
+| `network_auto_approve` | String | `"suggest"` | Highest auto-approve level an HTTP or WebSocket client may use: `suggest`, `auto-edit`, `full-auto` (see Auto-Approve Levels). Config migration step 130 adds the commented key. |
 
 > **Changed in 0.14.0 bump**: `message_ids_enabled` is retained as a no-op field for config-schema
 > compatibility (read by `acp_commands.rs`). The `PromptRequest.message_id` and
@@ -634,6 +685,10 @@ Model switching is FULLY preserved via two stable paths:
 2. **`/model` slash command** — IDE/CLI convenience; switches through the same
    `switch_session_model` step, so the session's temperature preset is kept (#7464).
 
+Both paths send `config_option_update` with the full option list, because a model change can add
+or remove the `temperature` option (#7630). The session title call of a session with a selected
+model uses the same temperature preset as its turns (#7628).
+
 ### Model Keys and Default Provider (#7308, #7309)
 
 - Model keys, `[acp] available_models` included, are `{[[llm.providers]] name}:{model}`; the factory resolves the entry by name, so every provider kind is selectable
@@ -658,8 +713,8 @@ otherwise.
 - `FirstAdvertised`: the first advertised model is primed at session setup with the session's temperature preset
 - `AgentProvider`: no provider override is primed and no temperature preset is applied, so the spawner's router serves the session. The `zeph` binary gives ACP sessions no channel identity, so a channel `/provider` preference (`[session] provider_persistence`) is neither stored nor restored: it has no owner and would move other clients' sessions
 - A routed session keeps routing until a client selects a model (`config_id="model"` or `/model`)
-- Until then the `model` option offers the extra value `auto` ("Auto (routing)") as current, and no `temperature` option is advertised. A `temperature` change sent anyway is stored, not applied, and selects no model; the next selected model takes the stored preset
-- Selecting `auto` while routed is accepted and changes nothing. A selected model cannot be undone: `auto` is no longer advertised and is rejected, because the agent does not keep the provider the model replaced
+- The `model` option always offers the extra value `auto` ("Auto (routing)"). It is current until a model is selected, and no `temperature` option is advertised then. A `temperature` change sent anyway is stored, not applied, and selects no model; the next selected model takes the stored preset
+- Selecting `auto` (also `/model auto`, matched before the fuzzy match) returns the session to the provider the agent had before its first runtime swap (`PendingModelSwitch::Initial`), with the names, instruction files and generation overrides of that time; the stored temperature preset stays, and a `session_info_update` with `_meta.currentModel: null` clears the model a client shows (#7629)
 - The stored snapshot keeps "no model" as an empty string. Snapshots written before #7576 hold the first advertised model, so such a session stays on it after `session/load` or `session/resume`
 
 **NEVER** replace the router with a single provider in a routed session unless the client selects a model.
@@ -722,6 +777,9 @@ Additionally, an inherited `model` that is no longer present in the current
 `available_models_snapshot()` (e.g. removed from `[[llm.providers]]` since the source session was
 created) falls back to the default model (`default_model()`: the first advertised one, or none
 under routing) rather than handing the spawner a dangling model key.
+
+An inherited `auto_approve_level` above the connection's ceiling is lowered to it (#7619, see
+Auto-Approve Levels). A stored value that is not a level counts as `suggest`.
 
 ### Key Invariants
 

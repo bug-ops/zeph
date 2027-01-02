@@ -713,7 +713,8 @@ pub enum PendingModelSwitch {
         /// Model `provider` was built with.
         model: String,
     },
-    /// Return to the provider the agent had before its first swap of any kind.
+    /// Return to the provider the agent had before its first swap of any kind, with the names
+    /// and settings of that time. Does nothing when no swap happened.
     Initial,
 }
 
@@ -739,6 +740,32 @@ pub(crate) struct ProviderState {
     /// Resolved secrets and timeout settings needed to reconstruct providers at runtime.
     pub(crate) provider_config_snapshot: Option<ProviderConfigSnapshot>,
     pub(crate) runtime_overrides: RuntimeOverrides,
+    /// What the first runtime swap replaced; `None` until a swap happens.
+    pub(crate) initial: Option<Box<InitialProvider>>,
+}
+
+/// The provider an agent had before its first runtime swap, with the state that moves with it.
+#[derive(Debug, Clone)]
+pub(crate) struct InitialProvider {
+    pub(crate) provider: AnyProvider,
+    pub(crate) model_name: String,
+    pub(crate) active_provider_name: String,
+    pub(crate) server_compaction_active: bool,
+    pub(crate) extended_context: bool,
+    pub(crate) runtime_overrides: RuntimeOverrides,
+    /// Instruction provider kinds and explicit files.
+    pub(crate) instructions: Option<(Vec<zeph_config::ProviderKind>, Vec<PathBuf>)>,
+    /// `None` when no metrics channel is attached.
+    pub(crate) metrics: Option<InitialProviderMetrics>,
+}
+
+/// The provider fields of the metrics snapshot before the first runtime swap.
+#[derive(Debug, Clone)]
+pub(crate) struct InitialProviderMetrics {
+    pub(crate) provider_name: String,
+    pub(crate) model_name: String,
+    pub(crate) provider_temperature: Option<f32>,
+    pub(crate) provider_top_p: Option<f32>,
 }
 
 /// What runtime commands changed on the active provider, compared to its configured entry.
@@ -2022,6 +2049,7 @@ impl ProviderState {
             provider_pool: Vec::new(),
             provider_config_snapshot: None,
             runtime_overrides: RuntimeOverrides::default(),
+            initial: None,
         }
     }
 }

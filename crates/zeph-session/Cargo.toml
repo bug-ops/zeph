@@ -41,9 +41,6 @@ testcontainers = { workspace = true, features = ["aws-lc-rs", "watchdog"], optio
 [target.'cfg(windows)'.dependencies]
 testcontainers = { workspace = true, features = ["aws-lc-rs"], optional = true }
 
-[target.'cfg(unix)'.dependencies]
-rustix = { workspace = true, features = ["fs", "std"] }
-
 [dev-dependencies]
 serial_test.workspace = true
 tempfile.workspace = true

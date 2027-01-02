@@ -1167,15 +1167,24 @@ impl AcpAutoApproveLevel {
     /// Returns the ACP wire identifier (`"suggest"` | `"auto-edit"` | `"full-auto"`).
     #[must_use]
     pub fn as_str(self) -> &'static str {
-        todo!()
+        match self {
+            Self::Suggest => "suggest",
+            Self::AutoEdit => "auto-edit",
+            Self::FullAuto => "full-auto",
+        }
     }
 }
 
 impl std::str::FromStr for AcpAutoApproveLevel {
     type Err = ();
 
-    fn from_str(_s: &str) -> Result<Self, Self::Err> {
-        todo!()
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "suggest" => Ok(Self::Suggest),
+            "auto-edit" => Ok(Self::AutoEdit),
+            "full-auto" => Ok(Self::FullAuto),
+            _ => Err(()),
+        }
     }
 }
 

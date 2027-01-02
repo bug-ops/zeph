@@ -339,16 +339,21 @@ impl<C: Channel> Agent<C> {
             reload_state.explicit_files.push(path.clone());
         }
 
-        // Reload from disk. Clone fields to avoid borrow conflicts when passing to the function.
-        let base_dir = reload_state.base_dir.clone();
-        let provider_kinds = reload_state.provider_kinds.clone();
-        let explicit_files = reload_state.explicit_files.clone();
-        let auto_detect = reload_state.auto_detect;
+        self.load_provider_instructions().await;
+    }
+
+    /// Reload the instruction files of the current provider, keeping the previous ones when the
+    /// read takes too long.
+    pub(super) async fn load_provider_instructions(&mut self) {
+        let Some(ref reload_state) = self.runtime.instructions.reload_state else {
+            return;
+        };
+        // Clone the fields to avoid borrow conflicts when passing them to the function.
         let load_fut = crate::instructions::load_instructions_async(
-            base_dir,
-            provider_kinds,
-            explicit_files,
-            auto_detect,
+            reload_state.base_dir.clone(),
+            reload_state.provider_kinds.clone(),
+            reload_state.explicit_files.clone(),
+            reload_state.auto_detect,
         );
         let Ok(new_blocks) = tokio::time::timeout(INSTRUCTIONS_RELOAD_TIMEOUT, load_fut).await
         else {
@@ -357,7 +362,7 @@ impl<C: Channel> Agent<C> {
         };
         tracing::info!(
             count = new_blocks.len(),
-            provider = ?entry.provider_type,
+            providers = ?reload_state.provider_kinds,
             "reloaded instruction files after provider switch"
         );
         self.runtime.instructions.blocks = new_blocks;

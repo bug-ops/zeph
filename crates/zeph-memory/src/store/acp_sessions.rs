@@ -321,6 +321,9 @@ impl SqliteStore {
     /// gracefully, or it predates the config-snapshot migration. Callers should fall back to
     /// configured defaults in that case.
     ///
+    /// A row without an owner reports the auto-approve level `suggest`, whatever is stored:
+    /// nobody who is known chose that level.
+    ///
     /// # Errors
     ///
     /// Returns an error if the database query fails.
@@ -332,7 +335,9 @@ impl SqliteStore {
             _,
             (Option<String>, Option<String>, Option<bool>, Option<String>),
         >(sql!(
-            "SELECT current_model, temperature_preset, thinking_enabled, auto_approve_level \
+            "SELECT current_model, temperature_preset, thinking_enabled, \
+                 CASE WHEN owner_key IS NULL AND auto_approve_level IS NOT NULL THEN 'suggest' \
+                 ELSE auto_approve_level END \
                  FROM acp_sessions WHERE id = ?"
         ))
         .bind(session_id)
@@ -497,6 +502,8 @@ impl SqliteStore {
     /// owner" — callers must map both to the same not-found response so a foreign
     /// `owner_key` can never be distinguished from a missing session.
     ///
+    /// Claiming an unowned row also resets its stored auto-approve level to `suggest`.
+    ///
     /// Use for load/resume/fork existence checks. For read-only gates that must not claim,
     /// use [`Self::acp_session_accessible_for_owner`] instead.
     ///
@@ -508,8 +515,11 @@ impl SqliteStore {
         session_id: &str,
         owner: &str,
     ) -> Result<bool, MemoryError> {
+        // The right-hand sides read the row as it was before the update.
         let row: Option<(String,)> = zeph_db::query_as(sql!(
-            "UPDATE acp_sessions SET owner_key = ? \
+            "UPDATE acp_sessions SET owner_key = ?, auto_approve_level = \
+             CASE WHEN owner_key IS NULL AND auto_approve_level IS NOT NULL THEN 'suggest' \
+             ELSE auto_approve_level END \
              WHERE id = ? AND (owner_key IS NULL OR owner_key = ?) \
              RETURNING id"
         ))
@@ -721,7 +731,10 @@ mod tests {
     #[tokio::test]
     async fn session_config_round_trips() {
         let store = make_store().await;
-        store.create_acp_session("sess-1", None).await.unwrap();
+        store
+            .create_acp_session("sess-1", Some("owner-a"))
+            .await
+            .unwrap();
         let snapshot = AcpSessionConfigSnapshot {
             current_model: "claude:opus".to_owned(),
             temperature_preset: "creative".to_owned(),

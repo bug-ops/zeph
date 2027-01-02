@@ -27,6 +27,8 @@ use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 use tokio_util::sync::CancellationToken;
 use zeph_memory::store::SqliteStore;
 
+use zeph_config::AcpAutoApproveLevel;
+
 use crate::agent::mcp_ext::McpServerChanges;
 use crate::agent::{AgentSpawner, ZephAcpAgentState, run_agent_until};
 use crate::error::AcpError;
@@ -83,6 +85,7 @@ pub(crate) async fn build_agent_state(
     server_config: AcpServerConfig,
     owner_key: String,
     mcp_server_changes: McpServerChanges,
+    auto_approve_ceiling: AcpAutoApproveLevel,
 ) -> Arc<ZephAcpAgentState> {
     let mut agent = ZephAcpAgentState::new(
         spawner,
@@ -95,7 +98,8 @@ pub(crate) async fn build_agent_state(
     .with_max_history(server_config.max_history)
     .with_session_default_model(server_config.session_default_model)
     .with_owner_key(owner_key)
-    .with_mcp_server_changes(mcp_server_changes);
+    .with_mcp_server_changes(mcp_server_changes)
+    .with_auto_approve_ceiling(auto_approve_ceiling);
 
     if let Some(ref path) = server_config.sqlite_path {
         match SqliteStore::new(path).await {
@@ -176,6 +180,7 @@ pub async fn serve_stdio(
         server_config,
         crate::transport::OWNER_KEY_LOCAL.to_owned(),
         McpServerChanges::Allowed,
+        AcpAutoApproveLevel::FullAuto,
     )
     .await;
     let teardown_state = Arc::clone(&state);
@@ -236,7 +241,9 @@ pub async fn serve_stdio(
 /// `build_agent_state`.
 ///
 /// Unlike [`serve_stdio`], the connection cannot add or remove MCP servers: `_agent/mcp/add`
-/// and `_agent/mcp/remove` answer with an `invalid request` error.
+/// and `_agent/mcp/remove` answer with an `invalid request` error. Its sessions may not use an
+/// auto-approve level above [`AcpServerConfig::network_auto_approve`], while those of
+/// [`serve_stdio`] may use every level.
 ///
 /// # Errors
 ///
@@ -253,8 +260,15 @@ where
     R: futures::AsyncRead + Unpin + Send + 'static,
 {
     let shutdown = server_config.shutdown.clone();
-    let state =
-        build_agent_state(spawner, server_config, owner_key, McpServerChanges::Refused).await;
+    let ceiling = server_config.network_auto_approve;
+    let state = build_agent_state(
+        spawner,
+        server_config,
+        owner_key,
+        McpServerChanges::Refused,
+        ceiling,
+    )
+    .await;
     let local = tokio::task::LocalSet::new();
     let client = Departure::default();
     let transport = acp::ByteStreams::new(client.output(writer), client.input(reader));

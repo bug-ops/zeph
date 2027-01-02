@@ -12,9 +12,11 @@
 
 use agent_client_protocol as acp;
 
+use super::helpers::ROUTED_MODEL_VALUE;
+use super::session::ModelChange;
 #[cfg(test)]
 use super::{AgentSpawner, ProviderFactory, SessionConfigSeed, ZephAcpAgent};
-use super::{ZephAcpAgentState, build_available_commands};
+use super::{SessionDefaultModel, ZephAcpAgentState, build_available_commands};
 #[cfg(test)]
 use tokio::sync::mpsc;
 
@@ -127,17 +129,39 @@ impl ZephAcpAgentState {
         if arg == "refresh" {
             return Ok(self.model_refresh_as_string(session_id).await);
         }
-        // Checked first: with no factory there is no model list to resolve `arg` against.
-        if self.provider_factory.is_none() {
-            return Err(acp::Error::internal_error().data("model switching not configured"));
-        }
-        let resolved = self.resolve_model_fuzzy(arg)?;
-        let sessions = self.sessions.lock();
-        let entry = sessions
-            .get(session_id)
-            .ok_or_else(|| acp::Error::internal_error().data("session not found"))?;
-        self.switch_session_model(entry, &resolved)?;
-        Ok(format!("Switched to model: {resolved}"))
+        // Before the fuzzy match, which would read `auto` as part of a model name.
+        let routed = arg == ROUTED_MODEL_VALUE
+            && self.session_default_model == SessionDefaultModel::AgentProvider;
+        let resolved = if routed {
+            None
+        } else {
+            // With no factory there is no model list to resolve `arg` against.
+            if self.provider_factory.is_none() {
+                return Err(acp::Error::internal_error().data("model switching not configured"));
+            }
+            Some(self.resolve_model_fuzzy(arg)?)
+        };
+        let config_options = {
+            let sessions = self.sessions.lock();
+            let entry = sessions
+                .get(session_id)
+                .ok_or_else(|| acp::Error::internal_error().data("session not found"))?;
+            match &resolved {
+                Some(model) => self.switch_session_model(entry, model)?,
+                None => {
+                    self.apply_session_config(entry, "model", ROUTED_MODEL_VALUE, session_id)?;
+                }
+            }
+            self.entry_config_options(entry)
+        };
+        let change = resolved
+            .as_deref()
+            .map_or(ModelChange::Routed, ModelChange::Selected);
+        self.send_config_update(session_id, config_options, change);
+        Ok(resolved.map_or_else(
+            || "Returned to routing".to_owned(),
+            |model| format!("Switched to model: {model}"),
+        ))
     }
 
     /// Fire-and-forget the `AvailableCommandsUpdate` notification for a session.
@@ -201,7 +225,7 @@ mod slash_command_wiring_tests {
             provider_override,
             SessionConfigSeed {
                 thinking_enabled: false,
-                auto_approve_level: "suggest".to_owned(),
+                auto_approve_level: Arc::default(),
                 temperature_preset: zeph_config::AcpTemperaturePreset::default(),
             },
             notify_tx,
@@ -432,7 +456,7 @@ mod owner_key_threading_tests {
             provider_override,
             SessionConfigSeed {
                 thinking_enabled: false,
-                auto_approve_level: "suggest".to_owned(),
+                auto_approve_level: Arc::default(),
                 temperature_preset: zeph_config::AcpTemperaturePreset::default(),
             },
             notify_tx,

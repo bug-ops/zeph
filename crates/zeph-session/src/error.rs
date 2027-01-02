@@ -70,14 +70,14 @@ pub enum SessionError {
 }
 
 /// Formats [`SessionError::AlreadyLocked`]'s message, distinguishing a recorded-not-running
-/// holder (#6378: the flock conflict is real, but the codebase previously gave operators
+/// holder (#6378: the lock conflict is real, but the codebase previously gave operators
 /// nothing to verify it against) from a live or unknown one. The recorded-not-running case is
 /// hedged, not asserted as definitely stale: the lock file is a permanent sentinel that is
 /// truncated and rewritten (not atomically replaced) on each acquire, so a contender can observe
 /// the *previous* holder's now-dead PID during the brief window between a new holder's
-/// successful `flock` and its PID write — see the `WOULDBLOCK` branch in
+/// successful lock and its PID write — see the `TryLockError::WouldBlock` branch in
 /// [`AdvisoryLock::acquire`](crate::log::AdvisoryLock::acquire). Never suggests auto-recovery —
-/// breaking a live flock without the holder's cooperation is unsafe, so this is diagnostic-only.
+/// breaking a live lock without the holder's cooperation is unsafe, so this is diagnostic-only.
 fn describe_already_locked(path: &str, pid: Option<u32>, pid_alive: Option<bool>) -> String {
     match (pid, pid_alive) {
         (Some(pid), Some(false)) => format!(

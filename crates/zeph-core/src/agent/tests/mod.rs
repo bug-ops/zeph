@@ -26,6 +26,8 @@ mod failed_turn_error_log_tests;
 #[cfg(test)]
 mod flush_orphaned_tests;
 #[cfg(test)]
+mod initial_provider_state_tests;
+#[cfg(test)]
 mod inline_tool_loop_tests;
 #[cfg(test)]
 mod mage_signal_mapping_tests;

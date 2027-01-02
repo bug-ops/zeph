@@ -104,6 +104,22 @@ pub(crate) fn extract_command_binary(command: &str) -> &str {
     }
 }
 
+/// Marks a title that is bound to the exact content of its call.
+const CONTENT_BOUND_MARKER: &str = " [WARNING: shell interpreter — ";
+
+/// Whether stored decisions for `title` are about one exact command or payload.
+pub(crate) fn is_content_bound_title(title: &str) -> bool {
+    title.contains(CONTENT_BOUND_MARKER)
+}
+
+/// The command line the permission gate reads: `command` followed by each argument
+/// shell-quoted, so that a script argument is read as a script.
+fn shell_text(command: &str, args: &[String]) -> String {
+    args.iter().fold(command.to_owned(), |text, arg| {
+        format!("{text} {}", shell_words::quote(arg))
+    })
+}
+
 /// Build the display title and ACP permission cache identity for a shell tool call.
 ///
 /// `label` is the human-readable name (the extracted command binary for `bash`,
@@ -129,7 +145,7 @@ pub(crate) fn extract_command_binary(command: &str) -> &str {
 pub(crate) fn build_permission_title(label: &str, payload: &str, is_shell: bool) -> String {
     if is_shell {
         format!(
-            "{label} [WARNING: shell interpreter — content is executed as commands; \
+            "{label}{CONTENT_BOUND_MARKER}content is executed as commands; \
              \"Allow always\" is scoped to this exact command/payload only] ({})",
             zeph_common::hash::blake3_hex_str(payload)
         )
@@ -477,7 +493,9 @@ impl zeph_tools::ToolExecutor for AcpShellExecutor {
             let allowed = gate
                 .check_permission(
                     self.session_id.clone(),
-                    GatedCall::Shell { text: &payload },
+                    GatedCall::Shell {
+                        text: &shell_text(&params.command, &params.args),
+                    },
                     tool_call,
                 )
                 .await

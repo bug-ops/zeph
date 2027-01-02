@@ -125,6 +125,36 @@ pub fn migrate_acp_ide_mcp_config(toml_src: &str) -> Result<MigrationResult, Mig
     })
 }
 
+/// Add a commented `network_auto_approve` key to `[acp]` if the config lacks it (#7619).
+///
+/// Existing configs parse unchanged (the key defaults to `suggest`); this migration only surfaces
+/// it for discoverability.
+///
+/// # Errors
+///
+/// This function is infallible in practice; the `Result` return type matches the
+/// migration function convention for use in chained pipelines.
+pub fn migrate_acp_network_auto_approve(toml_src: &str) -> Result<MigrationResult, MigrateError> {
+    if toml_src.contains("network_auto_approve") {
+        return Ok(MigrationResult {
+            output: toml_src.to_owned(),
+            changed_count: 0,
+            sections_changed: Vec::new(),
+        });
+    }
+
+    let key = "# network_auto_approve = \"suggest\"  # highest auto-approve level of an HTTP or \
+         WebSocket client: suggest, auto-edit, full-auto\n";
+    let output = insert_below_header(toml_src, "acp", key)
+        .unwrap_or_else(|| format!("{toml_src}\n# [acp]\n{key}"));
+
+    Ok(MigrationResult {
+        output,
+        changed_count: 1,
+        sections_changed: vec!["acp".to_owned()],
+    })
+}
+
 /// Add a commented-out `[[acp.auth_clients]]` block if the config lacks it (#5868).
 ///
 /// Introduced alongside named-client bearer-token isolation for ACP HTTP/WS session

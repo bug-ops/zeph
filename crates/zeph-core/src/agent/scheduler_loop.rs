@@ -3097,7 +3097,7 @@ mod tests {
         zeph_db::query(zeph_db::sql!(
             "UPDATE cross_thread_store SET updated_at = ? WHERE key = ?"
         ))
-        .bind("2027-01-01T00:00:00Z")
+        .bind("9999-12-31T00:00:00Z")
         .bind("zzzz-honest")
         .execute(memory.sqlite().pool())
         .await

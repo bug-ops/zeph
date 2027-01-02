@@ -101,11 +101,11 @@ pub use security::{
 };
 pub use serve::migrate_serve_config;
 pub use session::{
-    migrate_acp_auth_clients_config, migrate_acp_ide_mcp_config, migrate_acp_subagents_config,
-    migrate_hooks_permission_denied_config, migrate_hooks_turn_complete_config,
-    migrate_session_persist_provider_overrides, migrate_session_persistence_config,
-    migrate_session_provider_persistence, migrate_session_recap_config,
-    migrate_session_resume_config,
+    migrate_acp_auth_clients_config, migrate_acp_ide_mcp_config, migrate_acp_network_auto_approve,
+    migrate_acp_subagents_config, migrate_hooks_permission_denied_config,
+    migrate_hooks_turn_complete_config, migrate_session_persist_provider_overrides,
+    migrate_session_persistence_config, migrate_session_provider_persistence,
+    migrate_session_recap_config, migrate_session_resume_config,
 };
 pub use subagent::{
     migrate_agents_delegation_mode, migrate_agents_instructions,
@@ -855,17 +855,18 @@ pub trait Migration: Send + Sync {
 mod steps;
 use steps::{
     MigrateA2aCardTrustConfig, MigrateA2aServerRemoveInertFields, MigrateAcpAuthClientsConfig,
-    MigrateAcpIdeMcpConfig, MigrateAcpModelKeys, MigrateAcpSubagentsConfig, MigrateAgentBudgetHint,
-    MigrateAgentRetryToToolsRetry, MigrateAgentTimeReminder, MigrateAgentsDelegationMode,
-    MigrateAgentsInstructions, MigrateAgentsMaxSpawnsPerSession, MigrateAgentsPeerMessagingConfig,
-    MigrateAutodreamConfig, MigrateCavemanConfig, MigrateClaudeCompactionTrigger,
-    MigrateClaudeSpeed, MigrateCocoonProviderNotice, MigrateCocoonShowBalance,
-    MigrateCompressionPredictorConfig, MigrateCorrectionConfidenceCalibration, MigrateDatabaseUrl,
-    MigrateDeepLinkConfig, MigrateDurableConfig, MigrateDurableHwmAdvisory,
-    MigrateDurableKeyRotation, MigrateDurableSharedDb, MigrateDurableStaleRunningAfterSecs,
-    MigrateEgressConfig, MigrateEmbedProviderRename, MigrateEvalModelToProvider,
-    MigrateFidelityTimeoutDefaults, MigrateFiveSignalConfig, MigrateFocusAutoConsolidateMinWindow,
-    MigrateForgettingConfig, MigrateGoalsAutoCheck, MigrateGoalsConfig, MigrateGonkagateToGonka,
+    MigrateAcpIdeMcpConfig, MigrateAcpModelKeys, MigrateAcpNetworkAutoApprove,
+    MigrateAcpSubagentsConfig, MigrateAgentBudgetHint, MigrateAgentRetryToToolsRetry,
+    MigrateAgentTimeReminder, MigrateAgentsDelegationMode, MigrateAgentsInstructions,
+    MigrateAgentsMaxSpawnsPerSession, MigrateAgentsPeerMessagingConfig, MigrateAutodreamConfig,
+    MigrateCavemanConfig, MigrateClaudeCompactionTrigger, MigrateClaudeSpeed,
+    MigrateCocoonProviderNotice, MigrateCocoonShowBalance, MigrateCompressionPredictorConfig,
+    MigrateCorrectionConfidenceCalibration, MigrateDatabaseUrl, MigrateDeepLinkConfig,
+    MigrateDurableConfig, MigrateDurableHwmAdvisory, MigrateDurableKeyRotation,
+    MigrateDurableSharedDb, MigrateDurableStaleRunningAfterSecs, MigrateEgressConfig,
+    MigrateEmbedProviderRename, MigrateEvalModelToProvider, MigrateFidelityTimeoutDefaults,
+    MigrateFiveSignalConfig, MigrateFocusAutoConsolidateMinWindow, MigrateForgettingConfig,
+    MigrateGoalsAutoCheck, MigrateGoalsConfig, MigrateGonkagateToGonka,
     MigrateHooksPermissionDeniedConfig, MigrateHooksTurnComplete, MigrateIntegrityConfig,
     MigrateInteractionConfig, MigrateKnowledgeConfig, MigrateLlmStreamLimits,
     MigrateMagicDocsConfig, MigrateMcpElicitationConfig, MigrateMcpMaxConnectAttempts,
@@ -1176,6 +1177,8 @@ pub static MIGRATIONS: std::sync::LazyLock<Vec<Box<dyn Migration + Send + Sync>>
             Box::new(MigratePiiWizardOptOut),
             // Step 129 — rename [classifiers] pii_ner_max_chars to pii_ner_max_bytes (#7053)
             Box::new(MigratePiiNerMaxBytes),
+            // Step 130 — advertise [acp] network_auto_approve (#7619)
+            Box::new(MigrateAcpNetworkAutoApprove),
         ]
     });
 

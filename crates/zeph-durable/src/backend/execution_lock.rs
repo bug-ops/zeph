@@ -37,8 +37,7 @@ use crate::ids::ExecutionId;
 /// Holds the advisory lock for one [`ExecutionId`] while alive; releases it on drop.
 ///
 /// Unix only. On non-Unix targets `ExecutionLock::acquire` always succeeds and returns a
-/// no-op guard — the workspace has no vetted cross-platform advisory-locking primitive, mirroring
-/// `SessionEventLog::open_exclusive`'s degrade.
+/// no-op guard.
 #[cfg(unix)]
 #[derive(Debug)]
 pub struct ExecutionLock(
@@ -97,7 +96,7 @@ impl ExecutionLock {
     }
 }
 
-/// No vetted cross-platform advisory-locking primitive exists in this workspace, so
+/// A guard that holds nothing:
 /// [`LocalBackend::open_execution_exclusive`](crate::LocalBackend::open_execution_exclusive) does
 /// not enforce INV-15 on non-Unix targets.
 #[cfg(not(unix))]

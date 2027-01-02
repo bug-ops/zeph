@@ -614,7 +614,14 @@ pub(crate) fn is_write_command(command: &str) -> bool {
     }
     let mut written = Vec::new();
     collect_written_words(command, &mut written);
+    // `eval` joins its arguments into a redirection that the text does not show.
     !written.is_empty()
+        || simple_commands(command, Path::new(""), None)
+            .commands
+            .iter()
+            .filter(|command| command.origin == Origin::Run)
+            .flat_map(|command| &command.redirections)
+            .any(|r| r.writes && reaches_a_file(&r.target.text))
 }
 
 /// Extract file paths that are targets of shell redirections.
@@ -1303,23 +1310,7 @@ fn destruction(words: &[Word]) -> Option<Destruction<'_>> {
                 return None;
             }
             // `-C` and `--work-tree` name a directory that is cleaned.
-            let global = arguments.len().saturating_sub(rest.len() + 1);
-            let mut targets: Vec<_> = arguments
-                .iter()
-                .take(global)
-                .zip(arguments.iter().skip(1))
-                .filter(|(option, _)| matches!(option.text.as_str(), "-C" | "--work-tree"))
-                .map(|(_, value)| path(Operand::from(value)))
-                .collect();
-            let joined = arguments.iter().take(global).filter_map(|option| {
-                let name = option.text.strip_prefix("--work-tree=")?;
-                Some(path(Operand {
-                    name,
-                    expands: option.expands,
-                    tilde: false,
-                }))
-            });
-            targets.extend(joined);
+            let mut targets: Vec<_> = git_directories(arguments, rest).map(path).collect();
             let unnamed = targets.is_empty() && clean.pathspecs.is_empty();
             let pathspecs = clean.pathspecs.iter().copied().map(Operand::from);
             targets.extend(pathspecs.map(|operand| (operand, Target::Pathspec)));
@@ -1341,6 +1332,171 @@ fn destruction(words: &[Word]) -> Option<Destruction<'_>> {
         }),
         _ => None,
     }
+}
+
+/// The directories that `-C` and `--work-tree` name before the subcommand, which `rest`
+/// follows.
+fn git_directories<'a>(arguments: &'a [Word], rest: &[Word]) -> impl Iterator<Item = Operand<'a>> {
+    let global = arguments.len().saturating_sub(rest.len() + 1);
+    let separate = arguments
+        .iter()
+        .take(global)
+        .zip(arguments.iter().skip(1))
+        .filter(|(option, _)| matches!(option.text.as_str(), "-C" | "--work-tree"))
+        .map(|(_, value)| Operand::from(value));
+    let joined = arguments.iter().take(global).filter_map(|option| {
+        let name = option.text.strip_prefix("--work-tree=")?;
+        Some(Operand {
+            name,
+            expands: option.expands,
+            tilde: false,
+        })
+    });
+    separate.chain(joined)
+}
+
+/// The directory, as the text names it, that a command rewrites without naming a file of it.
+///
+/// The whole work tree counts for `git`, wherever in it `-C` leads, so no `transaction_scope`
+/// can leave such a rewrite out.
+fn unnamed_rewrite(words: &[Word]) -> Option<&str> {
+    let (command, arguments) = command_and_arguments(words)?;
+    let rewrites = match super::cmd_basename(&command.text) {
+        "git" => {
+            let (subcommand, rest) = git_subcommand(arguments)?;
+            let named = git_directories(arguments, rest)
+                .map(|operand| operand.name)
+                .filter(|name| !name.is_empty())
+                .last();
+            return git_discards_changes(subcommand, rest).then(|| named.unwrap_or("."));
+        }
+        "bsdtar" | "gtar" | "tar" => tar_extracts_here(arguments),
+        "unzip" => unzip_extracts_here(arguments),
+        "cargo" => cargo_cleans(arguments),
+        "gmake" | "make" => make_cleans_here(arguments),
+        _ => false,
+    };
+    rewrites.then_some(".")
+}
+
+/// Whether `git` with `subcommand` and `arguments` may discard or replace uncommitted work in
+/// files that it does not name.
+fn git_discards_changes(subcommand: &str, arguments: &[Word]) -> bool {
+    let separator = arguments.iter().position(|a| a.text == "--");
+    let mut options = arguments
+        .iter()
+        .take(separator.unwrap_or(arguments.len()))
+        .map(|a| a.text.as_str());
+    match subcommand {
+        "reset" => options.any(|a| matches!(a, "--hard" | "--merge" | "--keep")),
+        "stash" => !arguments.first().is_some_and(|a| {
+            matches!(
+                a.text.as_str(),
+                "list" | "show" | "drop" | "clear" | "create" | "store"
+            )
+        }),
+        "checkout" => {
+            // Only the paths after `--` are written then, and they are named.
+            let names_paths = separator.is_some_and(|at| at + 1 < arguments.len());
+            !names_paths
+                && options.any(|a| {
+                    a == "--force"
+                        || (a.starts_with('-') && !a.starts_with("--") && a.contains('f'))
+                })
+        }
+        _ => false,
+    }
+}
+
+/// Whether `tar` with `arguments` extracts into the directory it runs in.
+fn tar_extracts_here(arguments: &[Word]) -> bool {
+    let (mut extracts, mut elsewhere) = (false, false);
+    for (at, argument) in arguments.iter().enumerate() {
+        let text = argument.text.as_str();
+        if let Some(long) = text.strip_prefix("--") {
+            let name = long.split_once('=').map_or(long, |(name, _)| name);
+            // Long options may be abbreviated.
+            let is = |option: &str, least| name.len() >= least && option.starts_with(name);
+            extracts |= name == "get" || is("extract", 4);
+            elsewhere |= is("directory", 3) || is("to-stdout", 4);
+            continue;
+        }
+        // The first argument may bundle options without a dash; their values follow it.
+        let (cluster, dashed) = match text.strip_prefix('-') {
+            Some(cluster) => (cluster, true),
+            None if at == 0 => (text, false),
+            None => continue,
+        };
+        for flag in cluster.chars() {
+            extracts |= flag == 'x';
+            elsewhere |= matches!(flag, 'C' | 'O');
+            // The rest of a dashed cluster is the value of such an option.
+            if dashed && "bCfFgHIKLNTVX".contains(flag) {
+                break;
+            }
+        }
+    }
+    extracts && !elsewhere
+}
+
+/// Whether `unzip` with `arguments` extracts into the directory it runs in.
+fn unzip_extracts_here(arguments: &[Word]) -> bool {
+    let mut archive = false;
+    for argument in arguments {
+        let Some(cluster) = argument.text.strip_prefix('-') else {
+            archive = true;
+            continue;
+        };
+        for flag in cluster.chars() {
+            // `-d` names another directory; the others only list, test or print.
+            if matches!(flag, 'd' | 'l' | 't' | 'v' | 'p' | 'c' | 'z' | 'Z') {
+                return false;
+            }
+            // The rest is a password.
+            if flag == 'P' {
+                break;
+            }
+        }
+    }
+    archive
+}
+
+/// Whether `cargo` with `arguments` removes what it built.
+fn cargo_cleans(arguments: &[Word]) -> bool {
+    let mut words = arguments.iter().map(|a| a.text.as_str());
+    let subcommand = loop {
+        match words.next() {
+            Some("--color" | "--config" | "--manifest-path" | "-C" | "-Z") => {
+                words.next();
+            }
+            Some(word) if word.starts_with(['-', '+']) => {}
+            other => break other,
+        }
+    };
+    subcommand == Some("clean") && !words.any(|a| matches!(a, "--dry-run" | "-n" | "--help" | "-h"))
+}
+
+/// Whether `make` with `arguments` runs its `clean` target in the directory it runs in.
+fn make_cleans_here(arguments: &[Word]) -> bool {
+    for argument in arguments {
+        let text = argument.text.as_str();
+        if let Some(long) = text.strip_prefix("--") {
+            if matches!(long, "dry-run" | "just-print" | "recon") || long.starts_with("directory") {
+                return false;
+            }
+        } else if let Some(cluster) = text.strip_prefix('-') {
+            for flag in cluster.chars() {
+                if matches!(flag, 'C' | 'n') {
+                    return false;
+                }
+                // The rest is the value of such an option.
+                if "fIjloWE".contains(flag) {
+                    break;
+                }
+            }
+        }
+    }
+    arguments.iter().any(|a| a.text == "clean")
 }
 
 /// Collect the words that `command` gives to a command which writes them.
@@ -1655,11 +1811,16 @@ impl Found {
             // Not the guessed directory: what cannot be told is reported.
             self.add_destroyed(destruction, &command.directory, targets);
         }
+        let rewrite = (!data).then(|| unnamed_rewrite(&command.words)).flatten();
+        if let Some(directory) = rewrite {
+            self.report_at_risk(directory, Gap::Directory);
+        }
+        let destructive = destruction.is_some() || rewrite.is_some();
         // The words of an array are data, unless they are a command known to delete.
         let accounted = data
-            || (command.array_literal && destruction.is_none())
+            || (command.array_literal && !destructive)
             || accounts_for_directories(&command.words);
-        if !accounted && destruction.is_none() {
+        if !accounted && !destructive {
             self.add_directories_at_risk(&command.words, directory, targets);
         }
         let redirected = command.redirections.iter().map(|r| &r.target);
@@ -1743,6 +1904,9 @@ pub(crate) fn affected_paths(
     }
     for command in &walked.commands {
         found.add_mentioned(command, &mut targets);
+    }
+    for name in &walked.indirect.expanded_eval {
+        found.report_at_risk(name, Gap::Expanded);
     }
     AffectedPaths {
         named: found.named.into_iter().collect(),
@@ -2213,6 +2377,105 @@ mod tests {
         let scope = build_scope_matchers(&["other/**".to_owned()]);
         let excluded = affected_paths("git clean -fd", &root, None, &scope);
         assert!(!excluded.directory_at_risk);
+    }
+
+    /// #7623: a command that rewrites the run directory names nothing in it.
+    #[test]
+    fn a_rewrite_of_the_run_directory_is_at_risk_without_a_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir(root.join("sub")).unwrap();
+        let at_risk = |command: &str| affected_paths(command, &root, None, &[]).directory_at_risk;
+        for command in [
+            "git reset -q --hard",
+            "git --work-tree=sub reset --hard",
+            "git stash -q",
+            "git stash apply",
+            "git checkout -qf main",
+            "git checkout -f --",
+            "sudo tar -zxvf a.tar.gz",
+            "tar -f a.tar -x",
+            "gtar --extr -f a.tar",
+            "unzip -qo a.zip",
+            "unzip -P secret a.zip",
+            "cargo +nightly --color never clean -p x",
+            "gmake -j 8 clean",
+        ] {
+            assert!(at_risk(command), "{command}");
+        }
+        for command in [
+            "git reset --soft HEAD~1",
+            "git reset -- --hard",
+            "git stash drop",
+            "git checkout -- -f",
+            "git checkout -f -- f",
+            "git checkout -b fix",
+            "tar -czf a.tar.gz f",
+            "tar -xf a.tar --to-stdout",
+            "tar --exclude=x -cf a.tar f",
+            "unzip -p a.zip",
+            "unzip -h",
+            "cargo clean -n",
+            "cargo build",
+            "make --just-print clean",
+            "make -f clean.mk",
+        ] {
+            assert!(!at_risk(command), "{command}");
+        }
+    }
+
+    #[test]
+    fn a_transaction_scope_does_not_hide_a_rewrite_of_the_tree() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir(root.join("sub")).unwrap();
+        let scope = build_scope_matchers(&["*.rs".to_owned()]);
+        for (command, named) in [
+            ("git reset --hard", "."),
+            ("git stash", "."),
+            ("git -C sub checkout -f", "sub"),
+            ("make clean", "."),
+            ("tar -xf a.tar", "."),
+        ] {
+            let affected = affected_paths(command, &root, None, &scope);
+            assert!(affected.directory_at_risk, "{command}");
+            assert_eq!(
+                affected.uncovered,
+                [(named.to_owned(), Gap::Directory)],
+                "{command}"
+            );
+        }
+    }
+
+    #[test]
+    fn writes_behind_nested_quoting_and_loop_headers_are_seen() {
+        for command in [
+            "cat <<\"E F\"\nx\nE F\nrm f",
+            "echo `echo \\`rm f\\``",
+            "for ((i=0; i<1; i++)) { rm f; }",
+        ] {
+            let affected = affected_paths(command, Path::new("/w"), None, &[]);
+            assert_eq!(affected.written, [Path::new("/w/f")], "{command:?}");
+        }
+    }
+
+    /// #7621: `eval` joins its arguments, so a redirection shows only in the joined text.
+    #[test]
+    fn eval_arguments_are_read_as_one_script() {
+        for command in [
+            r"eval echo x \> f",
+            "eval -- echo x '>' f",
+            "builtin eval echo x '>' f",
+            "! eval echo x '>' f",
+        ] {
+            assert!(is_write_command(command), "{command}");
+            let affected = affected_paths(command, Path::new("/w"), None, &[]);
+            assert_eq!(affected.written, [Path::new("/w/f")], "{command}");
+        }
+        let expanded = affected_paths("eval echo \"$X\"", Path::new("/w"), None, &[]);
+        assert_eq!(expanded.uncovered, [("$X".to_owned(), Gap::Expanded)]);
+        let data = affected_paths("cat <<'E'\neval \"$X\"\nE", Path::new("/w"), None, &[]);
+        assert!(!data.directory_at_risk);
     }
 
     /// #7568: `git clean` deletes the bare file it names, so the file is captured.

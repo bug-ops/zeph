@@ -265,7 +265,8 @@ impl CandleNerClassifier {
     /// ```
     /// use zeph_llm::classifier::ner::CandleNerClassifier;
     ///
-    /// let classifier = CandleNerClassifier::new("org/model", 0.75).with_sha256("9f86d081");
+    /// let digest = "0".repeat(64);
+    /// let classifier = CandleNerClassifier::new("org/model", 0.75).with_sha256(digest);
     /// ```
     #[must_use]
     pub fn with_sha256(mut self, hash: impl Into<Arc<str>>) -> Self {
@@ -610,21 +611,43 @@ fn encode_for_ner(tokenizer: &Tokenizer, text: &str) -> Result<tokenizers::Encod
 
 /// Download the NER PII model into the `HuggingFace` Hub cache and check that it loads.
 ///
+/// `expected_sha256` is the hex digest pinned for `model.safetensors` of `repo_id`, in any case.
+/// Pass it so that a pre-download never reports success for weights that the agent would later
+/// refuse to load. A mismatching file stays in the cache.
+///
 /// # Errors
 ///
-/// Returns [`LlmError::ModelLoad`] if the download or the load fails, or if `timeout` elapses.
+/// Returns [`LlmError::ModelLoad`] if the download or the load fails, if the weights do not match
+/// `expected_sha256`, or if `timeout` elapses.
+///
+/// # Examples
+///
+/// ```no_run
+/// use std::time::Duration;
+/// use zeph_llm::classifier::ner::download_pii_model;
+///
+/// let digest = "0".repeat(64);
+/// download_pii_model("org/model", Some(&digest), None, Duration::from_secs(600))?;
+/// # Ok::<(), zeph_llm::LlmError>(())
+/// ```
 pub fn download_pii_model(
     repo_id: &str,
+    expected_sha256: Option<&str>,
     hf_token: Option<&str>,
     timeout: Duration,
 ) -> Result<(), LlmError> {
     let (tx, rx) = std::sync::mpsc::channel();
     let repo_id_owned = repo_id.to_owned();
+    let sha256_owned = expected_sha256.map(str::to_owned);
     let token_owned = hf_token.map(str::to_owned);
 
     std::thread::spawn(move || {
-        let result = CandleNerClassifier::load_inner(&repo_id_owned, None, token_owned.as_deref())
-            .map(|_| ());
+        let result = CandleNerClassifier::load_inner(
+            &repo_id_owned,
+            sha256_owned.as_deref(),
+            token_owned.as_deref(),
+        )
+        .map(|_| ());
         let _ = tx.send(result);
     });
 

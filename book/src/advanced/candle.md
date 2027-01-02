@@ -81,6 +81,8 @@ pii_ner_allowlist = ["Zeph", "Rust", "OpenAI", "Ollama", "Claude"]  # NER matche
 
 **SHA-256 verification:** Set `injection_model_sha256` or `pii_model_sha256` to the hex digest of the model's safetensors file. Zeph verifies the file before loading it and never loads a file with another digest: the classifier then reports an error and Zeph falls back to regex-based detection. Use this in security-sensitive deployments to detect corruption or tampering.
 
+`zeph classifiers download` also checks `pii_model_sha256` and fails on a mismatch. With `--repo` naming a repository other than `pii_model`, it reports that the digest was not checked. It does not check `injection_model_sha256`.
+
 **Timeout fallback:** When an inference call exceeds `timeout_ms`, Zeph falls back to the existing regex-based detection. Classifiers never block the agent — degraded mode is always available.
 
 **Model download:** Models are downloaded from HuggingFace on first use and cached locally. Subsequent startups load from cache. Set `injection_model` / `pii_model` to a custom HuggingFace repo ID to use alternative models with the same DeBERTa architecture.

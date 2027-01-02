@@ -657,15 +657,18 @@ When a config option is changed via `set_session_config_option`, Zeph emits a `C
     "session_id": "...",
     "update": {
       "type": "config_option_update",
-      "options": [
-        { "id": "model", "value": "quality:claude-opus-5-6", "category": "model" }
+      "configOptions": [
+        { "id": "model", "currentValue": "quality:claude-opus-5-6" },
+        { "id": "temperature", "currentValue": "balanced" },
+        { "id": "thinking", "currentValue": "off" },
+        { "id": "auto_approve", "currentValue": "suggest" }
       ]
     }
   }
 }
 ```
 
-Only the changed option is included in the notification, not the full option set.
+The notification carries the full option set, because changing the model can add or remove the `temperature` option. `/model` sends the same notification.
 
 ### Config option categories
 
@@ -676,9 +679,30 @@ Each config option is assigned a category for IDE grouping:
 | `model` | `Model` | Model identifiers (e.g., `quality:claude-sonnet-5-6`, `local:llama3`) |
 | `temperature` | `Model` | Presets: `precise` (0.2), `balanced` (0.7), `creative` (1.0) |
 | `thinking` | `ThoughtLevel` | Extended thinking mode (if supported by the model) |
-| `auto_approve` | `Other` | Boolean approval for automated actions |
+| `auto_approve` | `Other` | [Auto-approve level](#auto-approve-levels): `suggest`, `auto-edit`, `full-auto` |
 
 IDEs that support category-based grouping can organize the model picker and settings panel accordingly.
+
+### Auto-approve levels
+
+The `auto_approve` option of a session says which tool calls run without a permission prompt.
+
+| Level | Runs without a prompt |
+|-------|-----------------------|
+| `suggest` (default) | nothing |
+| `auto-edit` | `write_file` |
+| `full-auto` | `write_file`, `bash`, `bash_stdin` |
+
+The levels apply to the calls the IDE would otherwise be asked about: `write_file`, `bash` and `bash_stdin`. MCP tools and local tools are not affected. A stored "Reject always" decision still refuses the call, and an approval given by the level is not remembered.
+
+A client that started Zeph over stdio may use every level. A client over HTTP or WebSocket may use levels up to `network_auto_approve`; higher ones are not offered and are refused, and a higher level inherited by load, resume or fork is lowered.
+
+```toml
+[acp]
+network_auto_approve = "suggest"  # "suggest" (default), "auto-edit" or "full-auto"
+```
+
+On upgrade every stored level is reset to `suggest` once.
 
 ### Temperature Presets
 
@@ -758,7 +782,7 @@ The IDE presents these as selectable options. With `[llm] routing` unset or `non
 
 With `[llm] routing` set to anything but `none`, a new session is served by the router, and stays so until you select a model in the IDE or with `/model`. While no model is selected, the `model` option shows `Auto (routing)` (value `auto`) as current and no `temperature` option is offered. Select any listed model, the first one included, to pin it.
 
-Once a model is selected, `auto` is no longer offered and there is no way back to routing in that session; start a new session instead. `session/load` and `session/resume` restore the selected model. A session saved by an earlier release has the first advertised model stored, so it stays on that model.
+To return to routing, select `Auto (routing)` or send `/model auto`. The session gets back the provider it had before its first model selection; the temperature preset stays stored for the next selected model. `session/load` and `session/resume` restore the selected model. A session saved by an earlier release has the first advertised model stored, so it stays on that model.
 
 Keys from older releases used the provider type (`claude:...`). `zeph migrate-config --in-place` rewrites them to the name of the first entry of that type.
 
@@ -1365,10 +1389,43 @@ git = "allow"
 rm = "deny"
 ```
 
-`deny` patterns fast-path to `RejectAlways` — the IDE is never consulted and the command is blocked immediately.
+`deny` patterns refuse the call — the IDE is never consulted and the command is blocked immediately.
+
+The values are `allow`, `deny` (or `reject`) and `ask`. When the file cannot be read or parsed, or holds an unknown key or value (`"Deny"`, for example), Zeph logs a warning, holds the session at `suggest` so that every gated call prompts, applies the entries it can read, and does not write the file.
 
 > [!WARNING]
-> The `deny` fast-path runs before the IDE permission prompt. A command matching a `deny` pattern will silently fail without user interaction. Use it only for commands you are certain must never execute.
+> Deny rules run before the IDE permission prompt. A command covered by one fails without user interaction. Use them only for commands you are certain must never execute.
+
+### Deny rules
+
+For `bash` and `bash_stdin`, the programs denied in the permission file are refused at every [auto-approve level](#auto-approve-levels). Denied programs are the `deny` patterns under `[tools.bash.patterns]`, the `deny` patterns stored under a program's own name (what "Reject always" writes), and plain entries such as `rm = "deny"`. A plain entry that names a tool of the agent, such as `read_file` or `web_scrape`, denies no program.
+
+Zeph looks for them in everything the text may run: each command of a list or pipeline, substitutions, scripts given to a shell or to `eval`, and programs started by wrappers such as `sudo`, `env`, `xargs` or `find -exec`. Data written with `bash_stdin` is read the same way, with CR as a line end. It counts as text that cannot be analysed unless it is one complete line of printable text: no second line, control character, trailing backslash or unclosed quote, and a line end. A text longer than 64 KiB is not read at all and counts as text that cannot be analysed.
+
+> [!IMPORTANT]
+> Reading a command this way is best effort, not a guarantee. The deny rules and the default blocklist guard against mistakes; they are not a sandbox. Use `suggest`, or a sandbox of the operating system, when a program must not run without your approval.
+
+The first matching row applies:
+
+| Case | `suggest`, `auto-edit` | `full-auto` |
+|------|------------------------|-------------|
+| The text may run a denied program | refused | refused |
+| `bash_stdin = "deny"` and the call writes to a terminal | refused | refused |
+| `[tools.bash]` has `default = "deny"`, and a program has no `allow` of its own or the text cannot be analysed | refused | refused |
+| Some program is denied and the text cannot be analysed (for example `eval "$X"`) | the client is asked | refused |
+| The call is on the default command blocklist (`sudo`, `curl` and so on) | stored decision or prompt | refused |
+| Terminal input is not one complete line of plain text, or the text is longer than 64 KiB, and nothing is denied | stored decision or prompt | the client is asked |
+
+With `default = "deny"`, wrappers and shells need an `allow` of their own too, and so does every word of terminal input that reads as a command.
+
+When the client is asked because the text cannot be analysed, an earlier "Allow always" is not applied, except one given for the exact same text of a shell interpreter call or of terminal input.
+
+Limits:
+
+- Zeph reads the text, not what runs. What a script file, an alias, a function from a startup file, another interpreter (`python -c`) or a wrapper that is not known to Zeph runs is not seen.
+- The reading errs towards more names, so a deny rule can refuse a harmless command: with `rm` denied, `command -v rm` is refused, and there is no prompt to override it. In the same way the default blocklist can refuse `command -v curl` at `full-auto`.
+
+`write_file = "deny"` refuses file writes at every level. MCP tools and local tools do not consult these rules.
 
 > [!NOTE]
 > A missing or unconfigured `AcpShellExecutor` permission gate is logged as a `tracing::warn` at construction time. All shell commands still execute correctly, but user confirmation prompts are skipped.

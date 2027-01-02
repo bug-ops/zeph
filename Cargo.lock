@@ -11682,7 +11682,6 @@ dependencies = [
 name = "zeph-session"
 version = "0.26.0"
 dependencies = [
- "rustix",
  "serde",
  "serde_json",
  "serial_test",

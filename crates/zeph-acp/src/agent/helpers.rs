@@ -11,7 +11,7 @@
 use acp::v1::schema::*;
 use agent_client_protocol as acp;
 use zeph_common::text::xml_escape;
-use zeph_config::AcpTemperaturePreset;
+use zeph_config::{AcpAutoApproveLevel, AcpTemperaturePreset};
 
 use zeph_core::LoopbackEvent;
 use zeph_core::channel::StatusUpdate;
@@ -55,6 +55,13 @@ pub(super) fn model_meta(model: &str) -> serde_json::Map<String, serde_json::Val
         "currentModel".to_owned(),
         serde_json::Value::String(model.to_owned()),
     );
+    map
+}
+
+/// Meta that clears the current model a client holds: the session has returned to routing.
+pub(super) fn routed_model_meta() -> serde_json::Map<String, serde_json::Value> {
+    let mut map = serde_json::Map::new();
+    map.insert("currentModel".to_owned(), serde_json::Value::Null);
     map
 }
 
@@ -159,20 +166,22 @@ pub(super) fn build_config_options(
     current_model: Option<&str>,
     default_model: SessionDefaultModel,
     thinking_enabled: bool,
-    auto_approve: &str,
+    auto_approve: AcpAutoApproveLevel,
+    auto_approve_ceiling: AcpAutoApproveLevel,
     temperature_preset: AcpTemperaturePreset,
 ) -> Vec<SessionConfigOption> {
     let mut opts = Vec::new();
 
     if let Some(first_model) = available_models.first() {
-        let routed = current_model.is_none() && default_model == SessionDefaultModel::AgentProvider;
+        let routable = default_model == SessionDefaultModel::AgentProvider;
+        let routed = current_model.is_none() && routable;
         let current_value = if routed {
             ROUTED_MODEL_VALUE
         } else {
             current_model.unwrap_or(first_model)
         }
         .to_owned();
-        let model_options: Vec<SessionConfigSelectOption> = routed
+        let model_options: Vec<SessionConfigSelectOption> = routable
             .then(|| {
                 SessionConfigSelectOption::new(
                     ROUTED_MODEL_VALUE.to_owned(),
@@ -227,21 +236,21 @@ pub(super) fn build_config_options(
         .category(SessionConfigOptionCategory::ThoughtLevel),
     );
 
-    let approve_value = if ["suggest", "auto-edit", "full-auto"].contains(&auto_approve) {
-        auto_approve.to_owned()
-    } else {
-        "suggest".to_owned()
-    };
+    let approve_options = [
+        (AcpAutoApproveLevel::Suggest, "Suggest"),
+        (AcpAutoApproveLevel::AutoEdit, "Auto-Edit"),
+        (AcpAutoApproveLevel::FullAuto, "Full Auto"),
+    ]
+    .into_iter()
+    .filter(|(level, _)| *level <= auto_approve_ceiling)
+    .map(|(level, name)| SessionConfigSelectOption::new(level.as_str().to_owned(), name.to_owned()))
+    .collect::<Vec<_>>();
     opts.push(
         SessionConfigOption::select(
             "auto_approve",
             "Auto-Approve",
-            approve_value,
-            vec![
-                SessionConfigSelectOption::new("suggest".to_owned(), "Suggest".to_owned()),
-                SessionConfigSelectOption::new("auto-edit".to_owned(), "Auto-Edit".to_owned()),
-                SessionConfigSelectOption::new("full-auto".to_owned(), "Full Auto".to_owned()),
-            ],
+            auto_approve.min(auto_approve_ceiling).as_str().to_owned(),
+            approve_options,
         )
         .category(SessionConfigOptionCategory::Other("behavior".to_owned())),
     );
