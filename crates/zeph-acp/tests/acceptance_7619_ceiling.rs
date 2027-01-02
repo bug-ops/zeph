@@ -3,6 +3,8 @@
 
 //! Acceptance tests for #7619: a network client cannot exceed `[acp] network_auto_approve`.
 
+#![recursion_limit = "256"]
+
 mod ceiling_common;
 
 use ceiling_common::{Session, auto_approve, offered, serve};
