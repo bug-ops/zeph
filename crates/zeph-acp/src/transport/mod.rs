@@ -187,6 +187,9 @@ pub struct AcpServerConfig {
     ///
     /// Shared by `Arc` so the config stays one pointer wide in the (large) connection futures.
     pub ide_mcp: std::sync::Arc<zeph_config::AcpIdeMcpConfig>,
+    /// Highest auto-approve level a client of [`serve_connection`], HTTP or WebSocket may use
+    /// (`[acp] network_auto_approve`).
+    pub network_auto_approve: zeph_config::AcpAutoApproveLevel,
 }
 
 impl Clone for AcpServerConfig {
@@ -219,6 +222,7 @@ impl Clone for AcpServerConfig {
             timeouts: std::sync::Arc::clone(&self.timeouts),
             model_config: self.model_config.clone(),
             ide_mcp: std::sync::Arc::clone(&self.ide_mcp),
+            network_auto_approve: self.network_auto_approve,
         }
     }
 }
@@ -253,6 +257,7 @@ impl Default for AcpServerConfig {
             timeouts: std::sync::Arc::new(zeph_config::AcpTimeoutsConfig::default()),
             model_config: zeph_config::AcpModelConfigConfig::default(),
             ide_mcp: std::sync::Arc::new(zeph_config::AcpIdeMcpConfig::default()),
+            network_auto_approve: zeph_config::AcpAutoApproveLevel::default(),
         }
     }
 }

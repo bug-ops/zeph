@@ -610,7 +610,7 @@ mod tests {
                         Arc::default(),
                         crate::agent::SessionConfigSeed {
                             thinking_enabled: false,
-                            auto_approve_level: "manual".to_owned(),
+                            auto_approve_level: Arc::default(),
                             temperature_preset: zeph_config::AcpTemperaturePreset::Balanced,
                         },
                         notify_tx,

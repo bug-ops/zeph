@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 use std::io::{IsTerminal as _, Read};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::Context as _;
 use zeph_core::config::Config;
@@ -21,6 +21,20 @@ pub(crate) fn open_failure(error: &AgeVaultError) -> String {
     match error {
         AgeVaultError::NotPostQuantum => format!("vault open failed: {error}"),
         _ => format!("vault open failed: {error}; run `zeph vault init`"),
+    }
+}
+
+/// Refusal of `vault init` over the vault file `existing`. Overwriting is not offered for a
+/// classical vault, whose secrets only `vault migrate-pq` of Zeph 0.26 can carry over.
+fn init_refusal(key_path: &Path, vault_path: &Path, existing: &Path) -> anyhow::Error {
+    let existing = existing.display();
+    match AgeVaultProvider::load(key_path, vault_path) {
+        Err(error @ AgeVaultError::NotPostQuantum) => {
+            anyhow::anyhow!("vault already exists at {existing}: {error}")
+        }
+        _ => anyhow::anyhow!(
+            "vault already exists at {existing}. Re-run with --force to overwrite it."
+        ),
     }
 }
 
@@ -73,10 +87,9 @@ pub(crate) fn handle_vault_command(
         VaultCommand::Init { force } => {
             AgeVaultProvider::init_vault_at(&key_path_owned, &vault_path_owned, force).map_err(
                 |e| match e {
-                    AgeVaultError::VaultAlreadyExists(path) => anyhow::anyhow!(
-                        "vault already exists at {}. Re-run with --force to overwrite it.",
-                        path.display()
-                    ),
+                    AgeVaultError::VaultAlreadyExists(path) => {
+                        init_refusal(&key_path_owned, &vault_path_owned, &path)
+                    }
                     other => anyhow::anyhow!("vault init failed: {other}"),
                 },
             )?;
@@ -334,6 +347,27 @@ mod tests {
 
         // The original vault must survive the rejected re-init attempt.
         assert_eq!(std::fs::read(&key_path).unwrap(), original_key);
+    }
+
+    // #7631: a classical vault must not lead to `--force`.
+    #[test]
+    fn handle_vault_command_init_classical_vault_names_migration_without_force() {
+        let dir = tempfile::tempdir().unwrap();
+        let (key_path, vault_path) = crate::tests::classical_vault(dir.path());
+        let before = std::fs::read(&vault_path).unwrap();
+
+        let error = handle_vault_command(
+            VaultCommand::Init { force: false },
+            &Config::default(),
+            Some(&key_path),
+            Some(&vault_path),
+        )
+        .unwrap_err()
+        .to_string();
+
+        assert!(error.contains("migrate-pq"), "{error}");
+        assert!(!error.contains("--force"), "{error}");
+        assert_eq!(std::fs::read(&vault_path).unwrap(), before);
     }
 
     // #6475: `--force` still allows a deliberate reset of an existing vault.

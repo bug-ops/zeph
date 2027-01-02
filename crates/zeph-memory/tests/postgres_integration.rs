@@ -1258,7 +1258,10 @@ mod pg {
         let (pool, _container) = start_pg().await;
         let store = SqliteStore::from_pool(pool).await.unwrap();
 
-        store.create_acp_session("sess-1", None).await.unwrap();
+        store
+            .create_acp_session("sess-1", Some("owner-a"))
+            .await
+            .unwrap();
         let snapshot = AcpSessionConfigSnapshot {
             current_model: "claude:opus".to_owned(),
             temperature_preset: "creative".to_owned(),
@@ -1290,7 +1293,10 @@ mod pg {
         let (pool, _container) = start_pg().await;
         let store = SqliteStore::from_pool(pool).await.unwrap();
 
-        store.create_acp_session("sess-1", None).await.unwrap();
+        store
+            .create_acp_session("sess-1", Some("owner-a"))
+            .await
+            .unwrap();
         let snapshot = AcpSessionConfigSnapshot {
             current_model: "claude:sonnet".to_owned(),
             temperature_preset: "precise".to_owned(),
@@ -2592,6 +2598,45 @@ mod pg {
         assert_eq!(trust_of("pg_b_sub").await, Some(T::LocalUntrusted));
         assert_eq!(trust_of("pg_b_ext").await, Some(T::ExternalUntrusted));
         assert_eq!(trust_of("pg_b_conv").await, None);
+    }
+
+    // ── stored ACP auto-approve levels are reset on Postgres (migration 121) ──
+
+    #[tokio::test]
+    #[ignore = "requires Docker"]
+    async fn migration_121_resets_stored_auto_approve_levels_postgres() {
+        let (pool, _container) = start_pg().await;
+        for (id, level) in [
+            ("edit", Some("auto-edit")),
+            ("full", Some("full-auto")),
+            ("none", None),
+        ] {
+            sqlx::query("INSERT INTO acp_sessions (id, auto_approve_level) VALUES ($1, $2)")
+                .bind(id)
+                .bind(level)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+
+        let migration =
+            include_str!("../../zeph-db/migrations/postgres/121_acp_auto_approve_reset.sql");
+        sqlx::raw_sql(migration).execute(&pool).await.unwrap();
+
+        let rows: Vec<(String, Option<String>)> =
+            sqlx::query_as("SELECT id, auto_approve_level FROM acp_sessions ORDER BY id")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        let suggest = Some("suggest".to_owned());
+        assert_eq!(
+            rows,
+            [
+                ("edit".to_owned(), suggest.clone()),
+                ("full".to_owned(), suggest),
+                ("none".to_owned(), None),
+            ]
+        );
     }
 
     // ── tool_overflow result classification round trip on Postgres (migration 120) ──

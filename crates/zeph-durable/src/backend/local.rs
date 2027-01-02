@@ -3211,8 +3211,7 @@ mod tests {
 
     #[tokio::test]
     async fn open_execution_exclusive_on_memory_backend_returns_no_lock() {
-        // `:memory:` has no on-disk directory to lock, so it degrades to unenforced exclusivity —
-        // consistent with `SessionEventLog::open_exclusive`'s non-Unix degrade.
+        // `:memory:` has no on-disk directory to lock, so it degrades to unenforced exclusivity.
         let backend = mem_backend(1_048_576).await;
         let exec = ExecutionId::new();
         let (is_resume, lock) = backend

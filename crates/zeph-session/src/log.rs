@@ -23,9 +23,9 @@
 //!   does not itself enforce cross-process exclusion — it is also used by read-only
 //!   tooling (session export/inspection) that may legitimately run alongside a live
 //!   writer. The session's owning actor/agent process should instead use
-//!   [`SessionEventLog::open_exclusive`], which takes a non-blocking `flock(2)` advisory
-//!   lock (Unix only) and fails with [`SessionError::AlreadyLocked`] if another writer
-//!   already holds the session directory.
+//!   [`SessionEventLog::open_exclusive`], which takes a non-blocking exclusive file lock and
+//!   fails with [`SessionError::AlreadyLocked`] if another writer already holds the session
+//!   directory.
 
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
@@ -44,7 +44,6 @@ use crate::error::SessionError;
 use crate::event::{SessionEvent, SessionEventEnvelope};
 
 const EVENTS_FILE_NAME: &str = "events.jsonl";
-#[cfg(unix)]
 const LOCK_FILE_NAME: &str = "events.jsonl.lock";
 
 /// Domain-separation tag for this subsystem's hash chain (issue #6360) — distinct from
@@ -220,17 +219,17 @@ impl SessionEventLog {
     }
 
     /// Open the `events.jsonl` log under `session_dir` like [`Self::open`], but additionally
-    /// take a non-blocking, exclusive advisory lock (`flock(2)` on Unix, mirroring
-    /// `zeph-scheduler`'s `PidFile`) enforcing INV-D2's single-writer invariant.
+    /// take a non-blocking, exclusive lock ([`std::fs::File::try_lock`]) enforcing INV-D2's
+    /// single-writer invariant on every supported platform.
     ///
-    /// Intended for the session's owning actor/agent process. On non-Unix targets the lock
-    /// is a no-op (the workspace has no vetted cross-platform advisory-locking primitive), so
-    /// this degrades to [`Self::open`]'s behavior there.
+    /// Intended for the session's owning actor/agent process. The lock is released when the
+    /// returned handle is dropped.
     ///
     /// # Errors
     ///
-    /// Returns [`SessionError::AlreadyLocked`] if another process already holds the session's
-    /// write lock, or any error [`Self::open`] can return.
+    /// Returns [`SessionError::AlreadyLocked`] if another writer already holds the session's
+    /// write lock (without a holder PID on non-Unix targets), [`SessionError::Io`] if the lock
+    /// file cannot be opened or locked, or any error [`Self::open`] can return.
     pub async fn open_exclusive(session_dir: &Path) -> Result<Self, SessionError> {
         fs::create_dir_all(session_dir).await?;
         let lock = AdvisoryLock::acquire(session_dir)?;
@@ -1092,88 +1091,67 @@ pub(crate) async fn set_permissions(path: &Path, mode: u32) -> Result<(), Sessio
     Ok(())
 }
 
-/// Cross-process advisory lock enforcing INV-D2's single-writer invariant, held for the
-/// lifetime of a [`SessionEventLog`] opened via [`SessionEventLog::open_exclusive`].
+/// Cross-process lock enforcing INV-D2's single-writer invariant, held for the lifetime of a
+/// [`SessionEventLog`] opened via [`SessionEventLog::open_exclusive`].
 ///
-/// Backed by `flock(2)` on a sibling lock file (`events.jsonl.lock`) rather than
-/// `events.jsonl` itself, so the lock is independent of the append-mode file handle already
-/// held for writing. Mirrors `zeph-scheduler`'s `PidFile`: the holder's PID is written into the
-/// file once the lock is acquired, so a contending `acquire` can read it back to tell an
-/// operator (or [`SessionError::AlreadyLocked`]'s caller) which process to check — unlike a pid
-/// file, though, the lock file is never unlinked on drop: it is a permanent sentinel, not
-/// ephemeral process identity, and unlinking it would reopen an unlink/re-create race between
-/// the releasing and the next acquiring process.
+/// Backed by [`std::fs::File::try_lock`] (`flock(2)` on Unix, `LockFileEx` on Windows) on a
+/// sibling lock file (`events.jsonl.lock`) rather than `events.jsonl` itself, so the lock is
+/// independent of the append-mode handle used for writing and never blocks readers of the log.
+/// On Unix the holder's PID is written into the file once the lock is acquired, so a contender
+/// can tell an operator which process to check; Windows refuses reads of a locked file, so the
+/// holder is unknown there. The lock file is never unlinked: it is a permanent sentinel, and
+/// unlinking it would reopen an unlink/re-create race between releaser and next acquirer.
 ///
 /// **Invariant**: `session_dir` MUST reside on a local filesystem. NFS/network mounts do not
-/// guarantee reliable exclusive locking with `flock(2)` (#6378).
-#[cfg(unix)]
+/// guarantee reliable exclusive locking (#6378).
 struct AdvisoryLock(
     #[expect(
         dead_code,
-        reason = "The descriptor stays owned for the lifetime of the flock advisory lock."
+        reason = "The file stays open so that the lock is held until drop."
     )]
-    rustix::fd::OwnedFd,
+    std::fs::File,
 );
 
-#[cfg(unix)]
 impl AdvisoryLock {
     fn acquire(session_dir: &Path) -> Result<Self, SessionError> {
-        use rustix::fs::{FlockOperation, Mode, OFlags};
-
         let lock_path = session_dir.join(LOCK_FILE_NAME);
-        let fd = rustix::fs::open(
-            &lock_path,
-            OFlags::RDWR | OFlags::CREATE | OFlags::CLOEXEC,
-            Mode::from_raw_mode(0o600),
-        )
-        .map_err(std::io::Error::from)?;
+        let mut options = std::fs::OpenOptions::new();
+        // No truncation before the lock is held: contenders read the holder's PID from here.
+        options.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let file = options.open(&lock_path)?;
 
-        rustix::fs::flock(&fd, FlockOperation::NonBlockingLockExclusive).map_err(|e| {
-            if e == rustix::io::Errno::WOULDBLOCK {
-                // The lock file is a permanent sentinel (never unlinked, never cleared on
-                // `Drop`), so between a new holder's successful `flock` above and its
-                // `ftruncate`+write below, this read can still observe the *previous* holder's
-                // PID — a dead PID here is a snapshot, not proof the current holder is gone
-                // (#6378, see `describe_already_locked`'s hedged wording).
-                let pid = zeph_common::pidfile::read_pid_lenient(&lock_path);
-                let pid_alive = pid.map(zeph_common::pidfile::is_process_alive);
-                SessionError::AlreadyLocked {
+        match file.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => {
+                // Between a new holder's lock and its PID write this read can still see the
+                // previous holder's PID (#6378, see `describe_already_locked`).
+                #[cfg(unix)]
+                let (pid, pid_alive) = {
+                    let pid = zeph_common::pidfile::read_pid_lenient(&lock_path);
+                    (pid, pid.map(zeph_common::pidfile::is_process_alive))
+                };
+                #[cfg(not(unix))]
+                let (pid, pid_alive) = (None, None);
+                return Err(SessionError::AlreadyLocked {
                     path: lock_path.display().to_string(),
                     pid,
                     pid_alive,
-                }
-            } else {
-                SessionError::Io(e.into())
+                });
             }
-        })?;
+            Err(std::fs::TryLockError::Error(e)) => return Err(e.into()),
+        }
 
-        // We hold the lock — record our own PID so a future contending `acquire` can diagnose
-        // us (#6378: previously the lock file was permanently empty, giving an operator nothing
-        // to verify a contended lock against). Mirrors `PidLockGuard::acquire`.
-        rustix::fs::ftruncate(&fd, 0).map_err(std::io::Error::from)?;
-        // A `u32` PID renders to at most 10 bytes — a single `write(2)` to a local regular file
-        // for a buffer this small does not return a short count in practice, so no `write_all`
-        // retry loop is needed here.
-        rustix::io::write(&fd, std::process::id().to_string().as_bytes())
-            .map_err(std::io::Error::from)?;
+        #[cfg(unix)]
+        {
+            use std::io::Write as _;
 
-        Ok(Self(fd))
-    }
-}
+            file.set_len(0)?;
+            (&file).write_all(std::process::id().to_string().as_bytes())?;
+        }
 
-/// No vetted cross-platform advisory-locking primitive exists in this workspace, so
-/// [`SessionEventLog::open_exclusive`] does not enforce INV-D2 on non-Unix targets.
-#[cfg(not(unix))]
-struct AdvisoryLock;
-
-#[cfg(not(unix))]
-impl AdvisoryLock {
-    #[expect(
-        clippy::unnecessary_wraps,
-        reason = "The signature matches the Unix implementation, which can fail."
-    )]
-    fn acquire(_session_dir: &Path) -> Result<Self, SessionError> {
-        Ok(Self)
+        Ok(Self(file))
     }
 }
 
@@ -1487,11 +1465,10 @@ mod tests {
         assert_eq!(pid, std::process::id());
     }
 
-    /// Regression test for #6378: on contention, `SessionError::AlreadyLocked` must carry the
-    /// holder's PID (read back from the lock file) and a liveness verdict, not just the lock
-    /// path. This is a same-process test, so both the holder and the contender are the current
-    /// process — a genuinely alive PID is exactly what `pid_alive` must report.
-    #[cfg(unix)]
+    /// Regression test for #7632 (a second writer is refused on every platform) and #6378: on
+    /// Unix `SessionError::AlreadyLocked` also carries the holder's PID and a liveness verdict.
+    /// Holder and contender are the same process, so the PID is genuinely alive. The PID
+    /// assertion also covers that a contender does not truncate the lock file.
     #[tokio::test]
     #[serial_test::serial(session_history_integrity)]
     async fn test_open_exclusive_rejects_second_writer() {
@@ -1499,15 +1476,15 @@ mod tests {
         let _first = SessionEventLog::open_exclusive(dir.path()).await.unwrap();
         match SessionEventLog::open_exclusive(dir.path()).await {
             Err(SessionError::AlreadyLocked { pid, pid_alive, .. }) => {
-                assert_eq!(pid, Some(std::process::id()));
-                assert_eq!(pid_alive, Some(true));
+                let holder = cfg!(unix).then(std::process::id);
+                assert_eq!(pid, holder);
+                assert_eq!(pid_alive, holder.map(|_| true));
             }
             Err(e) => panic!("expected AlreadyLocked, got different error: {e}"),
             Ok(_) => panic!("expected AlreadyLocked, but second open_exclusive succeeded"),
         }
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     #[serial_test::serial(session_history_integrity)]
     async fn test_open_exclusive_allows_reacquire_after_drop() {
@@ -1519,7 +1496,6 @@ mod tests {
         let _second = SessionEventLog::open_exclusive(dir.path()).await.unwrap();
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     #[serial_test::serial(session_history_integrity)]
     async fn test_open_is_not_blocked_by_open_exclusive() {

@@ -22,7 +22,7 @@ use tokio_util::task::TaskTracker;
 use tokio_util::task::task_tracker::TaskTrackerToken;
 use tracing::Instrument as _;
 use zeph_common::task_supervisor::{BlockingHandle, TaskSupervisor};
-use zeph_config::UnattendedConfirmation;
+use zeph_config::{AcpAutoApproveLevel, UnattendedConfirmation};
 use zeph_core::PendingModelSwitch;
 use zeph_core::channel::{LoopbackChannel, LoopbackEvent, RevocableMessage};
 use zeph_core::text::truncate_to_chars;
@@ -52,9 +52,10 @@ use super::SessionDefaultModel;
 #[cfg(test)]
 use super::{AgentSpawner, ZephAcpAgent};
 use super::{
-    DEFAULT_MODE_ID, NotifyReceiver, NotifySender, OpenPrompts, SESSION_ENTRY_GENERATION,
-    SessionConfigSeed, SessionContext, SessionEntry, SessionMap, ZephAcpAgentState,
-    build_mode_state, cancel_turn, model_meta, session_event_to_updates,
+    AutoApproveCell, DEFAULT_MODE_ID, NotifyReceiver, NotifySender, OpenPrompts,
+    SESSION_ENTRY_GENERATION, SessionConfigSeed, SessionContext, SessionEntry, SessionMap,
+    ZephAcpAgentState, build_mode_state, cancel_turn, model_meta, routed_model_meta,
+    session_event_to_updates,
 };
 
 const LOOPBACK_CHANNEL_CAPACITY: usize = 64;
@@ -272,7 +273,7 @@ async fn drain_session(
         current_model: entry.current_model.lock().clone().unwrap_or_default(),
         temperature_preset: (*entry.temperature_preset.lock()).as_str().to_owned(),
         thinking_enabled: entry.thinking_enabled.load(Ordering::Relaxed),
-        auto_approve_level: entry.auto_approve_level.lock().clone(),
+        auto_approve_level: entry.auto_approve_level.read().as_str().to_owned(),
     };
     if let Err(e) = store
         .save_session_config(&closing.reservation.session_id.to_string(), &snapshot)
@@ -384,6 +385,15 @@ async fn stop_agent_loop(entry: &mut SessionEntry) {
             "session agent-loop task did not stop within {AGENT_LOOP_SHUTDOWN_TIMEOUT:?} after abort"
         );
     }
+}
+
+/// What a config change did to the model of a session.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum ModelChange<'a> {
+    Unchanged,
+    Selected(&'a str),
+    /// The session has no selected model any more.
+    Routed,
 }
 
 impl ZephAcpAgentState {
@@ -621,12 +631,14 @@ impl ZephAcpAgentState {
         #[cfg(feature = "unstable-elicitation")]
         let (elicitation_tx, elicitation_bridge_handle) = self.start_elicitation_bridge(cx);
 
+        let (model, seed) = self.default_session_config();
         let mut acp_ctx = self
             .build_acp_context(
                 &session_id,
                 cx,
                 cancel_signal,
                 provider_override_for_ctx,
+                Arc::clone(&seed.auto_approve_level),
                 session_cwd.clone(),
                 notify_tx.clone(),
                 #[cfg(feature = "unstable-elicitation")]
@@ -634,7 +646,6 @@ impl ZephAcpAgentState {
             )
             .await;
         acp_ctx.client_system_prompt = client_system_prompt;
-        let (model, seed) = self.default_session_config();
         self.prime_provider_override(
             &provider_override,
             model.as_deref(),
@@ -862,6 +873,7 @@ impl ZephAcpAgentState {
                 cx,
                 cancel_signal,
                 provider_override_for_ctx,
+                Arc::clone(&seed.auto_approve_level),
                 session_cwd.clone(),
                 notify_tx.clone(),
                 #[cfg(feature = "unstable-elicitation")]
@@ -1010,7 +1022,7 @@ impl ZephAcpAgentState {
                 entry.current_model.lock().clone(),
                 SessionConfigSeed {
                     thinking_enabled: entry.thinking_enabled.load(Ordering::Relaxed),
-                    auto_approve_level: entry.auto_approve_level.lock().clone(),
+                    auto_approve_level: self.auto_approve_cell(*entry.auto_approve_level.read()),
                     temperature_preset: *entry.temperature_preset.lock(),
                 },
             ))
@@ -1030,7 +1042,9 @@ impl ZephAcpAgentState {
                         Some(snapshot.current_model).filter(|model| !model.is_empty()),
                         SessionConfigSeed {
                             thinking_enabled: snapshot.thinking_enabled,
-                            auto_approve_level: snapshot.auto_approve_level,
+                            auto_approve_level: self.auto_approve_cell(
+                                snapshot.auto_approve_level.parse().unwrap_or_default(),
+                            ),
                             temperature_preset,
                         },
                     )
@@ -1054,13 +1068,18 @@ impl ZephAcpAgentState {
         (model, seed)
     }
 
+    /// A new level cell holding `level`, lowered to the connection's ceiling.
+    fn auto_approve_cell(&self, level: AcpAutoApproveLevel) -> AutoApproveCell {
+        Arc::new(RwLock::new(level.min(self.auto_approve_ceiling)))
+    }
+
     /// The config of a new session.
     pub(super) fn default_session_config(&self) -> (Option<String>, SessionConfigSeed) {
         (
             self.default_model(),
             SessionConfigSeed {
                 thinking_enabled: false,
-                auto_approve_level: "suggest".to_owned(),
+                auto_approve_level: AutoApproveCell::default(),
                 temperature_preset: self.model_config.default_temperature_preset,
             },
         )
@@ -1129,6 +1148,7 @@ impl ZephAcpAgentState {
                 cx,
                 cancel_signal,
                 provider_override_for_ctx,
+                Arc::clone(&seed.auto_approve_level),
                 args.cwd.clone(),
                 notify_tx.clone(),
                 #[cfg(feature = "unstable-elicitation")]
@@ -1255,6 +1275,7 @@ impl ZephAcpAgentState {
                 cx,
                 cancel_signal,
                 provider_override_for_ctx,
+                Arc::clone(&seed.auto_approve_level),
                 args.cwd.clone(),
                 notify_tx.clone(),
                 #[cfg(feature = "unstable-elicitation")]
@@ -1333,7 +1354,7 @@ impl ZephAcpAgentState {
         };
         let value: &str = &value_str;
 
-        let (current_model, config_options) = {
+        let (model, config_options) = {
             let sessions = self.sessions.lock();
             let entry = sessions
                 .get(&args.session_id)
@@ -1343,36 +1364,51 @@ impl ZephAcpAgentState {
 
             // Must run before `current_model` is locked below: it takes the same mutex.
             let config_options = self.entry_config_options(entry);
-            (entry.current_model.lock().clone(), config_options)
+            let model = (config_id.as_ref() == "model").then(|| entry.current_model.lock().clone());
+            (model, config_options)
         };
 
-        let changed_option = config_options.iter().find(|o| o.id.0 == config_id).cloned();
-
-        if let Some(option) = changed_option {
-            let update = acp::v1::schema::SessionUpdate::ConfigOptionUpdate(
-                acp::v1::schema::ConfigOptionUpdate::new(vec![option]),
-            );
-            self.send_notification_nowait(
-                &args.session_id,
-                acp::v1::schema::SessionNotification::new(args.session_id.clone(), update),
-            );
-
-            if config_id.as_ref() == "model"
-                && let Some(ref model) = current_model
-            {
-                let info_update = acp::v1::schema::SessionUpdate::SessionInfoUpdate(
-                    acp::v1::schema::SessionInfoUpdate::new().meta(model_meta(model)),
-                );
-                self.send_notification_nowait(
-                    &args.session_id,
-                    acp::v1::schema::SessionNotification::new(args.session_id.clone(), info_update),
-                );
-            }
-        }
+        let change = match &model {
+            None => ModelChange::Unchanged,
+            Some(Some(model)) => ModelChange::Selected(model),
+            Some(None) => ModelChange::Routed,
+        };
+        self.send_config_update(&args.session_id, config_options.clone(), change);
 
         Ok(acp::v1::schema::SetSessionConfigOptionResponse::new(
             config_options,
         ))
+    }
+
+    /// Send the client every config option after one of them changed, and the model when the
+    /// change was about it. Takes the session map lock, so the caller must not hold it.
+    pub(super) fn send_config_update(
+        &self,
+        session_id: &acp::v1::schema::SessionId,
+        config_options: Vec<acp::v1::schema::SessionConfigOption>,
+        change: ModelChange<'_>,
+    ) {
+        let update = acp::v1::schema::SessionUpdate::ConfigOptionUpdate(
+            acp::v1::schema::ConfigOptionUpdate::new(config_options),
+        );
+        self.send_notification_nowait(
+            session_id,
+            acp::v1::schema::SessionNotification::new(session_id.clone(), update),
+        );
+        let model = match change {
+            ModelChange::Unchanged => None,
+            ModelChange::Selected(model) => Some(model_meta(model)),
+            ModelChange::Routed => Some(routed_model_meta()),
+        };
+        if let Some(meta) = model {
+            let info_update = acp::v1::schema::SessionUpdate::SessionInfoUpdate(
+                acp::v1::schema::SessionInfoUpdate::new().meta(meta),
+            );
+            self.send_notification_nowait(
+                session_id,
+                acp::v1::schema::SessionNotification::new(session_id.clone(), info_update),
+            );
+        }
     }
 
     #[tracing::instrument(skip_all, name = "acp.handler.set_session_mode")]
@@ -1459,11 +1495,10 @@ impl ZephAcpAgentState {
                 if value == ROUTED_MODEL_VALUE
                     && self.session_default_model == SessionDefaultModel::AgentProvider =>
             {
-                // The agent does not keep the provider a selected model replaced.
-                if entry.current_model.lock().is_some() {
-                    return Err(acp::Error::invalid_request()
-                        .data("cannot return to routing; start a new session"));
-                }
+                // Also with no model selected: an unapplied switch may wait in the slot.
+                *entry.provider_override.write() = Some(PendingModelSwitch::Initial);
+                *entry.current_model.lock() = None;
+                tracing::debug!(session_id = %session_id, "ACP model returned to routing");
             }
             "model" => {
                 let available_models = self.available_models_snapshot();
@@ -1504,11 +1539,17 @@ impl ZephAcpAgentState {
                 tracing::debug!(session_id = %session_id, thinking = %enabled, "ACP thinking toggled");
             }
             "auto_approve" => {
-                if !["suggest", "auto-edit", "full-auto"].contains(&value) {
-                    return Err(acp::Error::invalid_request()
-                        .data("auto_approve must be suggest, auto-edit, or full-auto"));
+                let level: AcpAutoApproveLevel = value.parse().map_err(|()| {
+                    acp::Error::invalid_request()
+                        .data("auto_approve must be suggest, auto-edit, or full-auto")
+                })?;
+                if level > self.auto_approve_ceiling {
+                    return Err(acp::Error::invalid_request().data(format!(
+                        "auto_approve is limited to {} on this connection",
+                        self.auto_approve_ceiling.as_str()
+                    )));
                 }
-                value.clone_into(&mut *entry.auto_approve_level.lock());
+                *entry.auto_approve_level.write() = level;
                 tracing::debug!(session_id = %session_id, auto_approve = %value, "ACP auto-approve level changed");
             }
             _ => {
@@ -1625,7 +1666,7 @@ impl ZephAcpAgentState {
         session_id: &acp::v1::schema::SessionId,
         user_text: &str,
     ) {
-        let (current_model, notify_tx, usage_queue) = {
+        let (current_model, preset, notify_tx, usage_queue) = {
             let sessions = self.sessions.lock();
             let Some(entry) = sessions.get(session_id) else {
                 return;
@@ -1636,13 +1677,18 @@ impl ZephAcpAgentState {
             }
             entry.first_prompt_done.store(true, Ordering::Relaxed);
             let model = entry.current_model.lock().clone();
+            let preset = *entry.temperature_preset.lock();
             let tx = entry.notify_tx.clone();
-            (model, tx, entry.usage_queue.clone())
+            (model, preset, tx, entry.usage_queue.clone())
         };
-        if let Some(ref factory) = self.provider_factory
-            && let Some(model) = current_model.or_else(|| self.first_model())
-            && let Some(provider) = factory(&model)
-        {
+        let provider = match current_model {
+            // The same sampling settings as the session's turns.
+            Some(model) => self.tuned_provider(&model, preset).ok(),
+            None => self
+                .first_model()
+                .and_then(|model| self.provider_factory.as_ref()?(&model)),
+        };
+        if let Some(provider) = provider {
             let provider = usage_queue.meter(provider, zeph_memory::UsageSource::Background);
             let user_text = user_text.to_owned();
             let sid = session_id.clone();
@@ -1738,7 +1784,7 @@ impl ZephAcpAgentState {
             discarded: CancellationToken::new(),
             title: Mutex::new(None),
             thinking_enabled: AtomicBool::new(config.thinking_enabled),
-            auto_approve_level: Mutex::new(config.auto_approve_level),
+            auto_approve_level: config.auto_approve_level,
             temperature_preset: Mutex::new(config.temperature_preset),
             agent_loop_handle: Mutex::new(None),
             title_task: Mutex::new(None),
@@ -1859,10 +1905,12 @@ mod inherited_session_config_tests {
     #[tokio::test]
     async fn falls_back_to_default_model_when_inherited_model_not_available() {
         let spawner: AgentSpawner = Arc::new(|_ch, _ctx, _sc| Box::pin(async {}));
-        let agent = ZephAcpAgent::new(spawner, 4, 1800, None).with_provider_factory(
-            Arc::new(|_key: &str| None),
-            Arc::new(RwLock::new(vec!["claude:sonnet".to_owned()])),
-        );
+        let agent = ZephAcpAgent::new(spawner, 4, 1800, None)
+            .with_auto_approve_ceiling(AcpAutoApproveLevel::FullAuto)
+            .with_provider_factory(
+                Arc::new(|_key: &str| None),
+                Arc::new(RwLock::new(vec!["claude:sonnet".to_owned()])),
+            );
 
         let session_id = acp::v1::schema::SessionId::new("source-session".to_owned());
         let (_, io) = session_channel(4);
@@ -1875,7 +1923,7 @@ mod inherited_session_config_tests {
             provider_override,
             SessionConfigSeed {
                 thinking_enabled: true,
-                auto_approve_level: "auto-edit".to_owned(),
+                auto_approve_level: Arc::new(RwLock::new(AcpAutoApproveLevel::AutoEdit)),
                 temperature_preset: zeph_config::AcpTemperaturePreset::Creative,
             },
             notify_tx,
@@ -1893,7 +1941,10 @@ mod inherited_session_config_tests {
         // Non-model fields are unaffected by the model-availability check — they still carry
         // through from the source session.
         assert!(seed.thinking_enabled);
-        assert_eq!(seed.auto_approve_level, "auto-edit");
+        assert_eq!(
+            *seed.auto_approve_level.read(),
+            AcpAutoApproveLevel::AutoEdit
+        );
         assert_eq!(
             seed.temperature_preset,
             zeph_config::AcpTemperaturePreset::Creative
@@ -1902,6 +1953,51 @@ mod inherited_session_config_tests {
         let routed = agent.with_session_default_model(SessionDefaultModel::AgentProvider);
         let (model, _) = routed.inherited_session_config(&session_id).await;
         assert_eq!(model, None, "a routed agent has no model to fall back to");
+    }
+
+    /// A client that showed the selected model is told to drop it when the session returns to
+    /// routing.
+    #[tokio::test]
+    async fn returning_to_routing_clears_the_current_model() {
+        let spawner: AgentSpawner = Arc::new(|_ch, _ctx, _sc| Box::pin(async {}));
+        let agent = ZephAcpAgent::new(spawner, 4, 1800, None)
+            .with_session_default_model(SessionDefaultModel::AgentProvider);
+        let session_id = acp::v1::schema::SessionId::new("routed".to_owned());
+        let (_, io) = session_channel(4);
+        let (notify_tx, notify_rx) = mpsc::channel(256);
+        let entry = ZephAcpAgent::make_session_entry(
+            io,
+            Some("claude:opus".to_owned()),
+            std::path::PathBuf::from("."),
+            Arc::new(RwLock::new(None::<PendingModelSwitch>)),
+            SessionConfigSeed {
+                thinking_enabled: false,
+                auto_approve_level: Arc::default(),
+                temperature_preset: zeph_config::AcpTemperaturePreset::default(),
+            },
+            notify_tx,
+            notify_rx,
+        );
+        let mut notifications = entry.notify_rx.lock().take().unwrap();
+        agent.sessions.lock().insert(session_id.clone(), entry);
+
+        agent
+            .do_set_session_config_option(acp::v1::schema::SetSessionConfigOptionRequest::new(
+                session_id,
+                "model",
+                ROUTED_MODEL_VALUE,
+            ))
+            .await
+            .unwrap();
+
+        let mut cleared = false;
+        while let Ok((notification, _ack)) = notifications.try_recv() {
+            if let acp::v1::schema::SessionUpdate::SessionInfoUpdate(info) = notification.update {
+                cleared = info.meta.and_then(|meta| meta.get("currentModel").cloned())
+                    == Some(serde_json::Value::Null);
+            }
+        }
+        assert!(cleared);
     }
 
     /// A restored (load/fork/resume) session stores its bridge handle in the entry, and closing
@@ -1921,7 +2017,7 @@ mod inherited_session_config_tests {
             Arc::new(RwLock::new(None::<PendingModelSwitch>)),
             SessionConfigSeed {
                 thinking_enabled: false,
-                auto_approve_level: "auto-edit".to_owned(),
+                auto_approve_level: Arc::new(RwLock::new(AcpAutoApproveLevel::AutoEdit)),
                 temperature_preset: zeph_config::AcpTemperaturePreset::Creative,
             },
             notify_tx,
@@ -1987,7 +2083,7 @@ mod close_teardown_tests {
             Arc::new(parking_lot::RwLock::new(None)),
             SessionConfigSeed {
                 thinking_enabled: false,
-                auto_approve_level: "suggest".to_owned(),
+                auto_approve_level: Arc::default(),
                 temperature_preset: zeph_config::AcpTemperaturePreset::default(),
             },
             notify_tx,

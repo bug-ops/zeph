@@ -438,6 +438,10 @@ every caller gets the guard by default with no signature changes required at tho
 `--force` overwrite prints an explicit "Overwriting existing vault at ..." notice, distinct from
 the normal first-time "Vault initialized:" success message.
 
+The refusal of `zeph vault init` suggests `--force` unless loading the existing vault fails with
+`NotPostQuantum`. Then it carries that error, which names `zeph vault migrate-pq` of Zeph 0.26,
+and NEVER mentions `--force`: overwriting would destroy the secrets (#7631, §3.5).
+
 ---
 
 ## 10. Key Invariants

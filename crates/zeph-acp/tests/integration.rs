@@ -123,8 +123,11 @@ fn permission_gated_spawner(decision_tx: tokio::sync::mpsc::UnboundedSender<bool
                 "tc-perm-1".to_owned(),
                 acp::v1::schema::ToolCallUpdateFields::new().title("shell_execute".to_owned()),
             );
+            let call = zeph_acp::permission::GatedCall::Shell {
+                text: "shell_execute",
+            };
             let allowed = gate
-                .check_permission(session.session_id, tool_call)
+                .check_permission(session.session_id, call, tool_call)
                 .await
                 .unwrap_or(false);
             let _ = decision_tx.send(allowed);
@@ -145,7 +148,7 @@ fn test_config(name: &str) -> AcpServerConfig {
 
 /// Server config with a provider factory and `available_models`, required for `model` /
 /// `temperature` `session/set_config_option` coverage. Every model key resolves to a fresh
-/// `MockProvider`.
+/// `MockProvider`. Every auto-approve level is open to the connection.
 fn test_config_with_models(name: &str, models: Vec<&str>) -> AcpServerConfig {
     let factory: zeph_acp::ProviderFactory = Arc::new(|_key: &str| {
         Some(zeph_llm::any::AnyProvider::Mock(
@@ -160,6 +163,7 @@ fn test_config_with_models(name: &str, models: Vec<&str>) -> AcpServerConfig {
         available_models: Arc::new(parking_lot::RwLock::new(
             models.into_iter().map(str::to_owned).collect(),
         )),
+        network_auto_approve: zeph_config::AcpAutoApproveLevel::FullAuto,
         ..AcpServerConfig::default()
     }
 }
@@ -3805,7 +3809,17 @@ fn assert_routed(options: Option<&Vec<acp::v1::schema::SessionConfigOption>>) {
     assert!(!advertised("temperature"));
 }
 
-/// A selected model is current, tunable, sent to the agent and no longer reversible.
+/// The model of the switch waiting in `slot`.
+fn pending_model(
+    slot: &parking_lot::RwLock<Option<zeph_core::PendingModelSwitch>>,
+) -> Option<String> {
+    match slot.read().as_ref() {
+        Some(zeph_core::PendingModelSwitch::Model { model, .. }) => Some(model.clone()),
+        _ => None,
+    }
+}
+
+/// A selected model is current, tunable, sent to the agent and can be left for routing.
 fn assert_pinned(
     options: &Vec<acp::v1::schema::SessionConfigOption>,
     slot: &parking_lot::RwLock<Option<zeph_core::PendingModelSwitch>>,
@@ -3814,15 +3828,16 @@ fn assert_pinned(
 ) {
     assert_eq!(value_of(Some(options), "model"), key);
     assert_eq!(value_of(Some(options), "temperature"), "creative");
-    assert!(!offers(Some(options), "model", "auto"));
-    assert_eq!(
-        slot.read().as_ref().map(|switch| switch.model.clone()),
-        Some(model.to_owned())
-    );
+    assert!(offers(Some(options), "model", "auto"));
+    assert_eq!(pending_model(slot), Some(model.to_owned()));
 }
 
 /// #7576: with a routing agent provider no session replaces it until a model is selected, and a
 /// restored session replaces it only when a model had been selected.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one client session followed step by step"
+)]
 #[tokio::test(flavor = "current_thread")]
 async fn routed_session_keeps_the_agent_provider_until_a_model_is_selected() {
     let local = tokio::task::LocalSet::new();
@@ -3872,8 +3887,13 @@ async fn routed_session_keeps_the_agent_provider_until_a_model_is_selected() {
                                 .block_task()
                                 .await?;
                             assert_routed(Some(&response.config_options));
-                            assert!(slot.read().is_none(), "{config_id} selects no model");
+                            assert_eq!(pending_model(&slot), None, "{config_id} selects no model");
                         }
+                        // `auto` asks for the initial provider; the agent ignores it here.
+                        assert!(matches!(
+                            slot.write().take(),
+                            Some(zeph_core::PendingModelSwitch::Initial)
+                        ));
 
                         cx.send_request(acp::v1::schema::CloseSessionRequest::new(id.clone()))
                             .block_task()
@@ -3899,14 +3919,26 @@ async fn routed_session_keeps_the_agent_provider_until_a_model_is_selected() {
                                 .await?;
                             assert_pinned(&response.config_options, &slot, key, model);
                         }
+                        let routed = cx
+                            .send_request(acp::v1::schema::SetSessionConfigOptionRequest::new(
+                                id.clone(),
+                                "model",
+                                "auto",
+                            ))
+                            .block_task()
+                            .await?;
+                        assert_routed(Some(&routed.config_options));
+                        assert!(matches!(
+                            slot.read().as_ref(),
+                            Some(zeph_core::PendingModelSwitch::Initial)
+                        ));
                         cx.send_request(acp::v1::schema::SetSessionConfigOptionRequest::new(
                             id.clone(),
                             "model",
-                            "auto",
+                            "b:two",
                         ))
                         .block_task()
-                        .await
-                        .expect_err("a selected model cannot return to routing");
+                        .await?;
 
                         cx.send_request(acp::v1::schema::CloseSessionRequest::new(id.clone()))
                             .block_task()
@@ -3919,7 +3951,7 @@ async fn routed_session_keeps_the_agent_provider_until_a_model_is_selected() {
                         .await?;
                         let slot = slots.recv().await.expect("spawner ran");
                         assert_eq!(
-                            slot.read().as_ref().map(|switch| switch.model.clone()),
+                            pending_model(&slot),
                             Some("two".to_owned()),
                             "the selected model is restored"
                         );

@@ -48,6 +48,8 @@ enabled = true
 
 The `enabled` flag makes plain `zeph` auto-start ACP using the configured `transport` value. The explicit CLI flags (`--acp`, `--acp-http`, `--acp-manifest`) still work independently of this setting. No network configuration is needed for the default stdio transport used by IDE extensions.
 
+A session asks before every file write and shell command. The `auto_approve` session option changes that: see [Auto-approve levels](../advanced/acp.md#auto-approve-levels).
+
 ## Launching Zeph as an ACP stdio server
 
 The editor extension manages the process lifecycle. When the user opens the assistant panel, the extension runs:

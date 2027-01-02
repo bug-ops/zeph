@@ -51,6 +51,7 @@ impl ZephAcpAgentState {
             store: None,
             session_data_dir: None,
             permission_file,
+            auto_approve_ceiling: zeph_config::AcpAutoApproveLevel::Suggest,
             client_caps: RwLock::new(acp::v1::schema::ClientCapabilities::default()),
             provider_factory: None,
             available_models: Arc::new(RwLock::new(Vec::new())),
@@ -210,6 +211,16 @@ impl ZephAcpAgentState {
     #[must_use]
     pub(crate) fn with_mcp_server_changes(mut self, changes: McpServerChanges) -> Self {
         self.mcp_server_changes = changes;
+        self
+    }
+
+    /// Set the highest auto-approve level this connection's sessions may use.
+    #[must_use]
+    pub(crate) fn with_auto_approve_ceiling(
+        mut self,
+        ceiling: zeph_config::AcpAutoApproveLevel,
+    ) -> Self {
+        self.auto_approve_ceiling = ceiling;
         self
     }
 

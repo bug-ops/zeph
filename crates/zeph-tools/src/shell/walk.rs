@@ -26,7 +26,7 @@ const MAX_SEARCH_BYTES: usize = 4 << 20;
 /// Scripts and substitutions nested deeper than this are not read.
 const MAX_DEPTH: u8 = 32;
 
-const SHELLS: &[&str] = &["sh", "bash", "zsh", "dash"];
+pub(super) const SHELLS: &[&str] = &["sh", "bash", "zsh", "dash"];
 
 /// Shell keywords and wrappers that may stand before a command name, besides
 /// [`super::TRANSPARENT_PREFIXES`].
@@ -122,6 +122,8 @@ pub(super) struct Redirection {
     pub target: Word,
     /// Whether the target is a file that the redirection writes.
     pub writes: bool,
+    /// Whether the redirection feeds the command.
+    pub reads: bool,
 }
 
 /// Whether a command was read from text that the shell runs.
@@ -146,6 +148,8 @@ pub(super) struct SimpleCommand {
     pub origin: Origin,
     /// Read from an array literal: data unless the array is run later.
     pub array_literal: bool,
+    /// A pattern of a `case`, which runs nothing.
+    pub pattern: bool,
 }
 
 impl SimpleCommand {
@@ -161,6 +165,20 @@ pub(super) struct Walked {
     pub commands: Vec<SimpleCommand>,
     /// A part was nested too deeply, or cost too much, to be read as the shell would.
     pub skipped_script: bool,
+    pub indirect: Indirect,
+}
+
+/// What the text of the scripts read along the way does not tell by itself.
+#[derive(Default)]
+pub(super) struct Indirect {
+    /// Arguments of `eval` that the shell expands, so what they run is not known.
+    pub expanded_eval: Vec<String>,
+    /// A script given to a shell or to `trap` is expanded before it is read.
+    pub expanded_script: bool,
+    /// Command words that hold a `/` and were read as scripts, as they hold blanks.
+    pub path_programs: Vec<String>,
+    /// A form was met that this reader may split otherwise than the shell does.
+    pub unreliable: bool,
 }
 
 /// The path that a directory operand stands for, when its text tells it.
@@ -216,6 +234,11 @@ pub(super) fn simple_commands(command: &str, cwd: &Path, home: Option<&Path>) ->
         arithmetic_bytes_left: MAX_ARITHMETIC_BYTES,
         moves: Moves::default(),
         in_array_literal: false,
+        indirect: Indirect {
+            // Lines are joined everywhere below, which a here-document may not do.
+            unreliable: command.contains("\\\n") && command.contains("<<"),
+            ..Indirect::default()
+        },
     };
     walker.script(
         &command.replace("\\\n", ""),
@@ -243,6 +266,7 @@ pub(super) fn simple_commands(command: &str, cwd: &Path, home: Option<&Path>) ->
     Walked {
         commands: walker.commands,
         skipped_script: walker.skipped_script || walker.search_bytes_left == 0,
+        indirect: walker.indirect,
     }
 }
 
@@ -410,6 +434,22 @@ fn read_parenthesized(chars: &mut Peekable<Chars<'_>>, search_bytes_left: &mut u
     body
 }
 
+/// Read the rest of a backtick substitution, without the backslashes that nest another one.
+fn read_backticked(chars: &mut Peekable<Chars<'_>>) -> String {
+    let mut body = String::new();
+    while let Some(c) = chars.next() {
+        match c {
+            '`' => break,
+            '\\' => {
+                let escaped = chars.next_if(|&n| matches!(n, '`' | '\\' | '$'));
+                body.push(escaped.unwrap_or(c));
+            }
+            _ => body.push(c),
+        }
+    }
+    body
+}
+
 /// Copy the rest of a string up to and including its closing `quote`.
 fn copy_quoted(chars: &mut Peekable<Chars<'_>>, quote: char, escapes: bool, copy: &mut String) {
     while let Some(c) = chars.next() {
@@ -441,8 +481,16 @@ impl Heredoc {
         copy.extend(std::iter::from_fn(|| {
             chars.next_if(|&n| n == ' ' || n == '\t')
         }));
-        let written: String =
-            std::iter::from_fn(|| chars.next_if(|&n| !is_word_break(n))).collect();
+        let mut written = String::new();
+        while let Some(c) = chars.next_if(|&n| !is_word_break(n)) {
+            written.push(c);
+            match c {
+                // A quoted delimiter may hold blanks.
+                '\'' | '"' => copy_quoted(chars, c, c == '"', &mut written),
+                '\\' => written.extend(chars.next()),
+                _ => {}
+            }
+        }
         copy.push_str(&written);
         Self {
             delimiter: written.replace(['\'', '"', '\\'], ""),
@@ -485,6 +533,12 @@ impl Heredoc {
     }
 }
 
+/// Words after which a `case` or an `esac` may stand.
+const BEFORE_CASE: &[&str] = &[
+    "!", "{", "}", "coproc", "do", "done", "elif", "else", "fi", "if", "then", "time", "until",
+    "while",
+];
+
 #[derive(Clone, Copy)]
 enum Join {
     And,
@@ -504,6 +558,8 @@ struct Level {
     outcome: Option<Outcome>,
     join: Option<Join>,
     piped: bool,
+    /// The `case`s that are open between these parentheses.
+    open_cases: usize,
 }
 
 impl Level {
@@ -514,7 +570,30 @@ impl Level {
             outcome: None,
             join: None,
             piped: false,
+            open_cases: 0,
         }
+    }
+
+    /// Count the `case`s that `words` open and close. Tells whether they closed one that was
+    /// not open here.
+    fn count_cases(&mut self, words: &[Word]) -> bool {
+        let mut stray = false;
+        for (at, word) in words.iter().enumerate() {
+            match word.text.as_str() {
+                "case" if word.quoted.is_empty() => {
+                    let empty = words.get(at + 3).is_some_and(|w| w.text == "esac");
+                    self.open_cases += usize::from(!empty);
+                    break;
+                }
+                "esac" if word.quoted.is_empty() => match self.open_cases.checked_sub(1) {
+                    Some(left) => self.open_cases = left,
+                    None => stray = true,
+                },
+                text if BEFORE_CASE.contains(&text) => {}
+                _ => break,
+            }
+        }
+        stray
     }
 
     /// The outcome of the list once the pipeline that `last` ends is part of it.
@@ -601,6 +680,7 @@ struct Walker<'a> {
     arithmetic_bytes_left: usize,
     moves: Moves,
     in_array_literal: bool,
+    indirect: Indirect,
 }
 
 impl Walker<'_> {
@@ -630,23 +710,27 @@ impl Walker<'_> {
         let outer_loops = std::mem::take(&mut self.loops);
         let mut level = Level::new(start);
         let mut outer = Vec::new();
+        let first = self.commands.len();
         let mut pending = Pending {
-            from: self.commands.len(),
+            from: first,
             ..Pending::default()
         };
         // Each with the directories it is read in.
         let mut heredocs: Vec<(Heredoc, Directory)> = Vec::new();
-        let mut line_start = self.commands.len();
+        let mut line_start = first;
+        // Commands that a `|` ended, which are patterns if a lone `)` follows them.
+        let mut alternatives = Vec::new();
         let mut chars = script.chars().peekable();
         while let Some(&c) = chars.peek() {
             match c {
                 '#' => while chars.next_if(|&n| n != '\n').is_some() {},
                 ';' | '\n' => {
                     chars.next();
+                    alternatives.clear();
                     let ends_in_pipe = pending.is_empty() && level.piped;
                     // A line may break after an operator, which leaves nothing to end here.
                     if !pending.is_empty() {
-                        let last = self.command(&mut pending, &level.current);
+                        let last = self.command(&mut pending, &mut level);
                         level.sequence(last);
                     }
                     if c == '\n' {
@@ -658,24 +742,20 @@ impl Walker<'_> {
                 }
                 '&' => {
                     chars.next();
+                    alternatives.clear();
                     if chars.next_if_eq(&'&').is_some() {
-                        let last = self.command(&mut pending, &level.current);
+                        let last = self.command(&mut pending, &mut level);
                         level.join(last, Join::And);
                     } else if chars.peek() != Some(&'>') {
-                        let last = self.command(&mut pending, &level.current);
+                        let last = self.command(&mut pending, &mut level);
                         level.background(last);
                     }
                 }
                 '|' => {
                     chars.next();
                     let or = chars.next_if_eq(&'|').is_some();
-                    let last = self.command(&mut pending, &level.current);
-                    if or {
-                        level.join(last, Join::Or);
-                    } else {
-                        chars.next_if_eq(&'&');
-                        level.piped = true;
-                    }
+                    chars.next_if(|&n| !or && n == '&');
+                    self.pipe_or(or, &mut pending, &mut level, &mut alternatives);
                 }
                 '(' => {
                     chars.next();
@@ -684,22 +764,17 @@ impl Walker<'_> {
                         continue;
                     }
                     if self.arithmetic_command(&mut chars, &level.current) {
-                        pending.subshell = true;
+                        self.after_arithmetic(&mut pending, &mut level);
                         continue;
                     }
                     self.function_parentheses(&pending, &chars);
-                    self.end_command(&mut pending, &level.current);
+                    self.end_command(&mut pending, &mut level);
                     let inner = Level::new(level.current.clone());
                     outer.push(std::mem::replace(&mut level, inner));
                 }
                 ')' => {
                     chars.next();
-                    self.end_command(&mut pending, &level.current);
-                    // A `case` pattern closes a parenthesis that was never opened.
-                    if let Some(parent) = outer.pop() {
-                        level = parent;
-                        pending.subshell = true;
-                    }
+                    self.close_parenthesis(&mut pending, &mut level, &mut outer, &mut alternatives);
                 }
                 '<' | '>' => {
                     chars.next();
@@ -711,17 +786,107 @@ impl Walker<'_> {
                 _ => self.pending_word(&mut chars, &level.current, &mut pending),
             }
         }
-        let end = if pending.is_empty() {
-            level
+        let last = (!pending.is_empty()).then(|| self.command(&mut pending, &mut level));
+        if level.open_cases > 0 || outer.iter().any(|level| level.open_cases > 0) {
+            self.unmark_patterns(first);
+        }
+        let end = match last {
+            Some(last) => level.close_pipeline(last),
+            None => level
                 .outcome
-                .unwrap_or_else(|| (level.current.clone(), level.current))
-        } else {
-            let last = self.command(&mut pending, &level.current);
-            level.close_pipeline(last)
+                .unwrap_or_else(|| (level.current.clone(), level.current)),
         };
         self.depth -= 1;
         self.loops = outer_loops;
         end
+    }
+
+    /// End the command at the `||`, or else the pipe, that follows it.
+    fn pipe_or(
+        &mut self,
+        or: bool,
+        pending: &mut Pending,
+        level: &mut Level,
+        alternatives: &mut Vec<usize>,
+    ) {
+        let last = self.command(pending, level);
+        if or {
+            alternatives.clear();
+            level.join(last, Join::Or);
+        } else {
+            alternatives.extend(self.commands.len().checked_sub(1));
+            level.piped = true;
+        }
+    }
+
+    /// Read a `)`: it ends a pattern while a `case` is open since the last `(`, and that `(`
+    /// otherwise.
+    fn close_parenthesis(
+        &mut self,
+        pending: &mut Pending,
+        level: &mut Level,
+        outer: &mut Vec<Level>,
+        alternatives: &mut Vec<usize>,
+    ) {
+        let ends_a_command = !pending.is_empty();
+        self.end_command(pending, level);
+        if ends_a_command && level.open_cases > 0 {
+            self.mark_patterns(alternatives);
+        } else if let Some(mut parent) = outer.pop() {
+            parent.open_cases += level.open_cases;
+            *level = parent;
+            pending.subshell = true;
+        }
+        alternatives.clear();
+    }
+
+    /// A `case` was left without its `esac`, so what was taken for a pattern may be a command.
+    fn unmark_patterns(&mut self, from: usize) {
+        self.indirect.unreliable |= self.origin == Origin::Run && !self.in_array_literal;
+        self.commands
+            .iter_mut()
+            .skip(from)
+            .for_each(|command| command.pattern = false);
+    }
+
+    /// Mark the command just recorded, and the alternatives before it, as patterns of a `case`.
+    fn mark_patterns(&mut self, alternatives: &mut Vec<usize>) {
+        alternatives.extend(self.commands.len().checked_sub(1));
+        for &at in alternatives.iter() {
+            if let Some(command) = self.commands.get_mut(at) {
+                command.pattern = true;
+            }
+        }
+    }
+
+    /// Note a `case` whose pattern closed the parentheses that hold it, which leaves the rest
+    /// of it outside.
+    fn note_cut_case(&mut self, body: &str) {
+        let has = |keyword| body.split(is_word_break).any(|word| word == keyword);
+        self.indirect.unreliable |= has("case") && has("in") && !has("esac");
+    }
+
+    /// Note a `${` in double quotes that holds a quote, which may end the string elsewhere
+    /// than it does here. `chars` stands before the `{`.
+    fn note_quoted_braces(&mut self, chars: Peekable<Chars<'_>>) {
+        let mut open = 0_usize;
+        for c in chars {
+            let Some(left) = self.search_bytes_left.checked_sub(c.len_utf8()) else {
+                self.search_bytes_left = 0;
+                return;
+            };
+            self.search_bytes_left = left;
+            match c {
+                '{' => open += 1,
+                '}' if open <= 1 => return,
+                '}' => open -= 1,
+                '\'' | '"' => {
+                    self.indirect.unreliable = true;
+                    return;
+                }
+                _ => {}
+            }
+        }
     }
 
     /// Read the `( )` of an array assignment, whose first `(` was just read.
@@ -859,10 +1024,19 @@ impl Walker<'_> {
         self.moves.defines_function |= self.origin == Origin::Run;
     }
 
+    /// A `for (( ))` ends the header of its loop, whose body in braces needs no `;`.
+    fn after_arithmetic(&mut self, pending: &mut Pending, level: &mut Level) {
+        if pending.words.last().is_some_and(|w| w.text == "for") {
+            self.end_command(pending, level);
+        } else {
+            pending.subshell = true;
+        }
+    }
+
     /// Record the command read so far, if any, at a parenthesis that ends it.
-    fn end_command(&mut self, pending: &mut Pending, current: &Directory) {
+    fn end_command(&mut self, pending: &mut Pending, level: &mut Level) {
         if !pending.is_empty() {
-            self.command(pending, current);
+            self.command(pending, level);
         }
     }
 
@@ -947,6 +1121,7 @@ impl Walker<'_> {
                 pending.redirections.push(Redirection {
                     target: self.word(chars, directory),
                     writes: false,
+                    reads: true,
                 });
             } else {
                 let heredoc = Heredoc::read_declaration(chars, &mut String::new());
@@ -962,6 +1137,7 @@ impl Walker<'_> {
         skip_blanks(chars);
         if chars.next_if_eq(&'(').is_some() {
             let body = read_parenthesized(chars, &mut self.search_bytes_left);
+            self.note_cut_case(&body);
             self.script(&body, directory.clone());
             return;
         }
@@ -969,7 +1145,11 @@ impl Walker<'_> {
         // bash takes a file name after `>&` and `1>&` only; after any other it is a descriptor.
         let duplicates = after_ampersand && other_descriptor && target.expands;
         let writes = writes && !duplicates && is_redirection_file(&target.text, after_ampersand);
-        pending.redirections.push(Redirection { target, writes });
+        pending.redirections.push(Redirection {
+            target,
+            writes,
+            reads: first == '<',
+        });
     }
 
     fn word(&mut self, chars: &mut Peekable<Chars<'_>>, directory: &Directory) -> Word {
@@ -1073,6 +1253,9 @@ impl Walker<'_> {
                     quoted.push(escaped.unwrap_or(c));
                 }
                 '$' | '`' => {
+                    if c == '$' && chars.peek() == Some(&'{') {
+                        self.note_quoted_braces(chars.clone());
+                    }
                     word.expands = true;
                     quoted.push('$');
                     if self.substitution(c, chars, directory) {
@@ -1095,9 +1278,14 @@ impl Walker<'_> {
         directory: &Directory,
     ) -> bool {
         let body = if first == '`' {
-            read_quoted(chars, first)
+            let body = read_backticked(chars);
+            // Within double quotes the shell takes this backslash away too.
+            self.indirect.unreliable |= body.contains("\\\"");
+            body
         } else if chars.next_if_eq(&'(').is_some() {
-            read_parenthesized(chars, &mut self.search_bytes_left)
+            let body = read_parenthesized(chars, &mut self.search_bytes_left);
+            self.note_cut_case(&body);
+            body
         } else {
             return false;
         };
@@ -1114,7 +1302,7 @@ impl Walker<'_> {
     }
 
     /// Record the command read so far and return the directories it leaves.
-    fn command(&mut self, pending: &mut Pending, current: &Directory) -> Outcome {
+    fn command(&mut self, pending: &mut Pending, level: &mut Level) -> Outcome {
         let Pending {
             mut words,
             redirections,
@@ -1123,6 +1311,8 @@ impl Walker<'_> {
         } = std::mem::take(pending);
         let substituted = from..self.commands.len();
         self.function_header(&mut words);
+        self.indirect.unreliable |= level.count_cases(&words) && self.origin == Origin::Run;
+        let current = &level.current;
         let looped = self.loop_boundary(&words, current);
         let outcome = self.effect(&mut words, current);
         // A here-document inside a substitution that a shell is given is a script after all.
@@ -1146,6 +1336,7 @@ impl Walker<'_> {
             guess,
             origin: self.origin,
             array_literal: self.in_array_literal,
+            pattern: false,
         });
         pending.from = self.commands.len();
         outcome
@@ -1194,6 +1385,9 @@ impl Walker<'_> {
 
     /// What the command of `words` leaves behind, reading the scripts that it runs.
     fn effect(&mut self, words: &mut Vec<Word>, current: &Directory) -> Outcome {
+        if let Some(outcome) = self.evaluate(words, current) {
+            return outcome;
+        }
         if let Some(outcome) = self.change_directory(words, current) {
             return outcome;
         }
@@ -1202,28 +1396,65 @@ impl Walker<'_> {
         let Some(at) = words.iter().position(|w| !is_command_prefix(&w.text)) else {
             return unchanged();
         };
-        let (prefix, rest) = words.split_at_mut(at);
-        let Some((command, arguments)) = rest.split_first_mut() else {
+        let Some((command, arguments)) = words.get_mut(at..).and_then(<[Word]>::split_first_mut)
+        else {
             return unchanged();
         };
         // Only quotes and escapes put a break into a word, so a script is shorter than its word.
         if SHELLS.contains(&super::cmd_basename(&command.text)) {
             for argument in arguments {
                 if argument.text.contains(is_word_break) {
-                    let script = std::mem::take(argument).text;
+                    let script = self.take_script(argument);
                     self.script(&script, current.clone());
                 }
             }
         } else if command.text.contains(is_word_break) {
-            let evaluated = prefix.iter().any(|word| word.text == "eval");
-            let script = std::mem::take(command).text;
-            let (succeeded, failed) = self.script(&script, current.clone());
-            // `eval` runs in the current shell, so a `cd` in it stays.
-            if evaluated {
-                return (succeeded, failed);
+            // TODO(#7647): a quoted program path with blanks is read as a script, so its writes are missed.
+            let script = self.take_script(command);
+            if self.origin == Origin::Run && script.contains('/') {
+                self.indirect.path_programs.push(script.clone());
             }
+            self.script(&script, current.clone());
         }
         unchanged()
+    }
+
+    /// Take the text of `word`, which is read as a script of its own.
+    fn take_script(&mut self, word: &mut Word) -> String {
+        let word = std::mem::take(word);
+        self.indirect.expanded_script |= word.expands && self.origin == Origin::Run;
+        word.text
+    }
+
+    /// Read the arguments of `eval` as the one script that the shell joins them into, which it
+    /// runs itself, so that a `cd` in it stays.
+    fn evaluate(&mut self, words: &mut Vec<Word>, current: &Directory) -> Option<Outcome> {
+        let at = words.iter().position(|word| {
+            word.text == "eval" || !(word.text == "builtin" || is_command_prefix(&word.text))
+        })?;
+        if words.get(at)?.text != "eval" {
+            return None;
+        }
+        let mut arguments = words.split_off(at + 1);
+        if arguments.first().is_some_and(|word| word.text == "--") {
+            arguments.remove(0);
+        }
+        if self.origin == Origin::Run {
+            let expanded = arguments.iter().filter(|word| {
+                word.expands && !matches!(word.text.as_str(), "{" | "}" | "[" | "[[")
+            });
+            self.indirect
+                .expanded_eval
+                .extend(expanded.map(|word| word.text.clone()));
+        }
+        let script: Vec<_> = arguments.iter().map(|word| word.text.as_str()).collect();
+        let (succeeded, failed) = self.script(&script.join(" "), current.clone());
+        Some(if words.iter().any(|word| word.text == "!") {
+            let either = succeeded.union(&failed);
+            (either.clone(), either)
+        } else {
+            (succeeded, failed)
+        })
     }
 
     /// Read the action of a `trap` as a script, which the shell runs later.
@@ -1245,7 +1476,7 @@ impl Walker<'_> {
         if action.text.is_empty() || action.text.starts_with('-') {
             return;
         }
-        let script = std::mem::take(action).text;
+        let script = self.take_script(action);
         let from = self.commands.len();
         let moved_before = std::mem::take(&mut self.moves.changes_directory);
         self.script(&script, current.clone());

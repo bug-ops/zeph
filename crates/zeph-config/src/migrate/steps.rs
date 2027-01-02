@@ -90,9 +90,9 @@
 use super::{
     MigrateError, Migration, MigrationResult, migrate_a2a_card_trust_config,
     migrate_a2a_server_remove_inert_fields, migrate_acp_auth_clients_config,
-    migrate_acp_ide_mcp_config, migrate_acp_model_keys, migrate_acp_subagents_config,
-    migrate_agent_budget_hint, migrate_agent_retry_to_tools_retry, migrate_agent_time_reminder,
-    migrate_agents_delegation_mode, migrate_agents_instructions,
+    migrate_acp_ide_mcp_config, migrate_acp_model_keys, migrate_acp_network_auto_approve,
+    migrate_acp_subagents_config, migrate_agent_budget_hint, migrate_agent_retry_to_tools_retry,
+    migrate_agent_time_reminder, migrate_agents_delegation_mode, migrate_agents_instructions,
     migrate_agents_max_spawns_per_session, migrate_agents_peer_messaging_config,
     migrate_autodream_config, migrate_caveman_config, migrate_claude_compaction_trigger,
     migrate_claude_speed, migrate_cocoon_provider_notice, migrate_cocoon_show_balance,
@@ -1664,5 +1664,17 @@ impl Migration for MigratePiiNerMaxBytes {
 
     fn apply(&self, toml_src: &str) -> Result<MigrationResult, MigrateError> {
         migrate_pii_ner_max_bytes(toml_src)
+    }
+}
+
+/// Step 130 — advertise `[acp] network_auto_approve` (#7619).
+pub(super) struct MigrateAcpNetworkAutoApprove;
+impl Migration for MigrateAcpNetworkAutoApprove {
+    fn name(&self) -> &'static str {
+        "migrate_acp_network_auto_approve"
+    }
+
+    fn apply(&self, toml_src: &str) -> Result<MigrationResult, MigrateError> {
+        migrate_acp_network_auto_approve(toml_src)
     }
 }

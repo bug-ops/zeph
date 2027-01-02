@@ -756,6 +756,7 @@ available_models = []              # "<[[llm.providers]] name>:<model>" keys, e.
 additional_directories = []        # Extra workspace directories ACP clients may reference (default: [])
 auth_methods = ["agent"]           # Auth methods advertised in initialize (currently only "agent" supported) (default: ["agent"])
 message_ids_enabled = true         # Echo PromptRequest.message_id onto responses (default: true)
+network_auto_approve = "suggest"   # Highest auto-approve level of an HTTP/WebSocket client: "suggest", "auto-edit", "full-auto" (default: "suggest")
 
 [acp.model_config]
 default_temperature_preset = "balanced"  # Default sampling-temperature: "precise" (0.2), "balanced" (0.7), or "creative" (1.0) (default: "balanced")

@@ -705,6 +705,9 @@ show_source_labels = false
 [acp]
 # Auto-start ACP server on plain `zeph` startup using the configured transport (CLI flags override)
 enabled = false
+# Highest auto-approve level an HTTP or WebSocket client may use: "suggest", "auto-edit" or
+# "full-auto". The stdio client may use every level.
+network_auto_approve = "suggest"
 # Agent name advertised to IDE clients
 agent_name = "zeph"
 # Transport mode: "stdio" (default, for IDE embedding), "http", or "both"

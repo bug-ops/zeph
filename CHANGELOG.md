@@ -8,6 +8,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- **Breaking (ACP):** the `auto_approve` level is enforced; HTTP and WebSocket clients are capped by `[acp] network_auto_approve` (default `suggest`), and `AcpPermissionGate`, `AcpServerConfig` and `PendingModelSwitch` change. (#7651)
+- **Breaking (ACP):** stored auto-approve levels are reset to `suggest` once on upgrade. (#7651)
+- **Breaking (ACP):** deny rules of the permission file apply to every program a `bash` command or terminal input may run, at every level. (#7651)
+- **Breaking (ACP):** a permission file that cannot be read, or holds an unknown key or value, holds the session at `suggest` and is no longer written until it is fixed. (#7651)
+- **Breaking (classifiers):** `download_pii_model` takes the expected digest. (#7651)
+- **Breaking (shell rollback):** `eval` arguments are read as one script and those the shell expands are reported, so `snapshot_required` refuses more commands. (#7651)
+- **Breaking (shell rollback):** commands that rewrite the run directory without naming a file, such as `git reset --hard` or `make clean`, are reported; `snapshot_required` refuses them. (#7651)
 - **Breaking (vault):** the classical x25519 reader, `zeph vault migrate-pq`, `KeyWrap`, `PqMigration`, `migrate_to_pq`, `ensure_writable` and `AgeVaultError::ReadOnly` are removed, and `remove_secret_mut` returns `bool`; a non-post-quantum vault fails with `AgeVaultError::NotPostQuantum`, so convert it with Zeph 0.26 before upgrading; this includes a hybrid vault with an extra classical or SSH recipient. (#7638)
 - **Breaking (shell rollback):** commands that may change a named directory are reported, and refused under `snapshot_required`, including unknown read-only commands naming one; `find`, `git clean` and `rsync --delete` are also refused when a variable, glob, pathspec or unknown `cd` hides what they delete. (#7638)
 - **Breaking (ACP):** `AcpServerConfig` has a new `session_default_model` field. (#7638)
@@ -20,6 +27,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- ACP: `auto` stays available after a model is selected and returns the session to routing. (#7651)
+- ACP: model changes, including `/model`, send the full config option list. (#7651)
+- ACP: the session title request uses the session's temperature preset. (#7651)
+- The session write lock is enforced on Windows and other non-Unix targets. (#7651)
+- `zeph classifiers download` fails on a PII model that does not match `pii_model_sha256`. (#7651)
+- `zeph vault init` on a classical vault names the Zeph 0.26 `vault migrate-pq` step instead of suggesting `--force`. (#7651)
+- CI: non-Linux test shards run every test and report all failures. (#7651)
+- A shared-state recency test no longer fails from 2027-01-02 because of a hardcoded date. (#7651)
 - Shell rollback: `2>&1` and `>/dev/null` are not writes, created directories are removed, `trap` actions and `git checkout --ours/--theirs` paths are covered, and a failing fenced block keeps earlier output. (#7638)
 - Shell rollback covers `git rm`, `checkout`, `restore` and `mv` behind global options such as `-c` and `-C`. (#7638)
 - ACP sessions keep the configured `[llm] routing` until a model is selected, showing `Auto (routing)` as the current model, `session/load` restores stored settings, and ACP sessions no longer restore or store the channel `/provider` preference. (#7638)

@@ -38,7 +38,7 @@ Every non-empty line of the key file that is not a `#` comment must be an age id
 
 ### Upgrading a Classical Vault
 
-A vault created before release 0.26 uses classical X25519, and this release cannot open it: commands that need the vault fail with an error naming `zeph vault migrate-pq`, and `zeph doctor` reports it as failed in the `vault.key_wrap` check. The same applies to a vault that another tool additionally encrypted to a classical or SSH recipient. Convert it with a 0.26 release, which still has the command:
+A vault created before release 0.26 uses classical X25519, and this release cannot open it: commands that need the vault fail with an error naming `zeph vault migrate-pq`, and `zeph doctor` reports it as failed in the `vault.key_wrap` check. The same applies to a vault that another tool additionally encrypted to a classical or SSH recipient. `zeph vault init` refuses such a vault with the same migration hint. Do not overwrite it: its secrets would be lost. Convert it with a 0.26 release, which still has the command:
 
 1. Stop every running agent. A secret written during the migration can be lost.
 2. Back up the key file and the vault.

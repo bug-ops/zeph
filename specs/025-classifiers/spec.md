@@ -106,6 +106,8 @@ zeph classifiers download             # pre-cache all models
 zeph classifiers download --model pii|injection|all
 ```
 
+`download` checks `pii_model_sha256` and fails on a mismatch when the repository is the configured `pii_model`. With another `--repo` it says that the digest was not checked. `injection_model_sha256` is checked only at load.
+
 ## Internal Tool Bypass
 
 The ML injection classifier (DeBERTa) is bypassed for outputs from internal Zeph tools that produce only Zeph-generated text (#3384, #3394, #3396). The pattern-based sanitizer continues to run on these outputs for telemetry purposes.

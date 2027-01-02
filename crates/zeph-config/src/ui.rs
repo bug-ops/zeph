@@ -758,6 +758,9 @@ pub struct AcpConfig {
     /// Operator policy for MCP servers the IDE attaches to a session (`[acp.ide_mcp]`).
     #[serde(default)]
     pub ide_mcp: AcpIdeMcpConfig,
+    /// Highest auto-approve level an HTTP or WebSocket client may use. Default: `suggest`.
+    #[serde(default)]
+    pub network_auto_approve: AcpAutoApproveLevel,
 }
 
 fn default_acp_ide_mcp_max_servers() -> usize {
@@ -1023,6 +1026,7 @@ impl Default for AcpConfig {
             timeouts: AcpTimeoutsConfig::default(),
             model_config: AcpModelConfigConfig::default(),
             ide_mcp: AcpIdeMcpConfig::default(),
+            network_auto_approve: AcpAutoApproveLevel::default(),
         }
     }
 }
@@ -1054,6 +1058,7 @@ impl std::fmt::Debug for AcpConfig {
             .field("timeouts", &self.timeouts)
             .field("model_config", &self.model_config)
             .field("ide_mcp", &self.ide_mcp)
+            .field("network_auto_approve", &self.network_auto_approve)
             .finish()
     }
 }
@@ -1139,6 +1144,47 @@ impl AcpConfig {
         }
 
         Ok(())
+    }
+}
+
+/// How far an ACP session may run tool calls without asking the IDE.
+///
+/// Variants are ordered from the most to the least restrictive, so a ceiling applies with
+/// [`Ord::min`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AcpAutoApproveLevel {
+    /// Every gated call is sent to the IDE for approval. Default.
+    #[default]
+    Suggest,
+    /// File writes run without a prompt.
+    AutoEdit,
+    /// Every gated call runs without a prompt; deny rules still apply.
+    FullAuto,
+}
+
+impl AcpAutoApproveLevel {
+    /// Returns the ACP wire identifier (`"suggest"` | `"auto-edit"` | `"full-auto"`).
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Suggest => "suggest",
+            Self::AutoEdit => "auto-edit",
+            Self::FullAuto => "full-auto",
+        }
+    }
+}
+
+impl std::str::FromStr for AcpAutoApproveLevel {
+    type Err = ();
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "suggest" => Ok(Self::Suggest),
+            "auto-edit" => Ok(Self::AutoEdit),
+            "full-auto" => Ok(Self::FullAuto),
+            _ => Err(()),
+        }
     }
 }
 

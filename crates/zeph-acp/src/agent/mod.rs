@@ -85,8 +85,8 @@ pub enum SessionDefaultModel {
     /// The first advertised model, primed at session setup with the default temperature preset.
     #[default]
     FirstAdvertised,
-    /// The provider the spawner gave the agent. Until a model is selected the `model` config
-    /// option has the extra value `auto` as current; a selected model cannot be undone.
+    /// The provider the spawner gave the agent. The `model` config option has the extra value
+    /// `auto`, current until a model is selected; selecting it again returns to that provider.
     AgentProvider,
 }
 
@@ -324,13 +324,18 @@ impl SessionStatusNotifier {
     }
 }
 
+/// A session's auto-approve level, shared with its permission gate so that a change applies to
+/// the next tool call.
+pub(crate) type AutoApproveCell = Arc<RwLock<zeph_config::AcpAutoApproveLevel>>;
+
 /// Per-session config fields seeded into a fresh `SessionEntry` (#5373).
 ///
 /// Callers pass either configured defaults (new session) or values inherited from a source or
 /// stored session (fork/load/resume) — see `inherited_session_config`.
 pub(crate) struct SessionConfigSeed {
     thinking_enabled: bool,
-    auto_approve_level: String,
+    /// A cell of its own for the new session, which its permission gate reads.
+    auto_approve_level: AutoApproveCell,
     temperature_preset: zeph_config::AcpTemperaturePreset,
 }
 
@@ -387,8 +392,8 @@ pub(crate) struct SessionEntry {
     title: Mutex<Option<String>>,
     /// Whether extended thinking is enabled for this session.
     thinking_enabled: AtomicBool,
-    /// Auto-approve level for this session ("suggest" | "auto-edit" | "full-auto").
-    auto_approve_level: Mutex<String>,
+    /// Auto-approve level for this session, never above the connection's ceiling.
+    auto_approve_level: AutoApproveCell,
     /// Sampling-temperature preset for this session, advertised under the `model_config`
     /// `session/set_config_option` category (`config_id = "temperature"`).
     temperature_preset: Mutex<zeph_config::AcpTemperaturePreset>,
@@ -521,6 +526,8 @@ pub struct ZephAcpAgentState {
     /// `[session] enabled = true`; enables `ForkEngine`-based forking in `fork_conversation`.
     pub(crate) session_data_dir: Option<std::path::PathBuf>,
     permission_file: Option<std::path::PathBuf>,
+    /// Highest auto-approve level a session of this connection may use.
+    pub(crate) auto_approve_ceiling: zeph_config::AcpAutoApproveLevel,
     /// IDE capabilities received during `initialize()`; used by `build_acp_context`.
     pub(crate) client_caps: RwLock<acp::v1::schema::ClientCapabilities>,
     /// Factory for creating a new provider by `{provider}:{model}` key.
@@ -607,12 +614,9 @@ impl ZephAcpAgentState {
         }
     }
 
-    #[cfg_attr(
-        feature = "unstable-elicitation",
-        expect(
-            clippy::too_many_arguments,
-            reason = "The optional elicitation sender joins session-owned values only when that feature is enabled."
-        )
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the arguments are independent session-owned handles"
     )]
     pub(crate) async fn build_acp_context(
         &self,
@@ -620,6 +624,7 @@ impl ZephAcpAgentState {
         cx: &acp::v1::ConnectionTo<acp::Client>,
         cancel_signal: Arc<tokio::sync::Notify>,
         provider_override: Arc<RwLock<Option<PendingModelSwitch>>>,
+        auto_approve: AutoApproveCell,
         cwd: PathBuf,
         notify_tx: NotifySender,
         #[cfg(feature = "unstable-elicitation")] elicitation_tx: Option<
@@ -637,8 +642,11 @@ impl ZephAcpAgentState {
 
         let conn = Arc::new(cx.clone());
 
-        let (perm_gate, perm_handler) =
-            AcpPermissionGate::new(Arc::clone(&conn), self.permission_file.clone());
+        let (perm_gate, perm_handler) = AcpPermissionGate::new(
+            Arc::clone(&conn),
+            self.permission_file.clone(),
+            auto_approve,
+        );
         // EXEMPT(#5144): per-session handler tied to connection lifetime; many concurrent
         // sessions → static name collision under TaskSupervisor::spawn. Self-terminating
         // when the connection or cancel_signal closes.
@@ -1105,6 +1113,7 @@ pub(super) mod helpers;
 use helpers::{
     DEFAULT_MODE_ID, DIAGNOSTICS_MIME_TYPE, build_available_commands, build_mode_state,
     format_diagnostics_block, loopback_event_to_updates, mime_to_ext, model_meta,
+    routed_model_meta,
 };
 use zeph_common::text::xml_escape;
 
@@ -1477,7 +1486,7 @@ mod notify_timeout_tests {
             provider_override,
             SessionConfigSeed {
                 thinking_enabled: false,
-                auto_approve_level: "suggest".to_owned(),
+                auto_approve_level: Arc::default(),
                 temperature_preset: zeph_config::AcpTemperaturePreset::default(),
             },
             notify_tx,

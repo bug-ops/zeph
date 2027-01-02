@@ -195,8 +195,7 @@ unlinks-then-closes, which is safe for a pid file acquired once at daemon startu
 sees. SQLite only: a `:memory:` database, a backend built via `LocalBackend::new` from a
 caller-supplied pool, or a Postgres deployment has no derivable lock directory (a Postgres
 connection URL may embed credentials and is never used to mint a directory name) and
-`open_execution_exclusive` degrades to unenforced exclusivity there (mirrors
-`SessionEventLog::open_exclusive`'s non-Unix degrade). Callers that need genuine crash-resume
+`open_execution_exclusive` degrades to unenforced exclusivity there. Callers that need genuine crash-resume
 (re-deriving the *same* `ExecutionId` after their own process restarts) are unaffected: the lock
 only rejects a *second, concurrent* holder — a sequential resume by the same logical session
 re-acquires the (now-released) lock normally. Track A alone is sufficient: `PayloadAad` already

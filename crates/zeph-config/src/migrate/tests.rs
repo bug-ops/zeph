@@ -10,8 +10,8 @@ use std::assert_matches;
 fn migrations_registry_has_all_steps() {
     assert_eq!(
         MIGRATIONS.len(),
-        129,
-        "MIGRATIONS registry must contain all 129 sequential steps"
+        130,
+        "MIGRATIONS registry must contain all 130 sequential steps"
     );
     for m in MIGRATIONS.iter() {
         assert!(
@@ -2196,7 +2196,7 @@ fn migrate_focus_auto_consolidate_noop_when_only_commented_section() {
 
 #[test]
 fn registry_has_fifty_entries() {
-    assert_eq!(MIGRATIONS.len(), 129);
+    assert_eq!(MIGRATIONS.len(), 130);
 }
 
 /// Mirrors the SC-003 wire-X-into-registry check below for `MigrateTuiPanelSizing` (#6675):
@@ -2440,6 +2440,7 @@ fn registry_preserves_order_matches_dispatch() {
         "migrate_trajectory_inheritance_factor",
         "migrate_pii_wizard_opt_out",
         "migrate_pii_ner_max_bytes",
+        "migrate_acp_network_auto_approve",
     ];
     let actual: Vec<&str> = MIGRATIONS.iter().map(|m| m.name()).collect();
     assert_eq!(actual, expected);

@@ -25,7 +25,7 @@ fn pending_switch(model_key: &str, provider: AnyProvider) -> PendingModelSwitch 
         || (provider.name().to_owned(), model_key.to_owned()),
         |(name, model)| (name.to_owned(), model.to_owned()),
     );
-    PendingModelSwitch {
+    PendingModelSwitch::Model {
         provider,
         provider_name,
         model,
@@ -42,17 +42,28 @@ impl ZephAcpAgentState {
         model_key: &str,
         preset: zeph_config::AcpTemperaturePreset,
     ) -> acp::Result<PendingModelSwitch> {
+        Ok(pending_switch(
+            model_key,
+            self.tuned_provider(model_key, preset)?,
+        ))
+    }
+
+    /// Build the provider of `model_key` with `preset`'s sampling temperature applied.
+    pub(crate) fn tuned_provider(
+        &self,
+        model_key: &str,
+        preset: zeph_config::AcpTemperaturePreset,
+    ) -> acp::Result<AnyProvider> {
         let Some(ref factory) = self.provider_factory else {
             return Err(acp::Error::internal_error().data("model switching not configured"));
         };
         let Some(provider) = factory(model_key) else {
             return Err(acp::Error::invalid_request().data("unknown model"));
         };
-        let provider = provider.with_generation_overrides(GenerationOverrides {
+        Ok(provider.with_generation_overrides(GenerationOverrides {
             temperature: Some(preset.temperature()),
             ..Default::default()
-        });
-        Ok(pending_switch(model_key, provider))
+        }))
     }
 
     /// Switch `entry` to `model_key`, keeping the session's sampling temperature preset.
@@ -175,10 +186,11 @@ mod tests {
             ("bare-model", unnamed.as_str(), "bare-model"),
         ] {
             let switch = pending_switch(key, provider());
-            assert_eq!(
-                (switch.provider_name.as_str(), switch.model.as_str()),
-                (name, model)
-            );
+            assert!(matches!(
+                &switch,
+                PendingModelSwitch::Model { provider_name, model: built, .. }
+                    if provider_name == name && built == model
+            ));
         }
     }
 }

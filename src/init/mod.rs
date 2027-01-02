@@ -5,7 +5,8 @@ use std::path::PathBuf;
 
 use dialoguer::{Confirm, Input, Password, Select};
 use zeph_config::{
-    BgIsolation, GeminiThinkingLevel, TelegramUserId, ThinkingConfig, VaultBackend, WorktreeBaseRef,
+    AcpAutoApproveLevel, BgIsolation, GeminiThinkingLevel, TelegramUserId, ThinkingConfig,
+    VaultBackend, WorktreeBaseRef,
 };
 use zeph_core::config::{
     AcpConfig, ChannelSkillsConfig, Config, DiscordConfig, LlmConfig, LlmRoutingStrategy,
@@ -123,6 +124,8 @@ pub(crate) struct WizardState {
     pub(crate) acp_message_ids_enabled: bool,
     /// `[acp.ide_mcp].max_servers_per_session` (`0` disables IDE-attached MCP servers).
     pub(crate) acp_ide_mcp_max_servers: usize,
+    /// `[acp].network_auto_approve`.
+    pub(crate) acp_network_auto_approve: AcpAutoApproveLevel,
     pub(crate) acp_subagents_enabled: bool,
     pub(crate) acp_default_temperature_preset: zeph_config::AcpTemperaturePreset,
     pub(crate) thinking: Option<ThinkingConfig>,
@@ -495,6 +498,7 @@ impl Default for WizardState {
             acp_message_ids_enabled: true,
             acp_ide_mcp_max_servers: zeph_config::AcpIdeMcpConfig::default()
                 .max_servers_per_session,
+            acp_network_auto_approve: AcpAutoApproveLevel::default(),
             acp_subagents_enabled: false,
             acp_default_temperature_preset: zeph_config::AcpTemperaturePreset::default(),
             thinking: None,
@@ -1712,6 +1716,7 @@ fn apply_acp_config(config: &mut Config, state: &WizardState) {
                 max_servers_per_session: state.acp_ide_mcp_max_servers,
                 ..zeph_config::AcpIdeMcpConfig::default()
             },
+            network_auto_approve: state.acp_network_auto_approve,
             ..AcpConfig::default()
         };
     }
@@ -1877,6 +1882,26 @@ fn prompt_acp_ide_mcp_cap(state: &mut WizardState) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Ask for `[acp].network_auto_approve`.
+fn prompt_acp_network_auto_approve(state: &mut WizardState) -> anyhow::Result<()> {
+    let levels = [
+        AcpAutoApproveLevel::Suggest,
+        AcpAutoApproveLevel::AutoEdit,
+        AcpAutoApproveLevel::FullAuto,
+    ];
+    let default = levels
+        .iter()
+        .position(|level| *level == state.acp_network_auto_approve)
+        .unwrap_or_default();
+    let selection = Select::new()
+        .with_prompt("Highest auto-approve level an HTTP or WebSocket ACP client may use")
+        .items(levels.map(AcpAutoApproveLevel::as_str))
+        .default(default)
+        .interact()?;
+    state.acp_network_auto_approve = *selected(&levels, selection)?;
+    Ok(())
+}
+
 fn step_acp(state: &mut WizardState) -> anyhow::Result<()> {
     println!("== Step 8/10: ACP Server (IDE Embedding) ==\n");
 
@@ -1950,6 +1975,7 @@ fn step_acp(state: &mut WizardState) -> anyhow::Result<()> {
             .interact()?;
 
         prompt_acp_ide_mcp_cap(state)?;
+        prompt_acp_network_auto_approve(state)?;
 
         state.acp_subagents_enabled = Confirm::new()
             .with_prompt(
@@ -2788,6 +2814,23 @@ mod tests {
         assert_matches!(
             provision_history_key(dir.path()).unwrap(),
             HistoryKey::Present
+        );
+    }
+
+    #[test]
+    fn acp_network_auto_approve_from_wizard_reaches_config() {
+        let state = WizardState {
+            acp_enabled: true,
+            acp_network_auto_approve: AcpAutoApproveLevel::AutoEdit,
+            ..WizardState::default()
+        };
+        let mut config = Config::default();
+
+        apply_acp_config(&mut config, &state);
+
+        assert_eq!(
+            config.acp.network_auto_approve,
+            AcpAutoApproveLevel::AutoEdit
         );
     }
 

@@ -870,14 +870,26 @@ impl<C: Channel> Agent<C> {
             .provider_override
             .as_ref()
             .and_then(|slot| slot.write().take());
-        let Some(state::PendingModelSwitch {
-            provider,
-            provider_name,
-            model,
-        }) = taken
-        else {
-            return;
-        };
+        match taken {
+            Some(state::PendingModelSwitch::Model {
+                provider,
+                provider_name,
+                model,
+            }) => {
+                self.apply_model_switch(provider, provider_name, model)
+                    .await;
+            }
+            Some(state::PendingModelSwitch::Initial) => self.restore_initial_provider().await,
+            None => {}
+        }
+    }
+
+    async fn apply_model_switch(
+        &mut self,
+        provider: AnyProvider,
+        provider_name: String,
+        model: String,
+    ) {
         tracing::debug!(provider = %provider_name, %model, "ACP model override applied");
         let entry =
             zeph_config::find_provider(&self.runtime.providers.provider_pool, &provider_name)
@@ -903,6 +915,7 @@ impl<C: Channel> Agent<C> {
     /// Install a provider swapped in at runtime, by `/provider` or an ACP model switch: bill its
     /// embed calls and drop the state that belongs to the previous one.
     fn install_provider(&mut self, provider: AnyProvider) {
+        self.remember_initial_provider();
         let embed_usage = self
             .runtime
             .metrics
@@ -911,6 +924,84 @@ impl<C: Channel> Agent<C> {
         self.set_provider(provider.with_embed_usage_sink(embed_usage));
         self.runtime.providers.runtime_overrides = state::RuntimeOverrides::default();
         self.runtime.providers.cached_prompt_tokens = 0;
+    }
+
+    /// Keep what the first runtime swap replaces; later swaps leave it alone.
+    fn remember_initial_provider(&mut self) {
+        if self.runtime.providers.initial.is_some() {
+            return;
+        }
+        let instructions = self
+            .runtime
+            .instructions
+            .reload_state
+            .as_ref()
+            .map(|s| (s.provider_kinds.clone(), s.explicit_files.clone()));
+        let metrics = self.runtime.metrics.metrics_tx.as_ref().map(|tx| {
+            let m = tx.borrow();
+            state::InitialProviderMetrics {
+                provider_name: m.provider_name.clone(),
+                model_name: m.model_name.clone(),
+                provider_temperature: m.provider_temperature,
+                provider_top_p: m.provider_top_p,
+            }
+        });
+        self.runtime.providers.initial = Some(Box::new(state::InitialProvider {
+            provider: self.provider.clone(),
+            model_name: self.runtime.config.model_name.clone(),
+            active_provider_name: self.runtime.config.active_provider_name.clone(),
+            server_compaction_active: self.runtime.providers.server_compaction_active,
+            extended_context: self.runtime.metrics.extended_context,
+            runtime_overrides: self.runtime.providers.runtime_overrides,
+            instructions,
+            metrics,
+        }));
+    }
+
+    /// Return to the provider the agent had before its first runtime swap; nothing without one.
+    ///
+    /// Does not go through `install_provider`: the remembered provider already bills its embed
+    /// calls.
+    async fn restore_initial_provider(&mut self) {
+        let Some(initial) = self.runtime.providers.initial.as_deref().cloned() else {
+            return;
+        };
+        tracing::debug!(provider = %initial.active_provider_name, "initial provider restored");
+        self.set_provider(initial.provider);
+        self.runtime.providers.runtime_overrides = initial.runtime_overrides;
+        self.runtime.providers.cached_prompt_tokens = 0;
+        self.runtime.providers.server_compaction_active = initial.server_compaction_active;
+        self.runtime.metrics.extended_context = initial.extended_context;
+        self.runtime.config.model_name = initial.model_name;
+        self.runtime.config.active_provider_name = initial.active_provider_name;
+        if let Some(reload_state) = self.runtime.instructions.reload_state.as_mut()
+            && let Some((provider_kinds, explicit_files)) = initial.instructions
+        {
+            reload_state.provider_kinds = provider_kinds;
+            reload_state.explicit_files = explicit_files;
+            self.load_provider_instructions().await;
+        }
+        if let Some(saved) = initial.metrics {
+            let active = if self.runtime.config.active_provider_name.is_empty() {
+                self.provider.name()
+            } else {
+                &self.runtime.config.active_provider_name
+            };
+            let providers = crate::metrics::ProviderSummary::build_pool(
+                &self.runtime.providers.provider_pool,
+                active,
+            );
+            let extended_context = initial.extended_context;
+            self.update_metrics(|m| {
+                m.provider_name = saved.provider_name;
+                m.model_name = saved.model_name;
+                m.provider_temperature = saved.provider_temperature;
+                m.provider_top_p = saved.provider_top_p;
+                m.extended_context = extended_context;
+                m.providers = providers;
+            });
+        }
+        self.publish_context_budget();
     }
 
     /// The single guarded path for reassigning `self.provider` after construction (#5437,

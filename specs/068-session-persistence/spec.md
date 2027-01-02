@@ -672,7 +672,7 @@ This is an explicit decision, not a silent omission — it prevents the same "wo
 - **Forked sessions (`ForkEngine::fork`):** a fresh fork inherits a folded history and is treated as **resume**, not fresh — the banner fires if the inherited conversation is non-empty per §13.4. `SessionResumeInfo` is computed from the post-fork reconstructed state, consistent with any other resume.
 - **"Non-empty prior conversation" definition:** see §13.4 — raw reconstructed non-system event count, not display-filtered turns.
 - **`/history all` in chat:** see §13.6 chat output size chunking.
-- **Multiple display-owning channels in one `serve` process:** see §13.5 single-emission rule. Cross-*process* concurrency for the same session is already prevented by the existing flock (`crates/zeph-session/src/log.rs:43,472`), so this edge case is intra-process only (e.g. CLI attach + TUI attach to the same live `conversation_id`).
+- **Multiple display-owning channels in one `serve` process:** see §13.5 single-emission rule. Cross-*process* concurrency for the same session is already prevented by the session write lock (INV-D2, `crates/zeph-session/src/log.rs`), so this edge case is intra-process only (e.g. CLI attach + TUI attach to the same live `conversation_id`).
 
 ### 13.10 v1 Non-Goals — Deferred to v2
 
@@ -707,6 +707,8 @@ No code path shall introduce a new "session" concept without updating the termin
 
 ### INV-D2 — Single writer per session log
 Each conversation-session's `events.jsonl` is written exclusively by its `SessionActor` task (or, for non-serve mode, by the single active agent process). No concurrent writes from multiple tasks or processes.
+
+Enforcement (#7632): `SessionEventLog::open_exclusive` takes a non-blocking exclusive lock (`std::fs::File::try_lock`) on the sibling file `events.jsonl.lock` on every target, and refuses a second writer with `SessionError::AlreadyLocked`; a platform without file locking fails the open. On Unix the file has mode `0600` and holds the writer's PID, and the error reports that PID and whether it is running; the file is truncated only after the lock is held. On Windows a locked file cannot be read, so the error reports no PID. The lock file is never removed. Read-only `open` takes no lock.
 
 ### INV-SP-5 — Resume Visibility (display-owning channels only)
 A channel that owns its own display buffer (`CliChannel`, `TuiChannel`) MUST NOT silently hide prior conversation history when attaching to a non-empty prior conversation-session (§13.4 `is_resume`) on startup: it MUST render a resume indicator (§13.5) and MUST expose a way to view prior messages (`/history`, §13.6). Channels that render their own server-side scrollback (Telegram, Discord, Slack) and ACP/IDE-embedding sessions in v1 (§13.8) are exempt. This invariant is intentionally scoped and MUST NOT be elevated to `specs/001-system-invariants/spec.md` as a universal MUST.

@@ -45,7 +45,8 @@ impl ZephAcpAgentState {
             entry.current_model.lock().as_deref(),
             self.session_default_model,
             entry.thinking_enabled.load(Ordering::Relaxed),
-            &entry.auto_approve_level.lock(),
+            *entry.auto_approve_level.read(),
+            self.auto_approve_ceiling,
             *entry.temperature_preset.lock(),
         )
     }
@@ -121,7 +122,8 @@ impl ZephAcpAgentState {
             model.as_deref(),
             self.session_default_model,
             seed.thinking_enabled,
-            &seed.auto_approve_level,
+            *seed.auto_approve_level.read(),
+            self.auto_approve_ceiling,
             seed.temperature_preset,
         );
         Ok(acp::v1::schema::SessionOptionsResponse::new()

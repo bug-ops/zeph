@@ -1027,8 +1027,6 @@ mod tests {
     /// Counterpart to the retry-success test above: a genuinely still-live second writer (lock
     /// held for the whole call, not just a drain race) must exhaust the retry budget and
     /// gracefully degrade to no persistence, not panic or hang.
-    // The session write lock is a no-op off Unix, so the second writer is never refused there.
-    #[cfg(unix)]
     #[tokio::test]
     async fn hydrate_session_sink_gives_up_after_retry_budget_exhausted() {
         let memory = make_memory().await;

@@ -12,6 +12,7 @@ pub(crate) enum ClassifiersCommand {
     Download {
         /// `HuggingFace` repo ID override. When set, downloads exactly this model.
         /// When omitted, uses the value from `[classifiers].*_model` in config (see `--model`).
+        /// `pii_model_sha256` is checked only when the repository is the configured `pii_model`.
         #[arg(long, value_name = "REPO_ID")]
         repo: Option<String>,
 
@@ -71,8 +72,24 @@ pub(crate) fn handle_classifiers_command(
                 let pii_repo_id = repo.as_deref().unwrap_or(&config.classifiers.pii_model);
                 eprintln!("Downloading PII model: {pii_repo_id}");
                 eprintln!("This may take several minutes on first run (~280 MB).");
+                let pinned = config
+                    .classifiers
+                    .pii_model_sha256
+                    .as_deref()
+                    .filter(|hash| !hash.trim().is_empty());
+                let expected_sha256 = match pinned {
+                    Some(_) if pii_repo_id != config.classifiers.pii_model => {
+                        eprintln!(
+                            "Digest not checked: pii_model_sha256 pins {}, not {pii_repo_id}.",
+                            config.classifiers.pii_model
+                        );
+                        None
+                    }
+                    pinned => pinned,
+                };
                 zeph_llm::classifier::ner::download_pii_model(
                     pii_repo_id,
+                    expected_sha256,
                     config.classifiers.hf_token.as_deref(),
                     timeout,
                 )?;

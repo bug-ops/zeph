@@ -604,6 +604,8 @@ pub(crate) struct SharedAgentDeps {
     acp_model_config: zeph_config::AcpModelConfigConfig,
     /// ACP IDE MCP grants and cap (`[acp.ide_mcp]`).
     acp_ide_mcp: std::sync::Arc<zeph_config::AcpIdeMcpConfig>,
+    /// `[acp] network_auto_approve`.
+    acp_network_auto_approve: zeph_config::AcpAutoApproveLevel,
     /// Resolves current per-plugin skill dirs at hot-reload time.
     plugin_dirs_supplier: std::sync::Arc<dyn Fn() -> Vec<PathBuf> + Send + Sync>,
 
@@ -1251,6 +1253,7 @@ async fn build_acp_deps(
         acp_timeouts: std::sync::Arc::new(config.acp.timeouts.clone()),
         acp_model_config: config.acp.model_config.clone(),
         acp_ide_mcp: std::sync::Arc::new(config.acp.ide_mcp.clone()),
+        acp_network_auto_approve: config.acp.network_auto_approve,
         plugin_dirs_supplier: std::sync::Arc::new(plugin_dirs_supplier),
         #[cfg(feature = "scheduler")]
         scheduler_executor,
@@ -2722,6 +2725,7 @@ async fn serve_acp_stdio(
         timeouts: deps.acp_timeouts.clone(),
         model_config: deps.acp_model_config.clone(),
         ide_mcp: deps.acp_ide_mcp.clone(),
+        network_auto_approve: deps.acp_network_auto_approve,
     };
 
     let spawner: zeph_acp::AgentSpawner = Arc::new(move |channel, acp_ctx, session_ctx| {
@@ -2975,6 +2979,7 @@ async fn http_server_config(
         timeouts: std::sync::Arc::new(config.acp.timeouts.clone()),
         model_config: config.acp.model_config.clone(),
         ide_mcp: std::sync::Arc::new(config.acp.ide_mcp.clone()),
+        network_auto_approve: config.acp.network_auto_approve,
     }
 }
 
@@ -3156,6 +3161,7 @@ pub(crate) fn acp_http_server_config(deps: &SharedAgentDeps) -> zeph_acp::AcpSer
         timeouts: deps.acp_timeouts.clone(),
         model_config: deps.acp_model_config.clone(),
         ide_mcp: deps.acp_ide_mcp.clone(),
+        network_auto_approve: deps.acp_network_auto_approve,
     }
 }
 
@@ -6061,6 +6067,43 @@ mod tests {
         );
     }
 
+    /// `[acp] network_auto_approve` must reach the server configuration of the network
+    /// transports (#7619).
+    #[cfg(all(feature = "acp-http", feature = "session"))]
+    #[tokio::test]
+    async fn network_auto_approve_reaches_the_server_configs() {
+        let mut config =
+            zeph_core::config::Config::load(std::path::Path::new("/nonexistent")).unwrap();
+        config.llm.providers = vec![zeph_core::config::ProviderEntry {
+            provider_type: zeph_core::config::ProviderKind::Ollama,
+            base_url: Some("http://127.0.0.1:1".to_owned()),
+            model: Some("test-model".to_owned()),
+            ..Default::default()
+        }];
+        config.memory.sqlite_path = ":memory:".to_owned();
+        config.acp.available_models = vec!["ollama:test-model".to_owned()];
+        config.acp.network_auto_approve = zeph_config::AcpAutoApproveLevel::FullAuto;
+
+        let app = crate::bootstrap::AppBuilder::for_test(config);
+        let (deps, _keepalive) = Box::pin(build_acp_deps(&app, None, None))
+            .await
+            .expect("build_acp_deps must succeed against a mock-provider AppBuilder");
+
+        let standalone = http_server_config(
+            &app,
+            Vec::new(),
+            std::sync::Arc::clone(&deps.mcp_manager),
+            CancellationToken::new(),
+        )
+        .await;
+        for server_config in [standalone, acp_http_server_config(&deps)] {
+            assert_eq!(
+                server_config.network_auto_approve,
+                zeph_config::AcpAutoApproveLevel::FullAuto
+            );
+        }
+    }
+
     #[tokio::test]
     async fn broadcast_to_mpsc_forwards_items() {
         let (btx, brx) = tokio::sync::broadcast::channel::<u32>(16);
@@ -6143,7 +6186,6 @@ mod tests {
 
     /// #7450: a client that reconnects while its previous agent is still saving waits for the
     /// log lock instead of running without persistence.
-    #[cfg(unix)]
     #[tokio::test]
     #[serial_test::serial(zeph_bin_history_integrity)]
     async fn session_log_open_waits_for_the_previous_writer() {
@@ -6184,15 +6226,9 @@ mod tests {
     /// client is notified via `SessionStatusNotifier` synchronously, i.e. without any
     /// `session/prompt` drain (`try_recv`, not `recv().await` behind a drain loop).
     ///
-    /// Unix-only: `SessionEventLog::open_exclusive`'s advisory lock is `flock(2)`-backed and is
-    /// a documented no-op on non-Unix targets (`AdvisoryLock`, zeph-session's `log.rs`), so a
-    /// second `open_exclusive` on non-Unix never contends — matching zeph-session's own
-    /// `#[cfg(unix)]`-gated contention tests for the same primitive.
-    ///
     /// Joins `zeph_bin_history_integrity` (issue #6686): opens a real `SessionEventLog`, which
     /// reads the process-global `HISTORY_INTEGRITY` this binary's `src/runner.rs` tests share —
     /// `main.rs` compiles every test module reachable from it into one test process.
-    #[cfg(unix)]
     #[tokio::test]
     #[serial_test::serial(zeph_bin_history_integrity)]
     async fn already_locked_session_log_notifies_client_proactively_without_prompt() {
