@@ -1258,7 +1258,10 @@ mod pg {
         let (pool, _container) = start_pg().await;
         let store = SqliteStore::from_pool(pool).await.unwrap();
 
-        store.create_acp_session("sess-1", None).await.unwrap();
+        store
+            .create_acp_session("sess-1", Some("owner-a"))
+            .await
+            .unwrap();
         let snapshot = AcpSessionConfigSnapshot {
             current_model: "claude:opus".to_owned(),
             temperature_preset: "creative".to_owned(),
@@ -1290,7 +1293,10 @@ mod pg {
         let (pool, _container) = start_pg().await;
         let store = SqliteStore::from_pool(pool).await.unwrap();
 
-        store.create_acp_session("sess-1", None).await.unwrap();
+        store
+            .create_acp_session("sess-1", Some("owner-a"))
+            .await
+            .unwrap();
         let snapshot = AcpSessionConfigSnapshot {
             current_model: "claude:sonnet".to_owned(),
             temperature_preset: "precise".to_owned(),
